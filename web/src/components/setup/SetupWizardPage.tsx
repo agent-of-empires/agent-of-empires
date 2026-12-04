@@ -20,11 +20,13 @@ import { SetupRail } from "./SetupRail";
 import { GhostButton } from "./ui";
 import { AccessStep } from "./steps/AccessStep";
 import { AgentsStep } from "./steps/AgentsStep";
+import { FirstSessionStep } from "./steps/FirstSessionStep";
 import { ProjectStep } from "./steps/ProjectStep";
 import { SandboxStep } from "./steps/SandboxStep";
 import { ThemeTelemetryStep, type TelemetryLoad } from "./steps/ThemeTelemetryStep";
 import { WorktreesStep } from "./steps/WorktreesStep";
 import { BUTTON_INLINE } from "../../lib/surfaces";
+import type { WizardPrefill } from "../session-wizard/SessionWizard";
 import { CloseButton } from "../Dialog";
 
 interface Props {
@@ -33,13 +35,12 @@ interface Props {
   profile: string;
   /** Re-read setup status; the page renders whatever the caller then passes back. */
   refresh: () => Promise<SetupStatus | null>;
-  /** Back to the dashboard. */
-  onLeave: () => void;
+  /** Back to the dashboard; with a prefill, straight into the new-session form. */
+  onLeave: (firstSession?: WizardPrefill) => void;
 }
 
 type MachineValues = Partial<Record<string, Record<string, unknown>>>;
 
-const LEAVE_NOTE = "Leave whenever you like. Anything unfinished stays on your dashboard.";
 const RELOAD_FAILED = "Saved, but couldn't reload setup. Try again.";
 
 export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Props) {
@@ -172,7 +173,11 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
     setSheetOpen(false);
   };
 
-  const finish = async (current: SetupStatus) => {
+  // With no repo to start in, the first session runs in a scratch folder.
+  const projectStep = status.steps.find((s) => s.key === "project");
+  const scratch = !status.project_path && !(projectStep?.configured && !projectStep.confirmed);
+
+  const finish = async (current: SetupStatus, firstSession?: WizardPrefill) => {
     const open = openRequiredStep(current.steps);
     if (open) {
       goTo(current.steps.indexOf(open));
@@ -189,7 +194,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
       setError(RELOAD_FAILED);
       return;
     }
-    onLeave();
+    onLeave(firstSession);
   };
 
   const run = async (action: () => Promise<void>) => {
@@ -212,6 +217,10 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
           return;
         }
         current = (await refresh()) ?? status;
+      }
+      if (step.key === "first_session") {
+        await finish(current, scratch ? { scratch: true } : { path: status.project_path });
+        return;
       }
       // Next on an optional step keeps its defaults, which counts as set up.
       if (
@@ -258,7 +267,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
 
   const done = configuredCount(steps);
   const percent = Math.round((done / steps.length) * 100);
-  const needsMachine = step.key !== "theme_telemetry" && step.key !== "project";
+  const needsMachine = step.key !== "theme_telemetry" && step.key !== "project" && step.key !== "first_session";
   const needsSchema = step.key === "worktrees" || step.key === "sandbox" || step.key === "notifications";
   const blocked =
     (step.required && !step.configured) ||
@@ -270,7 +279,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
 
   const rail = <SetupRail steps={steps} current={index} onSelect={goTo} />;
   const leaveLink = (
-    <button type="button" onClick={() => void leave()} className={BUTTON_INLINE}>
+    <button type="button" onClick={() => void leave()} disabled={busy} className={BUTTON_INLINE}>
       Go to dashboard <ArrowRight size={12} />
     </button>
   );
@@ -296,10 +305,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         <nav aria-label="Setup steps" className="p-3 flex-1 overflow-y-auto">
           {rail}
         </nav>
-        <div className="p-6 border-t border-surface-700 flex flex-col gap-3">
-          <p className="text-sm text-text-secondary">{LEAVE_NOTE}</p>
-          {leaveLink}
-        </div>
+        <div className="p-6 border-t border-surface-700 flex flex-col gap-3">{leaveLink}</div>
       </aside>
 
       <main className="flex-1 min-w-0 flex flex-col">
@@ -363,7 +369,15 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 onAgentsChecked={onAgentsChecked}
               />
             )}
-            {step.key === "project" && <ProjectStep profile={profile} onAdded={() => void markConfigured("project")} />}
+            {step.key === "project" && (
+              <ProjectStep
+                profile={profile}
+                onAdded={(path) =>
+                  // The first session starts in the Project added here.
+                  void updateSetup({ project_path: path }).then(() => markConfigured("project"))
+                }
+              />
+            )}
             {machine !== null && step.key === "worktrees" && (
               <WorktreesStep schema={schema} values={values("worktree")} onSaveField={saveField} />
             )}
@@ -377,6 +391,13 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 schema={schema}
                 values={values("web")}
                 onSaveField={saveField}
+              />
+            )}
+            {step.key === "first_session" && (
+              <FirstSessionStep
+                projectPath={status.project_path ?? null}
+                scratch={scratch}
+                hooksApproved={status.agent_hooks_acknowledged}
               />
             )}
             {error && (
@@ -418,7 +439,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 disabled={busy || blocked}
                 className="h-10 px-4 rounded-md bg-brand-600 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-50 cursor-pointer"
               >
-                {last ? "Finish setup" : "Next"}
+                {step.key === "first_session" ? "Start session" : last ? "Finish setup" : "Next"}
               </button>
             </div>
           </footer>
@@ -441,7 +462,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
               <CloseButton onClick={() => setSheetOpen(false)} />
             </div>
             {rail}
-            <p className="text-sm text-text-secondary">{LEAVE_NOTE}</p>
             {leaveLink}
           </div>
         )}
