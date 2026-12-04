@@ -20241,6 +20241,7 @@ host_only = true
     row.source_profile = "default".into();
     row.tool = "claude".into();
     row.view = crate::session::View::Structured;
+    row.acp_session_id = Some("retained-conversation".into());
     row.status = Status::Idle;
     row.sandbox_info = Some(crate::session::SandboxInfo {
         provider: None,
@@ -20773,6 +20774,7 @@ host_only = true
         row.tool = "claude".into();
         if structured {
             row.view = crate::session::View::Structured;
+            row.acp_session_id = Some("retained-conversation".into());
             row.status = Status::Idle;
         } else {
             row.status = Status::Stopped;
