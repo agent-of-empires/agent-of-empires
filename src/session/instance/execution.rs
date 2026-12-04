@@ -3059,9 +3059,10 @@ fn resume_contract(
     let builtin = crate::agents::native_definition(&execution.agent);
     // A declaration that speaks for this pane's tool is what launched it, so it
     // names the backend even where a retained built-in identity still answers: a
-    // declared sidecar has no store for the built-in reader to consult. A launch
-    // the declaration captured through the hook sidecar records no stores, so a
-    // binding that has them launched under the built-in reader and keeps it.
+    // declared sidecar has no store for the built-in reader to consult. A binding
+    // that has stores launched under the built-in reader, and a store-bearing
+    // declaration answers it only by resolving that same route, so the reader and
+    // its backend stay.
     if execution.agent == own_tool {
         if let Some(declared) =
             declared.filter(|_| builtin.is_none() || execution.stores.is_empty())
@@ -5084,8 +5085,17 @@ sandbox = "unsupported"
 
         let binding = instance
             .asserted_resume_binding(sid, Some(&transcript))
-            .expect("recovery still binds while the fallback is hidden");
+            .expect("a store-backed declaration still binds beside the bundled fallback");
         assert_eq!(binding.session_id, sid);
+        assert_eq!(
+            binding.transcript_path.as_deref(),
+            Some(transcript.canonicalize().unwrap().as_path())
+        );
+        let execution = binding
+            .execution
+            .as_ref()
+            .expect("recovery records the execution it bound");
+        assert_eq!(execution.stores, vec![store.canonicalize().unwrap()]);
     }
 
     #[test]
