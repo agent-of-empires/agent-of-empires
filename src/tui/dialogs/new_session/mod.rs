@@ -335,7 +335,8 @@ pub struct NewSessionDialog {
     prompt_origin: Option<PromptOrigin>,
     /// The prompt editor overlay, opened by Ctrl+O; it shows `prompt_origin.source_text` above the prompt.
     pub(super) prompt_editor: bool,
-    /// A suggestion left the path unresolved: submit waits for the user to pick one.
+    /// No project to open on, or a suggestion left it unresolved: submit waits for the user to
+    /// pick one.
     path_required: bool,
     /// `(focused_field_index, rect)` per main-form field, repopulated every
     /// frame and empty while an overlay is up, so a click during one cannot
@@ -545,13 +546,6 @@ fn profile_default_tool(profile: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn profile_default_tool(profile: &str) -> Option<String> {
-fn first_available(available: &[String], candidates: [Option<&str>; 4]) -> usize {
-        .ok()?
-        .default_tool()
-        .map(str::to_string)
-}
-
 /// The first of `candidates` that is installed, else the first tool.
 fn first_available(available: &[String], candidates: [Option<&str>; 4]) -> usize {
     candidates
@@ -624,29 +618,37 @@ impl NewSessionDialog {
             .new_session_last_path
             .filter(|p| p.is_dir())
             .map(|p| p.to_string_lossy().to_string());
-        let current_dir = seed_path(
+        let seeded = seed_path(
             cwd.to_string_lossy().to_string(),
             crate::git::is_in_work_tree(&cwd),
             last_path,
         );
+        let path_required = seeded.is_none();
+        let current_dir = seeded.unwrap_or_default();
 
         let available_tools: Vec<String> = tools.available_list().to_vec();
         let docker_available = containers::get_container_runtime().is_available();
 
-        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-            profile,
-            std::path::Path::new(&current_dir),
-        );
+        let config = if path_required {
+            resolve_config_or_warn(profile)
+        } else {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                profile,
+                std::path::Path::new(&current_dir),
+            )
+        };
 
-        let (initial_overrides, overrides_unresolved, overrides_resolved_for) =
+        let (initial_overrides, overrides_unresolved, overrides_resolved_for) = if path_required {
+            (None, false, None)
+        } else {
             match project_overrides(profile, &current_dir) {
                 Ok(overrides) => (overrides, false, Some(path_key(&current_dir))),
                 Err(e) => {
                     tracing::warn!("Failed to read the project registry: {e}");
                     (None, true, None)
                 }
-            };
-                profile_default_tool(profile).as_deref(),
+            }
+        };
         let last_tool = app_state.new_session_last_tool;
         let tool_index = first_available(
             &available_tools,
@@ -797,7 +799,7 @@ impl NewSessionDialog {
             prompt: Input::default(),
             prompt_origin: None,
             prompt_editor: false,
-            path_required: false,
+            path_required,
             focusable_rects: Vec::new(),
             sandbox_config_rects: Vec::new(),
             tool_config_rects: Vec::new(),
@@ -1146,7 +1148,6 @@ impl NewSessionDialog {
         self.refresh_path_agent_config(&config);
         // Unknown overrides leave the tool and toggles alone: a guess could pick the wrong agent
         // or disable a sandbox the project asks for.
-                profile_default_tool(&profile).as_deref(),
         let ProjectOverridesLookup::Known(overrides) = self.resolve_overrides(&profile) else {
             return;
         };
@@ -1361,19 +1362,17 @@ impl NewSessionDialog {
             more: take(true),
             title: take(open),
             profile: take(open && self.has_profile_selection()),
-    /// The agent the form starts on: the project's own, then the profile's own `default_tool`,
-    /// then the one last launched here, then the configured default.
+            structured: take(open && self.structured_capable),
+            yolo: take(open && !self.selected_tool_always_yolo()),
             worktree: take(open && !is_host_only),
             sandbox: take(open && self.docker_available && !is_host_only),
             group: take(open),
-        profile_tool: Option<&str>,
             count: next,
         }
     }
 
     /// The agent the form starts on: the project's own, then the profile's own `default_tool`,
     /// then the one last launched here, then the configured default.
-                profile_tool,
     fn default_tool_index(
         &self,
         project_tool: Option<&str>,
@@ -1415,23 +1414,23 @@ impl NewSessionDialog {
             (!group.is_empty()).then(|| format!("group {group}")),
         ]
         .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+
+    /// Fold or unfold More options as the user asked, remembered for the next dialog.
+    fn set_more_options(&mut self, open: bool) {
+        self.more_options = open;
+        self.more_options_choice = Some(open);
+    }
+
     /// Saves the fold picked here for the next dialog.
     pub fn remember_choices(&self) {
         let Some(open) = self.more_options_choice else {
-
+            return;
         };
         if let Err(e) = update_app_state(|state| state.new_session_more_options = Some(open)) {
-            }
-            if let Some((tool, path)) = launched {
-                state.new_session_last_tool = Some(tool.to_string());
-                if !path.is_empty() {
-                    if let Ok(path) = std::path::absolute(path) {
-                        state.new_session_last_path = Some(path);
-                    }
-                }
-            }
-        });
-        if let Err(e) = result {
             tracing::warn!(target: "tui.dialog", "Failed to save New Session choices: {e}");
         }
     }
@@ -1466,7 +1465,6 @@ impl NewSessionDialog {
     fn reload_config_defaults(&mut self) {
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
-            profile_default_tool(&profile).as_deref(),
         let config = self.resolve_config_for_path(&profile);
 
         // Each profile has its own registry, so an earlier resolution says nothing about this one. A
@@ -2030,11 +2028,7 @@ impl NewSessionDialog {
         // Scratch is mutually exclusive with worktrees and extra-repo
         // workspaces, so turning it on clears them.
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    let index = self.default_tool_index(
-                        None,
-                        profile_default_tool(&profile).as_deref(),
-                        &config,
-                    );
+            self.scratch = !self.scratch;
             if self.scratch {
                 self.worktree_enabled = false;
                 self.workspace_repos.clear();
@@ -3050,11 +3044,12 @@ fn recent_picker() -> ListPicker {
 }
 
 /// The path New Session opens on: the working directory when it is in a git repo,
-/// otherwise the last launched project.
-fn seed_path(cwd: String, cwd_in_repo: bool, last_path: Option<String>) -> String {
-    match last_path {
-        Some(last) if !cwd_in_repo => last,
-        _ => cwd,
+/// otherwise the last launched project. With neither, the user picks one.
+fn seed_path(cwd: String, cwd_in_repo: bool, last_path: Option<String>) -> Option<String> {
+    if cwd_in_repo {
+        Some(cwd)
+    } else {
+        last_path
     }
 }
 
