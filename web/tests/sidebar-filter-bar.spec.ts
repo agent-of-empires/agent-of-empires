@@ -214,6 +214,23 @@ test.describe("sidebar filter bar (#6450)", () => {
     await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toBeFocused();
   });
 
+  for (const width of [200, 280]) {
+    test(`the Filter menu fits inside a ${width}px sidebar`, async ({ page }) => {
+      await page.addInitScript((w) => localStorage.setItem("aoe-sidebar-width", String(w)), width);
+      await installSidebarMocks(page, { sessions: SESSIONS });
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await page.goto("/");
+      await openFilter(page);
+      await sidebar(page).getByTestId("sidebar-filter-menu").click();
+      const panel = await sidebar(page).getByTestId("sidebar-filter-menu-panel").boundingBox();
+      const bar = await sidebar(page).boundingBox();
+      // The saved width took effect, so this measures the narrow sidebar.
+      expect(Math.abs(bar!.width - width)).toBeLessThan(8);
+      expect(panel!.x).toBeGreaterThanOrEqual(bar!.x);
+      expect(panel!.x + panel!.width).toBeLessThanOrEqual(bar!.x + bar!.width);
+    });
+  }
+
   test("phone: the field, the chips, the Filter button, Clear text and Clear all are 44px tall", async ({ page }) => {
     await installSidebarMocks(page, { sessions: SESSIONS });
     await page.setViewportSize({ width: 390, height: 844 });

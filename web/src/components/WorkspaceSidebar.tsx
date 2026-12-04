@@ -442,7 +442,8 @@ export function WorkspaceSidebar(props: Props) {
 
             {filterOpen && !compact && (
               <div className="px-3 pb-2 flex flex-col gap-1.5">
-                <div role="search" className="flex items-center gap-1.5">
+                {/* The Filter menu's popover is positioned against this row, so it never outgrows a narrow sidebar. */}
+                <div role="search" className="relative flex items-center gap-1.5">
                   <div className="relative flex min-w-0 flex-1 items-center">
                     <Search size={14} aria-hidden className="pointer-events-none absolute left-2.5 text-text-dim" />
                     <input

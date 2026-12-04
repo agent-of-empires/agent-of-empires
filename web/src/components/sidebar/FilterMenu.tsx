@@ -15,7 +15,8 @@ export function StatusMark({ status }: { status: SessionStatus }) {
   );
 }
 
-/** The bar's Filter button and its popover of checkboxes: Status, Agent, Project and each plugin facet. */
+/** The bar's Filter button and its popover of checkboxes: Status, Agent, Project and each plugin facet. The popover
+ *  sizes to its nearest positioned ancestor, the bar's search row. */
 export function FilterMenu({ sections, activeCount }: { sections: MenuSection[]; activeCount: number }) {
   const [open, setOpen] = useState(false);
   const panelId = useId();
@@ -50,7 +51,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
   return (
     <div
       ref={wrapRef}
-      className="relative shrink-0"
+      className="shrink-0"
       // The app's Escape closes the open file; here it closes the popover instead.
       data-owns-escape={open ? "open" : undefined}
       onKeyDown={(e) => {
@@ -93,7 +94,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
           aria-label="Filter Sessions"
           tabIndex={-1}
           data-testid="sidebar-filter-menu-panel"
-          className={`${MENU} absolute right-0 top-full mt-1 z-50 w-60 focus:outline-none max-h-[calc(100vh-10rem)] overflow-y-auto overscroll-contain px-1.5`}
+          className={`${MENU} absolute right-0 top-full mt-1 z-50 w-60 max-w-full focus:outline-none max-h-[calc(100vh-10rem)] overflow-y-auto overscroll-contain px-1.5`}
         >
           {sections.length === 0 && <p className="px-2 py-2 text-[12px] text-text-muted">No Sessions to filter.</p>}
           {sections.map((section) => (
