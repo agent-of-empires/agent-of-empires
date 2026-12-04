@@ -472,7 +472,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
         pending.persist(&rows_path).unwrap();
     };
     persist(&row);
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
