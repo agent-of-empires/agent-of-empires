@@ -1778,7 +1778,7 @@
       "risk": "medium",
       "specs": ["tests/live/onboarding.spec.ts", "src/hooks/__tests__/useTips.test.ts"],
       "components": ["web/src/components/TipsModal.tsx", "web/src/hooks/useTips.ts", "web/src/lib/api.ts"],
-      "notes": "Tips auto-pop once per load on a settled dashboard, only when a Session existed when the list first loaded, so a first run's empty dashboard gets none (useTips.test.ts)."
+      "notes": "Tips auto-pop once per load on a settled dashboard, only once /api/tips reports five Sessions ever created, so a new user's first visits get none (useTips.test.ts)."
     },
     {
       "id": "app-shell.routing",

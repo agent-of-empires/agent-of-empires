@@ -1508,6 +1508,8 @@ export interface TipsResponse {
   enabled: boolean;
   /** Web-eligible tips in catalog order, each flagged with its seen state. */
   tips: TipDto[];
+  /** Sessions ever created, across profiles. */
+  sessions_created: number;
 }
 
 /** Fetch the web-surface tips and whether tips are enabled. Null on failure so

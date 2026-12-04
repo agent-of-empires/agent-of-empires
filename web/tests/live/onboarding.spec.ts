@@ -93,8 +93,12 @@ test.describe("tips", () => {
   const PWA_TIP = "Install the dashboard as an app";
 
   test("tips: auto-pops on startup and marks the shown tip seen", async ({ page, spawnServe }) => {
-    // A first run gets no tip, so the page loads with a Session already there.
-    const serve = await spawnServe({ seedFn: seedSessionViaAoeAdd({ title: "tips-anchor" }) });
+    // Tips wait until the user has created five Sessions.
+    const serve = await spawnServe({
+      seedFn: (env) => {
+        for (let i = 0; i < 5; i++) seedSessionViaAoeAdd({ title: `tips-anchor-${i}`, subdir: `project-${i}` })(env);
+      },
+    });
     await presentAsRealBrowser(page);
     await deferSetup(page, serve.baseUrl);
     const postSeen = page.waitForResponse(
