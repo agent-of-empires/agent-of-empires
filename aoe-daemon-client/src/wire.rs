@@ -43,6 +43,8 @@ pub struct AgentProfileWire {
     pub card_aliases: std::collections::BTreeMap<String, Vec<String>>,
     pub special_titles: SpecialTitlesWire,
     pub memory_path_regex: Option<String>,
+    /// The regex comes from a plugin, so clients bound the path they run it over.
+    pub memory_path_bounded: bool,
     pub mobile_monitor_only: bool,
     /// Result of the profile's fullscreen probe, evaluated by the daemon.
     pub fullscreen: bool,
@@ -70,6 +72,7 @@ impl Default for AgentProfileWire {
             card_aliases: Default::default(),
             special_titles: Default::default(),
             memory_path_regex: Default::default(),
+            memory_path_bounded: Default::default(),
             mobile_monitor_only: Default::default(),
             fullscreen: Default::default(),
         }
@@ -1537,6 +1540,11 @@ pub struct SessionResponse {
     /// actions (Edit workdir) for workspace sessions (#2363).
     #[serde(default)]
     pub has_cleanable_worktree: bool,
+    /// Whether the session has any worktree or workspace state, managed or
+    /// not. The Daemon refuses a switch onto a host-only agent for such a
+    /// session, so the agent picker hides those agents on it.
+    #[serde(default)]
+    pub has_worktree: bool,
     /// Whether renaming this session also moves its worktree directory (the
     /// resolved `session.tie_workdir_to_name` for an aoe-managed worktree).
     /// Populated by `list_sessions` from the per-profile config; single-session

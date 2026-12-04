@@ -22,8 +22,8 @@ use crate::tui::dialogs::{
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, IntroOutcome, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, SendMessageDialog, TipsDialog,
-    TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
+    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, TipsDialog, TipsOutcome,
+    UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -644,7 +644,7 @@ impl HomeView {
             return;
         }
         self.exit_live_send_if_active();
-        self.cancel_native_attachment();
+        self.drop_native_attachment(super::send::Dropped::Refused(super::send::TRASH_READ_ONLY));
         if self.preview_capture_target.is_some() {
             self.sync_preview_capture_worker(None);
         }
@@ -2442,7 +2442,7 @@ impl HomeView {
                         ConfirmDialog::new(
                             "Turn on auto start",
                             &format!(
-                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nFrom the next refresh, new suggestions of this kind start with their preset, up to 3 per refresh and once each. A suggestion whose repo is not linked to one Project, or whose hooks need a review, stays a normal suggestion with a note.\n\nTurn it on?"
+                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nRight away, and after each refresh, this kind's suggestions start with their preset, up to 3 per refresh and once each. A suggestion with no single Start project, or whose hooks need a review, stays a normal suggestion with a note.\n\nTurn it on?"
                             ),
                             "suggestion_auto_start",
                         )
@@ -7345,12 +7345,7 @@ impl HomeView {
         // session is runnable, else stash it in pending_paste for the next dialog open.
         // Losing dictation is worse than silently catching it.
         if let Some((id, title, target)) = self.resolve_send_target() {
-            let label = live_send::format_target_label(&title, &target);
-            self.pending_send_session = Some(id);
-            self.pending_send_target = target;
-            let mut dialog = SendMessageDialog::new(&label);
-            dialog.handle_paste(text);
-            self.send_message_dialog = Some(dialog);
+            self.open_send_dialog_for(id, &title, target, Some(text));
             return;
         }
 
@@ -8059,16 +8054,8 @@ impl HomeView {
         let Some((id, title, target)) = self.resolve_send_target() else {
             return;
         };
-        let label = live_send::format_target_label(&title, &target);
-        self.pending_send_session = Some(id);
-        self.pending_send_target = target;
-        let mut dialog = SendMessageDialog::new(&label);
-        if let Some(buf) = self.pending_paste.take() {
-            if !buf.is_empty() {
-                dialog.handle_paste(&buf);
-            }
-        }
-        self.send_message_dialog = Some(dialog);
+        let paste = self.pending_paste.take();
+        self.open_send_dialog_for(id, &title, target, paste.as_deref());
     }
 
     /// Compose target for the current view: agent in Structured view, the paired
@@ -8156,12 +8143,7 @@ impl HomeView {
         }
 
         if let Some((id, title, target)) = self.resolve_send_target() {
-            let label = live_send::format_target_label(&title, &target);
-            self.pending_send_session = Some(id);
-            self.pending_send_target = target;
-            let mut dialog = SendMessageDialog::new(&label);
-            dialog.handle_paste(&s);
-            self.send_message_dialog = Some(dialog);
+            self.open_send_dialog_for(id, &title, target, Some(&s));
             return;
         }
 

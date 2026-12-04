@@ -153,7 +153,7 @@ which = "8.0"
 rusqlite = "0.41"
 
 axum = { version = "0.8", features = ["ws"] }
-# Cross-platform browser launcher: `aoe serve --open`, the plugin host's
+# Cross-platform browser launcher: `aoe serve` startup, the plugin host's
 # `ui.open_url`, and structured-view link activation.
 webbrowser = "1"
 tower-http = { version = "0.7", features = ["compression-gzip", "compression-zstd", "fs"] }
@@ -206,7 +206,7 @@ schemars = "1"
 # Unix-only: O_NOFOLLOW for capability-safe filesystem operations.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["signal", "process", "net", "fs", "resource", "dir", "user", "poll", "hostname"] }
+nix = { version = "0.32", features = ["signal", "process", "net", "fs", "resource", "dir", "user", "poll", "hostname"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"

@@ -2486,6 +2486,37 @@ impl SessionService {
         })
     }
 
+    /// Whether an event that bears a status (`status_policy`, as the live listener filters) has
+    /// a seq in `(after, upto]`, where `upto` is the `last_seq` of the fold being judged: a later
+    /// event isn't in that fold's projection. A read that fails answers false, so a Retry's
+    /// Starting holds until a status-bearing frame, its rollback, or the next recovery moves it.
+    pub(crate) async fn reports_status_after(&self, id: &str, after: u64, upto: u64) -> bool {
+        const PAGE: usize = 256;
+        let store = Arc::clone(&self.acp_event_store);
+        let sid = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut since = after;
+            while since < upto {
+                let page = store.replay_page(&sid, since, Some(PAGE));
+                if page
+                    .events
+                    .iter()
+                    .take_while(|(seq, _)| *seq <= upto)
+                    .any(|(_, event)| crate::server::acp_events::status_policy(event).is_some())
+                {
+                    return true;
+                }
+                match page.last_scanned_seq {
+                    Some(last) if page.has_more && last > since => since = last,
+                    _ => return false,
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// The sidebar status projected at `seq`, for a frame published while the
     /// control cache was cold or behind, so no status rode with it.
     ///
@@ -3957,6 +3988,15 @@ mod tests {
         let created =
             crate::server::session_spawn::spawn_structured_session(&state.session_service, spec)
                 .await;
+        // Kills the launched pane before `home` drops, even on a failed assertion; otherwise its
+        // tmux server outlives the test process.
+        let _sessions: Vec<_> = storage
+            .load()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| row.tmux_session().ok())
+            .map(|session| crate::tmux::test_helpers::TmuxTestSession::from_name(session.name()))
+            .collect();
         assert!(
             launched.exists(),
             "on_launch did not run: {:?}",
@@ -4764,7 +4804,7 @@ mod tests {
                         },
                         Some(crate::acp::supervisor::Classified {
                             agent: "opencode".into(),
-                            profile: &crate::acp::agent_profiles::OPENCODE,
+                            profile: crate::acp::agent_profiles::resolve("opencode"),
                         }),
                     )
                     .await
@@ -4845,7 +4885,7 @@ mod tests {
         let _live = save_agent_record(id, "claude", true);
         let cut_for_bridge = crate::acp::supervisor::Classified {
             agent: "bridge".into(),
-            profile: &crate::acp::agent_profiles::CUSTOM_NEW,
+            profile: crate::acp::agent_profiles::alias_profile("/new").unwrap(),
         };
         let outcome = service
             .send_classified_turn(
@@ -5905,6 +5945,8 @@ mod tests {
             ("unknown-first", "claude", 3_000, Then::KillFirst, true),
             ("initial-empty", "claude", 0, Then::ClearFirst, true),
             ("initial-unknown", "claude", 0, Then::KillFirst, true),
+            // A zero budget still reads once, so a draft refuses rather than reading as unknown.
+            ("zero-budget-draft", "claude", 0, Then::Leave, false),
         ] {
             let mut inst = terminal_turn_instance(&format!("sess-wait-{name}"), name, "unused");
             inst.tool = tool.into();
@@ -5967,7 +6009,8 @@ mod tests {
                 }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
-            let _ = inst.input_line_in(&session, &pane_id);
+            let _ =
+                inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
             let got = inst.wait_for_input_line(
                 &session,
                 &pane_id,

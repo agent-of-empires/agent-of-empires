@@ -263,6 +263,50 @@ pub fn plugin_entries(
         .collect()
 }
 
+/// The key of the daemon's own MCP server in a session's set, and the id its provenance
+/// carries.
+pub const AOE_SERVER_KEY: &str = "aoe";
+
+/// The daemon's own `/mcp` server for one session, authenticated with that session's scoped
+/// credential, over HTTP: the host URL for a host session, the sandbox URL for a sandbox. The
+/// plugin socket never carries it, since that forwarder serves plugin endpoints only, so a
+/// sandbox without a sandbox URL gets none even when the socket is reachable.
+pub fn aoe_entry(
+    endpoint: Option<&crate::server::daemon_endpoint::DaemonEndpoint>,
+    sandbox: Option<crate::server::daemon_endpoint::SandboxSocket>,
+    session_id: &str,
+) -> Option<PluginServed> {
+    let endpoint = endpoint.filter(|e| e.mcp)?;
+    let base_url = match sandbox {
+        None => endpoint.host_url.as_deref()?,
+        Some(_) => endpoint.sandbox_url.as_deref()?,
+    };
+    let secret = &endpoint.secret;
+    let value = secret.scoped_mcp_credential_for(session_id);
+    let name = credential_var_name(&value);
+    let transport = ProjectMcpTransport::Http {
+        url: format!("{base_url}/mcp"),
+        headers: [
+            ("Authorization".to_string(), format!("Bearer ${{{name}}}")),
+            ("X-AoE-Session".to_string(), session_id.to_string()),
+        ]
+        .into(),
+    };
+    Some(PluginServed {
+        plugin_id: AOE_SERVER_KEY.to_string(),
+        credential: McpCredentialVar {
+            name,
+            value,
+            owner: AOE_SERVER_KEY.to_string(),
+            expected: transport.clone(),
+        },
+        server: ProjectMcpServer {
+            name: AOE_SERVER_KEY.to_string(),
+            transport,
+        },
+    })
+}
+
 /// Prefix of the environment variables that carry minted plugin credentials.
 pub(crate) const CREDENTIAL_VAR_PREFIX: &str = "AOE_PLUGIN_MCP_CRED_";
 
@@ -982,6 +1026,84 @@ mod tests {
     }
 
     /// The name comes from the credential, so public inputs cannot predict it.
+    #[test]
+    fn the_aoe_entry_points_at_the_daemons_mcp_with_the_scoped_credential_reference() {
+        use crate::server::daemon_endpoint::{DaemonEndpoint, SandboxSocket};
+        use crate::session::mcp::project_mcp::ProjectMcpTransport;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = std::sync::Arc::new(
+            McpSessionSecret::load_or_generate(&dir.path().join("secret")).unwrap(),
+        );
+        let endpoint = |mcp: bool, sandbox_url: Option<&str>, socket: bool| DaemonEndpoint {
+            host_url: Some("http://127.0.0.1:4321".into()),
+            sandbox_url: sandbox_url.map(str::to_string),
+            sandbox_socket: socket
+                .then_some((|_: &str| SandboxSocket::Reachable) as fn(&str) -> SandboxSocket),
+            mcp,
+            secret: secret.clone(),
+        };
+
+        let entry = aoe_entry(Some(&endpoint(true, None, false)), None, "sess-1").unwrap();
+        let value = secret.scoped_mcp_credential_for("sess-1");
+        let var = credential_var_name(&value);
+        let transport = ProjectMcpTransport::Http {
+            url: "http://127.0.0.1:4321/mcp".into(),
+            headers: [
+                ("Authorization".to_string(), format!("Bearer ${{{var}}}")),
+                ("X-AoE-Session".to_string(), "sess-1".to_string()),
+            ]
+            .into(),
+        };
+        assert_eq!(entry.server.name, AOE_SERVER_KEY);
+        assert_eq!(entry.server.transport, transport);
+        assert_eq!(entry.credential.value, value);
+        assert!(entry.credential.owns(AOE_SERVER_KEY, &transport));
+        assert!(!format!("{:?}", entry.server).contains(&value));
+
+        let sandbox_url = Some("http://host.containers.internal:4321");
+        let with_socket = aoe_entry(
+            Some(&endpoint(true, sandbox_url, true)),
+            Some(SandboxSocket::Reachable),
+            "sess-1",
+        )
+        .expect("a reachable plugin socket does not hide the sandbox HTTP route");
+        let ProjectMcpTransport::Http { url, .. } = with_socket.server.transport else {
+            panic!("the entry is HTTP even beside a socket");
+        };
+        assert_eq!(url, "http://host.containers.internal:4321/mcp");
+        let sandboxed = aoe_entry(
+            Some(&endpoint(true, sandbox_url, false)),
+            Some(SandboxSocket::Unmounted),
+            "sess-1",
+        )
+        .unwrap();
+        let ProjectMcpTransport::Http { url, .. } = sandboxed.server.transport else {
+            panic!("a sandbox reaches /mcp over HTTP");
+        };
+        assert_eq!(url, "http://host.containers.internal:4321/mcp");
+
+        for (case, endpoint, sandbox) in [
+            ("no endpoint", None, None),
+            ("/mcp off", Some(endpoint(false, None, false)), None),
+            (
+                "a sandbox on the plugin socket, which forwards plugin endpoints only",
+                Some(endpoint(true, None, true)),
+                Some(SandboxSocket::Reachable),
+            ),
+            (
+                "a sandbox with no route",
+                Some(endpoint(true, None, false)),
+                Some(SandboxSocket::Unmounted),
+            ),
+        ] {
+            assert!(
+                aoe_entry(endpoint.as_ref(), sandbox, "sess-1").is_none(),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn credential_var_names_are_valid_unique_stable_and_unguessable() {
         use sha2::{Digest, Sha256};

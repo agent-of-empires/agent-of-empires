@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `33`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `35`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 33
+api_version = 35
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,7 +30,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `33`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `35`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -38,7 +38,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, and `display_name` and `icon` require API 33, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `profile` requires API 35, and `display_name` and `icon` require API 33, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -137,6 +137,26 @@ A report is not tied to a launch. The host mints no launch token and the call ca
 - `reply_fallback` contains nonempty `allow` and `deny` arrays, and an optional nonempty `allow_always` array, of literal or named keys. Named keys are `Enter`, `Tab`, `Escape`, `Space`, `Backspace`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, and `F1` through `F12`. Fallback is allowed only with `replies = false` and does not automatically approve a prompt.
 
 For reply-enabled integrations, the provider report's `reply_keys` must contain at most eight distinct function-key names from `F1` through `F12`; the host rejects a report with more than eight keys or any duplicate. AoE sends those keys only after the user submits a response. A status-only report may omit `reply_keys` or send an empty array. Prompts are ignored unless the integration enables replies and the report supplies wake keys. Missing or invalid reports for reply-enabled integrations never fall back to terminal approval keystrokes.
+
+### Agent profile (API 35)
+
+`[agent_integrations.profile]` declares how the web dashboard and TUI render the agent's structured view, with the field names of the host's built-in agent profile. It requires `api_version >= 35` and the entry's `command`. Every field is optional.
+
+- Reset and compact aliases, driven reset and the YOLO mode id are not declarable until the resolved ACP implementation (#5319); the daemon executes prompts with the core profile.
+- Capabilities: `supports_exit_plan_mode`, `supports_wakeup_tools`, `emits_heartbeat_keepalives`, `supports_subagents`, `todos`, `skills`, `mobile_monitor_only`.
+- Names: `parent_meta_namespaces`, `subagent_tool_names`, `mcp_prefixes`.
+- Tool cards: `card_aliases` with `execute`, `read`, `edit`, `delete`, `search`, `fetch`, `think`; `special_titles` with `skill_names`, `schedule_names`, `harness_names`, `workflow_names`.
+- `memory_path_regex`: a path regex that marks memory file operations. It must be printable ASCII (match a non-ASCII path segment with `[^/]*`; a browser reads `.` as one UTF-16 unit, so it misses emoji), compile with the Rust `regex` crate and, because browsers run it, must not repeat a group (with `*`, `+`, `?` or `{n,m}`) that contains a quantifier or an alternation, and must not use any `(?` group other than `(?:` (so no inline flags and no named groups in any spelling), or the `\A`, `\z` and `\Z` anchors, or the Rust-only escapes `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{...}`, `\u{...}` and `\b{...}`, or the Unicode-aware `\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\b` and `\B` (a browser matches ASCII only or a narrower set; write `[0-9]`, `[ \t]` or `[A-Za-z0-9_]`), or inside a bracket class a nested `[` (POSIX classes), the set operators `&&`, `--` and `~~`, or a `]` right after the opening `[` or `[^` (write `\]`), which a browser reads as something else. It may hold at most two quantifiers (`*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`; a lazy `?` and `(?:` do not count), because sequential overlapping ones backtrack polynomially in a browser. Do not stack a second quantifier on one atom (`a+*`, `a{2}+`); a lazy `?` suffix is fine.
+
+The dashboard runs `memory_path_regex` only over a path of at most 1024 characters; a longer path is not matched. A built-in agent's regex has no such limit.
+
+A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
+
+The declaration sets the client profile's presentation fields. One it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. Separately, the host-owned fields always come from the host's profile for the agent id, the one the daemon executes with: the reset and compact aliases (including a reset alias the session configures), driven reset, YOLO mode id, legacy mode fallback and fullscreen probe. They are never declared.
+
+A profile only changes the payload the web dashboard and TUI receive. The daemon keeps executing prompts (reset aliases, queue batching) with the host's own profile for the agent id, and a profile never makes an agent reviewed or affects approval-mode classification. A plugin profile gains that role once the resolved ACP implementation supplies provenance (#5319).
+
+Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent and MCP env expansion are daemon-only and not declarable, as are the host-owned fields above.
 
 ### Display name and icon (API 33)
 
@@ -604,7 +624,7 @@ Forwarded calls have a fixed 600 s ceiling, applied to each call, and the daemon
 Limits:
 
 - Structured-view (ACP) launches only. Terminal-view sessions get none.
-- The endpoints do not depend on `web.mcp_enabled`: the daemon serves them, and creates the session credential secret, when a plugin holding `mcp.serve` is installed at daemon start. The built-in `/mcp` stays behind the setting, and a plain session credential opens nothing while it is off. A serving plugin installed later needs a daemon restart.
+- The endpoints do not depend on `mcp.enabled`: the daemon serves them, and creates the session credential secret, when a plugin holding `mcp.serve` is installed at daemon start. The built-in `/mcp` stays behind the setting, and a plain session credential opens nothing while it is off. A serving plugin installed later needs a daemon restart.
 - Sandboxed sessions on Linux reach the endpoints through a unix socket, with no bind address, allowed host or network route involved, so any `sandbox.network` value works, `none` included. The daemon serves only the plugin endpoints on `<app dir>/plugin-mcp/mcp.sock` (directory 0700, socket 0600) and accepts only the derived credential there: no daemon token, login session or loopback trust. Every sandbox container mounts that directory read-only at `/aoe/plugin-mcp`, so a daemon restart reaches running containers. Only the daemon that bound the socket writes `forward.mjs` there. The entry is then a stdio server, `node /aoe/plugin-mcp/forward.mjs /aoe/plugin-mcp/mcp.sock <plugin id> <server>` with `AOE_PLUGIN_MCP_TOKEN` (a credential reference, see above) and `AOE_PLUGIN_MCP_SESSION` in `env`, so a rewrite hook sees this form, without the credential value, for sandboxed sessions. The forwarder needs `node` in the image (the default image has it) and a container user that can open a 0600 socket owned by you: container root under rootless Podman or rootless Docker, or root under rootful Docker. At launch AoE runs `test -x` and `test -w` against the mounted directory and socket and `command -v node` as the container's default user; a container that fails any of them gets the HTTP fallback below when it is admitted, else a notification. Verified with rootless Podman and pasta on the default image, including `--network none`.
 - Not covered by the socket: macOS, VM-backed runtimes such as Docker Desktop, a Podman machine or Apple Container (the socket does not cross the VM boundary; at launch AoE asks the container for its kernel boot id and treats a mismatch as VM-backed; a container it cannot check, for example one without `cat` or a runtime that does not answer, is treated as unable to use the socket), images whose user is not root (the forwarder then answers every call with a JSON-RPC error), and containers created before this mount existed or under another app directory. Those sandboxes fall back to `http://host.containers.internal:<port>` when the daemon listens on all addresses (a wildcard bind such as `0.0.0.0` or `::`; a specific interface address does not accept connections on the container gateway), `host.containers.internal` is in its allowed hosts (`--allowed-host`) and plaintext remote access is enabled, because the sandbox is a remote peer that the plaintext gate answers with 426 otherwise; Docker on Linux also needs `--add-host host.containers.internal:host-gateway`. Likewise a host session gets a URL on a specific non-loopback bind only with plaintext remote access enabled (a wildcard or loopback bind is reached over loopback).
 - Over that fallback, a sandbox's requests come from a shared address (pasta shows the host's LAN address), so its failed attempts count against the same per-IP rate limit budget as every other client on that address.

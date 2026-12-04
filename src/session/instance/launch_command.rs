@@ -10,6 +10,7 @@ pub(super) struct LaunchCommandParts {
     omp_capture_plan: Option<OmpCapturePlan>,
     launch_env: LaunchEnvironment,
     fork_mints_child: bool,
+    fork_child_capturable: bool,
     sandbox_launch: Option<super::SandboxLaunch>,
 }
 
@@ -24,6 +25,8 @@ pub(super) struct PreparedLaunch {
     pub(super) is_existing: bool,
     pub(super) omp_capture_plan: Option<OmpCapturePlan>,
     pub(super) fork_mints_child: bool,
+    /// Whether a minted child can be captured; if not, the launch spends the fork.
+    pub(super) fork_child_capturable: bool,
     pub(super) launch_env: LaunchEnvironment,
     pub(super) expected_conversation: ConversationState,
     pub(super) sandbox_context_reset: Option<(String, Vec<String>)>,
@@ -1024,6 +1027,32 @@ impl Instance {
             .map(|(execution, _)| execution)
     }
 
+    /// Whether a Terminal launch can attest the conversation this row stores. The launch
+    /// refuses to replace one it cannot, so a switch checks this before it retires anything.
+    pub(crate) fn terminal_resume_attested(&self) -> bool {
+        let Ok((execution, _)) = self.resolve_launch_routing() else {
+            return false;
+        };
+        match execution {
+            Some(execution) if self.launch_validates_target() => self
+                .validate_conversation_target(
+                    &execution.binding,
+                    execution.target_session_id.as_deref(),
+                )
+                .is_ok(),
+            _ => true,
+        }
+    }
+
+    /// Whether the launch checks the stored conversation's binding against its execution.
+    fn launch_validates_target(&self) -> bool {
+        !matches!(self.resume_intent, ResumeIntent::Default)
+            || self
+                .conversation_target()
+                .and_then(|(_, binding, _)| binding)
+                .is_some_and(ConversationBinding::is_known)
+    }
+
     /// The unpinned routing a verified rollout admits despite `error`, if any.
     fn verified_codex_resume_routing(
         &self,
@@ -1131,11 +1160,7 @@ impl Instance {
                     self.apply_conversation_observation(&observation);
                 }
             }
-            let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
-                || self
-                    .conversation_target()
-                    .and_then(|(_, binding, _)| binding)
-                    .is_some_and(ConversationBinding::is_known);
+            let validate_target = self.launch_validates_target();
             let managed = !matches!(self.resume_intent, ResumeIntent::Cleared)
                 && (self.agent_session_id.is_some()
                     || matches!(
@@ -1210,6 +1235,7 @@ impl Instance {
                 omp_capture_plan,
                 mut launch_env,
                 fork_mints_child,
+                fork_child_capturable,
                 sandbox_launch,
             },
             mut execution,
@@ -1248,6 +1274,7 @@ impl Instance {
             omp_capture_plan,
             launch_env,
             fork_mints_child,
+            fork_child_capturable,
             expected_conversation,
             canonical_conversation,
             expected_prior_omp_generation,
@@ -1474,6 +1501,8 @@ impl Instance {
             );
             let fork_mints_child =
                 prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
+            let fork_child_capturable =
+                agent.is_some_and(|agent| agent.captures_minted_child_in(true));
             let yolo = self
                 .is_yolo_mode()
                 .then(|| agent.and_then(|agent| resolved_yolo(agent, launch_context)))
@@ -1619,6 +1648,7 @@ impl Instance {
                 is_existing,
                 omp_capture_plan,
                 fork_mints_child,
+                fork_child_capturable,
                 launch_env: LaunchEnvironment {
                     pane: Vec::new(),
                     container: fallback_environment
@@ -1732,6 +1762,8 @@ impl Instance {
             &super::execution::AgentLaunchContext::host(agent, host_command.as_ref());
         let fork_mints_child =
             prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
+        let fork_child_capturable =
+            agent.is_some_and(|agent| agent.captures_minted_child_in(false));
         let yolo = self
             .is_yolo_mode()
             .then(|| {
@@ -1872,6 +1904,7 @@ impl Instance {
                         is_existing,
                         omp_capture_plan,
                         fork_mints_child,
+                        fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
                         sandbox_launch: None,
                     })
@@ -1881,6 +1914,7 @@ impl Instance {
                     is_existing: false,
                     omp_capture_plan,
                     fork_mints_child,
+                    fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
                     sandbox_launch: None,
                 }),
@@ -1972,6 +2006,7 @@ impl Instance {
                 is_existing,
                 omp_capture_plan,
                 fork_mints_child,
+                fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
                 sandbox_launch: None,
             })
@@ -3174,7 +3209,7 @@ sandbox = "unsupported"
                 false,
                 &["fresh", "use", "fork", "default", "fallback"][..],
             ),
-            ("2.0.27", true, &["use", "fork"][..]),
+            ("2.0.27", true, &["use", "fork", "default"][..]),
             ("distro-build", true, &["use", "fork"][..]),
         ] {
             std::fs::write(
@@ -3658,6 +3693,42 @@ sandbox = "unsupported"
             inst.agent_session_binding,
             Some(crate::session::ConversationBinding::unknown(sid))
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_resume_needs_the_stored_binding_to_match_the_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _config = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let mut inst = tool_instance("claude", project.to_str().unwrap());
+        let execution = inst.resolve_native_execution(None).unwrap().binding;
+        let bound = |execution: ExecutionBinding| ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(execution),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+
+        inst.set_agent_conversation(Some(sid.into()), Some(bound(execution.clone())), None);
+        assert!(inst.terminal_resume_attested());
+
+        let mut moved = execution;
+        moved.cwd_filesystem = "elsewhere".into();
+        inst.set_agent_conversation(Some(sid.into()), Some(bound(moved)), None);
+        assert!(
+            inst.resolve_launch_routing().is_ok(),
+            "routing alone still resolves"
+        );
+        assert!(!inst.terminal_resume_attested());
     }
 
     #[test]

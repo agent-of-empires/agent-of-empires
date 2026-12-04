@@ -753,9 +753,7 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
         .map(|row| (row.id.clone(), row.status))
         .collect();
     replace_committed_profiles(&mut current, &mut metadata, committed, committed_status)?;
-    state
-        .mutation_epoch
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state.note_row_mutation();
     state.runtime.request_publish();
     for (id, old) in prior_statuses {
         if let Some(row) = current.iter().find(|row| row.id == id) {
@@ -1638,6 +1636,7 @@ pub(super) fn merge_loaded_rows(
                     old: prior.status,
                     new: row.status,
                     at: now,
+                    restores_prior: false,
                 });
             }
         }
@@ -3386,6 +3385,17 @@ mod tests {
         fresh.view = crate::session::View::Structured;
         merge_runtime_fields(prior, &mut fresh);
         assert_eq!(fresh.acp_load_session_capable, Some(true));
+    }
+
+    #[test]
+    fn merge_runtime_fields_does_not_carry_the_terminal_pre_flight_into_the_stored_row() {
+        let mut prior = Instance::new("seed", "/tmp/seed");
+        prior.terminal_destination_preflight = true;
+
+        let mut fresh = Instance::new("seed", "/tmp/seed");
+        merge_runtime_fields(prior, &mut fresh);
+
+        assert!(!fresh.terminal_destination_preflight);
     }
 
     /// `plugin_revival_pending` is `#[serde(skip)]`, so every 2s status-poll tick's fresh
