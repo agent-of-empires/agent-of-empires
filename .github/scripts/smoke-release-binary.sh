@@ -62,7 +62,7 @@ fail() { echo "::error::smoke test: $*" >&2; exit 1; }
 echo "== extract $TARBALL"
 tar -xzf "$TARBALL" -C "$TMP/pkg"
 [ -f "$TMP/pkg/$NAME" ] || fail "binary $NAME missing from tarball"
-chmod +x "$BIN"
+[ -x "$BIN" ] || fail "$NAME is not executable in the tarball"
 [ -f "$TMP/pkg/LICENSE" ] || fail "LICENSE missing from tarball"
 
 echo "== --version"
