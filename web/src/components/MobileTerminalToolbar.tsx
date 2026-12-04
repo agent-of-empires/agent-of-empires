@@ -34,6 +34,8 @@ interface Props {
   inputElRef: RefObject<HTMLTextAreaElement | null>;
   /** The row's element, for a parent that measures it. */
   rowRef?: Ref<HTMLDivElement>;
+  /** Before the socket opens: the row holds its height, and no key acts. */
+  disabled?: boolean;
 }
 
 // Uniform floating key pills, matching the header's controls; one height, label size and icon weight keep the row calm.
@@ -81,10 +83,18 @@ function KeyFace({ spec }: { spec: ToolbarKeySpec }) {
   }
 }
 
-function RepeatKey({ spec, onSend }: { spec: ToolbarKeySpec; onSend: (data: string) => void }) {
+function RepeatKey({
+  spec,
+  onSend,
+  disabled,
+}: {
+  spec: ToolbarKeySpec;
+  onSend: (data: string) => void;
+  disabled: boolean;
+}) {
   const handlers = useHoldRepeat(() => onSend(spec.data!));
   return (
-    <button type="button" aria-label={spec.name} className={KEY_CLASS} {...handlers}>
+    <button type="button" aria-label={spec.name} className={KEY_CLASS} disabled={disabled} {...handlers}>
       <KeyFace spec={spec} />
     </button>
   );
@@ -105,6 +115,7 @@ export function MobileTerminalToolbar({
   onCtrlClear,
   inputElRef,
   rowRef,
+  disabled = false,
 }: Props) {
   const haptic = useCallback(() => {
     navigator.vibrate?.(10);
@@ -119,13 +130,15 @@ export function MobileTerminalToolbar({
   // Toolbar sends bypass hidden-input edits; invalidate the IME shadow before delivery.
   const send = useCallback(
     (data: string) => {
+      // A disabled button takes no click, but a hold's pointer events can still reach it.
+      if (disabled) return;
       haptic();
       invalidateRetainedImeContext(inputElRef.current);
       sendData(data);
       onCtrlClear();
       refocusTerminal();
     },
-    [sendData, inputElRef, onCtrlClear, refocusTerminal, haptic],
+    [disabled, sendData, inputElRef, onCtrlClear, refocusTerminal, haptic],
   );
 
   const paste = async () => {
@@ -160,6 +173,7 @@ export function MobileTerminalToolbar({
             type="button"
             aria-label={spec.name}
             aria-pressed={ctrlActive}
+            disabled={disabled}
             className={ctrlActive ? LATCHED_KEY_CLASS : KEY_CLASS}
             onClick={() => {
               haptic();
@@ -171,7 +185,14 @@ export function MobileTerminalToolbar({
         );
       case "paste":
         return (
-          <button key={spec.id} type="button" aria-label={spec.name} className={KEY_CLASS} onClick={paste}>
+          <button
+            key={spec.id}
+            type="button"
+            aria-label={spec.name}
+            className={KEY_CLASS}
+            disabled={disabled}
+            onClick={paste}
+          >
             <StrokeIcon size={18} strokeWidth="1.75" hidden>
               <rect x="9" y="2" width="6" height="4" rx="1" />
               <path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2" />
@@ -184,7 +205,7 @@ export function MobileTerminalToolbar({
             key={spec.id}
             type="button"
             aria-label={spec.name}
-            disabled={secretPrompt}
+            disabled={disabled || secretPrompt}
             className={`${COMPOSE_KEY_CLASS} disabled:opacity-40`}
             onClick={() => {
               haptic();
@@ -204,6 +225,7 @@ export function MobileTerminalToolbar({
             type="button"
             aria-label={spec.name}
             className={KEY_CLASS}
+            disabled={disabled}
             onClick={() => send(spec.data!)}
           >
             <KeyFace spec={spec} />
@@ -211,13 +233,14 @@ export function MobileTerminalToolbar({
         );
       default:
         return spec.repeat ? (
-          <RepeatKey key={spec.id} spec={spec} onSend={send} />
+          <RepeatKey key={spec.id} spec={spec} onSend={send} disabled={disabled} />
         ) : (
           <button
             key={spec.id}
             type="button"
             aria-label={spec.name}
             className={KEY_CLASS}
+            disabled={disabled}
             onClick={() => send(spec.data!)}
           >
             <KeyFace spec={spec} />
@@ -237,7 +260,7 @@ export function MobileTerminalToolbar({
       ref={rowRef}
       data-terminal-toolbar
       data-compact={compact || undefined}
-      className={`shrink-0 sticky bottom-0 flex items-center gap-1.5 pt-1.5 bg-surface-900 ${
+      className={`shrink-0 sticky bottom-0 flex items-center gap-1.5 pt-1.5 bg-surface-900 ${disabled ? "opacity-60" : ""} ${
         compact
           ? "px-[max(0.5rem,calc(env(safe-area-inset-bottom)*0.7))] pb-[max(0.375rem,calc(env(safe-area-inset-bottom)-0.5rem))] [&_button]:h-9 [&_svg]:size-4 [&_span]:text-[11px]"
           : "px-2 pb-[calc(env(safe-area-inset-bottom)+0.375rem)]"

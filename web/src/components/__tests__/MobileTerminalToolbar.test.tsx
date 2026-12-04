@@ -30,12 +30,14 @@ function renderToolbar(
     keyboardOpen?: boolean;
     compact?: boolean;
     secretPrompt?: boolean;
+    disabled?: boolean;
   } = {},
 ) {
   const sendData = vi.fn<(data: string) => boolean>(() => true);
   const sendPaste = vi.fn<(text: string, submit: boolean) => boolean>(() => true);
   const onCompose = vi.fn();
-  const result = render(
+  const onCtrlToggle = vi.fn();
+  const toolbar = (disabled: boolean | undefined) => (
     <MobileTerminalToolbar
       captureWriteAdmission={() => () => true}
       keys={opts.keys ?? TOOLBAR_KEY_CATALOG.map((k) => k.id)}
@@ -47,11 +49,14 @@ function renderToolbar(
       keyboardOpen={opts.keyboardOpen ?? false}
       compact={opts.compact ?? false}
       ctrlActive={false}
-      onCtrlToggle={vi.fn()}
+      onCtrlToggle={onCtrlToggle}
       onCtrlClear={vi.fn()}
-    />,
+      disabled={disabled}
+    />
   );
-  return { ...result, sendData, sendPaste, onCompose };
+  const result = render(toolbar(opts.disabled));
+  const enable = () => result.rerender(toolbar(false));
+  return { ...result, sendData, sendPaste, onCompose, onCtrlToggle, enable };
 }
 
 describe("MobileTerminalToolbar keys", () => {
@@ -270,5 +275,39 @@ describe("MobileTerminalToolbar Ctrl latch", () => {
     fireEvent.click(back);
     act(() => vi.advanceTimersByTime(10 * HOLD_REPEAT_INTERVAL_MS));
     expect(sendData.mock.calls).toEqual([["\r"], ["\x7f"], ["\x7f"], ["\x7f"], ["\x7f"]]);
+  });
+});
+
+describe("MobileTerminalToolbar before the socket opens", () => {
+  it("while disabled no key sends, pastes, composes, latches Ctrl or repeats, and each acts once enabled", async () => {
+    vi.useFakeTimers();
+    secureContext(true);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText: () => Promise.resolve("x") },
+      configurable: true,
+    });
+    const { sendData, sendPaste, onCompose, onCtrlToggle, enable } = renderToolbar({ disabled: true });
+    const keys = screen.getAllByRole("button");
+    expect(keys.every((k) => (k as HTMLButtonElement).disabled)).toBe(true);
+    for (const key of keys) fireEvent.click(key);
+    // A held repeat key acts on pointerdown, which still reaches a disabled button.
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Backspace" }));
+    act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + 3 * HOLD_REPEAT_INTERVAL_MS));
+    fireEvent.pointerUp(screen.getByRole("button", { name: "Backspace" }));
+    await act(async () => {});
+    const calls = () => [sendData, sendPaste, onCompose, onCtrlToggle].map((f) => f.mock.calls.length);
+    expect(calls(), "disabled: send, paste, compose, ctrl").toEqual([0, 0, 0, 0]);
+
+    enable();
+    fireEvent.click(screen.getByRole("button", { name: "Escape" }));
+    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ctrl" }));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Backspace" }));
+    act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + HOLD_REPEAT_INTERVAL_MS));
+    expect(sendData.mock.calls.length, "enabled: Escape and the held Backspace send").toBeGreaterThanOrEqual(2);
+    expect(
+      [onCompose, onCtrlToggle].map((f) => f.mock.calls.length),
+      "enabled: compose, ctrl",
+    ).toEqual([1, 1]);
   });
 });
