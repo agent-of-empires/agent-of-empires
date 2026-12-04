@@ -1186,6 +1186,9 @@ impl HomeView {
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
         }
+        if self.telemetry_ask {
+            constraints.push(Constraint::Length(1));
+        }
         if has_status_bar {
             constraints.push(Constraint::Length(1));
         }
@@ -1199,6 +1202,11 @@ impl HomeView {
 
         let mut next_row = 1;
         let last_prompt_idx = last_prompt.as_ref().map(|_| {
+            let i = next_row;
+            next_row += 1;
+            i
+        });
+        let telemetry_ask_idx = self.telemetry_ask.then(|| {
             let i = next_row;
             next_row += 1;
             i
@@ -1308,6 +1316,9 @@ impl HomeView {
         if let (Some(idx), Some(text)) = (last_prompt_idx, last_prompt.as_deref()) {
             self.render_last_prompt_footer(frame, main_chunks[idx], theme, text);
         }
+        if let Some(idx) = telemetry_ask_idx {
+            render_telemetry_ask(frame, main_chunks[idx], theme);
+        }
         if let Some(idx) = status_idx {
             self.render_status_bar(frame, main_chunks[idx], theme);
         } else if !self.live_send_pending_leader && self.hovered_link().is_some() {
@@ -1376,7 +1387,6 @@ impl HomeView {
             welcome_dialog,
             no_agents_dialog,
             changelog_dialog,
-            telemetry_consent_dialog,
             tips_dialog,
         );
         if let Some(view) = &self.connections_view {
@@ -1911,7 +1921,6 @@ impl HomeView {
             || self.welcome_dialog.is_some()
             || self.no_agents_dialog.is_some()
             || self.changelog_dialog.is_some()
-            || self.telemetry_consent_dialog.is_some()
             || self.tips_dialog.is_some()
             || self.info_dialog.is_some()
             || self.profile_picker_dialog.is_some()
@@ -4996,6 +5005,28 @@ impl HomeView {
             .style(Style::default().bg(theme.selection));
         frame.render_widget(bar, area);
     }
+}
+
+fn render_telemetry_ask(frame: &mut Frame, area: Rect, theme: &Theme) {
+    let key = Style::default().fg(theme.accent).bold();
+    let line = Line::from(vec![
+        Span::styled(
+            " Share anonymous usage counts? ",
+            Style::default().fg(theme.text),
+        ),
+        Span::styled("+", key),
+        Span::styled(" share · ", Style::default().fg(theme.hint)),
+        Span::styled("-", key),
+        Span::styled(" no", Style::default().fg(theme.hint)),
+        Span::styled(
+            "  ·  counts only, never prompts or paths",
+            Style::default().fg(theme.dimmed),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(theme.selection)),
+        area,
+    );
 }
 
 pub(super) fn live_pane_origin(

@@ -38,7 +38,6 @@ mod send_message;
 mod serve;
 mod skills_manager;
 mod snooze_duration;
-mod telemetry_consent;
 mod tips;
 mod tool_picker;
 mod update_confirm;
@@ -81,7 +80,6 @@ pub use serve::{
 pub(crate) use serve::{DashboardStop, ServeJobs, ServeLaunchFailure};
 pub use skills_manager::SkillsManagerDialog;
 pub use snooze_duration::SnoozeDurationDialog;
-pub use telemetry_consent::TelemetryConsentDialog;
 pub use tips::{TipsDialog, TipsOutcome};
 pub use tool_picker::ToolPickerDialog;
 pub use update_confirm::UpdateConfirmDialog;

@@ -1934,20 +1934,6 @@ impl HomeView {
             }
             return true;
         }
-        if let Some(dialog) = &self.telemetry_consent_dialog {
-            if let Some(result) = dialog.handle_click(col, row) {
-                let opt_in = match result {
-                    DialogResult::Submit(opt_in) => Some(opt_in),
-                    DialogResult::Cancel => Some(false),
-                    DialogResult::Continue => None,
-                };
-                if let Some(opt_in) = opt_in {
-                    self.telemetry_consent_dialog = None;
-                    crate::tui::telemetry::set_consent(opt_in);
-                }
-            }
-            return true;
-        }
         if let Some(dialog) = &mut self.snooze_duration_dialog {
             if let Some(DialogResult::Submit(minutes)) = dialog.handle_click(col, row) {
                 self.submit_snooze_duration(minutes);
@@ -2523,6 +2509,7 @@ impl HomeView {
                 }
                 SettingsAction::Close => {
                     self.settings_view = None;
+                    self.drop_telemetry_ask_if_answered();
                     // Refresh config-dependent state in case settings changed
                     self.refresh_from_config(crate::tui::home::ConfigRefreshOrigin::Interactive);
                     // Reload the theme from the global config (theme is a global
@@ -2604,23 +2591,6 @@ impl HomeView {
                 DialogResult::Continue => {}
                 DialogResult::Cancel | DialogResult::Submit(_) => {
                     self.changelog_dialog = None;
-                }
-            }
-            return None;
-        }
-
-        if let Some(dialog) = &mut self.telemetry_consent_dialog {
-            match dialog.handle_key(key) {
-                DialogResult::Continue => {}
-                DialogResult::Submit(opt_in) => {
-                    self.telemetry_consent_dialog = None;
-                    crate::tui::telemetry::set_consent(opt_in);
-                }
-                // Cancel can't be produced by this dialog (Esc maps to a
-                // decline), but treat it as a decline for completeness.
-                DialogResult::Cancel => {
-                    self.telemetry_consent_dialog = None;
-                    crate::tui::telemetry::set_consent(false);
                 }
             }
             return None;
@@ -3466,6 +3436,15 @@ impl HomeView {
                         self.toggle_group_collapsed(&path);
                     }
                 }
+            }
+            // After the registry, so a user binding on `+` or `-` still wins.
+            KeyCode::Char(c @ ('+' | '-'))
+                if self.telemetry_ask
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.answer_telemetry_ask(c == '+');
             }
             // Strict-mode typing guard: a bare lowercase letter bound to nothing opens
             // the compose dialog pre-filled with that character (the
@@ -7003,9 +6982,6 @@ impl HomeView {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.update_confirm_dialog {
-            overlay_changed |= dialog.handle_hover(col, row);
-        }
-        if let Some(dialog) = &mut self.telemetry_consent_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.snooze_duration_dialog {

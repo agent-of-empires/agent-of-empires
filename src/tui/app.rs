@@ -396,11 +396,15 @@ impl App {
             !app_state.has_seen_welcome && !app_state.setup_finished && !app_state.setup_deferred;
         if first_run {
             self.home.show_welcome();
-        } else if app_state.last_seen_version.as_deref() != Some(version) {
-            self.home
-                .show_changelog(app_state.last_seen_version.clone());
-        } else if !app_state.has_responded_to_telemetry {
-            self.home.show_telemetry_consent();
+        } else {
+            if app_state.last_seen_version.as_deref() != Some(version) {
+                self.home
+                    .show_changelog(app_state.last_seen_version.clone());
+            }
+            // A line on Home, not a dialog, so it can sit under the changelog.
+            if !app_state.has_responded_to_telemetry && !crate::telemetry::do_not_track() {
+                self.home.ask_telemetry();
+            }
         }
         // The welcome is marked seen in the local state file once answered, so quitting
         // it brings it back next launch.
@@ -626,7 +630,6 @@ impl App {
         // Warnings preempt onboarding dialogs.
         self.home.welcome_dialog = None;
         self.home.changelog_dialog = None;
-        self.home.telemetry_consent_dialog = None;
         tracing::info!(target: "tui.dialog", dialog = "warning", "opening warning dialog");
         self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
             "Warning", message,
@@ -5505,6 +5508,56 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn startup_asks_about_usage_counts_on_a_line_until_answered_unless_do_not_track() {
+        // (answered, DO_NOT_TRACK, upgraded, asks)
+        for (answered, dnt, upgraded, asks) in [
+            (false, false, false, true),
+            (false, false, true, true),
+            (true, false, false, false),
+            (false, true, false, false),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let _env = if dnt {
+                crate::session::test_support::EnvGuard::set(&[("DO_NOT_TRACK", "1")])
+            } else {
+                crate::session::test_support::EnvGuard::unset(&["DO_NOT_TRACK"])
+            };
+            crate::session::get_profile_dir("test").unwrap();
+            update_app_state(|state| {
+                state.has_seen_welcome = true;
+                state.has_responded_to_telemetry = answered;
+                state.last_seen_version = Some(if upgraded {
+                    "0.0.1".to_string()
+                } else {
+                    env!("CARGO_PKG_VERSION").to_string()
+                });
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&["claude"]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&["claude"]),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            let case = (answered, dnt, upgraded);
+            assert_eq!(app.home.telemetry_ask, asks, "{case:?}");
+            assert_eq!(app.home.changelog_dialog.is_some(), upgraded, "{case:?}");
+            assert_eq!(app.home.has_dialog(), upgraded, "the ask is never a dialog");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn startup_waits_for_full_detection_before_declaring_no_agents() {
         for (initial_tools, tools, suppress) in [
             (&[][..], &[][..], false),
@@ -5563,8 +5616,8 @@ mod tests {
             assert!(app.home.no_agents_dialog.is_none());
             assert_eq!(app.home.welcome_dialog.is_some(), !suppress);
             assert!(
-                app.home.telemetry_consent_dialog.is_none(),
-                "first run asks about telemetry inside the welcome, never before it"
+                !app.home.telemetry_ask,
+                "first run never asks about telemetry"
             );
             assert!(
                 !Config::load_or_warn().app_state.has_seen_welcome,

@@ -1683,3 +1683,29 @@ fn a_row_does_not_move_across_the_pinned_boundary() {
         Some("Pinned rows stay at the top of their header")
     );
 }
+
+/// The usage-count question is a line on Home: Home keys keep acting and only a bare
+/// `+` or `-` answers it.
+#[test]
+#[serial]
+fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
+    let mut env = create_test_env_with_sessions(3);
+    for answer in ['+', '-'] {
+        env.view.ask_telemetry();
+        assert!(!env.view.has_dialog(), "the question is not a dialog");
+        let shown = render_home_to_string(&mut env.view, 120, 24);
+        assert!(shown.contains("Share anonymous usage counts?"));
+
+        env.view.cursor = 0;
+        assert_eq!(env.view.handle_key(key(KeyCode::Char('j')), None), None);
+        assert_eq!(env.view.cursor, 1, "Home navigation still works");
+        let ctrl = KeyEvent::new(KeyCode::Char(answer), KeyModifiers::CONTROL);
+        env.view.handle_key(ctrl, None);
+        assert!(env.view.telemetry_ask, "a chord with Ctrl is not an answer");
+
+        env.view.handle_key(key(KeyCode::Char(answer)), None);
+        assert!(!env.view.telemetry_ask, "{answer} answers the question");
+        let hidden = render_home_to_string(&mut env.view, 120, 24);
+        assert!(!hidden.contains("Share anonymous usage counts?"));
+    }
+}
