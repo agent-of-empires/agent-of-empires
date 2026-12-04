@@ -537,7 +537,10 @@ pub(crate) async fn importable_sessions(
             crate::acp::session_listing::list_agent_sessions(agent, profile, &owned).await?;
         return Ok(retain_importable(listed.sessions, &owned, listed.truncated));
     }
-    if !disk_import_allowed(&crate::acp::AgentRegistry::with_defaults(), agent) {
+    if !crate::session::claude_import::disk_import_allowed(
+        &crate::acp::AgentRegistry::with_defaults(),
+        agent,
+    ) {
         return Err(ListSessionsError::Unsupported);
     }
     let scanned = tokio::task::spawn_blocking(crate::session::claude_import::scan_sessions)
@@ -548,14 +551,6 @@ pub(crate) async fn importable_sessions(
         &owned,
         false,
     ))
-}
-
-/// The bundled disk scan reads stock Claude's store. A plugin takeover or a proxied row launches
-/// another adapter, so a conversation from that store would not resume under it.
-fn disk_import_allowed(registry: &crate::acp::AgentRegistry, agent: &str) -> bool {
-    registry.resolved(agent).is_none_or(|row| {
-        row.source == crate::acp::resolved_agent::AcpAgentSource::Builtin && row.proxy.is_none()
-    })
 }
 
 pub(crate) fn list_error_response(e: crate::acp::acp_client::ListSessionsError) -> Response {
@@ -765,44 +760,6 @@ mod tests {
             list_files(root, 2).unwrap(),
             (vec!["a.rs".into(), "b.rs".into()], true)
         );
-    }
-
-    #[test]
-    fn disk_import_is_refused_for_takeover_and_proxied_claude() {
-        use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
-        use crate::acp::resolved_agent::AcpAgentSource;
-        use crate::acp::AgentRegistry;
-        let fresh = || {
-            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
-                Vec::new(),
-            ))
-        };
-        let registry = fresh();
-        assert!(disk_import_allowed(&registry, "claude"));
-        assert!(disk_import_allowed(&registry, "claude-code"));
-
-        // A takeover drops the built-in `claude-code` row, so the alias resolves to the takeover.
-        let mut registry = fresh();
-        registry.agents.remove("claude-code");
-        registry.agents.get_mut("claude").unwrap().source = AcpAgentSource::Plugin {
-            plugin_id: "p".into(),
-        };
-        assert!(!disk_import_allowed(&registry, "claude"));
-        assert!(!disk_import_allowed(&registry, "claude-code"));
-
-        let mut registry = fresh();
-        registry.agents.remove("claude-code");
-        registry.agents.get_mut("claude").unwrap().proxy = Some(ProxySpec {
-            plugin_id: "p".into(),
-            command: "/bin/proxy".into(),
-            args: Vec::new(),
-            failure_policy: ProxyFailurePolicy::Refuse,
-            display_name: "P".into(),
-            compat: Default::default(),
-            adapter: None,
-        });
-        assert!(!disk_import_allowed(&registry, "claude"));
-        assert!(!disk_import_allowed(&registry, "claude-code"));
     }
 
     #[tokio::test]
