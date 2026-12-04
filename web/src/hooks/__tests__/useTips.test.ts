@@ -3,7 +3,7 @@
 import { renderHook, act, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { useTips, shouldAutoPopTips, type TipsAutoPopGate } from "../useTips";
+import { useTips, shouldAutoPopTips, TIPS_AUTO_POP_MIN_SESSIONS, type TipsAutoPopGate } from "../useTips";
 import type { TipsResponse } from "../../lib/api";
 
 vi.mock("../../lib/api", () => ({
@@ -29,6 +29,7 @@ function resp(over: Partial<TipsResponse> = {}): TipsResponse {
       { id: "a", title: "A", body: "ba", seen: true },
       { id: "b", title: "B", body: "bb", seen: false },
     ],
+    sessions_created: 7,
     ...over,
   };
 }
@@ -46,6 +47,7 @@ describe("useTips", () => {
     expect(result.current.enabled).toBe(enabled);
     expect(result.current.tips).toHaveLength(count);
     expect(result.current.hasUnseen).toBe(hasUnseen);
+    expect(result.current.sessionsCreated).toBe(response ? 7 : 0);
     expect(result.current.isOpen).toBe(false);
   });
 
@@ -97,7 +99,7 @@ describe("shouldAutoPopTips", () => {
   const ready: TipsAutoPopGate = {
     loaded: true,
     hasUnseen: true,
-    hadSessionsAtLoad: true,
+    sessionsCreated: TIPS_AUTO_POP_MIN_SESSIONS,
     dashboardSettled: true,
     automated: false,
   };
@@ -109,9 +111,9 @@ describe("shouldAutoPopTips", () => {
   it("blocks each individual gate", () => {
     expect(shouldAutoPopTips({ ...ready, loaded: false })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, hasUnseen: false })).toBe(false);
-    // A first run, or a session list still loading, gets no tip over the empty dashboard.
-    expect(shouldAutoPopTips({ ...ready, hadSessionsAtLoad: false })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, hadSessionsAtLoad: null })).toBe(false);
+    // A new user's first visits, even with a Session open, get no tip.
+    expect(shouldAutoPopTips({ ...ready, sessionsCreated: 0 })).toBe(false);
+    expect(shouldAutoPopTips({ ...ready, sessionsCreated: TIPS_AUTO_POP_MIN_SESSIONS - 1 })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, dashboardSettled: false })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, automated: true })).toBe(false);
   });

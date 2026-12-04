@@ -78,7 +78,7 @@ A banner asks whether to share anonymous usage counts until you answer it; **Sha
 
 The TUI's first-run welcome writes the same record. Picking the browser there starts the dashboard and opens the New Session form in the folder `aoe` ran in, unless that is your home folder, and ending first run on either surface ends it on both.
 
-The tip of the day opens on its own only when a session already exists as the page loads, so a first run's empty home screen stays clear.
+The tip of the day opens on its own only once you have created five sessions, so a new user's first visits stay uninterrupted. **Tips** in the top bar menu opens it any time.
 
 Once a session exists, while no plugin that provides suggestions is installed and a featured one exists, the homepage shows a one-line hint under its **New session** controls. **Set up suggestions** opens a sheet that installs the featured providers you pick, then shows each plugin's setup checks (with its fix text and **Check again**). **More sources in the Marketplace** opens Settings > Plugins > Marketplace with the Suggestions filter on (`/settings/plugins?marketplace=suggestions`). The hint is skipped on read-only and CityHall dashboards, and when the homepage section is off in Settings > Suggestions. Dismissing it stores `aoe-suggestions-hint-dismissed` in the synced web UI state, so it stays hidden on your other devices.
 
