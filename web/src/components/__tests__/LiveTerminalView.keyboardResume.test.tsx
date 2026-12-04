@@ -478,19 +478,31 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
     act(() => bar.click());
     const line = () => screen.queryByTestId("terminal-typing-line")?.textContent;
     const typed = (data: string) => act(() => terminal.onTyped({ type: "edit", deleted: 0, data }));
-    const cases: [string, string, number | undefined, string][] = [
+    // (case, the cursor line as typing begins, typed, the next cursor line, its soft-wrap column, the bar after)
+    const cases: [string, string, string, string, number | undefined, string][] = [
       [
         "a prompt wrapped over two rows",
+        "$ ",
+        "echo password:",
         "Enter passphrase for key '/home/kate/.ssh/id_ed25519':",
         40,
         "Hidden while a password is typed",
       ],
-      ["a typed line ending in password:", "$ echo password:", undefined, "echo password:"],
+      ["a typed line ending in password:", "$ ", "echo password:", "$ echo password:", undefined, "echo password:"],
+      [
+        "text typed ahead of a prompt that ends with the same text",
+        "$ sudo ls",
+        "word:",
+        "Password:",
+        undefined,
+        "Hidden while a password is typed",
+      ],
     ];
-    for (const [name, row, wrapAt, shown] of cases) {
-      live.frame = frameAt("$ ");
+    for (const [name, before, text, row, wrapAt, shown] of cases) {
+      act(() => terminal.onTyped({ type: "clear" }));
+      live.frame = frameAt(before);
       rerender(view());
-      typed("echo password:");
+      typed(text);
       live.frame = frameAt(row, true, wrapAt);
       rerender(view());
       expect(line(), name).toBe(shown);
