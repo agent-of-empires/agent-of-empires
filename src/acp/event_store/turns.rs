@@ -1646,8 +1646,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            lifecycle_rows, 7,
-            "completed agents age out; every event of a surviving task id stays"
+            lifecycle_rows, 5,
+            "completed agents age out; a surviving task id keeps its latest start and closing finish"
         );
         let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
         for (seq, event) in store.replay_from("s-1", 0) {
@@ -2019,6 +2019,41 @@ mod tests {
         let live = record_and_fold(&store, events);
         assert_eq!(live.workflow_runs.len(), 3);
         assert_eq!(fold_log(&store).workflow_runs, live.workflow_runs);
+    }
+
+    /// A producer that finishes and restarts one plain task id forever must not
+    /// grow the log: only the latest start and its closing finish stay.
+    #[test]
+    fn pruning_bounds_the_history_of_a_reused_plain_task_id() {
+        use crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
+
+        let task_rows = |cycles: usize| {
+            let (_tmp, store) = open_store(3);
+            let mut events = Vec::new();
+            for _ in 0..cycles {
+                events.extend([task_started("x", false), task_finished("x")]);
+            }
+            events.extend((0..150).map(|_| Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            }));
+            let live = record_and_fold(&store, events);
+            assert_eq!(fold_log(&store).background_tasks, live.background_tasks);
+            store
+                .replay_from("s-1", 0)
+                .iter()
+                .filter(|(_, e)| {
+                    matches!(
+                        e,
+                        Event::BackgroundTaskStarted { .. } | Event::BackgroundTaskFinished { .. }
+                    )
+                })
+                .count()
+        };
+        let small = task_rows(3);
+        let large = task_rows(3 * MAX_FINISHED_BACKGROUND_TASKS);
+        assert!(large <= 2, "kept {large} task rows");
+        assert_eq!(small, large);
     }
 
     /// A shell reusing an open workflow's task id closes the run with no

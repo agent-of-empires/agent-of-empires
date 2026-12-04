@@ -564,21 +564,25 @@ fn prune_completed_background_work(
     }
 }
 
-/// Folds the task events up to `cutoff` with the live fold and deletes the
-/// events of every task id that left no task or workflow run behind. All
-/// events of a surviving id stay, so replay evicts and closes runs as live did.
+/// Folds the task events up to `cutoff` with the live fold and prunes them:
+/// a plain id keeps only its latest start and the finish that closed it, so
+/// replay rebuilds the same tasks; an id owning a workflow run keeps every
+/// event (runs are never evicted, so that growth is already in the state); any
+/// other id keeps none.
 fn prune_background_tasks(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
     cutoff: i64,
 ) -> Result<()> {
+    use super::state::BackgroundTaskStatus::Running;
+
     let events = schema.events_table();
+    let task_events = "('BackgroundTaskStarted', 'BackgroundTaskFinished')";
     let rows: Vec<(i64, String)> = conn
         .prepare(&format!(
             "SELECT seq, event_json FROM {events}
-             WHERE session_id = ?1 AND seq <= ?2
-               AND discriminant IN ('BackgroundTaskStarted', 'BackgroundTaskFinished')
+             WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
              ORDER BY seq"
         ))?
         .query_map(rusqlite::params![session_id, cutoff], |row| {
@@ -586,27 +590,55 @@ fn prune_background_tasks(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut state = super::state::AcpState::default();
+    let mut starts = std::collections::HashMap::new();
+    let mut finishes = std::collections::HashMap::new();
     for (seq, json) in rows {
         let event = decode(&json).with_context(|| format!("decode task event {seq}"))?;
+        match &event {
+            Event::BackgroundTaskStarted { task_id, .. } => {
+                starts.insert(task_id.clone(), seq);
+                finishes.remove(task_id);
+            }
+            Event::BackgroundTaskFinished { task_id, .. }
+                if state
+                    .background_tasks
+                    .iter()
+                    .any(|t| t.task_id == *task_id && t.status == Running) =>
+            {
+                finishes.insert(task_id.clone(), seq);
+            }
+            _ => {}
+        }
         state.apply_event(seq as u64, event)?;
     }
-    let keep_ids: std::collections::BTreeSet<&str> = state
+    let kept_seqs: Vec<i64> = state
         .background_tasks
         .iter()
-        .map(|t| t.task_id.as_str())
-        .chain(state.workflow_runs.iter().map(|r| r.task_id.as_str()))
+        .flat_map(|t| [starts.get(&t.task_id), finishes.get(&t.task_id)])
+        .flatten()
+        .copied()
+        .collect();
+    let full_ids: std::collections::BTreeSet<&str> = state
+        .workflow_runs
+        .iter()
+        .map(|r| r.task_id.as_str())
         .collect();
     conn.execute(
         &format!(
             "DELETE FROM {events}
-             WHERE session_id = ?1 AND seq <= ?2
-               AND discriminant IN ('BackgroundTaskStarted', 'BackgroundTaskFinished')
+             WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
+               AND seq NOT IN (SELECT value FROM json_each(?3))
                AND COALESCE(
                      json_extract(event_json, '$.BackgroundTaskStarted.task_id'),
                      json_extract(event_json, '$.BackgroundTaskFinished.task_id'))
-                   NOT IN (SELECT value FROM json_each(?3))"
+                   NOT IN (SELECT value FROM json_each(?4))"
         ),
-        rusqlite::params![session_id, cutoff, serde_json::to_string(&keep_ids)?],
+        rusqlite::params![
+            session_id,
+            cutoff,
+            serde_json::to_string(&kept_seqs)?,
+            serde_json::to_string(&full_ids)?
+        ],
     )?;
     Ok(())
 }
