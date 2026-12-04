@@ -69,7 +69,7 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     h.spawn_tui();
     h.wait_for_runtime_ready();
     h.wait_for("VT Fence");
-    h.send_keys("Tab");
+    h.send_keys("Enter");
     h.wait_for_timeout("LIVE", Duration::from_secs(10));
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
         gate.join("attempt-1-held")
