@@ -564,12 +564,9 @@ fn prune_completed_background_work(
     }
 }
 
-/// Folds the task events up to `cutoff` with the live fold and deletes every
-/// one of them except the latest start of each task it keeps, and the finish
-/// of that run once closed, plus the start and finish of every workflow run
-/// (runs are never evicted and may share a task id) and, for a run closed by a
-/// reusing start, that start and its own finish, so replay rebuilds the same
-/// tasks and runs.
+/// Folds the task events up to `cutoff` with the live fold and deletes the
+/// events of every task id that left no task or workflow run behind. All
+/// events of a surviving id stay, so replay evicts and closes runs as live did.
 fn prune_background_tasks(
     conn: &Connection,
     schema: &events::Schema,
@@ -577,11 +574,11 @@ fn prune_background_tasks(
     cutoff: i64,
 ) -> Result<()> {
     let events = schema.events_table();
-    let task_events = "('BackgroundTaskStarted', 'BackgroundTaskFinished')";
     let rows: Vec<(i64, String)> = conn
         .prepare(&format!(
             "SELECT seq, event_json FROM {events}
-             WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
+             WHERE session_id = ?1 AND seq <= ?2
+               AND discriminant IN ('BackgroundTaskStarted', 'BackgroundTaskFinished')
              ORDER BY seq"
         ))?
         .query_map(rusqlite::params![session_id, cutoff], |row| {
@@ -589,84 +586,27 @@ fn prune_background_tasks(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut state = super::state::AcpState::default();
-    let mut starts = std::collections::HashMap::new();
-    let mut finishes = std::collections::HashMap::new();
-    // Per workflow run by tool call id: (start seq, closing seq, finish seq of
-    // the shell that reused its id). The closing seq is its finish or the
-    // reusing start.
-    let mut runs: std::collections::HashMap<String, (i64, Option<i64>, Option<i64>)> =
-        std::collections::HashMap::new();
-    let mut open_run: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    // Run closed by the task id's latest reusing start, awaiting that task's finish.
-    let mut closed_by_reuse: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
     for (seq, json) in rows {
         let event = decode(&json).with_context(|| format!("decode task event {seq}"))?;
-        match &event {
-            Event::BackgroundTaskStarted {
-                task_id,
-                tool_call_id,
-                workflow,
-                ..
-            } => {
-                starts.insert(task_id.clone(), seq);
-                finishes.remove(task_id);
-                // A reused id closes the prior run without a finish event.
-                closed_by_reuse.remove(task_id);
-                if let Some(run) = open_run.remove(task_id) {
-                    if let Some(r) = runs.get_mut(&run) {
-                        r.1 = Some(seq);
-                    }
-                    if workflow.is_none() {
-                        closed_by_reuse.insert(task_id.clone(), run);
-                    }
-                }
-                if let (Some(_), Some(tool_call_id)) = (workflow, tool_call_id) {
-                    runs.insert(tool_call_id.clone(), (seq, None, None));
-                    open_run.insert(task_id.clone(), tool_call_id.clone());
-                }
-            }
-            Event::BackgroundTaskFinished { task_id, .. }
-                if state.background_tasks.iter().any(|t| {
-                    t.task_id == *task_id && t.status == super::state::BackgroundTaskStatus::Running
-                }) =>
-            {
-                finishes.insert(task_id.clone(), seq);
-                if let Some(run) = closed_by_reuse
-                    .remove(task_id)
-                    .and_then(|id| runs.get_mut(&id))
-                {
-                    run.2 = Some(seq);
-                }
-            }
-            _ => {}
-        }
-        if let Event::BackgroundTaskFinished { task_id, .. } = &event {
-            if let Some(run) = open_run.remove(task_id).and_then(|id| runs.get_mut(&id)) {
-                run.1 = Some(seq);
-            }
-        }
         state.apply_event(seq as u64, event)?;
     }
-    let mut kept: Vec<i64> = state
+    let keep_ids: std::collections::BTreeSet<&str> = state
         .background_tasks
         .iter()
-        .flat_map(|t| [starts.get(&t.task_id), finishes.get(&t.task_id)])
-        .flatten()
-        .copied()
+        .map(|t| t.task_id.as_str())
+        .chain(state.workflow_runs.iter().map(|r| r.task_id.as_str()))
         .collect();
-    for run in &state.workflow_runs {
-        if let Some(&(start, close, shell_finish)) = runs.get(&run.tool_call_id) {
-            kept.extend([Some(start), close, shell_finish].into_iter().flatten());
-        }
-    }
     conn.execute(
         &format!(
             "DELETE FROM {events}
-             WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
-               AND seq NOT IN (SELECT value FROM json_each(?3))"
+             WHERE session_id = ?1 AND seq <= ?2
+               AND discriminant IN ('BackgroundTaskStarted', 'BackgroundTaskFinished')
+               AND COALESCE(
+                     json_extract(event_json, '$.BackgroundTaskStarted.task_id'),
+                     json_extract(event_json, '$.BackgroundTaskFinished.task_id'))
+                   NOT IN (SELECT value FROM json_each(?3))"
         ),
-        rusqlite::params![session_id, cutoff, serde_json::to_string(&kept)?],
+        rusqlite::params![session_id, cutoff, serde_json::to_string(&keep_ids)?],
     )?;
     Ok(())
 }
