@@ -39,7 +39,8 @@ mod container;
 #[cfg(test)]
 pub(crate) use container::before_start_slot_waiters;
 pub(crate) use container::{
-    forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,
+    forget_before_start_resolution, BeforeStartHook, BeforeStartHookError,
+    DestinationContainerDeferred, Releasing,
 };
 mod execution;
 pub(crate) use capture_slot::{Handoff, Held, Unserved};
@@ -52,7 +53,7 @@ pub use execution::{
 mod flags;
 mod hooks;
 pub(crate) use hooks::HostHookApprovalRequired;
-pub(crate) use status_update::CAPTURE_FAILED_RULE;
+pub(crate) use status_update::{ModeEvidence, CAPTURE_FAILED_RULE};
 mod identity_sidecar;
 mod kill;
 mod last_error;
@@ -132,6 +133,12 @@ enum ResumeStaticUnavailable {
 pub(crate) struct ResumeProfileConfig {
     config: crate::session::Config,
     resolved: bool,
+}
+
+impl ResumeProfileConfig {
+    pub(crate) fn session(&self) -> &crate::session::config::SessionConfig {
+        &self.config.session
+    }
 }
 
 /// Resolve `source_profile` for [`Instance::terminal_context_resume_cached_with`].
@@ -545,6 +552,11 @@ pub struct Instance {
     /// as its own session name and clears this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_launch_names_agent: bool,
+    /// The session's first prompt of any kind has decided whether it gets
+    /// `session.default_instructions`; never reset, so event retention cannot
+    /// make a later prompt look first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_instructions_sent: bool,
     /// Set once a terminal (non-ACP) smart-rename one-shot has produced output
     /// for this session, so the poller-driven trigger never respawns a title
     /// generator on every later turn. Set only after the one-shot returns
@@ -1064,6 +1076,10 @@ pub struct Instance {
     /// arrives (#3642).
     #[serde(skip)]
     pub detection: DetectionState,
+    /// The agent's mode as the last capture read it from the mode line under its input box. Carried
+    /// with `detection`, but outside it, so a change reaches the projection fingerprint.
+    #[serde(skip)]
+    pub agent_mode: Option<String>,
 
     /// Runtime-only `KEY=VALUE` pairs minted by
     /// `host_hooks.before_session` for the host launch currently being
@@ -1086,6 +1102,12 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
+    /// The row is the Terminal destination a switch is preparing ahead of retirement: a reload
+    /// from the store re-applies the pending agent rebind, so the container is the
+    /// destination tool's. A running container built for another tool is the live runner's:
+    /// it is left for retirement ([`container::DestinationContainerDeferred`]).
+    #[serde(skip)]
+    pub(crate) terminal_destination_preflight: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) capture_started_at: Option<std::time::SystemTime>,

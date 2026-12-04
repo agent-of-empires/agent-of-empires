@@ -13,6 +13,7 @@ impl Instance {
         self.ever_confirmed_present = prior.ever_confirmed_present;
         self.unknown_since = prior.unknown_since;
         self.detection = prior.detection;
+        self.settle_mode(prior.agent_mode.take(), ModeEvidence::Kept { pane: None });
         // The evidence describes the prior status; a skipped capture would keep this row's.
         if self.status != prior.status {
             self.detection.captured_at = None;
@@ -166,6 +167,10 @@ impl Instance {
         self.ever_confirmed_present = previous.ever_confirmed_present;
         self.unknown_since = previous.unknown_since;
         self.detection = previous.detection;
+        self.settle_mode(
+            previous.agent_mode.clone(),
+            ModeEvidence::Kept { pane: None },
+        );
         self.last_error = previous.last_error.clone();
         self.last_error_check = previous.last_error_check;
         self.last_start_time = previous.last_start_time;
@@ -237,6 +242,30 @@ impl Instance {
         self.active_execution = None;
         self.sandbox_launch = None;
         self.terminal_rebind_pending = false;
+    }
+
+    /// Rebind a row with a pending agent switch to its destination Terminal tool and launch
+    /// configuration, as retirement does.
+    pub(crate) fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
+        let tool = self
+            .agent_name
+            .as_deref()
+            .and_then(crate::agents::terminal_tool_for_acp_agent)
+            .ok_or(LifecycleReservationError::Superseded)?;
+        self.rebind_terminal_tool_fresh(tool);
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &self.source_profile,
+            self.repo_config_path(),
+        );
+        let yolo = self.yolo_mode;
+        crate::session::builder::apply_agent_launch_config(
+            self,
+            &config.session,
+            "",
+            "",
+            Some(yolo),
+        );
+        Ok(())
     }
 
     /// Switch tools, parking completed conversations per tool.

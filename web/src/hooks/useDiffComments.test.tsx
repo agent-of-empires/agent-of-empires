@@ -82,3 +82,15 @@ describe("useDiffComments", () => {
     expect(result.current.comments).toHaveLength(0);
   });
 });
+
+describe("useDiffComments without crypto.randomUUID", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("still creates a comment with an id on a non-secure context", () => {
+    vi.stubGlobal("crypto", {});
+    const { result } = renderHook(() => useDiffComments("sess-A"));
+    act(() => result.current.addComment(draft("hi")));
+    expect(result.current.comments).toHaveLength(1);
+    expect(result.current.comments[0]!.id).toBeTruthy();
+  });
+});

@@ -44,6 +44,7 @@ import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
 import { onSoundBlocked } from "./lib/soundPlayer";
 import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
+import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
@@ -146,7 +147,13 @@ import { usableAgentProfile } from "./lib/agentProfile";
 import { IdleDecayWindowContext, parseIdleDecayWindowMs } from "./lib/idleDecay";
 import { parseUnreadIndicatorEnabled, UnreadIndicatorContext, useUnreadIndicatorEnabled } from "./lib/unreadIndicator";
 import { parseSessionRowTagMode, SessionRowTagContext, type SessionRowTagMode } from "./lib/sessionRowTag";
-import { PanelDefaultsContext, parsePanelDefaults, usePanelDefaults, type PanelDefaults } from "./lib/panelDefaults";
+import {
+  LOADING_PANELS,
+  PanelDefaultsContext,
+  parsePanelDefaults,
+  usePanelDefaults,
+  type PanelDefaults,
+} from "./lib/panelDefaults";
 import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
@@ -363,7 +370,7 @@ export default function App() {
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
-  const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(() => parsePanelDefaults(null));
+  const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
 
   const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
     setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
@@ -378,7 +385,8 @@ export default function App() {
   const refreshAppSettings = useCallback(async () => {
     const seq = ++settingsReadSeq.current;
     const settings = await fetchSettings();
-    if (seq === settingsReadSeq.current) applyAppSettings(settings);
+    if (seq !== settingsReadSeq.current) return;
+    applyAppSettings(settings);
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);
@@ -667,7 +675,8 @@ function AppContent({
     },
     [cancelCue, applyPushedStatus],
   );
-  useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
+  const statusStream = useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
+  const liveUpdates = useLiveUpdatesStatus(statusStream.outage);
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
   useEffect(() => onSoundBlocked(() => toastBus.handler?.info("Click anywhere on this page to turn on sounds.")), []);
 
@@ -681,7 +690,7 @@ function AppContent({
     loadTrash,
   });
 
-  useOrphanSweep(sessions, sessionsLoaded && !error, trashedCount);
+  useOrphanSweep(sessions, sessionsLoaded, error, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginPages = usePluginPages();
@@ -3198,6 +3207,9 @@ function AppContent({
         !!activeSession &&
         !rightDockCollapsed
       }
+      liveUpdatesDelayed={
+        liveUpdates.delayed ? { onReconnect: statusStream.reconnect, onDismiss: liveUpdates.dismiss } : undefined
+      }
     />
   );
 
@@ -3291,6 +3303,7 @@ function AppContent({
                     onUnpinProject={projectsReady ? handleUnpinProject : undefined}
                     onEditProjectSettings={handleEditProjectSettings}
                     savedProjects={sidebar.savedProjects}
+                    projects={projects}
                     onAddProject={handleAddProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}

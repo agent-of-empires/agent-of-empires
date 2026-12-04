@@ -2551,7 +2551,10 @@ async fn control_connection_loss_reattaches_the_live_runner_mid_command() {
         .attach(id.into(), held.home.clone(), vec![], false, None)
         .await
         .unwrap();
-    supervisor.send_prompt(id, "keep going", &[]).await.unwrap();
+    supervisor
+        .send_prompt(id, "keep going", "keep going", &[])
+        .await
+        .unwrap();
     held.await_prompt_started().await;
     sever_tx.send(()).unwrap();
 

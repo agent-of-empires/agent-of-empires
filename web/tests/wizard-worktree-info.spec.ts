@@ -97,7 +97,6 @@ test.describe("desktop", () => {
   });
 
   test("the link closes the wizard and opens Settings › Worktree without reloading the page", async ({ page }) => {
-    await startWizard(page, WORKTREE_ON);
     // One Worktree setting, so the tab's own row proves where it landed.
     const setting = {
       section: "worktree",
@@ -111,7 +110,7 @@ test.describe("desktop", () => {
       validation: {},
       advanced: false,
     };
-    await page.route("**/api/settings/schema", (r) => r.fulfill({ json: [setting] }));
+    await startWizard(page, { ...WORKTREE_ON, schema: [setting] });
     await page.evaluate(() => ((window as unknown as { sameDocument: boolean }).sameDocument = true));
     await icon(page).click();
     await link(page).click();

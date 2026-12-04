@@ -1,4 +1,4 @@
-import type { PluginAgentIntegration } from "../../lib/api";
+import type { PluginAgentIntegration, PluginAgentProfile } from "../../lib/api";
 
 const DANGEROUS = /[\p{Cc}\p{Cf}]/u;
 
@@ -8,6 +8,40 @@ export function displayAgentText(value: string): string {
     out += DANGEROUS.test(character) ? `\\u{${character.codePointAt(0)!.toString(16)}}` : character;
   }
   return out;
+}
+
+const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
+  ["supports_exit_plan_mode", "exit plan mode"],
+  ["supports_wakeup_tools", "wakeup tools"],
+  ["emits_heartbeat_keepalives", "heartbeat keepalives"],
+  ["supports_subagents", "subagents"],
+  ["todos", "todos"],
+  ["skills", "skills"],
+  ["mobile_monitor_only", "mobile monitor only"],
+];
+const CARD_KINDS = ["execute", "read", "edit", "delete", "search", "fetch", "think"] as const;
+const TITLE_KINDS = ["skill", "schedule", "harness", "workflow"] as const;
+
+function profileDetails(profile: PluginAgentProfile): string[] {
+  const flags = PROFILE_FLAGS.filter(([key]) => profile[key]).map(([, label]) => label);
+  const details = [`profile: ${flags.length > 0 ? flags.join(", ") : "no capabilities"}`];
+  const lists: [string, string[] | undefined][] = [
+    ["parent meta namespaces", profile.parent_meta_namespaces],
+    ["subagent tools", profile.subagent_tool_names],
+    ["mcp prefixes", profile.mcp_prefixes],
+    ...CARD_KINDS.map((kind): [string, string[] | undefined] => [`${kind} cards`, profile.card_aliases?.[kind]]),
+    ...TITLE_KINDS.map((kind): [string, string[] | undefined] => [
+      `${kind} titles`,
+      profile.special_titles?.[`${kind}_names`],
+    ]),
+  ];
+  for (const [label, values] of lists) {
+    if (values?.length) details.push(`profile ${label}: ${values.join(", ")}`);
+  }
+  if (profile.memory_path_regex) {
+    details.push(`profile memory path regex (runs in the browser): ${profile.memory_path_regex}`);
+  }
+  return details;
 }
 
 /** Disclosure lines for one declaration. `sandboxReportDir` is the container
@@ -58,6 +92,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   // A host-only declaration has no sandbox to report from.
   if (sandboxReportDir && !launch?.host_only) details.push(`sandbox reports: ${sandboxReportDir}/<session id>`);
   if (agent.provider_versions?.length) details.push(`provider versions: ${agent.provider_versions.join(", ")}`);
+  if (agent.profile) details.push(...profileDetails(agent.profile));
   details.push(`native replies: ${agent.replies ? "yes" : "no"}`);
   if (agent.reply_fallback) {
     const label = (key: { kind: string; value: string }) =>

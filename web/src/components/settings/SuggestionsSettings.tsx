@@ -359,6 +359,9 @@ export function SuggestionsSettings({
                       {source.label}
                     </div>
                     <div className="truncate text-xs text-text-dim">{summary}</div>
+                    {source.auto_start && (
+                      <div className="text-xs text-text-dim">{`Auto start · up to ${source.auto_start.cap} per refresh`}</div>
+                    )}
                     {fromOtherPeople(source.criterion) && (
                       <div className="text-xs text-text-dim">{FROM_OTHER_PEOPLE_NOTE}</div>
                     )}

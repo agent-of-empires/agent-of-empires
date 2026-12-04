@@ -1073,6 +1073,16 @@ pub struct SessionConfig {
     )]
     pub default_tool: Option<String>,
 
+    /// Text prepended once to the first prompt of every structured (ACP)
+    /// session, skipped when that prompt is a slash command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(
+        label = "Default instructions",
+        widget = "optional_text",
+        summary = "Added once, before the first message of every Structured view Session. Skipped when that message is a slash command."
+    )]
+    pub default_instructions: Option<String>,
+
     /// Enable YOLO mode by default for new sessions (skip permission prompts).
     #[serde(default)]
     #[setting(
@@ -2235,6 +2245,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             default_tool: None,
+            default_instructions: None,
             yolo_mode_default: false,
             pre_trust_agent_folders: false,
             plugin_staging_sandbox: false,
@@ -2669,6 +2680,7 @@ pub struct WebConfig {
         label = "Open the diff panel in Sessions",
         widget = "toggle",
         web_only,
+        web_tab = "panels",
         global_only,
         summary = "Show the changed files beside every Session you haven't arranged yourself."
     )]
@@ -2681,6 +2693,7 @@ pub struct WebConfig {
         label = "Open a terminal panel in Sessions",
         widget = "toggle",
         web_only,
+        web_tab = "panels",
         global_only,
         summary = "Show a shell beside every Session you haven't arranged yourself."
     )]
@@ -2692,6 +2705,7 @@ pub struct WebConfig {
         label = "Open plugin panels automatically",
         widget = "toggle",
         web_only,
+        web_tab = "panels",
         global_only,
         summary = "Add panes from installed plugins, such as the GitHub pull-request pane, as they load."
     )]
@@ -4826,8 +4840,8 @@ mod tests {
             .insert("inherits".into(), "claude".into());
         for (agent, _) in agents {
             assert_eq!(
-                config.clear_alias_profile(agent).map(|p| p.key),
-                (agent == "own").then_some(crate::acp::agent_profiles::CUSTOM_CLEAR.key),
+                config.clear_alias_profile(agent).map(|p| p.key.as_str()),
+                (agent == "own").then_some(crate::acp::agent_profiles::CUSTOM_CLEAR.key.as_str()),
                 "{agent}"
             );
         }

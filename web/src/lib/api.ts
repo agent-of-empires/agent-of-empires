@@ -36,6 +36,7 @@ import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./devi
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
 
@@ -687,7 +688,7 @@ export type SaveOutcome = "committed" | "rejected" | "uncertain";
 const POST_PERSIST_ERRORS = new Set(["partially_saved", "load_failed"]);
 
 // Stamps each settings PATCH so the server can drop one that commits after a newer edit of the same field.
-const writeTab = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+const writeTab = newRandomId();
 let writeSeq = 0;
 
 function saveOutcome({ ok, status, payload }: Reply): SaveOutcome {
@@ -1000,6 +1001,23 @@ export interface PluginAgentLaunch {
   };
 }
 
+/** The declared client profile, mirroring the Rust `AgentProfileDeclaration`. */
+export interface PluginAgentProfile {
+  parent_meta_namespaces?: string[];
+  supports_exit_plan_mode?: boolean;
+  supports_wakeup_tools?: boolean;
+  emits_heartbeat_keepalives?: boolean;
+  supports_subagents?: boolean;
+  todos?: boolean;
+  skills?: boolean;
+  subagent_tool_names?: string[];
+  mcp_prefixes?: string[];
+  card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
+  special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
+  memory_path_regex?: string | null;
+  mobile_monitor_only?: boolean;
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   command?: string;
@@ -1007,6 +1025,7 @@ export interface PluginAgentIntegration {
   replies?: boolean;
   launch?: PluginAgentLaunch;
   detection?: { mode: "native_only" };
+  profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
 }
 
@@ -2129,7 +2148,9 @@ export type TerminalSwitchReason =
   | "plan_changed"
   | "not_structured"
   | "command_selects_conversation"
-  | "command_selector_conflict";
+  | "command_selector_conflict"
+  | "sandbox_start_failed"
+  | "resume_unverifiable";
 
 /** `GET /acp/terminal-check` response. */
 export interface TerminalCheck {

@@ -1,5 +1,5 @@
 // The adapter compatibility screen: the setting unlocks Update on focus, the update while it runs and when it fails,
-// and the phone layout with Recreate container.
+// the phone layout with Recreate container, and a newer adapter's update-AoE steps with Use Terminal view.
 
 import type { Page } from "@playwright/test";
 
@@ -183,4 +183,77 @@ test.describe("at 375px", () => {
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
   });
+});
+
+test("a newer adapter says to update AoE, and Use Terminal view confirms through the switch-view dialog", async ({
+  page,
+}) => {
+  const mock = await mockAcpSession(page, {
+    title: "story-adapter-newer",
+    initialEvents: [
+      {
+        IncompatibleAgent: {
+          // The Daemon's Debug form of the ACP protocol versions.
+          detail: {
+            kind: "unsupported_protocol_version",
+            expected: "ProtocolVersion(1)",
+            received: "ProtocolVersion(2)",
+          },
+        },
+      },
+    ],
+  });
+  const disables: string[] = [];
+  await page.route("**/api/sessions/*/acp/disable", (r) => {
+    disables.push(r.request().url());
+    return r.fulfill({ json: {} });
+  });
+  // The switch-view dialog asks what a switch does before it opens (#6211).
+  await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+    r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+  );
+  // Requests are routed in the order the page sends them, so once this one answers, any disable sent
+  // before it has been recorded.
+  await page.route("**/api/__barrier", (r) => r.fulfill({ json: {} }));
+  const settled = () => page.evaluate(() => fetch("/api/__barrier").then(() => undefined));
+  await page.route("**/api/system/update-status", (r) => r.fulfill({ json: { update_command: "brew upgrade aoe" } }));
+  await page.route("**/api/sessions/*/acp/install-info", (r) =>
+    r.fulfill({
+      json: {
+        agent: "claude",
+        display_name: "Claude",
+        install_command: "npm install -g @agentclientprotocol/claude-agent-acp@latest",
+        npm_installable: true,
+        install_allowed: false,
+        install_blocked: "setting_off",
+        sandboxed: false,
+        container_install_command: null,
+      },
+    }),
+  );
+  await openStructuredSession(page, mock);
+  const screen = page.getByTestId("startup-error-screen");
+  await expect(
+    screen.getByRole("heading", { name: "Claude's adapter is newer than this version of AoE" }),
+  ).toBeVisible();
+  await expect(screen.getByTestId("startup-error-aoe-update-command")).toHaveText("brew upgrade aoe");
+  // Check again would restart it against the same AoE.
+  await expect(screen.getByRole("button", { name: "Check again" })).toHaveCount(0);
+
+  await screen.getByRole("button", { name: "Use Terminal view" }).click();
+  const dialog = page.getByTestId("switch-view-dialog");
+  await expect(dialog).toBeVisible();
+  // The card only opens the confirmation; the switch waits for it.
+  await settled();
+  expect(disables).toEqual([]);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+  await settled();
+  expect(disables).toEqual([]);
+
+  await screen.getByRole("button", { name: "Use Terminal view" }).click();
+  await dialog.getByTestId("switch-view-confirm").click();
+  await expect.poll(() => disables.length).toBe(1);
+  await settled();
+  expect(disables).toHaveLength(1);
 });
