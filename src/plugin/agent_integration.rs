@@ -334,6 +334,41 @@ impl DeclaredAgent {
             .agent_integrations[self.entry_index]
     }
 
+    /// Whether the provider reports its own status, which needs the
+    /// `session.integration` capability.
+    pub(crate) fn reports_status(&self) -> bool {
+        self.registry.all()[self.plugin_index]
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability.as_str() == "session.integration")
+    }
+
+    /// Whether the plugin's extension publishes the conversation id into the
+    /// session's hook sidecar from a sandbox.
+    pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
+        self.with_definition(|definition| {
+            definition
+                .session_support
+                .and_then(|support| support.capture)
+                .is_some_and(|capture| {
+                    capture.backend == crate::agents::SessionCaptureBackend::ExtensionSidecar
+                        && capture.reads_hook_sidecar(capture.sandbox)
+                })
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether this declaration's provider writes into the session's hook
+    /// directory: it reports provider status, installs hook publishers, or
+    /// publishes the conversation id from a sandbox. A launch-only declaration
+    /// does none of these.
+    pub(crate) fn writes_session_hook_dir(&self) -> bool {
+        self.reports_status()
+            || self.contribution().hooks.is_some()
+            || self.publishes_sandbox_sidecar()
+    }
+
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.registry, &other.registry)
             && self.plugin_index == other.plugin_index

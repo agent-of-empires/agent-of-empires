@@ -3536,11 +3536,16 @@ pub(crate) fn build_container_config(
         }
     }
 
-    // A plugin-owned tool reports status and session identity into the hook
+    // A plugin-owned tool reports status or session identity into the hook
     // directory, and its provider runs inside the container. Mount only this
     // session's directory so the host reads what the container writes, and name
-    // it so a provider need not infer the path from its own uid.
-    if plugin_agent.is_some() {
+    // it so a provider need not infer the path from its own uid. A launch-only
+    // declaration can neither report status nor publish an id, so it gets no
+    // host-backed writable directory.
+    if plugin_agent
+        .as_ref()
+        .is_some_and(|agent| agent.writes_session_hook_dir())
+    {
         crate::session::validate_instance_id(instance_id).map_err(|e| {
             anyhow::anyhow!(
                 "refusing to mount hook directory: AOE_INSTANCE_ID failed validation: {e}"
@@ -3564,19 +3569,10 @@ pub(crate) fn build_container_config(
                 // The plugin's extension ships with the plugin, so core installs
                 // no hook file to prove it publishes identity; the mounted
                 // directory it writes into is the evidence.
-                if plugin_agent.as_ref().is_some_and(|agent| {
-                    agent
-                        .contribution()
-                        .launch
-                        .as_ref()
-                        .and_then(|launch| launch.capture.as_ref())
-                        .is_some_and(|capture| {
-                            capture.backend
-                                == aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar
-                                && capture.sandbox
-                                    == aoe_plugin_api::agent_integration::AgentCaptureContext::PaneScoped
-                        })
-                }) {
+                if plugin_agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.publishes_sandbox_sidecar())
+                {
                     plugin_sidecar_publisher = true;
                     identity_output_path = Some((hook_dir.clone(), container_hook_path));
                 }
@@ -9261,7 +9257,51 @@ sandbox = "SANDBOX"
         let _app = crate::session::test_support::isolate_app_dir_at(temporary.path());
         let home = TempDir::new().unwrap();
         let _home = crate::session::test_support::isolate_home(home.path());
-        crate::session::test_support::install_omp_takeover("omp-next");
+        let manifest = r#"
+id = "aoe.status-provider"
+name = "Status provider"
+version = "1.0.0"
+api_version = 34
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "statusario"
+command = "statusario"
+provider_versions = [">=0.1.0"]
+
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#;
+        let dir = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.status-provider");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "aoe.status-provider".into(),
+                crate::session::PluginConfig {
+                    dev: true,
+                    source: Some("local".to_owned()),
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: vec!["session.integration".into()],
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..crate::session::PluginConfig::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
 
         let project_dir = TempDir::new().unwrap();
         git2::Repository::init(project_dir.path()).unwrap();
@@ -9281,7 +9321,7 @@ sandbox = "SANDBOX"
         let config = build_container_config(
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
-            ContainerAgentSelection::new("omp", Some("omp-next")),
+            ContainerAgentSelection::new("statusario", Some("statusario")),
             SandboxYolo::default(),
             instance_id,
             None,
@@ -9395,6 +9435,91 @@ sandbox = "pane_scoped"
             config.identity_publisher_installed,
             "the mounted hook directory is the proof: {:?}",
             config.volumes
+        );
+    }
+
+    /// A launch-only declaration neither reports status nor publishes an id, so
+    /// it gets no writable host-backed hook directory to leave unused.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_only_declaration_mounts_no_hook_directory() {
+        let (_hg, _base_path, _hook_tmp) = BaseGuard::ready();
+        let temporary = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.launch-only",
+            r#"
+id = "aoe.launch-only"
+name = "Launch only"
+version = "1.0.0"
+api_version = 34
+
+[[agent_integrations]]
+tool = "launchario"
+command = "launchario"
+
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        );
+        assert!(
+            crate::plugin::registry()
+                .all()
+                .iter()
+                .any(|plugin| plugin.id() == "aoe.launch-only" && plugin.active()),
+            "the declaration must load, so absence of a mount proves the gate"
+        );
+
+        let project_dir = TempDir::new().unwrap();
+        git2::Repository::init(project_dir.path()).unwrap();
+        let sandbox_info = SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "test-container".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+        };
+        let config = build_container_config(
+            project_dir.path().to_str().unwrap(),
+            &sandbox_info,
+            ContainerAgentSelection::new("launchario", Some("launchario")),
+            SandboxYolo::default(),
+            "launch-only-declaration",
+            None,
+            "",
+        )
+        .unwrap();
+
+        assert!(
+            !config.volumes.iter().any(|volume| volume.container_path
+                == format!(
+                    "{}/launch-only-declaration",
+                    crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER
+                )),
+            "a declaration that cannot report gets no hook mount: {:?}",
+            config.volumes
+        );
+        assert!(
+            !config
+                .environment
+                .iter()
+                .any(|entry| entry.key() == INTEGRATION_DIR_ENV),
+            "a declaration that cannot report gets no hook directory name: {:?}",
+            config.environment
         );
     }
 
