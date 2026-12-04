@@ -1,11 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Archive, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
-import type {
-  ContextResumeAvailability,
-  ContextResumeUnavailableReason,
-  SessionResponse,
-  Workspace,
-} from "../../lib/types";
+import type { ContextResumeAvailability, SessionResponse, Workspace } from "../../lib/types";
 import { useHasDraftForSessions } from "../../lib/acpDrafts";
 import { useQueuedCounts } from "../../hooks/useAcpQueueCount";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
@@ -13,6 +8,7 @@ import { summarizeRateLimits } from "../../lib/rateLimitSummary";
 import { computeSessionRowTag, useSessionRowTagMode } from "../../lib/sessionRowTag";
 import { FoldChevron } from "../icons";
 import { PluginRowLine } from "../plugin/PluginSlots";
+import { contextResumeBadgeTitle } from "./contextResume";
 import { workspaceQueuedReason } from "./sessionQueuedReason";
 import { formatDurationSecondsShort, formatSnoozeRemainingShort } from "./format";
 import type { RowModel } from "./rowModel";
@@ -20,17 +16,6 @@ import type { RowModel } from "./rowModel";
 const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 text-[10px] max-md:text-[12px]";
 const MUTED = "border-surface-700/40 bg-surface-800/40 font-mono font-medium text-text-dim";
 const AMBER = "border-amber-700/40 bg-amber-950/30 font-medium text-amber-300";
-
-const CONTEXT_RESUME_UNAVAILABLE_DETAIL: Record<ContextResumeUnavailableReason, string> = {
-  agent_unsupported: "this agent has no verified native resume path",
-  sandbox_unsupported: "the sandbox has no authoritative resume target",
-  command_unsupported: "the launch command hides the agent behind a launcher",
-  forced_fresh: "the next launch was explicitly reset",
-  invalid_target: "the saved resume target is invalid",
-  fork_pending: "the requested fork has not completed",
-  previous_failure: "the previous resume attempt failed",
-  no_target: "no resume target has been captured",
-};
 
 function Chip({
   title,
@@ -53,11 +38,11 @@ function Chip({
 const Pulse = () => <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400/80" />;
 
 function ContextResumeBadge({ availability }: { availability: ContextResumeAvailability | undefined }) {
-  if (availability?.state !== "unavailable") return null;
-  const detail = CONTEXT_RESUME_UNAVAILABLE_DETAIL[availability.reason];
+  const title = contextResumeBadgeTitle(availability);
+  if (!title) return null;
   return (
     <span
-      title={detail ? `Context resume unavailable: ${detail}` : "Context resume unavailable"}
+      title={title}
       className={`${CHIP} border-status-warning/40 bg-status-warning/10 font-mono font-medium text-text-primary`}
     >
       ctx:no

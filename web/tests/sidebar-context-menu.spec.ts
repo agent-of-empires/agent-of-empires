@@ -390,8 +390,8 @@ test.describe("Sidebar Switch agent on a terminal row (#4033)", () => {
   });
 });
 
-// The `ctx:no` row badge marks sessions whose next launch cannot resume
-// context. Only the unavailable states are surfaced.
+// The `ctx:no` row badge marks sessions whose next launch cannot resume context, except
+// agents that never resume and sessions with nothing to resume yet.
 test.describe("Context resume badge", () => {
   const session = (id: string, title: string, fields: Record<string, unknown> = {}): MockSessionInput => ({
     id,
@@ -404,8 +404,14 @@ test.describe("Context resume badge", () => {
 
   test("surfaces only unavailable context resume states", async ({ page }) => {
     await openSidebar(page, [
+      session("failed", "Failed resume", {
+        context_resume: { state: "unavailable", reason: "previous_failure" },
+      }),
       session("missing", "Missing target", {
         context_resume: { state: "unavailable", reason: "no_target" },
+      }),
+      session("shell", "Plain shell", {
+        context_resume: { state: "unavailable", reason: "agent_unsupported" },
       }),
       session("runtime", "Runtime check", {
         context_resume: {
@@ -425,12 +431,19 @@ test.describe("Context resume badge", () => {
       }),
     ]);
 
-    await expect(page.getByTitle("Context resume unavailable: no resume target has been captured")).toHaveText(
+    await expect(page.getByTitle("Context resume unavailable: the previous resume attempt failed")).toHaveText(
       "ctx:no",
     );
     await expect(page.getByTitle("Context resume unavailable", { exact: true })).toHaveText("ctx:no");
-    await expect(page.getByRole("link", { name: /Missing target/ })).toHaveAccessibleName(/Missing target ctx:no$/);
-    for (const title of ["Runtime check", "Available context", "Unreported context", "Future state"]) {
+    await expect(page.getByRole("link", { name: /Failed resume/ })).toHaveAccessibleName(/Failed resume ctx:no$/);
+    for (const title of [
+      "Missing target",
+      "Plain shell",
+      "Runtime check",
+      "Available context",
+      "Unreported context",
+      "Future state",
+    ]) {
       await expect(page.getByRole("link", { name: new RegExp(title) })).not.toContainText("ctx:");
     }
   });
@@ -473,7 +486,7 @@ test.describe("Context resume badge", () => {
           {
             ...session("idle", "Idle session", {
               status: "Stopped",
-              context_resume: { state: "unavailable", reason: "no_target" },
+              context_resume: { state: "unavailable", reason: "previous_failure" },
             }),
             project_path: "/tmp/shared",
             branch: "shared",
