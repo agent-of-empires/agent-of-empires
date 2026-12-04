@@ -42,7 +42,7 @@ brew install aoe
 
 Then run `aoe` for the terminal UI, or `aoe serve` for the web UI. Nix, source
 builds and the nightly channel are covered in
-[Installation](https://www.agent-of-empires.com/docs/installation/#nightly-channel).
+[Installation](https://www.agent-of-empires.com/docs/installation/).
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Agent of Empires Demo" width="800">
