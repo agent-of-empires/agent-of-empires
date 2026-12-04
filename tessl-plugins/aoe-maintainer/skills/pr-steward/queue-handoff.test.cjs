@@ -84,7 +84,16 @@ const repo = ${JSON.stringify(repo)};
 const issue = ${JSON.stringify(issue)};
 const actor = ${JSON.stringify(actor)};
 let data;
-if (args[1] === 'graphql') {
+if (args[1] === repo + '/rules/branches/main') {
+  data = [{type: 'required_status_checks', parameters: {required_status_checks: [{context: 'Build', integration_id: 7}]}}];
+} else if (args[1] === 'graphql' && args.some(a => a.includes('statusCheckRollup'))) {
+  const check = {name: 'Build', isRequired: true, status: 'COMPLETED', conclusion: 'SUCCESS',
+    checkSuite: {app: {databaseId: 7}}, ...JSON.parse(process.env.FAKE_CHECK)};
+  const sha = process.env.FAKE_CHECK_HEAD || fixture.headRefOid;
+  const contexts = {pageInfo: {hasNextPage: false}, nodes: [check, {name: 'Advisory', isRequired: false, conclusion: 'FAILURE'}]};
+  data = [{data: {repository: {pullRequest: {headRefOid: sha, baseRefName: 'main',
+    commits: {nodes: [{commit: {oid: sha, statusCheckRollup: {contexts}}}]}}}}}];
+} else if (args[1] === 'graphql') {
   const repository = {defaultBranchRef: {name: 'main'}};
   if (args.includes('--paginate')) {
     repository.pullRequests = {totalCount: 1, pageInfo: {hasNextPage: false}, nodes: [fixture]};
@@ -103,18 +112,30 @@ else if (args[1] === issue + '/comments' && args.includes('POST')) {
 } else throw new Error('Unexpected forge operation: ' + args.join(' '));
 process.stdout.write(JSON.stringify(data));
 `, { mode: 0o700 });
-    const env = { ...process.env, PATH: `${temp}${delimiter}${process.env.PATH}`, WRITE_LOG: log,
-      FAKE_PULL: JSON.stringify(ejected()) };
-    const command = (...args) => execFileSync(process.execPath,
-      [join(__dirname, 'queue-follow-up.cjs'), previous, ...args], { env, encoding: 'utf8' });
-    assert.match(command(), /#6243.*failed_checks/);
+    const command = (pull, check = {}, checkHead = '', ...args) => execFileSync(process.execPath,
+      [join(__dirname, 'queue-follow-up.cjs'), previous, ...args], { encoding: 'utf8', env: { ...process.env,
+        PATH: `${temp}${delimiter}${process.env.PATH}`, WRITE_LOG: log, FAKE_PULL: JSON.stringify(pull),
+        FAKE_CHECK: JSON.stringify(check), FAKE_CHECK_HEAD: checkHead } });
+    assert.match(command(ejected()), /#6243.*failed_checks/);
     assert.equal(readFileSync(log, 'utf8'), '');
-    const report = command('--notify', [...maintainers].join(' '));
+    const report = command(ejected(), {}, '', '--notify', [...maintainers].join(' '));
     const writes = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
     assert.equal(writes.length, 1, 'scheduled sweep must issue one targeted notification');
     assert.deepEqual(writes[0].slice(0, 5), ['api', `${issue}/comments`, '--method', 'POST', '-f']);
     expectPost(writes[0][5].slice(5), 'initial', primary.login, /Inspect the failed merge-group attempt/);
     assert.match(report, /#6243.*failed_checks/);
+
+    const unstable = pr({ mergeStateStatus: 'UNSTABLE' });
+    const notify = ['--notify', [...maintainers].join(' ')];
+    for (const [check, sha] of [[{ conclusion: 'FAILURE' }, ''], [{ name: 'Other' }, ''],
+      [{ checkSuite: { app: { databaseId: 9 } } }, ''], [{}, 'b'.repeat(40)]]) {
+      writeFileSync(log, '');
+      assert.match(command(unstable, check, sha, ...notify), /Eligibility not confirmed/);
+      assert.equal(readFileSync(log, 'utf8'), '');
+    }
+    assert.match(command(unstable, {}, '', ...notify), /queue manually/);
+    const [readyWrite] = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+    expectPost(readyWrite[5].slice(5), 'initial', primary.login, /use the native merge queue/);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -221,9 +242,16 @@ test('eligibility gates both configured and assigned recipients; escalation is a
 });
 
 test('a later head cannot reopen a previously notified failed attempt', () => {
-  const laterPush = fixture(ejected({ headQueueEvents: { nodes: [exit, { __typename: 'PullRequestCommit' }] } }));
+  const laterPush = fixture(ejected({
+    headRefOid: 'b'.repeat(40), reviewDecision: 'REVIEW_REQUIRED',
+    headQueueEvents: { nodes: [exit, { __typename: 'PullRequestCommit' }] },
+  }));
   assert.equal(laterPush.sweep(), 0);
-  assert.deepEqual(laterPush.posts, []);
+  laterPush.pull.reviewDecision = 'APPROVED';
+  assert.equal(laterPush.sweep(), 1);
+  expectPost(laterPush.posts[0], 'initial', primary.login, /use the native merge queue/);
+  assert.doesNotMatch(laterPush.posts[0], /Inspect the failed merge-group attempt/);
+  assert.equal(laterPush.sweep(), 0);
 
   const alreadySent = fixture(ejected());
   assert.equal(alreadySent.sweep(), 1);

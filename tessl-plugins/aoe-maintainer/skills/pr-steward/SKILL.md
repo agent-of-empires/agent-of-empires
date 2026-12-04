@@ -100,6 +100,10 @@ It covers approved PRs, PRs with queue activity and PRs already in the digest,
 including release and factory PRs. The exclusions in step 1 still apply to
 nudges, reruns and takeover candidates.
 
+An advisory failure does not block a PR when GitHub confirms every required
+check on its current head. After a later head or base change, assess readiness
+again without asking the maintainer to retry the older failed attempt.
+
 `queue-handoff.json` names the proposed duty pair. Maintainers must approve
 both names before merge. Check the recipient against the maintainer IDs and
 current repository write access. Route to an eligible assigned lead or the

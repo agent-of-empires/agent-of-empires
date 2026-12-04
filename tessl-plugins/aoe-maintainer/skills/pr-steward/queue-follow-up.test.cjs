@@ -4,7 +4,7 @@ const { followUp } = require('./queue-follow-up.cjs');
 
 const oldHead = 'a'.repeat(40);
 const newHead = 'b'.repeat(40);
-const failed = { __typename: 'RemovedFromMergeQueueEvent', reason: 'failed_checks', createdAt: '2026-12-04T16:00:51Z' };
+const failed = { __typename: 'RemovedFromMergeQueueEvent', id: 'exit-6243', reason: 'failed_checks', createdAt: '2026-12-04T16:00:51Z' };
 const added = { __typename: 'AddedToMergeQueueEvent' };
 const events = (...nodes) => ({ queueEvents: { nodes }, headQueueEvents: { nodes } });
 
@@ -24,7 +24,7 @@ function page(nodes, totalCount = nodes.length, hasNextPage = false) {
 }
 
 function render(pr, previous = '') {
-  return followUp(previous, () => [page([pr])]);
+  return followUp(previous, () => [page([pr])], () => []);
 }
 
 test('current GitHub facts distinguish first entry, pending native intent and blocked approval', () => {
@@ -59,12 +59,15 @@ test('a green PR head does not clear an ejection; observed re-entry does', () =>
 
 test('a new head is independent of the exit and must earn a valid approval', () => {
   const previous = render(pull(events(failed)));
-  const after = pull({ headRefOid: newHead, reviewDecision: 'REVIEW_REQUIRED', ...events(failed) });
+  const after = pull({
+    headRefOid: newHead, reviewDecision: 'REVIEW_REQUIRED', ...events(failed),
+    headQueueEvents: { nodes: [failed, { __typename: 'PullRequestCommit' }] },
+  });
   const report = render(after, previous);
   assert.match(report, /`bbbbbbbbbbbb`.*Review not approved on current head.*failed_checks.*attempt PR head unknown/);
   assert.doesNotMatch(report, /aaaaaaaaaaaa|queue manually/);
   const approved = render({ ...after, reviewDecision: 'APPROVED' }, report);
-  assert.match(approved, /`bbbbbbbbbbbb`.*Removed from queue.*attempt PR head unknown/);
+  assert.match(approved, /`bbbbbbbbbbbb`.*queue manually; last exit: failed_checks/);
 
   const previouslyReady = render(pull());
   const withoutEvent = pull({ headRefOid: newHead, reviewDecision: null });

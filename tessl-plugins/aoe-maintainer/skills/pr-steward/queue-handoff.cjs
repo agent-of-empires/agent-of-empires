@@ -19,16 +19,29 @@ function requireComplete(ok) {
   if (!ok) throw new Error('incomplete or unauthorized maintainer handoff snapshot');
 }
 
+function supersededFailure(pr) {
+  const [event] = pr.queueEvents.nodes;
+  return event?.__typename === 'RemovedFromMergeQueueEvent' && event.reason === 'failed_checks' &&
+    ['PullRequestCommit', 'HeadRefForcePushedEvent', 'BaseRefChangedEvent', 'BaseRefForcePushedEvent']
+      .includes(pr.headQueueEvents.nodes.at(-1)?.__typename);
+}
+
+function queueEligible(pr) {
+  return pr.mergeable === 'MERGEABLE' &&
+    (pr.mergeStateStatus === 'CLEAN' || pr.mergeStateStatus === 'UNSTABLE' && pr.requiredChecksPass === true);
+}
+
 function candidate(pr, base) {
   if (pr.state !== 'OPEN' || pr.isDraft || pr.baseRefName !== base || pr.mergeQueueEntry || pr.reviewDecision !== 'APPROVED') return;
   const [event] = pr.queueEvents.nodes;
-  if (event?.__typename === 'RemovedFromMergeQueueEvent' && event.reason === 'failed_checks') {
+  const superseded = supersededFailure(pr);
+  if (!superseded && event?.__typename === 'RemovedFromMergeQueueEvent' && event.reason === 'failed_checks') {
     requireComplete(typeof event.id === 'string' && /^[\w-]+$/.test(event.id));
     const history = pr.headQueueEvents.nodes;
     if (history.at(-1)?.id !== event.id || history.at(-2)?.__typename !== 'AddedToMergeQueueEvent') return;
     return { key: `${pr.number}:${pr.headRefOid}:failed-${event.id}`, pr, event };
   }
-  if (!event && !pr.autoMergeRequest && pr.mergeable === 'MERGEABLE' && pr.mergeStateStatus === 'CLEAN') {
+  if ((!event || superseded) && !pr.autoMergeRequest && queueEligible(pr)) {
     return { key: `${pr.number}:${pr.headRefOid}:ready`, pr };
   }
 }
@@ -168,4 +181,4 @@ function handoff({ base, pulls }, refresh, maintainers, api = rest, now = () => 
   return sent;
 }
 
-module.exports = { handoff };
+module.exports = { handoff, queueEligible, supersededFailure };
