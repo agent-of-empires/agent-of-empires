@@ -549,6 +549,7 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
                 no_revive: false,
             },
             Some(observed),
+            None,
         )
         .await;
 
@@ -1548,6 +1549,311 @@ async fn diff_comments_refuse_to_open_a_turn_another_submission_started() {
         e,
         Event::UserDiffCommentsPrompt { .. }
     )));
+}
+
+/// A first diff-comments message takes the default instructions and consumes
+/// the flag; the transcript keeps the raw markdown.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_take_the_default_instructions_once() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.session.default_instructions = Some("Be terse.".into());
+    })
+    .unwrap();
+    let id = "sess-diff-instructions".to_string();
+    let state = structured_state(&id, true).await;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(&id)
+        .await;
+
+    let response = acp_prompt_diff_comments(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        diff_req("review this"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    // The review opened a turn, so the next prompt would queue; ask the service directly.
+    assert_eq!(
+        state
+            .session_service
+            .with_default_instructions(&id, "two", true)
+            .await,
+        "two"
+    );
+
+    state.acp_supervisor.test_flush_worker_commands(&id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["Be terse.\n\nreview this"]);
+    assert!(published(&state, &id, |e| matches!(
+        e,
+        Event::UserDiffCommentsPrompt { assembled_markdown, .. } if assembled_markdown == "review this"
+    )));
+}
+
+/// A first diff-comments message whose journal append fails goes out raw and
+/// consumes the flag once the worker accepts it; one the worker never gets
+/// leaves the flag for the next prompt.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_unjournaled_consume_the_default_instructions_on_delivery() {
+    // (session id, lose the worker after publish, status, delivered, next prompt)
+    let cases: [(&str, bool, StatusCode, &[&str], &str); 2] = [
+        (
+            "sess-diff-unjournaled",
+            false,
+            StatusCode::ACCEPTED,
+            &["review this"],
+            "two",
+        ),
+        (
+            "sess-diff-unjournaled-lost",
+            true,
+            StatusCode::NOT_FOUND,
+            &[],
+            "Be terse.\n\ntwo",
+        ),
+    ];
+    for (id, lose_worker, status, delivered, next) in cases {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.session.default_instructions = Some("Be terse.".into());
+        })
+        .unwrap();
+        let id = id.to_string();
+        let state = structured_state(&id, true).await;
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&id)
+            .await;
+        state
+            .acp_event_store
+            .hold_writer()
+            .execute_batch(
+                "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                 BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+            )
+            .unwrap();
+        let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+        state
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published_gate));
+        let handler = tokio::spawn({
+            let (state, id) = (Arc::clone(&state), id.clone());
+            async move {
+                acp_prompt_diff_comments(State(state), Path(id), diff_req("review this"))
+                    .await
+                    .into_response()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        if lose_worker {
+            state.acp_supervisor.test_remove_worker(&id).await;
+        }
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), handler)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), status, "{id}");
+        state
+            .acp_event_store
+            .hold_writer()
+            .execute_batch("DROP TRIGGER refuse_prompts")
+            .unwrap();
+        assert_eq!(
+            state
+                .session_service
+                .with_default_instructions(&id, "two", true)
+                .await,
+            next,
+            "{id}"
+        );
+
+        if !lose_worker {
+            state.acp_supervisor.test_flush_worker_commands(&id).await;
+        }
+        assert_eq!(*prompts.lock().unwrap(), delivered, "{id}");
+    }
+}
+
+/// A diff-comments request dropped after publishing and while its claim write
+/// is parked still claims, so the next prompt stays raw.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_dropped_after_publish_still_claim_the_default_instructions() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.session.default_instructions = Some("Be terse.".into());
+    })
+    .unwrap();
+    let id = "sess-diff-dropped".to_string();
+    let state = structured_state(&id, true).await;
+    let storage = crate::session::Storage::new_unwatched("default").unwrap();
+    storage
+        .update(|instances, _| {
+            instances.push(structured_instance(&id, true));
+            Ok(())
+        })
+        .unwrap();
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(&id)
+        .await;
+    let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+    state
+        .acp_supervisor
+        .test_gate_prompt_publish(Arc::clone(&published_gate));
+    let handler = tokio::spawn({
+        let (state, id) = (Arc::clone(&state), id.clone());
+        async move {
+            acp_prompt_diff_comments(State(state), Path(id), diff_req("review this"))
+                .await
+                .into_response()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+        .await
+        .unwrap();
+    // The handler's own writes are done; holding the persist lock parks the
+    // claim before its write starts.
+    let persist_lock = state.session_service.persist_lock(&id).await;
+    let held = Arc::clone(&persist_lock).lock_owned().await;
+    tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+        .await
+        .unwrap();
+    // The map, `persist_lock` and `held`, plus the parked claim's clone.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(&persist_lock) < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claim waits on the persist lock");
+    handler.abort();
+    assert!(handler.await.unwrap_err().is_cancelled());
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !storage.load().unwrap()[0].default_instructions_sent {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claim lands on disk");
+    *state.session_service.instances.write().await = storage.load().unwrap();
+    assert_eq!(
+        state
+            .session_service
+            .with_default_instructions(&id, "two", true)
+            .await,
+        "two"
+    );
+    state.acp_supervisor.test_flush_worker_commands(&id).await;
+    assert!(prompts.lock().unwrap().is_empty());
+}
+
+/// A prompt dropped while its default instructions claim is parked keeps its
+/// submission until the claim returns, so a later submission cannot overtake it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_dropped_prompt_keeps_admission_order_through_its_claim() {
+    for diff in [false, true] {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.session.default_instructions = Some("Be terse.".into());
+        })
+        .unwrap();
+        let id = format!("sess-claim-order-{diff}");
+        let state = structured_state(&id, true).await;
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|instances, _| {
+                instances.push(structured_instance(&id, true));
+                Ok(())
+            })
+            .unwrap();
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&id)
+            .await;
+        let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+        state
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published_gate));
+        let handler = tokio::spawn({
+            let (state, id) = (Arc::clone(&state), id.clone());
+            async move {
+                if diff {
+                    acp_prompt_diff_comments(State(state), Path(id), diff_req("one"))
+                        .await
+                        .into_response()
+                } else {
+                    acp_prompt(
+                        State(state),
+                        Path(id),
+                        dashboard_headers(),
+                        prompt_req("one"),
+                    )
+                    .await
+                    .into_response()
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        let persist_lock = state.session_service.persist_lock(&id).await;
+        let held = Arc::clone(&persist_lock).lock_owned().await;
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        // The map, `persist_lock` and `held`, plus the parked claim's clone.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&persist_lock) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim waits on the persist lock");
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled(), "diff={diff}");
+
+        let mut second = tokio::spawn({
+            let (service, id) = (Arc::clone(&state.session_service), id.clone());
+            async move { service.prompt_submission_for_session(&id).await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut second)
+                .await
+                .is_err(),
+            "diff={diff}: a later submission overtook the parked claim"
+        );
+        assert_eq!(Arc::strong_count(&persist_lock), 4, "diff={diff}");
+
+        drop(held);
+        let _second = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the submission frees once the claim returns")
+            .unwrap()
+            .expect("session exists");
+        assert_eq!(
+            state
+                .session_service
+                .with_default_instructions(&id, "two", true)
+                .await,
+            "two",
+            "diff={diff}"
+        );
+        state.acp_supervisor.test_flush_worker_commands(&id).await;
+        assert!(prompts.lock().unwrap().is_empty(), "diff={diff}");
+    }
 }
 
 /// Seed the rate-limit state a resume acts on: prompt A interrupted by a limit
