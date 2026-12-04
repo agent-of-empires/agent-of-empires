@@ -147,7 +147,13 @@ import { usableAgentProfile } from "./lib/agentProfile";
 import { IdleDecayWindowContext, parseIdleDecayWindowMs } from "./lib/idleDecay";
 import { parseUnreadIndicatorEnabled, UnreadIndicatorContext, useUnreadIndicatorEnabled } from "./lib/unreadIndicator";
 import { parseSessionRowTagMode, SessionRowTagContext, type SessionRowTagMode } from "./lib/sessionRowTag";
-import { PanelDefaultsContext, parsePanelDefaults, usePanelDefaults, type PanelDefaults } from "./lib/panelDefaults";
+import {
+  LOADING_PANELS,
+  PanelDefaultsContext,
+  parsePanelDefaults,
+  usePanelDefaults,
+  type PanelDefaults,
+} from "./lib/panelDefaults";
 import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
@@ -364,7 +370,7 @@ export default function App() {
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
-  const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(() => parsePanelDefaults(null));
+  const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
 
   const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
     setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
@@ -379,7 +385,8 @@ export default function App() {
   const refreshAppSettings = useCallback(async () => {
     const seq = ++settingsReadSeq.current;
     const settings = await fetchSettings();
-    if (seq === settingsReadSeq.current) applyAppSettings(settings);
+    if (seq !== settingsReadSeq.current) return;
+    applyAppSettings(settings);
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);
