@@ -2101,6 +2101,77 @@ mod tests {
         assert_eq!(replayed.workflow_runs, live.workflow_runs);
     }
 
+    /// Restarting a shell erases the finish that evicted an older shell. When
+    /// that older shell's id is kept whole by workflow history, the hand-picked
+    /// rows would replay without the eviction, so the prune must keep the log.
+    fn evicted_by_a_restarted_shell() -> Vec<Event> {
+        use crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
+
+        let mut events = vec![
+            Event::BackgroundTaskStarted {
+                task_id: "w".into(),
+                tool_call_id: Some("call-1".into()),
+                description: None,
+                workflow: Some(WorkflowLaunch {
+                    run_id: "run-1".into(),
+                    name: "drafts".into(),
+                    summary: None,
+                    transcript_dir: String::new(),
+                }),
+                started_at: None,
+            },
+            task_started("w", false),
+            task_finished("w"),
+        ];
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS {
+            events.push(task_started(&format!("s{i}"), false));
+            events.push(task_finished(&format!("s{i}")));
+        }
+        events.push(task_started("s3", false));
+        events.extend((0..150).map(|_| Event::AgentMessageChunk {
+            text: "x".into(),
+            message_id: None,
+        }));
+        events
+    }
+
+    #[test]
+    fn pruning_replays_an_eviction_whose_finish_a_restart_erased() {
+        let (_tmp, store) = open_store(3);
+        let live = record_and_fold(&store, evicted_by_a_restarted_shell());
+        assert!(live.background_tasks.iter().all(|t| t.task_id != "w"));
+        let replayed = fold_log(&store);
+        assert_eq!(replayed.background_tasks, live.background_tasks);
+        assert_eq!(replayed.workflow_runs, live.workflow_runs);
+    }
+
+    #[test]
+    fn pruning_keeps_the_task_log_when_the_pruned_log_would_diverge() {
+        let (_tmp, store) = open_store(3);
+        let events = evicted_by_a_restarted_shell();
+        let task_rows = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::BackgroundTaskStarted { .. } | Event::BackgroundTaskFinished { .. }
+                )
+            })
+            .count();
+        record_and_fold(&store, events);
+        let kept = store
+            .replay_from("s-1", 0)
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    e,
+                    Event::BackgroundTaskStarted { .. } | Event::BackgroundTaskFinished { .. }
+                )
+            })
+            .count();
+        assert_eq!(kept, task_rows);
+    }
+
     /// A second shell start on a reused id before any finish must not lose the
     /// reuse link when the cap later evicts the id: replay must not read busy.
     #[test]

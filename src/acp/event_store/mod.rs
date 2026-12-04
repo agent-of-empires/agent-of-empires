@@ -571,17 +571,18 @@ fn prune_completed_background_work(
 }
 
 /// Folds the task events up to `cutoff` with the live fold and prunes them:
-/// a plain id keeps only its latest start and the finish that closed it, so
-/// replay rebuilds the same tasks; an id owning a workflow run keeps every
-/// event (runs are never evicted, so that growth is already in the state); any
-/// other id keeps none.
+/// a plain id keeps only its latest start and the finish that closed it; an id
+/// owning a workflow run keeps every event (runs are never evicted); any other
+/// id keeps none. Cap eviction depends on history a restart erases, so the
+/// kept rows are replayed first: if they would not rebuild the live tasks and
+/// runs, nothing is deleted.
 fn prune_background_tasks(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
     cutoff: i64,
 ) -> Result<()> {
-    use super::state::BackgroundTaskStatus::Running;
+    use super::state::{AcpState, BackgroundTaskStatus::Running};
 
     let events = schema.events_table();
     let task_events = "('BackgroundTaskStarted', 'BackgroundTaskFinished')";
@@ -595,11 +596,15 @@ fn prune_background_tasks(
             Ok((row.get(0)?, row.get(1)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut state = super::state::AcpState::default();
-    let mut starts = std::collections::HashMap::new();
-    let mut finishes = std::collections::HashMap::new();
+    let mut decoded = Vec::with_capacity(rows.len());
     for (seq, json) in rows {
         let event = decode(&json).with_context(|| format!("decode task event {seq}"))?;
+        decoded.push((seq, event));
+    }
+    let mut state = AcpState::default();
+    let mut starts = std::collections::HashMap::new();
+    let mut finishes = std::collections::HashMap::new();
+    for (seq, event) in decoded.iter().cloned() {
         match &event {
             Event::BackgroundTaskStarted { task_id, .. } => {
                 starts.insert(task_id.clone(), seq);
@@ -629,6 +634,26 @@ fn prune_background_tasks(
         .iter()
         .map(|r| r.task_id.as_str())
         .collect();
+    let mut replayed = AcpState::default();
+    for (seq, event) in decoded {
+        let id = match &event {
+            Event::BackgroundTaskStarted { task_id, .. }
+            | Event::BackgroundTaskFinished { task_id, .. } => task_id.as_str(),
+            _ => continue,
+        };
+        if kept_seqs.contains(&seq) || full_ids.contains(id) {
+            replayed.apply_event(seq as u64, event.clone())?;
+        }
+    }
+    if replayed.background_tasks != state.background_tasks
+        || replayed.workflow_runs != state.workflow_runs
+    {
+        debug!(
+            target: "acp.event_store",
+            "kept the task log of {session_id} unpruned: the pruned log would not replay to the live state"
+        );
+        return Ok(());
+    }
     conn.execute(
         &format!(
             "DELETE FROM {events}
