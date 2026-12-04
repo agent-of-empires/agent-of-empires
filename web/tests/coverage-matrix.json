@@ -6465,40 +6465,31 @@
       ]
     },
     {
-      "id": "onboarding.setup-wizard",
+      "id": "onboarding.first-run",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/setup-wizard.spec.ts"],
+      "specs": ["tests/first-run.spec.ts"],
       "components": [
         "web/src/App.tsx",
-        "web/src/components/Dashboard.tsx",
-        "web/src/components/setup/SetupWizardPage.tsx",
-        "web/src/components/setup/SetupRail.tsx",
-        "web/src/components/setup/ui.tsx",
-        "web/src/components/setup/steps/AgentsStep.tsx",
-        "web/src/components/setup/steps/FirstSessionStep.tsx",
+        "web/src/components/BannerStack.tsx",
+        "web/src/components/UsageCountsBanner.tsx",
         "web/src/hooks/useSetupStatus.ts",
         "web/src/lib/setup.ts",
         "web/src/lib/api.ts"
       ]
     },
     {
-      "id": "onboarding.setup-unit",
+      "id": "onboarding.first-run-unit",
       "kind": "vitest",
       "risk": "medium",
       "specs": [
         "src/lib/__tests__/setup.test.ts",
-        "src/components/setup/__tests__/SetupWizardPage.test.tsx",
-        "src/components/setup/__tests__/AgentsStep.test.tsx",
-        "src/hooks/__tests__/useInlineMachineSave.test.ts",
-        "src/hooks/__tests__/useSetupStatus.test.ts"
+        "src/hooks/__tests__/useSetupStatus.test.ts",
+        "src/components/__tests__/UsageCountsBanner.test.tsx"
       ],
       "components": [
-        "web/src/components/setup/SetupWizardPage.tsx",
-        "web/src/components/setup/SetupElevationBar.tsx",
-        "web/src/components/setup/steps/ProjectStep.tsx",
-        "web/src/hooks/useInlineMachineSave.ts",
-        "web/src/lib/fetchInterceptor.ts",
+        "web/src/components/UsageCountsBanner.tsx",
+        "web/src/hooks/useSetupStatus.ts",
         "web/src/lib/setup.ts"
       ]
     },

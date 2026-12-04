@@ -2037,14 +2037,12 @@ describe("profile settings write guard", () => {
       const schemaRead = api.getSettingsSchema();
       const machineRead = api.fetchMachineSettings();
       const telemetryRead = api.fetchTelemetryStatus();
-      const save = api.updateMachineSettingsInline({ worktree: { enabled: true } });
       const setupRead = api.fetchSetup();
       const setupSave = api.updateSetup({ deferred: true });
       stalls.abort();
       expect(await schemaRead).toBeNull();
       expect(await machineRead).toBeNull();
       expect(await telemetryRead).toBeNull();
-      expect(await save).toBe("uncertain");
       expect(await setupRead).toBeNull();
       expect(await setupSave).toEqual({ ok: false });
     } finally {

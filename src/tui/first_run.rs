@@ -1,8 +1,10 @@
 //! The TUI half of first run: it records the welcome answers in the Daemon's setup record,
-//! which the web setup reads too, and hands off to the web setup when the user picks the
+//! which the dashboard reads too, and hands off to the dashboard when the user picks the
 //! browser.
 
-/// What the welcome screen passes to the web setup when the user picks the browser.
+use std::path::Path;
+
+/// What the welcome screen passes to the dashboard when the user picks the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BrowserHandoff {
     pub project_path: String,
@@ -21,7 +23,7 @@ async fn patch_setup(body: serde_json::Value) -> Result<(), String> {
 }
 
 /// Record first-run answers without blocking the UI. A failure is only logged: the
-/// local state file already ended first run, and the web setup asks again.
+/// local state file already ended first run.
 pub(crate) fn report(body: serde_json::Value) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -61,15 +63,14 @@ where
     }
 }
 
-/// `url` opened on the web setup's first-session step, keeping the token query. The
-/// terminal already answered the earlier steps that matter; the rest stay in the rail.
-fn setup_url(url: &str) -> Option<String> {
-    let mut parsed = reqwest::Url::parse(url).ok()?;
-    parsed.set_path("/setup");
-    parsed
-        .query_pairs_mut()
-        .append_pair("step", "first_session");
-    Some(parsed.to_string())
+/// The setup record's answer for a handoff: the dashboard's first-run New Session form
+/// opens in `project_path`, unless that is the home folder, where it keeps its own default.
+fn handoff_patch(project_path: &str, home: Option<&Path>) -> serde_json::Value {
+    let mut patch = serde_json::json!({ "welcome_seen": true });
+    if home != Some(Path::new(project_path)) {
+        patch["project_path"] = project_path.into();
+    }
+    patch
 }
 
 /// The side effects of the browser handoff, so tests can stand in for the Daemon, the
@@ -133,19 +134,14 @@ impl HandoffHost for Terminal {
 }
 
 /// After the TUI has restored the terminal: save the answers, start the web dashboard on
-/// loopback, and open the web setup on the first-session step.
+/// loopback, and open it, where first run opens the New Session form.
 pub(crate) async fn hand_off_to_browser(profile: &str, handoff: BrowserHandoff) {
     hand_off(&mut Terminal, profile, handoff).await;
 }
 
 async fn hand_off(host: &mut impl HandoffHost, profile: &str, handoff: BrowserHandoff) {
-    if let Err(error) = host
-        .save(serde_json::json!({
-            "project_path": handoff.project_path,
-            "welcome_seen": true,
-        }))
-        .await
-    {
+    let patch = handoff_patch(&handoff.project_path, dirs::home_dir().as_deref());
+    if let Err(error) = host.save(patch).await {
         host.warn(&format!("Couldn't save your first-run answers: {error}"));
     }
     // `serve` only replaces a core-only Daemon; it refuses a running dashboard.
@@ -172,7 +168,7 @@ async fn hand_off(host: &mut impl HandoffHost, profile: &str, handoff: BrowserHa
             }
         }
     }
-    let Some(url) = host.served_url().and_then(|primary| setup_url(&primary)) else {
+    let Some(url) = host.served_url() else {
         host.warn("The dashboard started, but its address is unknown. Run `aoe serve --status`.");
         return;
     };
@@ -219,19 +215,12 @@ mod tests {
     }
 
     #[test]
-    fn setup_url_keeps_the_token() {
-        for (served, expected) in [
-            (
-                "http://127.0.0.1:8081/?token=abc",
-                Some("http://127.0.0.1:8081/setup?token=abc&step=first_session"),
-            ),
-            (
-                "https://box.tail.ts.net/?token=t",
-                Some("https://box.tail.ts.net/setup?token=t&step=first_session"),
-            ),
-            ("not a url", None),
-        ] {
-            assert_eq!(setup_url(served).as_deref(), expected, "{served}");
+    fn handoff_leaves_the_home_folder_out() {
+        let home = Path::new("/home/me");
+        for (folder, sent) in [("/home/me", None), ("/home/me/app", Some("/home/me/app"))] {
+            let patch = handoff_patch(folder, Some(home));
+            assert_eq!(patch["welcome_seen"], true);
+            assert_eq!(patch.get("project_path").and_then(|p| p.as_str()), sent);
         }
     }
 
@@ -284,7 +273,6 @@ mod tests {
     #[tokio::test]
     async fn hand_off_starts_the_dashboard_only_when_needed_and_reports_each_failure() {
         const SERVED: &str = "http://127.0.0.1:8081/?token=abc";
-        const SETUP: &str = "http://127.0.0.1:8081/setup?token=abc&step=first_session";
         let serve = |profile: &[&str]| {
             let mut args: Vec<String> = profile.iter().map(ToString::to_string).collect();
             args.extend(["serve".into(), "--no-open".into()]);
@@ -410,14 +398,14 @@ mod tests {
             assert_eq!(
                 host.opened,
                 if case.opened {
-                    vec![SETUP.to_string()]
+                    vec![SERVED.to_string()]
                 } else {
                     vec![]
                 },
                 "{name}"
             );
             assert_eq!(
-                host.said.contains(&format!("  {SETUP}")),
+                host.said.contains(&format!("  {SERVED}")),
                 case.prints_url,
                 "{name}"
             );

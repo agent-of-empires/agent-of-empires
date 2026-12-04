@@ -1,7 +1,6 @@
-//! First-run setup state, shared by the web wizard and the TUI welcome. Step progress is
-//! derived from real configuration on every read; `state.toml` only records which steps
-//! were skipped or confirmed, the first session's folder, and whether setup was finished or
-//! deferred. Finishing or deferring on either surface ends first run on both.
+//! First-run state, shared by the dashboard and the TUI welcome. `state.toml` records the
+//! first session's folder and whether first run was finished or deferred; finishing or
+//! deferring on either surface ends first run on both.
 
 use std::sync::Arc;
 
@@ -11,143 +10,26 @@ use serde::{Deserialize, Serialize};
 use super::{api_error, AppState};
 use crate::session::config::AppStateConfig;
 
-/// The closed step catalog, in wizard order: `(key, required)`. Everything else is a
-/// default the user changes in Settings when it matters.
-const STEPS: [(&str, bool); 3] = [
-    ("agents", true),
-    ("project", false),
-    ("first_session", false),
-];
-
-#[derive(Debug, Default)]
-struct SetupInputs {
-    agent_installed: bool,
-    project_exists: bool,
-    session_exists: bool,
-}
-
-fn step_configured(key: &str, inputs: &SetupInputs) -> bool {
-    match key {
-        "agents" => inputs.agent_installed,
-        "project" => inputs.project_exists,
-        _ => inputs.session_exists,
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SetupStep {
-    pub key: String,
-    pub required: bool,
-    /// Set up, from config or by keeping the defaults in the wizard.
-    pub configured: bool,
-    /// The user kept this optional step's defaults in the wizard.
-    pub confirmed: bool,
-    pub skipped: bool,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SetupStatus {
     pub finished: bool,
     pub deferred: bool,
-    pub steps: Vec<SetupStep>,
+    /// Where the first session starts, from the TUI welcome.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
-    /// Host sessions of most agents need this approval; `POST /api/hooks/approve`
-    /// grants it, never `PATCH /api/setup`.
-    pub agent_hooks_acknowledged: bool,
-    pub tmux: bool,
-    pub git: bool,
+    /// The served Profile has an Agent to start a session with.
+    pub agent_installed: bool,
 }
 
-fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
-    let skipped = known_steps(&app.setup_skipped_steps);
-    let confirmed = known_steps(&app.setup_confirmed_steps);
-    STEPS
-        .iter()
-        .map(|(key, required)| {
-            // Confirming a required step records that the user saw it; only config sets it up.
-            let confirmed = confirmed.contains(key);
-            SetupStep {
-                key: key.to_string(),
-                required: *required,
-                configured: (confirmed && !required) || step_configured(key, inputs),
-                confirmed,
-                skipped: skipped.contains(key),
-            }
-        })
-        .collect()
+fn agent_installed(profile: &str) -> bool {
+    !detect_agents(profile).available_list().is_empty()
 }
 
-/// Stored skip keys a newer or older build no longer knows are dropped.
-fn known_steps(stored: &[String]) -> Vec<&'static str> {
-    STEPS
-        .iter()
-        .filter(|(key, _)| stored.iter().any(|s| s == key))
-        .map(|(key, _)| *key)
-        .collect()
-}
-
-/// Validate a client-sent optional step key.
-fn known_step(key: &str) -> Result<String, String> {
-    STEPS
-        .iter()
-        .any(|(step, _)| *step == key)
-        .then(|| key.to_string())
-        .ok_or_else(|| format!("unknown setup step '{key}'"))
-}
-
-fn optional_step(key: &str) -> Result<String, String> {
-    let key = known_step(key)?;
-    match STEPS
-        .iter()
-        .any(|(step, required)| *step == key && *required)
-    {
-        true => Err(format!("setup step '{key}' is required")),
-        false => Ok(key),
-    }
-}
-
-/// The first required step that isn't set up, which blocks finishing.
-fn open_required_step(inputs: &SetupInputs) -> Option<&'static str> {
-    STEPS
-        .iter()
-        .find(|(key, required)| *required && !step_configured(key, inputs))
-        .map(|(key, _)| *key)
-}
-
-/// What the setup record knows before it reads configuration.
-struct Existing {
-    project_paths: Vec<String>,
-    sessions: bool,
-}
-
-fn load_inputs(profile: &str, existing: Existing) -> SetupInputs {
-    SetupInputs {
-        agent_installed: !detect_agents(profile).available_list().is_empty(),
-        project_exists: !existing.project_paths.is_empty(),
-        session_exists: existing.sessions,
-    }
-}
-
-/// The Agents step lists the served Profile's Agents, so detect the same set.
+/// The new-session form lists the served Profile's Agents, so detect the same set.
 fn detect_agents(profile: &str) -> crate::tmux::AvailableTools {
     crate::tmux::AvailableTools::detect_with_custom_agents(
         &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
     )
-}
-
-async fn existing(state: &AppState) -> Existing {
-    let sessions = !state.instances.read().await.is_empty();
-    let metadata = state.canonical_metadata.read().await;
-    Existing {
-        project_paths: metadata
-            .global_projects
-            .iter()
-            .chain(metadata.profiles.iter().flat_map(|p| &p.projects))
-            .map(|p| p.path.clone())
-            .collect(),
-        sessions,
-    }
 }
 
 fn internal_error(e: impl std::fmt::Display) -> axum::response::Response {
@@ -160,19 +42,14 @@ fn internal_error(e: impl std::fmt::Display) -> axum::response::Response {
 }
 
 pub async fn get_setup(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let existing = existing(&state).await;
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<SetupStatus> {
         let app = AppStateConfig::load()?;
-        let inputs = load_inputs(&profile, existing);
         Ok(SetupStatus {
             finished: app.setup_finished,
             deferred: app.setup_deferred,
-            steps: build_steps(&inputs, &app),
             project_path: app.setup_project_path.clone(),
-            agent_hooks_acknowledged: app.has_acknowledged_agent_hooks,
-            tmux: crate::tmux::is_tmux_available(),
-            git: which::which("git").is_ok(),
+            agent_installed: agent_installed(&profile),
         })
     })
     .await;
@@ -185,15 +62,12 @@ pub async fn get_setup(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 
 #[derive(Deserialize)]
 pub struct SetupPatch {
-    skip_step: Option<String>,
-    confirm_step: Option<String>,
-    unskip_step: Option<String>,
     finished: Option<bool>,
     deferred: Option<bool>,
     /// An empty string clears it.
     project_path: Option<String>,
-    /// The TUI welcome was answered without finishing setup, as when it hands off to the
-    /// web wizard.
+    /// The TUI welcome was answered without finishing first run, as when it hands off to
+    /// the dashboard.
     welcome_seen: Option<bool>,
 }
 
@@ -233,43 +107,15 @@ pub async fn patch_setup(
             return api_error(StatusCode::BAD_REQUEST, "validation_failed", e.body_text());
         }
     };
-    // Per-step deltas, so concurrent writers compose inside `update_app_state`.
-    let validate = |key: &Option<String>| key.as_deref().map(optional_step).transpose();
-    let (skip, confirm, unskip) = match (
-        validate(&patch.skip_step),
-        patch.confirm_step.as_deref().map(known_step).transpose(),
-        validate(&patch.unskip_step),
-    ) {
-        (Ok(skip), Ok(confirm), Ok(unskip)) => (skip, confirm, unskip),
-        (Err(message), _, _) | (_, Err(message), _) | (_, _, Err(message)) => {
-            return api_error(StatusCode::BAD_REQUEST, "validation_failed", message)
-        }
-    };
-    let existing = existing(&state).await;
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<(), String>> {
-        if patch.finished == Some(true) {
-            if let Some(key) = open_required_step(&load_inputs(&profile, existing)) {
-                return Ok(Err(format!("setup step '{key}' is required")));
-            }
+        if patch.finished == Some(true) && !agent_installed(&profile) {
+            return Ok(Err(
+                "Install an agent before finishing first run.".to_string()
+            ));
         }
         crate::session::update_app_state(|app| {
-            if let Some(key) = unskip {
-                app.setup_skipped_steps.retain(|k| *k != key);
-            }
-            if let Some(key) = skip {
-                app.setup_confirmed_steps.retain(|k| *k != key);
-                if !app.setup_skipped_steps.contains(&key) {
-                    app.setup_skipped_steps.push(key);
-                }
-            }
-            if let Some(key) = confirm {
-                app.setup_skipped_steps.retain(|k| *k != key);
-                if !app.setup_confirmed_steps.contains(&key) {
-                    app.setup_confirmed_steps.push(key);
-                }
-            }
-            // Finishing is one-way; revisiting /setup doesn't reopen the redirect.
+            // Finishing is one-way.
             app.setup_finished |= patch.finished.unwrap_or(false);
             if let Some(deferred) = patch.deferred {
                 app.setup_deferred = deferred;
@@ -290,7 +136,7 @@ pub async fn patch_setup(
     .await;
     match result {
         Ok(Ok(Ok(()))) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(Err(message))) => api_error(StatusCode::BAD_REQUEST, "required_step_open", message),
+        Ok(Ok(Err(message))) => api_error(StatusCode::BAD_REQUEST, "no_agent_installed", message),
         Ok(Err(e)) => internal_error(e),
         Err(e) => internal_error(e),
     }
@@ -299,63 +145,6 @@ pub async fn patch_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn steps_are_configured_by_what_exists() {
-        let none = SetupInputs::default();
-        let all = SetupInputs {
-            agent_installed: true,
-            project_exists: true,
-            session_exists: true,
-        };
-        for key in ["agents", "project", "first_session"] {
-            assert!(!step_configured(key, &none), "{key}");
-            assert!(step_configured(key, &all), "{key}");
-        }
-    }
-
-    #[test]
-    fn confirming_configures_only_optional_steps() {
-        let app = AppStateConfig {
-            setup_confirmed_steps: vec!["project".into(), "agents".into()],
-            ..Default::default()
-        };
-        let steps = build_steps(&SetupInputs::default(), &app);
-        let keys = |pick: fn(&SetupStep) -> bool| -> Vec<String> {
-            steps
-                .iter()
-                .filter(|s| pick(s))
-                .map(|s| s.key.clone())
-                .collect()
-        };
-        assert_eq!(keys(|s| s.configured), ["project"]);
-        // The required Agent step remembers being seen, without counting as set up.
-        assert_eq!(keys(|s| s.confirmed), ["agents", "project"]);
-    }
-
-    #[test]
-    fn step_keys_are_validated() {
-        assert_eq!(optional_step("project"), Ok("project".to_string()));
-        for bad in ["agents", "Project", "", "sandbox"] {
-            assert!(optional_step(bad).is_err(), "{bad}");
-        }
-        assert_eq!(known_step("agents"), Ok("agents".to_string()));
-        assert!(known_step("sandbox").is_err());
-    }
-
-    #[test]
-    fn stored_skips_drop_retired_steps() {
-        let app = AppStateConfig {
-            setup_skipped_steps: vec!["sandbox".into(), "project".into()],
-            ..Default::default()
-        };
-        let skipped: Vec<_> = build_steps(&SetupInputs::default(), &app)
-            .into_iter()
-            .filter(|s| s.skipped)
-            .map(|s| s.key)
-            .collect();
-        assert_eq!(skipped, ["project"]);
-    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -374,18 +163,15 @@ mod tests {
                 .status()
             }
         };
-        let status = send(serde_json::json!({
-            "skip_step": "project",
-            "deferred": true,
-        }))
-        .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            send(serde_json::json!({ "deferred": true })).await,
+            StatusCode::NO_CONTENT
+        );
         let app = AppStateConfig::load().unwrap();
-        assert_eq!(app.setup_skipped_steps, ["project"]);
         assert!(app.setup_deferred && !app.setup_finished);
         assert!(
             app.has_seen_welcome,
-            "leaving web setup ends the TUI welcome too"
+            "leaving web first run ends the TUI welcome too"
         );
         assert_eq!(
             app.last_seen_version.as_deref(),
@@ -398,45 +184,6 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert!(AppStateConfig::load().unwrap().setup_finished);
-
-        assert_eq!(
-            send(serde_json::json!({ "skip_step": "agents" })).await,
-            StatusCode::BAD_REQUEST
-        );
-        // A required step can't be skipped, but Next on it records the choice.
-        assert_eq!(
-            send(serde_json::json!({ "confirm_step": "agents" })).await,
-            StatusCode::NO_CONTENT
-        );
-        crate::session::update_app_state(|app| app.setup_confirmed_steps.clear()).unwrap();
-
-        assert_eq!(
-            send(serde_json::json!({ "confirm_step": "project" })).await,
-            StatusCode::NO_CONTENT
-        );
-        let app = AppStateConfig::load().unwrap();
-        assert_eq!(app.setup_confirmed_steps, ["project"]);
-        assert!(app.setup_skipped_steps.is_empty());
-
-        assert_eq!(
-            send(serde_json::json!({ "skip_step": "project" })).await,
-            StatusCode::NO_CONTENT
-        );
-        let app = AppStateConfig::load().unwrap();
-        assert_eq!(app.setup_skipped_steps, ["project"]);
-        assert!(app.setup_confirmed_steps.is_empty());
-
-        // Deltas compose: skipping another step keeps the first skip.
-        for body in [
-            serde_json::json!({ "skip_step": "first_session" }),
-            serde_json::json!({ "unskip_step": "project" }),
-        ] {
-            assert_eq!(send(body).await, StatusCode::NO_CONTENT);
-        }
-        assert_eq!(
-            AppStateConfig::load().unwrap().setup_skipped_steps,
-            ["first_session"]
-        );
 
         // The first session's folder is kept verbatim, across unrelated patches, until an empty
         // string clears it.
@@ -502,13 +249,5 @@ mod tests {
         assert!(detect_agents("work")
             .available_list()
             .contains(&"mine".to_string()));
-    }
-
-    #[test]
-    fn finishing_needs_an_installed_agent() {
-        let mut inputs = SetupInputs::default();
-        assert_eq!(open_required_step(&inputs), Some("agents"));
-        inputs.agent_installed = true;
-        assert_eq!(open_required_step(&inputs), None);
     }
 }
