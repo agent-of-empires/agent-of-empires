@@ -56,7 +56,8 @@ function renderToolbar(
   );
   const result = render(toolbar(opts.disabled));
   const enable = () => result.rerender(toolbar(false));
-  return { ...result, sendData, sendPaste, onCompose, onCtrlToggle, enable };
+  const disable = () => result.rerender(toolbar(true));
+  return { ...result, sendData, sendPaste, onCompose, onCtrlToggle, enable, disable };
 }
 
 describe("MobileTerminalToolbar keys", () => {
@@ -309,5 +310,57 @@ describe("MobileTerminalToolbar before the socket opens", () => {
       [onCompose, onCtrlToggle].map((f) => f.mock.calls.length),
       "enabled: compose, ctrl",
     ).toEqual([1, 1]);
+  });
+
+  it("a hold never outlives a disabled spell, and the next tap or keyboard press sends once", () => {
+    vi.useFakeTimers();
+    type Step = "down" | "release" | "disable" | "enable" | "key" | "tap" | number;
+    const HOLD = HOLD_REPEAT_DELAY_MS;
+    const REPEATS = 3 * HOLD_REPEAT_INTERVAL_MS;
+    // (case, starts disabled, steps, sends). "release" is pointerup plus the click a browser
+    // only delivers to an enabled button; "key" is a keyboard activation, keydown then click.
+    const cases: [string, boolean, Step[], number][] = [
+      ["armed before connect, released after", true, ["down", "enable", HOLD + REPEATS, "release", "tap"], 1],
+      [
+        "held across a disconnect and reconnect",
+        false,
+        ["down", HOLD, "disable", REPEATS, "enable", REPEATS, "release", "tap"],
+        2,
+      ],
+      [
+        "released while disconnected, then a keyboard press",
+        false,
+        ["down", HOLD, "disable", "release", "enable", "key"],
+        2,
+      ],
+    ];
+    for (const [label, startsDisabled, steps, sends] of cases) {
+      const toolbar = renderToolbar({ disabled: startsDisabled });
+      let disabled = startsDisabled;
+      const key = () => screen.getByRole("button", { name: "Backspace" });
+      for (const step of steps) {
+        if (typeof step === "number") act(() => vi.advanceTimersByTime(step));
+        else if (step === "down") fireEvent.pointerDown(key());
+        else if (step === "release") {
+          fireEvent.pointerUp(key());
+          if (!disabled) fireEvent.click(key());
+        } else if (step === "disable") {
+          toolbar.disable();
+          disabled = true;
+        } else if (step === "enable") {
+          toolbar.enable();
+          disabled = false;
+        } else if (step === "key") {
+          fireEvent.keyDown(key(), { key: "Enter" });
+          fireEvent.click(key(), { detail: 0 });
+        } else {
+          fireEvent.pointerDown(key());
+          fireEvent.pointerUp(key());
+          fireEvent.click(key());
+        }
+      }
+      expect(toolbar.sendData.mock.calls.length, label).toBe(sends);
+      toolbar.unmount();
+    }
   });
 });

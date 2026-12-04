@@ -92,7 +92,7 @@ function RepeatKey({
   onSend: (data: string) => void;
   disabled: boolean;
 }) {
-  const handlers = useHoldRepeat(() => onSend(spec.data!));
+  const handlers = useHoldRepeat(() => onSend(spec.data!), disabled);
   return (
     <button type="button" aria-label={spec.name} className={KEY_CLASS} disabled={disabled} {...handlers}>
       <KeyFace spec={spec} />
@@ -130,15 +130,13 @@ export function MobileTerminalToolbar({
   // Toolbar sends bypass hidden-input edits; invalidate the IME shadow before delivery.
   const send = useCallback(
     (data: string) => {
-      // A disabled button takes no click, but a hold's pointer events can still reach it.
-      if (disabled) return;
       haptic();
       invalidateRetainedImeContext(inputElRef.current);
       sendData(data);
       onCtrlClear();
       refocusTerminal();
     },
-    [disabled, sendData, inputElRef, onCtrlClear, refocusTerminal, haptic],
+    [sendData, inputElRef, onCtrlClear, refocusTerminal, haptic],
   );
 
   const paste = async () => {

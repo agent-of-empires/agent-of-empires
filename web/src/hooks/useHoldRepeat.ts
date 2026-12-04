@@ -7,16 +7,18 @@ export const HOLD_REPEAT_INTERVAL_MS = 80;
 /**
  * A tap fires once on click; holding fires after `HOLD_REPEAT_DELAY_MS` and then every
  * `HOLD_REPEAT_INTERVAL_MS` until release. Tapping on click rather than pointerdown keeps a
- * swipe that starts on the key (the browser cancels the pointer) from sending anything.
+ * swipe that starts on the key (the browser cancels the pointer) from sending anything. While
+ * `disabled`, a press arms nothing and a held one stops, so a reconnect never resumes it.
  */
-export function useHoldRepeat(fire: () => void) {
+export function useHoldRepeat(fire: () => void, disabled = false) {
   const fireRef = useRef(fire);
   useEffect(() => {
     fireRef.current = fire;
   }, [fire]);
   const delayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // Set once a hold has fired, so the click that ends it does not fire again.
+  // Set once a hold has fired or `disabled` ended the press, so the click that ends its gesture
+  // does not fire. The next pointerdown or keydown starts a new gesture and clears it.
   const heldRef = useRef(false);
 
   const stop = useCallback(() => {
@@ -26,16 +28,25 @@ export function useHoldRepeat(fire: () => void) {
     intervalRef.current = null;
   }, []);
   useEffect(() => stop, [stop]);
+  // The cleanup runs when `disabled` turns on.
+  useEffect(() => {
+    if (disabled) return;
+    return () => {
+      if (delayRef.current || intervalRef.current) heldRef.current = true;
+      stop();
+    };
+  }, [disabled, stop]);
 
   const onPointerDown = useCallback(() => {
     stop();
-    heldRef.current = false;
+    heldRef.current = disabled;
+    if (disabled) return;
     delayRef.current = setTimeout(() => {
       heldRef.current = true;
       fireRef.current();
       intervalRef.current = setInterval(() => fireRef.current(), HOLD_REPEAT_INTERVAL_MS);
     }, HOLD_REPEAT_DELAY_MS);
-  }, [stop]);
+  }, [disabled, stop]);
 
   const onClick = useCallback((e: ReactMouseEvent) => {
     e.preventDefault();
@@ -52,6 +63,9 @@ export function useHoldRepeat(fire: () => void) {
       heldRef.current = false;
     },
     onPointerLeave: stop,
+    onKeyDown: () => {
+      heldRef.current = false;
+    },
     onClick,
     // A long press must not open the iOS callout or the context menu.
     onContextMenu: (e: ReactMouseEvent) => e.preventDefault(),
