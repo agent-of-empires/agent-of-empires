@@ -1,6 +1,6 @@
 ---
 name: pr-steward
-description: "Sweep open non-draft pull requests in agent-of-empires once a day: list the ones ready for a maintainer to merge, ask authors of conflicted PRs once to rebase, rerun the failed jobs of a first CI attempt once when every failing test is a known flaky test, list stale contributor PRs a maintainer could take over, and keep one daily report comment on the Maintainer digest issue. Never approves, merges, enqueues, pushes, labels or closes. Use when the daily PR steward runs, or when asked which PRs are ready, stuck or red from a known flake."
+description: "Sweep open pull requests in agent-of-empires once a day: report queue follow-up, nudge conflicted PRs, rerun known flaky PR checks once, and list takeover candidates in the Maintainer digest comment. Never approves, merges, enqueues, pushes, labels or closes."
 ---
 
 # PR steward
@@ -75,71 +75,27 @@ Skip:
 - factory PRs: head branch starts with `tessl/`, or label `tessl`. The
   shepherd action owns those.
 
-For each PR left, read its activity and its required checks once:
+For each PR left, read its activity and checks once:
 
 ```sh
 gh pr view <n> -R $REPO --json commits,comments,reviews
-gh pr checks <n> -R $REPO --required --json name,bucket
 gh pr checks <n> -R $REPO --json name,bucket,state > checks-<n>.json
 ```
 
-The third read, `checks-<n>.json`, lists every check on the current head, advisory ones
-included. Steps 4 and 5 use it: a "red check" there is any check whose
-`bucket` is `fail` or `cancel`, or whose `state` is `STARTUP_FAILURE` (gh
-reports that one as `pending`), required or not.
-
-`gh pr checks --required` reports the current head's required checks only.
-Advisory checks (such as Tessl Reviewer) and runs superseded by a newer
-attempt never appear in it. An empty report is unknown, not "no required
-checks": a required check that has not started is missing from it, so rely on
-`mergeStateStatus` below. Check states, by `bucket`:
-
-- **green**: `pass` or `skipping`.
-- **red**: `fail` or `cancel`.
-- **pending**: `pending`.
-
-| Situation on the current head | Verdict |
-| --- | --- |
-| Tessl Reviewer `NEUTRAL`, required checks green | not a blocker |
-| Cancelled run from an earlier attempt, required checks green | not a blocker |
-| A required check `pending` | not ready |
-| A required check `fail` | not ready, red |
-| An advisory check `fail`, required checks green | ready if `UNSTABLE` rule in step 2 holds; red for steps 4 and 5 |
+`checks-<n>.json` lists every check on the current head, advisory ones included.
+Steps 4 and 5 use it: a red check has `bucket` `fail` or `cancel`, or `state`
+`STARTUP_FAILURE` (gh reports that one as `pending`), required or not.
 
 When `mergeable` is `UNKNOWN`, GitHub has not computed it yet. Read it again
 once with `gh pr view <n> -R $REPO --json mergeable`. If it is still
-`UNKNOWN`, the PR is neither ready nor conflicted this run.
+`UNKNOWN`, do not treat it as conflicted.
 
-## 2. Ready to merge
+## 2. Queue follow-up
 
-A PR is ready when all of these hold:
-
-- `reviewDecision` is `APPROVED`;
-- `headRefOid` and `baseRefName` are unchanged when read again with
-  `gh pr view <n> -R $REPO --json mergeStateStatus,headRefOid,baseRefName`
-  (skip the PR this run if either changed), and
-  `mergeStateStatus` is either:
-  - `CLEAN`; or
-  - `UNSTABLE` (an advisory check is failing or pending) with every required
-    context green. Read the contexts once with
-    `gh api repos/$REPO/rules/branches/<baseRefName> --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'`,
-    and require each one in the `gh pr checks --required` report with a green
-    `bucket`. A required context missing from the report is not green. An
-    empty list, or a failed lookup, is no evidence the base's checks are
-    green: treat the PR as not ready.
-
-  Any other state (`BLOCKED`, `BEHIND`, `DIRTY`) is not ready;
-- `mergeable` is `MERGEABLE`;
-- it is not in the merge queue:
-
-  ```sh
-  gh api graphql -F n=<n> -f query='query($n:Int!){repository(owner:"agent-of-empires",name:"agent-of-empires"){pullRequest(number:$n){isInMergeQueue}}}' --jq .data.repository.pullRequest.isInMergeQueue
-  ```
-
-  prints `false`.
-
-List it with its author and its age in days since `createdAt`. Write
-nothing to it.
+The report step runs `queue-follow-up.cjs` on a separate read-only snapshot.
+It covers approved PRs, PRs with queue activity and PRs already in the digest,
+including release and factory PRs. The exclusions in step 1 still apply to
+nudges, reruns and takeover candidates.
 
 ## 3. Conflicted
 
@@ -281,9 +237,23 @@ COMMENT_ID=$(gh api "repos/$REPO/issues/<digest>/comments" --paginate --slurp \
   | jq -r --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | .id // empty')
 ```
 
-Write the comment to `digest.md`. If `COMMENT_ID` is a number, edit that
-comment in place so it notifies no one. If it is empty, post a new comment
-once. Never PATCH without a real id, such as `comments/null`:
+Fetch the current comment body so previously tracked PRs can be reconciled.
+Generate the queue section before writing the digest:
+
+```sh
+: > previous-digest.md
+if [ -n "$COMMENT_ID" ]; then
+  gh api "repos/$REPO/issues/comments/$COMMENT_ID" --jq .body > previous-digest.md || exit 1
+fi
+node tessl-plugins/aoe-maintainer/skills/pr-steward/queue-follow-up.cjs \
+  previous-digest.md > queue-follow-up.md || exit 1
+```
+
+If either read fails, stop and leave the existing comment unchanged. Do not
+reconstruct the queue section by hand. Assemble the report with
+`cat digest-header.md queue-follow-up.md digest-rest.md > digest.md`. Edit the
+existing comment in place, or post it once when `COMMENT_ID` is empty.
+Never PATCH without a real id.
 
 ```sh
 if [ -n "$COMMENT_ID" ]; then
@@ -295,7 +265,7 @@ fi
 
 Never post a second report comment and never delete one.
 
-The comment, with every section present and `None.` for an empty table:
+Write the header to `digest-header.md` with a blank line after it:
 
 ```markdown
 <!-- pr-steward -->
@@ -303,11 +273,11 @@ The comment, with every section present and `None.` for an empty table:
 
 <only when a write failed: **Missing permission:** PR comments, workflow reruns, or digest issue>
 
-### Ready to merge
+```
 
-| PR | Author | Age (days) |
-| --- | --- | --- |
-| #<n> | <login> | <days> |
+Write the remaining sections to `digest-rest.md`, using `None.` when empty:
+
+```markdown
 
 ### Conflicted
 
@@ -332,5 +302,5 @@ Link PRs and issues by number only. Write logins without `@`, so the
 digest mentions no one. If the digest write fails, put the
 permission failure and the counts in the final sentence instead.
 
-End with one sentence giving the count of ready, conflicted, nudged,
-rerun and takeover PRs, and the digest comment URL.
+End with the counts of conflicted, nudged, rerun and takeover PRs and the
+digest comment URL.
