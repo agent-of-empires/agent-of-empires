@@ -36,6 +36,9 @@ pub struct CreateProgressSnapshot {
     pub hook: Option<String>,
     /// Most recent hook output lines, oldest first.
     pub output: Vec<String>,
+    /// Set once the Session's row exists, so a Client can open it while the create runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,7 @@ struct State {
     stage: CreateStage,
     hook: Option<String>,
     output: VecDeque<String>,
+    session_id: Option<String>,
 }
 
 /// Unregistered, for a create without an idempotency key: nothing polls it,
@@ -70,6 +74,7 @@ impl CreateProgress {
                 stage: CreateStage::Preparing,
                 hook: None,
                 output: VecDeque::new(),
+                session_id: None,
             }),
             visibility,
         }
@@ -77,6 +82,13 @@ impl CreateProgress {
 
     pub fn set_stage(&self, stage: CreateStage) {
         self.state.lock().expect("create progress poisoned").stage = stage;
+    }
+
+    pub fn set_session_id(&self, id: &str) {
+        self.state
+            .lock()
+            .expect("create progress poisoned")
+            .session_id = Some(id.to_owned());
     }
 
     pub fn record(&self, progress: HookProgress) {
@@ -102,12 +114,13 @@ impl CreateProgress {
         self.state.lock().expect("create progress poisoned").stage
     }
 
-    fn snapshot(&self) -> CreateProgressSnapshot {
+    pub(crate) fn snapshot(&self) -> CreateProgressSnapshot {
         let state = self.state.lock().expect("create progress poisoned");
         CreateProgressSnapshot {
             stage: state.stage,
             hook: state.hook.clone(),
             output: state.output.iter().cloned().collect(),
+            session_id: state.session_id.clone(),
         }
     }
 }

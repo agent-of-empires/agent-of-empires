@@ -2,7 +2,7 @@ import { useEffect, type ReactNode } from "react";
 import { useServerDown, OFFLINE_TITLE } from "../../lib/connectionState";
 import { hasFinePointer } from "../../lib/platform";
 import { launchEligible } from "./createRequest";
-import { BUTTON_GHOST, BUTTON_PRIMARY } from "../../lib/surfaces";
+import { BUTTON_PRIMARY } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 
 const ERROR_BANNER = "mb-3 rounded-lg bg-status-error/10 p-3 text-[15px] md:text-sm text-status-error";
@@ -29,8 +29,6 @@ interface Props {
    *  fetch has failed); a launch before then would submit placeholder
    *  sandbox/worktree/yolo values. Omitted means ready. */
   defaultsReady?: boolean;
-  /** Offered while a create runs: closes the wizard and lets it finish unattended. */
-  onBackground?: () => void;
   /** Blocks Launch without showing a create, while a check that may itself resend runs. */
   held?: boolean;
 }
@@ -46,7 +44,6 @@ export function LaunchFooter({
   onChooseProject,
   nameOnly = false,
   defaultsReady = true,
-  onBackground,
   held = false,
 }: Props) {
   const offline = useServerDown();
@@ -83,11 +80,6 @@ export function LaunchFooter({
           </span>
         )}
       </button>
-      {isSubmitting && onBackground && (
-        <button type="button" onClick={onBackground} className={`${BUTTON_GHOST} w-full mt-2`}>
-          Continue in background
-        </button>
-      )}
     </div>
   );
 }
