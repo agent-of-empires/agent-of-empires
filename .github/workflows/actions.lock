@@ -100,7 +100,6 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
     '.github/workflows/self-merge-guard.yml':
-        - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
     '.github/workflows/tessl.yml':
         - 'actions/checkout@v7.0.1'
