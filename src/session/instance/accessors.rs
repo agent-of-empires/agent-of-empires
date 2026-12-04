@@ -110,6 +110,7 @@ impl Instance {
             pending_host_env: Vec::new(),
             launch_admission: None,
             before_start_minted_for_launch: false,
+            terminal_destination_preflight: false,
             capture_started_at: None,
             launch_executable: None,
             pi_extension_launched: false,
