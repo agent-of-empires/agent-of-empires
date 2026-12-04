@@ -1086,6 +1086,9 @@ pub struct TerminalTarget {
     /// Source profile observed under the same lock.
     #[serde(default)]
     pub profile: String,
+    /// The agent pane's foreground command did not indicate a leftover shell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_process_confirmed: bool,
 }
 
 #[derive(Serialize, Deserialize)]

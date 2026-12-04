@@ -1948,6 +1948,7 @@ fn a_refused_send_keeps_its_text() {
                 let target = crate::daemon::TerminalTarget {
                     tmux_session: "unused".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };
@@ -2262,6 +2263,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                 let target = crate::daemon::TerminalTarget {
                     tmux_session: "unused".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };
