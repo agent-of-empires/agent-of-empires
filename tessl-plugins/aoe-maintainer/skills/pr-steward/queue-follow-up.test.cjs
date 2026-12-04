@@ -6,7 +6,7 @@ const oldHead = 'a'.repeat(40);
 const newHead = 'b'.repeat(40);
 const failed = { __typename: 'RemovedFromMergeQueueEvent', reason: 'failed_checks', createdAt: '2026-12-04T16:00:51Z' };
 const added = { __typename: 'AddedToMergeQueueEvent' };
-const events = (...nodes) => ({ queueEvents: { nodes } });
+const events = (...nodes) => ({ queueEvents: { nodes }, headQueueEvents: { nodes } });
 
 function pull(overrides = {}) {
   return {

@@ -43,6 +43,9 @@ matches `^[A-Za-z_][A-Za-z0-9_]*$`, a file path matches
 - `gh run rerun <id> -R $REPO --failed`, once per qualifying run (step 4).
 - Create the `Maintainer digest` issue if it is missing, and create or edit
   one comment on it (step 6).
+- On [Maintainer digest #6107](https://github.com/agent-of-empires/agent-of-empires/issues/6107),
+  one targeted handoff comment per sweep (step 6). No other issue or PR may
+  receive a queue handoff comment.
 
 Nothing else. Never push, label, close, approve, merge, enqueue, request or
 dismiss reviewers, edit a PR title or body, or approve a workflow run that
@@ -96,6 +99,16 @@ The report step runs `queue-follow-up.cjs` on a separate read-only snapshot.
 It covers approved PRs, PRs with queue activity and PRs already in the digest,
 including release and factory PRs. The exclusions in step 1 still apply to
 nudges, reruns and takeover candidates.
+
+`queue-handoff.json` names the proposed duty pair. Maintainers must approve
+both names before merge. Check the recipient against the maintainer IDs and
+current repository write access. Route to an eligible assigned lead or the
+primary, then to the distinct backup at the next daily sweep if still open.
+If the backup already received the request, use the primary for escalation.
+An assignee or sent mention is not a claim. A write-eligible maintainer takes
+responsibility by replying with the exact command in the notification.
+Comments from the steward record each stage for that PR head and attempt.
+Never enqueue, retry or merge on behalf of a recipient.
 
 ## 3. Conflicted
 
@@ -246,13 +259,14 @@ if [ -n "$COMMENT_ID" ]; then
   gh api "repos/$REPO/issues/comments/$COMMENT_ID" --jq .body > previous-digest.md || exit 1
 fi
 node tessl-plugins/aoe-maintainer/skills/pr-steward/queue-follow-up.cjs \
-  previous-digest.md > queue-follow-up.md || exit 1
+  previous-digest.md --notify "$MAINTAINER_IDS" > queue-follow-up.md || exit 1
 ```
 
-If either read fails, stop and leave the existing comment unchanged. Do not
-reconstruct the queue section by hand. Assemble the report with
+If snapshot or receipt collection fails, stop and leave the existing report
+unchanged. The helper posts any handoff batch directly after revalidation.
+Do not post, edit or repeat a handoff comment by hand. Assemble the report with
 `cat digest-header.md queue-follow-up.md digest-rest.md > digest.md`. Edit the
-existing comment in place, or post it once when `COMMENT_ID` is empty.
+existing report in place, or post it once when `COMMENT_ID` is empty.
 Never PATCH without a real id.
 
 ```sh

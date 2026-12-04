@@ -1,5 +1,6 @@
 const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
+const { handoff } = require('./queue-handoff.cjs');
 
 const heading = '### Queue follow-up';
 const fields = `
@@ -10,7 +11,13 @@ const fields = `
   queueEvents: timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
     nodes {
       __typename
-      ... on RemovedFromMergeQueueEvent { reason createdAt }
+      ... on RemovedFromMergeQueueEvent { id reason createdAt }
+    }
+  }
+  headQueueEvents: timelineItems(last: 2, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
+    nodes {
+      __typename
+      ... on RemovedFromMergeQueueEvent { id }
     }
   }
 `;
@@ -56,7 +63,9 @@ function verifyPull(pr) {
     pr.assignees.nodes.every(user => typeof user?.login === 'string' && /^[a-z\d-]+$/i.test(user.login)) &&
     (pr.mergeQueueEntry === null || /^[A-Z_]+$/.test(pr.mergeQueueEntry?.state ?? '')) &&
     (pr.autoMergeRequest === null || typeof pr.autoMergeRequest?.enabledAt === 'string') &&
-    Array.isArray(pr.queueEvents?.nodes) && pr.queueEvents.nodes.length <= 1);
+    Array.isArray(pr.queueEvents?.nodes) && pr.queueEvents.nodes.length <= 1 &&
+    Array.isArray(pr.headQueueEvents?.nodes) && pr.headQueueEvents.nodes.length <= 2 &&
+    pr.headQueueEvents.nodes.every(event => typeof event?.__typename === 'string'));
   const [event] = pr.queueEvents.nodes;
   if (pr.queueEvents.nodes.length) {
     requireSnapshot(event?.__typename === 'AddedToMergeQueueEvent' ||
@@ -65,6 +74,22 @@ function verifyPull(pr) {
         typeof event.createdAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(event.createdAt)));
   }
   return pr;
+}
+
+function lookup(numbers, read, base) {
+  const pulls = new Map();
+  for (let i = 0; i < numbers.length; i += 25) {
+    const batch = numbers.slice(i, i + 25);
+    const aliases = batch.map(n => `p${n}: pullRequest(number: ${n}) { ${fields} }`).join('\n');
+    const found = readRepository(read(`query { ${repository} { defaultBranchRef { name } ${aliases} } }`));
+    requireSnapshot(base === undefined || found.defaultBranchRef?.name === base);
+    for (const n of batch) {
+      const pr = verifyPull(found[`p${n}`]);
+      requireSnapshot(pr.number === n);
+      pulls.set(n, pr);
+    }
+  }
+  return pulls;
 }
 
 function collect(tracked, read) {
@@ -89,16 +114,7 @@ function collect(tracked, read) {
 
   // An open-list scan can race with PR state changes. Confirm absent tracked PRs individually.
   const missing = [...tracked.keys()].filter(n => !pulls.has(n));
-  for (let i = 0; i < missing.length; i += 25) {
-    const batch = missing.slice(i, i + 25);
-    const aliases = batch.map(n => `p${n}: pullRequest(number: ${n}) { ${fields} }`).join('\n');
-    const found = readRepository(read(`query { ${repository} { ${aliases} } }`));
-    for (const n of batch) {
-      const pr = verifyPull(found[`p${n}`]);
-      requireSnapshot(pr.number === n);
-      pulls.set(n, pr);
-    }
-  }
+  for (const [n, pr] of lookup(missing, read)) pulls.set(n, pr);
   return { base, pulls };
 }
 
@@ -126,9 +142,10 @@ function verdict(pr, base, tracked) {
   return 'Ready; verify the merge box and queue manually';
 }
 
-function followUp(previous, read = graph) {
+function buildReport(previous, read) {
   const tracked = previousRows(previous);
-  const { base, pulls } = collect(tracked, read);
+  const snapshot = collect(tracked, read);
+  const { base, pulls } = snapshot;
   const rows = [];
   for (const pr of [...pulls.values()].sort((a, b) => a.number - b.number)) {
     if (tracked.get(pr.number) && pr.state === 'OPEN' && !pr.mergeQueueEntry) {
@@ -142,12 +159,24 @@ function followUp(previous, read = graph) {
   const table = rows.length
     ? ['| PR | Current head | Responsible | Status and next action |', '| --- | --- | --- | --- |', ...rows].join('\n')
     : 'None.';
-  return `${heading}\n\n${table}\n\n`;
+  return { body: `${heading}\n\n${table}\n\n`, snapshot };
+}
+
+function followUp(previous, read = graph) {
+  return buildReport(previous, read).body;
 }
 
 if (require.main === module) {
   try {
-    process.stdout.write(followUp(readFileSync(process.argv[2], 'utf8')));
+    const [previous, flag, ids, ...extra] = process.argv.slice(2);
+    if (flag !== undefined && (flag !== '--notify' || !/^\d+( \d+)*$/.test(ids ?? '') || extra.length)) {
+      throw new Error('expected --notify followed by the steward maintainer IDs');
+    }
+    const { body, snapshot } = buildReport(readFileSync(previous, 'utf8'), graph);
+    if (flag) {
+      handoff(snapshot, (numbers, base) => lookup(numbers, graph, base), new Set(ids.split(' ').map(Number)));
+    }
+    process.stdout.write(body);
   } catch (error) {
     console.error(`Queue follow-up not published: ${error.message}`);
     process.exitCode = 1;
