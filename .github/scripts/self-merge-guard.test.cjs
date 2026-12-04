@@ -166,7 +166,16 @@ test('run gathers live facts', async () => {
     { name: 'queued approval on PR head, not group sha', eventName: 'merge_group', labels: [], ...approved, fails: null },
     { name: 'unlabeled self-merger PR', labels: [], reviews: [], fails: null, info: /not in the self-merge lane/ },
     { name: 'queued non-lane by the self-merger without approval', eventName: 'merge_group', actor: 'Seluj78',
-      author: 'someone', fails: /code-owner approval/ },
+      author: 'someone', fails: /^Waiting for code-owner approval:\n- needs a code-owner approval/ },
+    { name: 'workflow change waits for approval', author: 'someone',
+      files: [{ filename: '.github/workflows/ci.yml' }], fails: /^Waiting for code-owner approval:/ },
+    { name: 'protected lane path waits for approval', files: [{ filename: 'Cargo.toml' }],
+      fails: /^Waiting for code-owner approval:\n- Cargo.toml belongs to the supply chain/ },
+    { name: 'workflow change with an unresolved thread is not only waiting',
+      files: [{ filename: '.github/workflows/ci.yml' }], threads: [[{ isResolved: false }]],
+      fails: /^Self-merge guard not satisfied:/ },
+    { name: 'truncated non-lane file list waits for approval', author: 'someone', changedFiles: 2,
+      fails: /^Waiting for code-owner approval:\n- only 1 of 2 changed files could be listed/ },
     { name: 'unparseable queue ref', eventName: 'merge_group', headRef: 'refs/heads/main', fails: /Unrecognized/ },
     { name: 'other author without approval', author: 'someone', fails: null, info: /not in the self-merge lane/ },
     { name: 'other author with approval', author: 'someone', ...approved, fails: null },
@@ -254,7 +263,7 @@ test('needsGuard', () => {
 });
 
 test('a dismissal after the guard started makes the result stale', () => {
-  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
+  const node = { number: 1, isDraft: false, headRefOid: head,
     latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] }, comments: { nodes: [] },
     timelineItems: { nodes: [{ createdAt: '2026-12-02T03:00:00Z' }] } };
   const facts = guard.guardFacts(node);
@@ -265,7 +274,7 @@ test('a dismissal after the guard started makes the result stale', () => {
 });
 
 test('the newest review time counts even when it is not the last node', () => {
-  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
+  const node = { number: 1, isDraft: false, headRefOid: head,
     latestReviews: { nodes: [{ submittedAt: '2026-12-02T03:00:00Z' }, { submittedAt: '2026-12-02T01:00:00Z' }] },
     comments: { nodes: [] }, timelineItems: { nodes: [] } };
   const facts = guard.guardFacts(node);
@@ -277,7 +286,7 @@ test('the newest review time counts even when it is not the last node', () => {
 
 test('a coderabbit summary edit after the guard started makes the result stale', () => {
   const bot = { __typename: 'Bot', login: 'coderabbitai' };
-  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] }, timelineItems: { nodes: [] },
+  const node = { number: 1, isDraft: false, headRefOid: head, timelineItems: { nodes: [] },
     latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
     comments: { nodes: [
       { author: bot, createdAt: '2026-12-01T00:00:00Z', lastEditedAt: '2026-12-02T03:00:00Z' },
@@ -394,11 +403,11 @@ test('rerun keeps a trusted guard result on the head', async () => {
       latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
       comments: { nodes: commentPages[0], pageInfo: { hasNextPage: commentPages.length > 1, endCursor: 'p1' } },
       timelineItems: { nodes: [] },
-      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app && !c.posted).map(c => ({
-        workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
-        checkRuns: { nodes: [{ status: c.busy ? 'IN_PROGRESS' : 'COMPLETED', startedAt }] },
-      })) } } }] },
     };
+    const suites = checks.filter(c => !c.app && !c.posted).map(c => ({
+      workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
+      checkRuns: { nodes: [{ status: c.busy ? 'IN_PROGRESS' : 'COMPLETED', startedAt }] },
+    }));
     const github = {
       rest: {
         pulls: { list: () => {} },
@@ -436,7 +445,12 @@ test('rerun keeps a trusted guard result on the head', async () => {
         return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
           external_id: c.posted ? 'self-merge-guard-posted' : 'job', started_at: c.started ?? '2000-01-01T00:00:00Z' }));
       },
-      graphql: async (query, { cursor }) => {
+      graphql: async (query, { cursor, sha }) => {
+        if (query.includes('object(oid:')) {
+          assert.ok(!draft, `${name}: a draft's suites are read`);
+          assert.equal(sha, prHead, name);
+          return { repository: { object: { checkSuites: { nodes: suites } } } };
+        }
         if (query.includes('comments(first: 100, after')) {
           assert.equal(cursor, 'p1');
           return { repository: { pullRequest: { comments: { nodes: commentPages.slice(1).flat(),

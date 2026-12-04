@@ -645,7 +645,8 @@ impl EmbeddedView {
         self.active && super::handle_hover(&mut self.state, col, row)
     }
 
-    /// When the view next changes without an event (toast or notice expiry).
+    /// When the view next changes without an event (toast or notice expiry, or
+    /// the next working frame).
     pub fn next_deadline(&self) -> Option<std::time::Instant> {
         super::next_wake(&self.state, self.toast_deadline).map(Instant::into_std)
     }
