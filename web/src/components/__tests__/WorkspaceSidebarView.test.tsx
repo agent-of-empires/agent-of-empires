@@ -272,6 +272,66 @@ describe("the Filter menu", () => {
     expect(calls()).toBeGreaterThan(before);
   });
 
+  it("keeps a pick its plugin stops offering as a checkbox and a chip, so it never filters out of sight", () => {
+    const lanes = (options: { value: string; label: string }[]): PluginUiEntry[] => [
+      {
+        plugin_id: "acme",
+        slot: "filter-facet",
+        id: "by-lane",
+        payload: { label: "Lane", column: "lane-col", options },
+      },
+      {
+        plugin_id: "acme",
+        slot: "row-column",
+        id: "lane-col",
+        session_id: "s-alpha",
+        payload: { filter_values: ["a"] },
+      },
+      {
+        plugin_id: "acme",
+        slot: "row-column",
+        id: "lane-col",
+        session_id: "s-beta",
+        payload: { filter_values: ["b"] },
+      },
+    ];
+    const workspaces = [ws("alpha"), ws("beta", { status: "Running" })];
+    const props = sidebarProps(workspaces);
+    const tree = () => (
+      <SessionActionProvider
+        sessions={workspaces.flatMap((w) => w.sessions)}
+        runtimeEpoch="boot"
+        observedById={{}}
+        onSessionMutation={() => {}}
+      >
+        <WorkspaceSidebar {...props} />
+      </SessionActionProvider>
+    );
+    plugin.entries = lanes([
+      { value: "a", label: "Lane A" },
+      { value: "b", label: "Lane B" },
+    ]);
+    const { rerender } = render(tree());
+    toggleFilter();
+    openFilterMenu();
+    check("sidebar-facet-option-by-lane-a");
+    expect(titles()).toHaveLength(1);
+
+    plugin.entries = lanes([{ value: "b", label: "Lane B" }]);
+    rerender(tree());
+    expect(optionText("sidebar-facet-option-by-lane-a")).toBe("a1 Sessions");
+    expect(chips()).toEqual(["Remove filter: Lane a"]);
+    expect(titles()).toHaveLength(1);
+
+    // An unrelated pick adds its own chip and no hidden filter: Running and lane a together match nothing.
+    check("sidebar-filter-option-status-Running");
+    expect(chips()).toEqual(["Remove filter: Running", "Remove filter: Lane a"]);
+    expect(titles()).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Remove filter: Lane a" }));
+    expect(screen.queryByTestId("sidebar-facet-option-by-lane-a")).toBeNull();
+    expect(titles()).toHaveLength(1);
+  });
+
   it("lists only the Statuses, Agents and Projects in use, with their Session counts, and plugin facets", () => {
     plugin.entries = facet;
     renderSidebar([ws("alpha"), ws("beta", { status: "Running" }), ws("gamma", { status: "Running", tool: "codex" })]);

@@ -88,7 +88,8 @@ export function useMenuFilters(
   }, [facetSpecs, tally, sessions]);
   const agentName = useAgentDisplayNames();
 
-  // A pick whose last Session went keeps its row, so it can still be turned off.
+  // A pick whose last Session went, or that its plugin no longer offers, keeps its row, so nothing filters
+  // without a control that turns it off.
   const present = (key: MenuKey) => [...new Set([...counts[key].keys(), ...selection[key]])];
   const option = (key: MenuKey, value: string, label: Omit<MenuOption, "value" | "count" | "checked" | "testId">) => ({
     value,
@@ -122,13 +123,17 @@ export function useMenuFilters(
       options: byLabel(projectPaths, (p) => projectLabel(p).label).map((p) => option("project", p, projectLabel(p))),
       toggle: (v: string) => toggle("project", v),
     },
-    ...facets.facetSpecs.map((f) => {
+    ...facetSpecs.map((f) => {
       const selected = facets.selectedValues(f.pluginId, f.entryId);
+      const offered = new Set(f.options.map((o) => o.value));
+      const dropped = [...(selected ?? [])]
+        .filter((v) => !offered.has(v))
+        .map((value) => ({ value, label: value, tone: undefined }));
       return {
         id: `facet-${f.pluginId}-${f.entryId}`,
         legend: f.label,
         plugin: true,
-        options: f.options.map((o) => ({
+        options: [...f.options, ...dropped].map((o) => ({
           value: o.value,
           label: o.label,
           className: toneTextClass(o.tone),
