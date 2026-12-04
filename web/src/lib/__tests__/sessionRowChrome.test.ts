@@ -23,4 +23,18 @@ describe("sessionRowChromeClass", () => {
     expect(sessionRowChromeClass(false, false)).toContain("hover:bg-surface-800/60");
     expect(sessionRowChromeClass(false, true)).toContain("hover:bg-surface-800/60");
   });
+
+  it("tints a waiting row amber unless it's open, keeping the selection ring", () => {
+    // (active, selected, waiting tint)
+    for (const [active, selected, tinted] of [
+      [false, false, true],
+      [false, true, true],
+      [true, false, false],
+      [true, true, false],
+    ] as const) {
+      const chrome = sessionRowChromeClass(active, selected, true);
+      expect(chrome.includes("bg-status-waiting/12"), `${active} ${selected}`).toBe(tinted);
+      expect(chrome.includes("ring-1"), `${active} ${selected}`).toBe(selected);
+    }
+  });
 });
