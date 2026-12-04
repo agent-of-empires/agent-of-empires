@@ -309,9 +309,12 @@ fn attempt(
     let pending = app_dir.join(PENDING_FILE);
     let owed = pending_attempts(app_dir)?;
     let deferred = match probe_docker(probe_timeout) {
-        Docker::Running => import(&Deadline::after(import_timeout))
-            .err()
-            .map(|error| format!("{error:#}")),
+        Docker::Running => import(
+            dirs::home_dir().as_deref(),
+            &Deadline::after(import_timeout),
+        )
+        .err()
+        .map(|error| format!("{error:#}")),
         // Without a marker, a missing or failing docker gives no sign of volumes to import.
         Docker::Failed if owed.is_none() => None,
         Docker::Failed => {
@@ -336,14 +339,10 @@ fn attempt(
     }
 }
 
-/// Import every existing legacy volume. `Err` leaves the import owed: no
-/// image to extract with, a volume not merged, or the deadline passed.
-fn import(deadline: &Deadline) -> Result<()> {
-    let Some(home) = dirs::home_dir() else {
-        info!("Cannot determine home directory, skipping volume migration");
-        return Ok(());
-    };
-
+/// Import every existing legacy volume. `Err` leaves the import owed: no home
+/// to import into, no image to extract with, a volume not merged, or the
+/// deadline passed.
+fn import(home: Option<&Path>, deadline: &Deadline) -> Result<()> {
     let mut volumes = Vec::new();
     for migration in VOLUME_MIGRATIONS {
         if volume_exists(deadline, migration.volume_name)? {
@@ -353,6 +352,9 @@ fn import(deadline: &Deadline) -> Result<()> {
     if volumes.is_empty() {
         return Ok(());
     }
+    let Some(home) = home else {
+        bail!("Cannot determine the home directory to import the volumes into");
+    };
 
     // Prefer a local image: a pull can fail on Docker's credential helper.
     let image = match find_local_image(deadline)? {
@@ -369,7 +371,7 @@ fn import(deadline: &Deadline) -> Result<()> {
 
     let mut failed = Vec::new();
     for migration in volumes {
-        if let Err(error) = import_volume(&home, migration, &image, deadline) {
+        if let Err(error) = import_volume(home, migration, &image, deadline) {
             warn!(target: "migrations", "Failed to import volume {}: {error:#}", migration.volume_name);
             failed.push(migration.volume_name);
         }
@@ -574,6 +576,19 @@ esac
         std::fs::remove_dir(bin.path().join("docker")).unwrap();
         run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()).as_deref(), Some("3"));
+    }
+
+    #[test]
+    #[serial]
+    fn volumes_without_a_resolvable_home_stay_owed() {
+        let (bin, _home, _guard) = fake_volumes();
+        let deadline = Deadline::after(TEST_IMPORT);
+
+        import(None, &deadline).unwrap();
+
+        volume(bin.path(), "aoe-claude-auth", &[("a", "1")]);
+        let error = import(None, &deadline).unwrap_err();
+        assert!(format!("{error:#}").contains("home directory"), "{error:#}");
     }
 
     #[test]
