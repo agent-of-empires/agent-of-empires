@@ -177,7 +177,6 @@ async fn capabilities_get(profile: &str) -> Result<Value, DispatchError> {
                 })
                 .unwrap_or_default();
             models.sort_by(|a, b| a.id.cmp(&b.id));
-            let profile = crate::acp::agent_profiles::resolve(&id);
             let mut modes: Vec<AcpModeCapability> = entry
                 .map(|e| {
                     choices(e, ConfigOptionCategory::Mode)

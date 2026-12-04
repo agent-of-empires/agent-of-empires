@@ -44,7 +44,7 @@ pub struct AgentIntegrationContribution {
     /// Requires API 35: how clients render and drive the agent's structured view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<AgentProfileDeclaration>,
-    /// Requires API 34 and `acp.agent.provide`: the plugin supplies the agent's ACP adapter.
+    /// Requires API 36 and `acp.agent.provide`: the plugin supplies the agent's ACP adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp: Option<AcpDeclaration>,
 }
