@@ -5499,7 +5499,7 @@ async fn list_sessions_advertises_the_running_agents_reset_command() {
         c.session
             .agent_clear_alias
             .insert("bridge".into(), "/new".into());
-        c.acp.default_agent = "bridge".into();
+        c.acp.default_agent = Some("bridge".into());
         c.session
             .agent_acp_cmd
             .insert("cursor".into(), "cursor-bridge acp".into());

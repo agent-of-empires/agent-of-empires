@@ -461,16 +461,17 @@ pub struct AcpConfig {
     )]
     pub structured_view: StructuredView,
     /// Acp agent used when --agent is not specified (e.g. claude-code,
-    /// codex). Must name an agent that can start: `aoe-agent` is not
-    /// packaged yet (#3553).
-    #[serde(default = "default_agent")]
+    /// codex). Absent means the built-in default, and a value here is a choice
+    /// the setup quickstart keeps. Must name an agent that can start: `aoe-agent`
+    /// is not packaged yet (#3553).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[setting(
         label = "Default Agent in Structured view",
-        widget = "text",
+        widget = "optional_text",
         validate = "nonempty",
-        summary = "The Agent a new Structured view Session falls back to when none is chosen and its own Agent can't run in Structured view. Type the Agent's name."
+        summary = "The Agent a new Structured view Session falls back to when none is chosen and its own Agent can't run in Structured view. Type the Agent's name, or clear it to use the built-in default."
     )]
-    pub default_agent: String,
+    pub default_agent: Option<String>,
     /// Restrict structured view sessions to the agents named in
     /// `allowed_agents`. Off by default, which leaves every registered agent
     /// available and matches the behavior before this setting existed.
@@ -760,7 +761,7 @@ impl Default for AcpConfig {
     fn default() -> Self {
         Self {
             structured_view: StructuredView::default(),
-            default_agent: default_agent(),
+            default_agent: None,
             restrict_agents: false,
             allowed_agents: Vec::new(),
             max_concurrent_workers: default_max_workers(),
@@ -783,12 +784,9 @@ impl Default for AcpConfig {
     }
 }
 
-/// Built-in `acp.default_agent`.
+/// Built-in `acp.default_agent`, used while the setting is absent.
 pub const DEFAULT_ACP_AGENT: &str = "claude-code";
 
-fn default_agent() -> String {
-    DEFAULT_ACP_AGENT.to_string()
-}
 fn default_max_workers() -> u32 {
     100
 }
@@ -2021,16 +2019,15 @@ impl AcpAgentDefaults {
 
 impl AcpConfig {
     /// The agent name a structured-view spawn falls back to when nothing more
-    /// specific applies. A hand-edited config can leave `default_agent` blank
-    /// (the settings layer rejects empty, a file edit does not), which would
-    /// otherwise resolve to `UnknownAgent("")`.
+    /// specific applies. An absent value, or one a hand edit left blank (the
+    /// settings layer rejects empty, a file edit does not), is the built-in
+    /// default; the second case would otherwise resolve to `UnknownAgent("")`.
     pub fn resolved_default_agent(&self) -> &str {
-        let configured = self.default_agent.trim();
-        if configured.is_empty() {
-            DEFAULT_ACP_AGENT
-        } else {
-            configured
-        }
+        self.default_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|agent| !agent.is_empty())
+            .unwrap_or(DEFAULT_ACP_AGENT)
     }
 
     pub fn acp_defaults_for(&self, agent: &str) -> Option<&AcpAgentDefaults> {
