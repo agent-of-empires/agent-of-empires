@@ -331,7 +331,19 @@ impl HomeView {
         let pending = self.pending_native_attachment.take()?;
         let error = match result {
             Ok(Ok(ready)) if pending.preparation.lease.is_valid() => {
-                if ready.recheck_agent {
+                if let Some(generation) = ready.recovery_generation {
+                    let current = self.session_feed.applied_session(&pending.id);
+                    if !current.is_some_and(|row| {
+                        row.lifecycle_generation == generation
+                            && row.agent_pane.state == crate::session::PanePresence::Alive
+                            && row.agent_pane.tmux_session.as_deref() == Some(&ready.tmux_name)
+                            && !matches!(row.status.as_str(), "Stopped" | "Creating" | "Deleting")
+                    }) {
+                        return self.refuse_native_attachment(
+                            pending,
+                            "The prepared agent changed before input could be delivered.",
+                        );
+                    }
                     // The receipt predates the applied snapshot. Probe the actual
                     // input target just before handing control to Live Send or Send.
                     let deadline = crate::tmux::TmuxCommandDeadline::until(
