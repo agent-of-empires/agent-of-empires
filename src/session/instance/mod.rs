@@ -137,6 +137,12 @@ pub(crate) struct ResumeProfileConfig {
     resolved: bool,
 }
 
+impl ResumeProfileConfig {
+    pub(crate) fn session(&self) -> &crate::session::config::SessionConfig {
+        &self.config.session
+    }
+}
+
 /// Resolve `source_profile` for [`Instance::terminal_context_resume_cached_with`].
 pub(crate) fn resume_profile_config(source_profile: &str) -> ResumeProfileConfig {
     let profile = crate::session::config::effective_profile(source_profile);
