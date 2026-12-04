@@ -265,7 +265,9 @@ impl CommandFailure {
                     && *status != reqwest::StatusCode::REQUEST_TIMEOUT
                     && *code != Some(crate::daemon::ApiErrorCode::CreateOutcomeUnknown)
             }
-            DaemonClientError::PinSelection(_) => true,
+            DaemonClientError::PinSelection(_)
+            | DaemonClientError::SetBaseRefused(_)
+            | DaemonClientError::SetBaseSelectionRefused(_) => true,
             DaemonClientError::RuntimeCursorUnsupported => !submitted,
             DaemonClientError::InvalidBaseUrl { .. }
             | DaemonClientError::InvalidPathSegment

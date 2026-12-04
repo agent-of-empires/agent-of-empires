@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import type { RefObject } from "react";
+import type { Ref, RefObject } from "react";
 import { useHoldRepeat } from "../hooks/useHoldRepeat";
 import { readClipboardText } from "../lib/clipboard";
 import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
@@ -32,6 +32,8 @@ interface Props {
   onCtrlClear: () => void;
   /** The live view's hidden input element, which owns keyboard focus. */
   inputElRef: RefObject<HTMLTextAreaElement | null>;
+  /** The row's element, for a parent that measures it. */
+  rowRef?: Ref<HTMLDivElement>;
 }
 
 // Uniform floating key pills, matching the header's controls; one height, label size and icon weight keep the row calm.
@@ -102,6 +104,7 @@ export function MobileTerminalToolbar({
   onCtrlToggle,
   onCtrlClear,
   inputElRef,
+  rowRef,
 }: Props) {
   const haptic = useCallback(() => {
     navigator.vibrate?.(10);
@@ -231,6 +234,7 @@ export function MobileTerminalToolbar({
       // The parent drops its home-indicator padding for this bar (index.css .home-indicator-clearance), so the bar
       // runs to the screen edge and owns the clearance. With the keyboard up iOS may still report the inset, so the
       // keys keep all of it. Without, they drop to 8px less than the inset and move in from the rounded corners.
+      ref={rowRef}
       data-terminal-toolbar
       data-compact={compact || undefined}
       className={`shrink-0 sticky bottom-0 flex items-center gap-1.5 pt-1.5 bg-surface-900 ${

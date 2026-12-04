@@ -154,6 +154,7 @@ import {
   usePanelDefaults,
   type PanelDefaults,
 } from "./lib/panelDefaults";
+import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
 import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
@@ -371,6 +372,7 @@ export default function App() {
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
   const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
+  const [mobileKeyBar, setMobileKeyBar] = useState<MobileKeyBar>(() => parseMobileKeyBar(null));
 
   const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
     setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
@@ -378,14 +380,15 @@ export default function App() {
     setSessionRowTagMode(parseSessionRowTagMode(settings));
     setSystemHealthEnabled(parseSystemHealthEnabled(settings));
     setPanelDefaults(parsePanelDefaults(settings));
+    setMobileKeyBar(parseMobileKeyBar(settings));
   }, []);
 
-  // A save can land while an earlier read is in flight; only the latest applies.
+  // A save can land while an earlier read is in flight; only the latest applies. A failed read keeps what is loaded.
   const settingsReadSeq = useRef(0);
   const refreshAppSettings = useCallback(async () => {
     const seq = ++settingsReadSeq.current;
     const settings = await fetchSettings();
-    if (seq !== settingsReadSeq.current) return;
+    if (!settings || seq !== settingsReadSeq.current) return;
     applyAppSettings(settings);
   }, [applyAppSettings]);
 
@@ -472,13 +475,15 @@ export default function App() {
         <SessionRowTagContext.Provider value={sessionRowTagMode}>
           <SystemHealthEnabledContext.Provider value={systemHealthEnabled}>
             <PanelDefaultsContext.Provider value={panelDefaults}>
-              {/* PluginUiProvider must sit above AppContent: AppContent itself reads
+              <MobileKeyBarContext.Provider value={mobileKeyBar}>
+                {/* PluginUiProvider must sit above AppContent: AppContent itself reads
                   the plugin UI snapshot (usePluginPanes), so the provider can't live
                   inside its own return. */}
-              <PluginUiProvider>
-                <AppContent loginRequired={loginRequired} onLogout={handleLogout} resolvedTheme={resolvedTheme} />
-              </PluginUiProvider>
-              <ElevationPrompt />
+                <PluginUiProvider>
+                  <AppContent loginRequired={loginRequired} onLogout={handleLogout} resolvedTheme={resolvedTheme} />
+                </PluginUiProvider>
+                <ElevationPrompt />
+              </MobileKeyBarContext.Provider>
             </PanelDefaultsContext.Provider>
           </SystemHealthEnabledContext.Provider>
         </SessionRowTagContext.Provider>

@@ -533,6 +533,16 @@ impl Rule {
 }
 
 impl Manifest {
+    /// Whether a rule other than a hook or the title can report idle from the screen.
+    pub(super) fn screen_can_read_idle(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.state == Some(Status::Idle)
+                && !rule.skip_state_update
+                && !rule.is_hook
+                && !matches!(rule.region, Region::OscTitle)
+        })
+    }
+
     /// Ages at which a hook rule stops matching (`age < max`).
     pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
         self.rules

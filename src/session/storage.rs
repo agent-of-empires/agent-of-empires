@@ -1020,6 +1020,11 @@ fn acquire_open_storage_shared_flock(file: fs::File, path: &Path) -> Result<Stor
 pub(crate) fn acquire_session_identity_lock() -> Result<StorageFlock> {
     acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
 }
+
+pub(crate) fn try_acquire_session_identity_lock() -> Result<Option<StorageFlock>> {
+    try_acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
+}
+
 pub(crate) fn acquire_migration_lifecycle_lock(
     profile_dir: &Path,
     instance_id: &str,
@@ -1223,7 +1228,11 @@ pub(crate) fn acquire_storage_shared_flock(dir: &Path, name: &str) -> Result<Sto
 /// the lock, for a caller that must not block while it holds a lock ordered
 /// before this one.
 pub(crate) fn try_acquire_storage_flock(dir: &Path, name: &str) -> Result<Option<StorageFlock>> {
-    let (file, _path) = open_storage_lock_file(dir, name)?;
+    let (file, _) = open_storage_lock_file(dir, name)?;
+    try_acquire_open_storage_flock(file)
+}
+
+fn try_acquire_open_storage_flock(file: fs::File) -> Result<Option<StorageFlock>> {
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(StorageFlock { file })),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
@@ -2085,14 +2094,16 @@ impl Storage {
     ) -> Result<Option<StorageFlock>> {
         super::validate_instance_id(instance_id)
             .context("refusing lifecycle lock for invalid instance id")?;
+        let name = format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock");
+        if let Some(files) = &self.files {
+            let (file, _) = files.directory.open_lock(std::ffi::OsStr::new(&name))?;
+            return try_acquire_open_storage_flock(file);
+        }
         let profile_dir = self
             .sessions_path
             .parent()
             .ok_or_else(|| anyhow!("sessions path has no profile directory"))?;
-        try_acquire_storage_flock(
-            profile_dir,
-            &format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock"),
-        )
+        try_acquire_storage_flock(profile_dir, &name)
     }
 
     #[cfg(test)]

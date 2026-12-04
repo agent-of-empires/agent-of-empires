@@ -135,10 +135,10 @@ pub(crate) use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
 pub(crate) use move_journal::{
     record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION,
 };
-pub(crate) use storage::acquire_session_identity_lock;
 #[cfg(test)]
 pub(crate) use storage::observe_lock_contention_for_test;
 pub(crate) use storage::SessionsFileCache;
+pub(crate) use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
 pub(crate) use storage::{
     duplicate_reports, reconcile_profile_duplicates, DuplicateIdReport, ProfileMovePlan,
 };

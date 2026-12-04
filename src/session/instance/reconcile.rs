@@ -70,6 +70,7 @@ impl Instance {
         let Some(observation) = super::execution::hook_session_observation(
             &self.id,
             self.active_execution.as_ref(),
+            self.sandbox_launch.as_ref(),
             None,
         ) else {
             return Ok(());
