@@ -44,6 +44,39 @@ describe("openSession newTab", () => {
   });
 });
 
+describe("openUrl", () => {
+  const grants: BridgeGrants = { capabilities: ["browser_open"], readOnly: false, cityhall: false };
+  const call = (params: Record<string, unknown>, g: Partial<BridgeGrants> = {}) =>
+    resolveRequest({ id: 1, method: "openUrl", params }, { ...grants, ...g });
+
+  it.each(["https://example.org/a?b=c#d", "http://example.org"])("accepts %s", (url) => {
+    expect(call({ url })).toEqual({ call: { method: "openUrl", url } });
+  });
+
+  it.each([
+    ["a javascript: url", "javascript:alert(1)"],
+    ["a data: url", "data:text/html,x"],
+    ["a relative path", "/session/s"],
+    ["a scheme-relative url", "//example.org"],
+    ["a non-string", 42],
+    ["a missing url", undefined],
+  ])("refuses %s", (_name, url) => {
+    expect(call({ url })).toEqual(expect.objectContaining({ error: "invalid_params" }));
+  });
+
+  it("requires browser_open", () => {
+    expect(call({ url: "https://example.org" }, { capabilities: ["session.read"] })).toEqual(
+      expect.objectContaining({ error: "capability_denied" }),
+    );
+  });
+
+  it("is allowed read-only and in CityHall mode", () => {
+    expect(call({ url: "https://example.org" }, { readOnly: true, cityhall: true })).toEqual({
+      call: { method: "openUrl", url: "https://example.org" },
+    });
+  });
+});
+
 describe("resolveRequest", () => {
   const resolve = (method: string, params: Record<string, unknown>, grants: Partial<BridgeGrants> = {}) =>
     resolveRequest({ id: 1, method, params }, { ...open, ...grants });

@@ -26,6 +26,7 @@ export type BridgeCall =
   | { method: "plugins.uiState" }
   | { method: "action"; action: string; params: Record<string, unknown>; sessionId?: string }
   | { method: "openSession"; sessionId: string; newTab: boolean }
+  | { method: "openUrl"; url: string }
   | { method: "session.archive" | "session.trash"; sessionId: string }
   | { method: "session.contextMenu"; sessionId: string; x: number; y: number; items: PageMenuItem[] };
 
@@ -77,6 +78,16 @@ const parseContextMenu: Parse = ({ id, x, y, items }) => {
   return { method: "session.contextMenu", sessionId: id, x, y, items: items ?? [] };
 };
 
+// Absolute http(s) only: a relative path would resolve against the dashboard, and openSession covers its routes.
+const isWebUrl = (v: unknown): v is string => {
+  if (!isText(v)) return false;
+  try {
+    return ["http:", "https:"].includes(new URL(v).protocol);
+  } catch {
+    return false;
+  }
+};
+
 const sessionTarget =
   (method: "session.archive" | "session.trash"): Parse =>
   ({ id }) =>
@@ -105,6 +116,11 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
           ? { method: "openSession", sessionId: id, newTab: newTab === true }
           : null,
     },
+  ],
+  // Not `mutates`: opening a link changes nothing in aoe.
+  [
+    "openUrl",
+    { capabilities: ["browser_open"], parse: ({ url }) => (isWebUrl(url) ? { method: "openUrl", url } : null) },
   ],
   ["session.archive", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.archive") }],
   ["session.trash", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.trash") }],
