@@ -161,11 +161,16 @@ test.describe("sidebar filter bar (#6450)", () => {
   });
 
   test("a Status pick and text combine; its chip says so and removes it", async ({ page }) => {
-    await installSidebarMocks(page, { sessions: SESSIONS });
+    // A second Waiting row without "session" in it: text alone shows 3 rows and Waiting alone 2, so both must apply.
+    const sessions = [
+      ...SESSIONS,
+      { id: "s-g", title: "gamma", project_path: "/tmp/repo", branch: "feat/g", fields: { status: "Waiting" } },
+    ];
+    await installSidebarMocks(page, { sessions });
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
     const rows = sidebar(page).getByTestId("sidebar-session-row");
-    await expect(rows).toHaveCount(3);
+    await expect(rows).toHaveCount(4);
 
     const field = await openFilter(page);
     await field.fill("session");
@@ -174,11 +179,38 @@ test.describe("sidebar filter bar (#6450)", () => {
     await sidebar(page).getByTestId("sidebar-filter-option-status-Waiting").check();
     await page.keyboard.press("Escape");
     await expect(rows).toHaveCount(1);
-    await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("1 of 3 Sessions");
+    await expect(rows).toContainText("waiting-session");
+    await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("1 of 4 Sessions");
     await expect(menu).toHaveAccessibleName("Filter, 1 active");
     await sidebar(page).getByRole("button", { name: "Remove filter: Waiting" }).click();
     await expect(rows).toHaveCount(3);
-    await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("3 of 3 Sessions");
+    await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("3 of 4 Sessions");
+    await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toBeFocused();
+  });
+
+  test("removing a chip focuses the next chip, else the previous, else Needs you", async ({ page }) => {
+    const sessions: MockSessionInput[] = [
+      { id: "s-w", title: "waiting", project_path: "/tmp/repo", branch: "feat/w", fields: { status: "Waiting" } },
+      { id: "s-r", title: "running", project_path: "/tmp/repo", branch: "feat/r", fields: { status: "Running" } },
+      { id: "s-i", title: "idle", project_path: "/tmp/repo", branch: "feat/i", fields: { status: "Idle" } },
+    ];
+    await installSidebarMocks(page, { sessions });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+    await openFilter(page);
+    await sidebar(page).getByTestId("sidebar-filter-menu").click();
+    for (const s of ["Waiting", "Running", "Idle"]) {
+      await sidebar(page).getByTestId(`sidebar-filter-option-status-${s}`).check();
+    }
+    await page.keyboard.press("Escape");
+    const chip = (name: string) => sidebar(page).getByRole("button", { name: `Remove filter: ${name}` });
+    await expect(sidebar(page).getByTestId("sidebar-filter-chip")).toHaveCount(3);
+
+    await chip("Running").click();
+    await expect(chip("Idle")).toBeFocused();
+    await chip("Idle").click();
+    await expect(chip("Waiting")).toBeFocused();
+    await chip("Waiting").click();
     await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toBeFocused();
   });
 
