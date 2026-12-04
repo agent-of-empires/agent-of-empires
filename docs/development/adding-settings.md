@@ -13,7 +13,7 @@ Add the field to the relevant `#[derive(SettingsSection)]` struct (in `src/sessi
 pub my_setting: bool,
 ```
 
-The `SettingsSection` derive turns it into a `FieldDescriptor` in `settings_schema::schema()`, and from there the TUI builds its row (`src/tui/settings/fields.rs`), the web renders the matching control from `GET /api/settings/schema`, the server validates PATCH leaves against the field's `web_write` policy and `validation` rule, profile and repo overrides merge generically, and `config.toml` round-trips through serde. Run `cargo xtask gen-settings-keys` to refresh `web/src/lib/generated/settingsKeys.ts` (CI fails if it is stale; a renamed field then fails `tsc` wherever the dashboard still reads the old name), then `cargo test` and `cargo build --features web`; the field is live everywhere.
+The `SettingsSection` derive turns it into a `FieldDescriptor` in `settings_schema::schema()` (its `default` comes from the section's `Default` impl), and from there the TUI builds its row (`src/tui/settings/fields.rs`), the web renders the matching control from `GET /api/settings/schema`, the server validates PATCH leaves against the field's `web_write` policy and `validation` rule, profile and repo overrides merge generically, and `config.toml` round-trips through serde. Run `cargo xtask gen-settings-keys` to refresh `web/src/lib/generated/settingsKeys.ts` (CI fails if it is stale; a renamed field then fails `tsc` wherever the dashboard still reads the old name), then `cargo test` and `cargo build --features web`; the field is live everywhere.
 
 ## Section and widget
 
@@ -37,6 +37,8 @@ A new section struct is not the one-edit case: add it to `build_schema` in `sett
 Beyond `label`, `desc` (defaults to the doc comment), `widget`, `options`, `min` / `max` / `step`, and `multiline` / `mono`:
 
 - `summary`: one short line for users, served as `summary` from `GET /api/settings/schema` (omitted when unset). The web dashboard shows it under the label as the row's plain line, and a row without one shows only its label and key. The terminal app still shows the `description`. The doc comment stays the `description`, written for developers and the docs site. Write the label in sentence case with glossary terms ("Agent", "Session", "Structured view"), and the summary as what the setting does for the user, not how it is implemented.
+
+- `web_tab`: a web dashboard tab id that overrides the section's tab for settings search and the command palette (for example `web_tab = "panels"`). The settings view relocates a field's control only for `web` fields targeting `panels`; any other tab still renders its fixed sections. An unknown id falls back to the section's tab.
 
 - `validate`: the server-authoritative check (`range:MIN[:MAX]`, `nonempty`, `memory_limit`, `volume_list`, `env_list`, `port_mapping_list`, `volume_ignore_list`, `capability_list`, `security_opt_list`, `network`, `systemd_slice`). If none fits, add a `ValidationKind` variant and a `validate=` keyword; that one rule drives both the client UX validator and the server gate.
 - `web`: `elevation:<reason>` (passphrase step-up to save from the web) or `local_only:<reason>` (a host-execution surface the server rejects and the dashboard never renders, such as a binary path or command argv). Omit for a plain allow.

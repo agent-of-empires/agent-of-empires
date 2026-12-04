@@ -37,6 +37,10 @@ enum ClaimOutcome {
     Conflict,
 }
 
+/// A shared prompt submission guard: released once every holder is done,
+/// so an owned task can keep admission order after its caller is dropped.
+pub(crate) type SubmissionHold = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 /// Marker error for a plugin create that reused an idempotency key with a
 /// different request payload. Callers downcast it the same way the HTTP
 /// handler downcasts `SessionBuildPanicked` / `HooksNeedTrust`.
@@ -81,7 +85,7 @@ enum IdempotentMatch {
     None,
 }
 
-/// Restores an instance when its mutation did not reach disk.
+/// Runs when a mutation did not reach disk: restores the instance, or records a retry.
 type Undo = Box<dyn FnOnce(&mut crate::session::Instance) + Send>;
 
 /// The `Instance` fields `mutate_instance_persisted` copies from memory to
@@ -96,6 +100,8 @@ struct MirroredFields {
     queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
     queued_prompt_next_seq: u64,
     idle_dormant_since: Option<crate::time::Timestamp>,
+    /// Mirrored as `disk || memory`: the flag only ever turns on.
+    default_instructions_sent: bool,
     /// Mirrored as `disk = max(disk, memory)`, not copied, because the field is
     /// documented monotone non-decreasing and disk can legitimately lead memory
     /// when a peer process touched the row.
@@ -353,6 +359,8 @@ pub struct SessionService {
     /// fast path and the reconciler tick cannot queue duplicate drains.
     /// Sync mutex: critical sections are tiny and never span an `await`.
     pending_drains: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Sessions whose consumed `default_instructions_sent` is not on disk yet.
+    unpersisted_instruction_claims: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `(session id, PendingInitialTurn::key)` of consumed initial turns whose clear never
     /// reached disk; a reload that restores the row must not type them again.
     unpersisted_clears: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
@@ -452,6 +460,7 @@ impl From<TurnAdmissionError> for SendTurnError {
 /// stream, so callers can map each stage faithfully (the HTTP handler keeps
 /// its exact pre-extraction status codes, and only fires the post-publish
 /// smart-rename hook when a publish actually happened).
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum SendTurnError {
     /// Pre-publish: the session vanished (or was triaged) before the resume
     /// snapshot. Nothing was published; the honest answer is "not found",
@@ -615,6 +624,7 @@ impl SessionService {
             sandbox_login: Arc::default(),
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
+            unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
             unpersisted_clears: std::sync::Mutex::new(std::collections::HashSet::new()),
             persist_locks: RwLock::new(HashMap::new()),
             reload_gate: Arc::new(RwLock::new(())),
@@ -1315,14 +1325,17 @@ impl SessionService {
 
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
     /// intent the caller decided on), so a newer stop is refused instead of cleared.
+    /// `submission` is the caller's submission guard, held through the default
+    /// instructions claim even if the caller is dropped.
     pub(crate) async fn send_turn_observing(
         self: &Arc<Self>,
         caller: &SessionCaller,
         id: &str,
         turn: SendTurnRequest<'_>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
+        submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, None, observed_stop)
+        self.send_turn_inner(caller, id, turn, None, observed_stop, submission)
             .await
     }
 
@@ -1335,7 +1348,7 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, classified_as, None)
+        self.send_turn_inner(caller, id, turn, classified_as, None, None)
             .await
     }
 
@@ -1346,6 +1359,7 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
+        submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
         let SendTurnRequest {
             resume_authority,
@@ -1597,36 +1611,71 @@ impl SessionService {
                 },
             )
             .await;
-        #[cfg(test)]
-        {
-            let gate = self
-                .native_prompt_send_gate
-                .lock()
-                .expect("prompt send gate poisoned")
-                .take();
-            if let Some((arrived, released)) = gate {
-                let _ = arrived.send(());
-                let _ = released.await;
+        let journaled = published.seq.is_some();
+        // Spawned before any await, so a dropped request cannot skip the claim.
+        let claim = tokio::spawn({
+            let service = Arc::clone(self);
+            let (id, text) = (id.to_string(), text.to_string());
+            let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
+            let forward = matches!(
+                published.disposition,
+                crate::acp::supervisor::PromptDisposition::Forward
+            );
+            let submission = submission.clone();
+            async move {
+                let _submission = submission;
+                #[cfg(test)]
+                {
+                    let gate = service
+                        .native_prompt_send_gate
+                        .lock()
+                        .expect("prompt send gate poisoned")
+                        .take();
+                    if let Some((arrived, released)) = gate {
+                        let _ = arrived.send(());
+                        let _ = released.await;
+                    }
+                }
+                let receiver_ready = match epoch {
+                    Some(epoch) => {
+                        service
+                            .acp_supervisor
+                            .classified_receiver_is_ready(&id, epoch)
+                            .await
+                    }
+                    None => true,
+                };
+                // A journaled prompt claims even when its receiver rotated; an
+                // unjournaled one claims only once the worker accepts it.
+                if !journaled {
+                    return (receiver_ready, text);
+                }
+                let eligible = receiver_ready
+                    && forward
+                    && takes_default_instructions(&text, synthesized, origin);
+                let forwarded = service
+                    .with_default_instructions(&id, &text, eligible)
+                    .await;
+                (receiver_ready, forwarded)
             }
-        }
-        let receiver_ready = match &receiver {
-            Some((_, _, epoch)) => {
-                self.acp_supervisor
-                    .classified_receiver_is_ready(id, *epoch)
-                    .await
-            }
-            None => true,
-        };
+        });
+        // Only a panic in the claim task fails the join; deliver nothing.
+        let (receiver_ready, forwarded) = claim.await.unwrap_or_else(|_| (false, text.to_string()));
+        let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
                     Some((client, _, _)) => client
-                        .send_prompt(text, attachments)
+                        .send_prompt_as(forwarded, text, attachments)
                         .await
                         .map_err(Into::into),
-                    None => self.acp_supervisor.send_prompt(id, text, attachments).await,
+                    None => {
+                        self.acp_supervisor
+                            .send_prompt(id, forwarded, text, attachments)
+                            .await
+                    }
                 },
                 crate::acp::supervisor::PromptDisposition::ResetContext => match &receiver {
                     Some((client, agent, _)) => {
@@ -1649,6 +1698,10 @@ impl SessionService {
                 },
             }
         };
+        if !journaled && outcome.is_ok() {
+            self.consume_default_instructions_after_acceptance(id, submission)
+                .await;
+        }
         if receiver.is_some() && outcome.is_err() {
             if let Some(seq) = published.last_seq {
                 self.acp_supervisor
@@ -1666,6 +1719,117 @@ impl SessionService {
             }
             Err(e) => Err(SendTurnError::Send(e)),
         }
+    }
+
+    /// `text` with the configured default instructions prepended when it is the
+    /// session's first prompt and `eligible`; `text` unchanged otherwise.
+    ///
+    /// The first prompt of any kind consumes `default_instructions_sent`, set or
+    /// not, so a later setting or retention pruning never reaches a running
+    /// session, and only the claim's winner prepends. A
+    /// failed claim write keeps the flag consumed in memory rather than undoing
+    /// it and retries the write on later prompts until it lands. A daemon restart
+    /// after a failed write and before a retry lands loses the claim, so the
+    /// next prompt can take the instructions once. Migration v072 sets the flag on
+    /// sessions that predate it.
+    pub(crate) async fn with_default_instructions(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        eligible: bool,
+    ) -> String {
+        if self.persist_unpersisted_claim(id).await {
+            return text.to_string();
+        }
+        let (profile, project_path) = {
+            let instances = self.instances.read().await;
+            let Some(inst) = instances.iter().find(|i| i.id == id) else {
+                return text.to_string();
+            };
+            if inst.default_instructions_sent {
+                return text.to_string();
+            }
+            (
+                inst.source_profile.clone(),
+                std::path::PathBuf::from(&inst.project_path),
+            )
+        };
+        // The failure hook records the pending claim inside the write's
+        // transaction, so a caller dropped mid-write cannot skip it.
+        let (service, pending) = (Arc::clone(self), id.to_string());
+        let record_pending: Undo = Box::new(move |_| {
+            service
+                .unpersisted_instruction_claims
+                .lock()
+                .expect("unpersisted_instruction_claims mutex poisoned")
+                .insert(pending);
+        });
+        let claim = self
+            .mutate_instance_persisted_with(id, false, |inst| {
+                (
+                    !std::mem::replace(&mut inst.default_instructions_sent, true),
+                    Some(record_pending),
+                )
+            })
+            .await;
+        if !(eligible && matches!(claim, Some((true, true)))) {
+            return text.to_string();
+        }
+        let loaded = tokio::task::spawn_blocking(move || {
+            crate::session::resolve_config_with_repo_or_warn(&profile, &project_path)
+                .session
+                .default_instructions
+        })
+        .await;
+        match loaded {
+            Ok(instructions) => prepend_instructions(instructions.as_deref(), text),
+            Err(e) => {
+                tracing::warn!(target: "server.session_service", session = %id, error = %e, "default instructions skipped: config load failed");
+                text.to_string()
+            }
+        }
+    }
+
+    /// Consumes `default_instructions_sent` for an unjournaled prompt the worker
+    /// accepted; owned, so a dropped request cannot skip it. A request dropped
+    /// during the send itself can leave the flag for one later prompt.
+    pub(crate) async fn consume_default_instructions_after_acceptance(
+        self: &Arc<Self>,
+        id: &str,
+        submission: Option<SubmissionHold>,
+    ) {
+        let (service, id) = (Arc::clone(self), id.to_string());
+        let consumed = tokio::spawn(async move {
+            let _submission = submission;
+            service.with_default_instructions(&id, "", false).await
+        });
+        let _ = consumed.await;
+    }
+
+    /// Whether `id` has a claim write pending; if so, re-sets the consumed flag
+    /// (a reload may have restored the old one) and retries the write.
+    async fn persist_unpersisted_claim(self: &Arc<Self>, id: &str) -> bool {
+        let pending = self
+            .unpersisted_instruction_claims
+            .lock()
+            .expect("unpersisted_instruction_claims mutex poisoned")
+            .contains(id);
+        if pending
+            && matches!(
+                self.mutate_instance_persisted_with(id, false, |inst| {
+                    inst.default_instructions_sent = true;
+                    ((), None)
+                })
+                .await,
+                Some(((), true))
+            )
+        {
+            self.unpersisted_instruction_claims
+                .lock()
+                .expect("unpersisted_instruction_claims mutex poisoned")
+                .remove(id);
+        }
+        pending
     }
 
     fn claim_pending_drain(self: &Arc<Self>, id: &str) -> Option<PendingDrainGuard> {
@@ -2238,7 +2402,8 @@ impl SessionService {
 
     /// [`Self::mutate_instance_persisted`] for a mutation that can be undone. Also reports
     /// whether the write reached disk. When it did not, the `Undo` the closure returned
-    /// runs before the persist lock is released, so memory matches the durable state.
+    /// runs before the persist lock is released, so memory matches the durable state (or the
+    /// hook records why it does not).
     /// `clear_pending_turn_on_disk` drops `pending_initial_turn` from the disk row in the
     /// same write, regardless of what memory held.
     async fn mutate_instance_persisted_with<T, F>(
@@ -2282,6 +2447,7 @@ impl SessionService {
                     queued_prompts: inst.queued_prompts.clone(),
                     queued_prompt_next_seq: inst.queued_prompt_next_seq,
                     idle_dormant_since: inst.idle_dormant_since,
+                    default_instructions_sent: inst.default_instructions_sent,
                     last_accessed_at: inst.last_accessed_at,
                 },
                 transaction,
@@ -2316,6 +2482,7 @@ impl SessionService {
                             inst.queued_prompts = mirrored.queued_prompts;
                             inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
                             inst.idle_dormant_since = mirrored.idle_dormant_since;
+                            inst.default_instructions_sent |= mirrored.default_instructions_sent;
                             // Monotone max, never `touch_last_accessed()`.
                             inst.last_accessed_at =
                                 inst.last_accessed_at.max(mirrored.last_accessed_at);
@@ -3385,7 +3552,7 @@ impl SessionService {
     }
 
     /// Per-session ordering for mirrored queue writes.
-    async fn persist_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) async fn persist_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         {
             let guard = self.persist_locks.read().await;
             if let Some(lock) = guard.get(id) {
@@ -4365,10 +4532,588 @@ pub(crate) fn apply_prompt_persist_to_disk(disk: &mut crate::session::Instance, 
     }
 }
 
+/// Slash commands (a first token like `/compact`, not a path) and daemon-generated
+/// turns never carry the default instructions.
+pub(crate) fn takes_default_instructions(
+    text: &str,
+    synthesized: bool,
+    origin: crate::daemon::PromptOrigin,
+) -> bool {
+    !synthesized && origin != crate::daemon::PromptOrigin::Aoe && !is_slash_command(text)
+}
+
+fn is_slash_command(text: &str) -> bool {
+    text.split_whitespace().next().is_some_and(|token| {
+        token.strip_prefix('/').is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'))
+        })
+    })
+}
+
+/// `instructions` and a blank line before `text`, when the instructions are
+/// non-blank.
+fn prepend_instructions(instructions: Option<&str>, text: &str) -> String {
+    match instructions.map(str::trim) {
+        Some(i) if !i.is_empty() => format!("{i}\n\n{text}"),
+        _ => text.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::acp::supervisor::test_support::save_agent_record;
+
+    #[test]
+    fn default_instructions_prepend_cases() {
+        use crate::daemon::PromptOrigin::{Aoe, Dashboard};
+        // (text, synthesized, origin, takes)
+        let skip_cases = [
+            ("hi", false, Dashboard, true),
+            ("/clear", false, Dashboard, false),
+            ("  /compact", false, Dashboard, false),
+            ("/review foo", false, Dashboard, false),
+            ("/home/me/x.rs panics", false, Dashboard, true),
+            ("/tmp/a b", false, Dashboard, true),
+            ("hi", true, Dashboard, false),
+            ("hi", false, Aoe, false),
+        ];
+        for (text, synthesized, origin, takes) in skip_cases {
+            assert_eq!(
+                takes_default_instructions(text, synthesized, origin),
+                takes,
+                "{text} synthesized={synthesized} {origin:?}"
+            );
+        }
+
+        // (instructions, text, expected)
+        let cases = [
+            (Some("Be terse."), "hi", "Be terse.\n\nhi"),
+            (Some("  Be terse.\n"), "hi", "Be terse.\n\nhi"),
+            (Some("  \n"), "hi", "hi"),
+            (None, "hi", "hi"),
+        ];
+        for (instructions, text, expected) in cases {
+            assert_eq!(
+                prepend_instructions(instructions, text),
+                expected,
+                "{instructions:?}"
+            );
+        }
+    }
+
+    /// The default instructions decision is durable: once the first
+    /// `UserPromptSent` is pruned, a later prompt is not prefixed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_apply_once_across_event_retention() {
+        // (first text, session id, expected payloads)
+        let cases: [(&str, &str, bool, &[&str]); 4] = [
+            ("one", "retained", false, &["Be terse.\n\none", "two"]),
+            ("/compact", "retained-cmd", false, &["/compact", "two"]),
+            // A driven reset forwards no prompt, but still consumes the flag.
+            ("/clear", "retained-clear", false, &["two"]),
+            // A session that predates the setting arrives with the flag set (v072).
+            ("one", "retained-legacy", true, &["one", "two"]),
+        ];
+        for (first, id, sent, expected) in cases {
+            default_instructions_once_after_retention(first, id, sent, expected).await;
+        }
+    }
+
+    struct InstructionsFixture {
+        _home: crate::session::test_support::AppDirGuard,
+        _live: Option<std::os::unix::net::UnixListener>,
+        storage: crate::session::Storage,
+        store: Arc<crate::acp::event_store::EventStore>,
+        service: Arc<SessionService>,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        state: Arc<crate::server::state::AppState>,
+    }
+
+    async fn instructions_fixture(id: &str, sent_at_creation: bool) -> InstructionsFixture {
+        let home = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "[session]\ndefault_instructions = \"Be terse.\"\n").unwrap();
+        let mut row = structured_idle_row(id, "claude");
+        row.default_instructions_sent = sent_at_creation;
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|instances, _| {
+                instances.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(3).unwrap());
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            vec![row],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::clone(&store)),
+            |_| {},
+            |supervisor| supervisor,
+        );
+        let service = state.session_service.clone();
+        let prompts = service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        service.acp_supervisor.test_observe_native_ready(id).await;
+        let live = save_agent_record(id, "claude", true);
+        let mut record = crate::process::worker_registry::load_strict(id)
+            .unwrap()
+            .unwrap();
+        record.control_protocol_version =
+            Some(crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION);
+        record.runner_identity = crate::process::process_birth_identity(record.pid).unwrap();
+        crate::process::worker_registry::save(&record).unwrap();
+        InstructionsFixture {
+            _home: home,
+            _live: live,
+            storage,
+            store,
+            service,
+            prompts,
+            state,
+        }
+    }
+
+    /// Makes `sessions.json` a directory so store writes fail; dropping it
+    /// restores the file.
+    struct FailingStore {
+        path: std::path::PathBuf,
+        aside: std::path::PathBuf,
+    }
+
+    impl Drop for FailingStore {
+        fn drop(&mut self) {
+            std::fs::remove_dir(&self.path).unwrap();
+            std::fs::rename(&self.aside, &self.path).unwrap();
+        }
+    }
+
+    fn fail_store_writes(storage: &crate::session::Storage) -> FailingStore {
+        let path = storage.sessions_path().to_path_buf();
+        let aside = path.with_extension("json.aside");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        FailingStore { path, aside }
+    }
+
+    /// Delivers `text`; the prompt's journal seq, `None` when the append failed.
+    async fn send_text(service: &Arc<SessionService>, id: &str, text: &str) -> Option<u64> {
+        service
+            .send_classified_turn(
+                &SessionCaller::User,
+                id,
+                SendTurnRequest {
+                    resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+                    text,
+                    attachments: &[],
+                    woke_idle_dormant: false,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    no_revive: false,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                    origin_session: None,
+                    resume_reservation: None,
+                },
+                None,
+            )
+            .await
+            .expect("the turn is delivered")
+    }
+
+    async fn default_instructions_once_after_retention(
+        first: &'static str,
+        id: &'static str,
+        sent_at_creation: bool,
+        expected: &[&str],
+    ) {
+        let InstructionsFixture {
+            _home,
+            _live,
+            storage,
+            store,
+            service,
+            prompts,
+            ..
+        } = instructions_fixture(id, sent_at_creation).await;
+        let send = |text: &'static str| {
+            let service = Arc::clone(&service);
+            async move {
+                send_text(&service, id, text)
+                    .await
+                    .expect("the prompt is persisted")
+            }
+        };
+
+        send(first).await;
+        assert_eq!(store.first_user_prompt(id).as_deref(), Some(first));
+        assert!(storage
+            .load()
+            .unwrap()
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
+
+        // Retention pruning the first prompt, with the next prompt still retained.
+        store
+            .hold_writer()
+            .execute(
+                "DELETE FROM acp_events WHERE session_id = ?1 AND discriminant = 'UserPromptSent'",
+                [id],
+            )
+            .unwrap();
+
+        send("two").await;
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert_eq!(*prompts.lock().unwrap(), expected);
+
+        let on_disk = storage.load().unwrap();
+        assert!(on_disk
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A prompt whose journal append fails still reaches the worker raw and
+    /// consumes the flag once accepted, so the next prompt is not prefixed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_consumed_when_the_journal_append_fails() {
+        let id = "unjournaled";
+        let fx = instructions_fixture(id, false).await;
+        fx.store
+            .hold_writer()
+            .execute_batch(
+                "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                 BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+            )
+            .unwrap();
+        assert_eq!(send_text(&fx.service, id, "one").await, None);
+        assert!(fx
+            .service
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
+
+        fx.store
+            .hold_writer()
+            .execute_batch("DROP TRIGGER refuse_prompts")
+            .unwrap();
+        assert!(send_text(&fx.service, id, "two").await.is_some());
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A first prompt journaled before its classified receiver goes away
+    /// consumes the claim, so the retry reaches the next worker raw; one
+    /// neither journaled nor delivered leaves it for the retry.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_when_the_receiver_goes_after_publish() {
+        // (session id, journaled, classified, retry payload)
+        let cases = [
+            ("receiver-lost", true, true, "one"),
+            ("receiver-lost-unjournaled", false, true, "Be terse.\n\none"),
+            ("worker-lost-unjournaled", false, false, "Be terse.\n\none"),
+        ];
+        for (id, journaled, classified, expected) in cases {
+            default_instructions_after_the_receiver_goes(id, journaled, classified, expected).await;
+        }
+    }
+
+    async fn default_instructions_after_the_receiver_goes(
+        id: &'static str,
+        journaled: bool,
+        classified: bool,
+        expected: &str,
+    ) {
+        use std::time::Duration;
+        let fx = instructions_fixture(id, false).await;
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                     BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+                )
+                .unwrap();
+        }
+        let published = Arc::new(tokio::sync::Barrier::new(2));
+        fx.service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published));
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move {
+                service
+                    .send_classified_turn(
+                        &SessionCaller::User,
+                        id,
+                        SendTurnRequest {
+                            resume_authority:
+                                crate::process::worker_registry::ResumeAuthority::Automatic,
+                            text: "one",
+                            attachments: &[],
+                            woke_idle_dormant: false,
+                            prompt_ids: Vec::new(),
+                            synthesized: false,
+                            no_revive: false,
+                            origin: crate::daemon::PromptOrigin::Unknown,
+                            origin_session: None,
+                            resume_reservation: None,
+                        },
+                        classified.then(|| crate::acp::supervisor::Classified {
+                            agent: "claude".into(),
+                            profile: &crate::acp::agent_profiles::CLAUDE,
+                        }),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        fx.service.acp_supervisor.test_remove_worker(id).await;
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Err(ref e) if e.published()));
+        assert!(fx.prompts.lock().unwrap().is_empty());
+
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch("DROP TRIGGER refuse_prompts")
+                .unwrap();
+        }
+        let prompts = fx
+            .service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        fx.service
+            .acp_supervisor
+            .test_observe_native_ready(id)
+            .await;
+        send_text(&fx.service, id, "one").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*prompts.lock().unwrap(), [expected], "{id}");
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A failed claim write is retried by a later prompt, so a restart after
+    /// the retry lands does not see the session as fresh.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_claim_persists_after_a_failed_write() {
+        let id = "claim-retry";
+        let fx = instructions_fixture(id, false).await;
+        let failing = fail_store_writes(&fx.storage);
+        send_text(&fx.service, id, "one").await;
+        drop(failing);
+        assert!(!fx.storage.load().unwrap()[0].default_instructions_sent);
+
+        send_text(&fx.service, id, "two").await;
+        let restarted = fx.storage.load().unwrap();
+        assert!(restarted[0].default_instructions_sent);
+        *fx.service.instances.write().await = restarted;
+        send_text(&fx.service, id, "three").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two", "three"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// An ordinary disk reload after a failed claim write restores the old
+    /// flag in memory; the pending claim still keeps the next prompt raw.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_across_a_reload_after_a_failed_write() {
+        let id = "claim-reload";
+        let fx = instructions_fixture(id, false).await;
+        let failing = fail_store_writes(&fx.storage);
+        send_text(&fx.service, id, "one").await;
+        drop(failing);
+
+        reload_restores_the_unclaimed_flag(&fx).await;
+
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        assert!(fx.storage.load().unwrap()[0].default_instructions_sent);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A send dropped while its failed claim write is in flight still leaves
+    /// the claim pending, so a reload cannot give the next prompt the
+    /// instructions.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_when_the_send_drops_mid_claim() {
+        let id = "claim-cancel";
+        let fx = instructions_fixture(id, false).await;
+        let failing = fail_store_writes(&fx.storage);
+        // Holding the storage transition lock parks the claim write before it starts.
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let writes_parked = crate::session::StorageTransition::acquire_exclusive(&app_dir).unwrap();
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move { send_text(&service, id, "one").await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !fx.service.instances.read().await[0].default_instructions_sent {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim reaches its write");
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+
+        drop(writes_parked);
+        // The write's transaction holds the reload gate until it finishes.
+        drop(fx.service.disk_reload_guard().await);
+        drop(failing);
+        reload_restores_the_unclaimed_flag(&fx).await;
+
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["two"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A send dropped while its claim is parked still claims, so the next
+    /// prompt stays raw. An unjournaled prompt claims only after the worker
+    /// accepted it, so the claim cannot land without a delivery.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_when_the_send_drops_mid_claim_wait() {
+        // (session id, journaled, delivered prompts)
+        let cases: [(&str, bool, &[&str]); 2] = [
+            ("claim-cancel-early", true, &["two"]),
+            ("claim-cancel-unjournaled", false, &["one", "two"]),
+        ];
+        for (id, journaled, expected) in cases {
+            default_instructions_when_the_send_drops(id, journaled, expected).await;
+        }
+    }
+
+    async fn default_instructions_when_the_send_drops(
+        id: &'static str,
+        journaled: bool,
+        expected: &[&str],
+    ) {
+        use std::time::Duration;
+        let fx = instructions_fixture(id, false).await;
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                     BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+                )
+                .unwrap();
+        }
+        let published = Arc::new(tokio::sync::Barrier::new(2));
+        fx.service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published));
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move { send_text(&service, id, "one").await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        // Holding the persist lock parks the claim before its write starts.
+        let persist_lock = fx.service.persist_lock(id).await;
+        let held = Arc::clone(&persist_lock).lock_owned().await;
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        // The map, `persist_lock` and `held`, plus the parked claim's clone.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&persist_lock) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim waits on the persist lock");
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fx.storage.load().unwrap()[0].default_instructions_sent {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim lands on disk");
+        *fx.service.instances.write().await = fx.storage.load().unwrap();
+
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch("DROP TRIGGER refuse_prompts")
+                .unwrap();
+        }
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), expected, "{id}");
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// Reloads instances from disk, where the claim write never landed.
+    async fn reload_restores_the_unclaimed_flag(fx: &InstructionsFixture) {
+        let disk = fx.storage.load().unwrap();
+        assert!(!disk[0].default_instructions_sent);
+        let metadata = fx.state.canonical_metadata.read().await.clone();
+        crate::server::reload::reload_state_instances_from_disk(
+            &fx.state,
+            disk.into(),
+            Vec::new(),
+            crate::server::state::StatusSource::DiskOnly,
+            fx.state
+                .mutation_epoch
+                .load(std::sync::atomic::Ordering::SeqCst),
+            Ok(metadata),
+            Default::default(),
+        )
+        .await;
+        assert!(!fx.service.instances.read().await[0].default_instructions_sent);
+    }
 
     fn plugin_instance(plugin_id: &str, key: &str, payload_hash: &str) -> Instance {
         let mut inst = Instance::new("scheduled", "/tmp/aoe-2897-project");

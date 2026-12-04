@@ -753,11 +753,30 @@ impl AcpClient {
         mpsc::Sender<Event>,
         Arc<std::sync::Mutex<Vec<&'static str>>>,
     ) {
+        Self::fake_for_test_cmd_recording_with_prompts(session_id, Arc::default())
+    }
+
+    /// [`Self::fake_for_test_cmd_recording`] that also appends each prompt's text to `prompts`.
+    #[cfg(test)]
+    pub fn fake_for_test_cmd_recording_with_prompts(
+        session_id: AcpSessionId,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (
+        Self,
+        mpsc::Sender<Event>,
+        Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
         let cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = cmds.clone();
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
             let name = match cmd {
-                ClientCmd::Prompt(_) => "prompt",
+                ClientCmd::Prompt(input) => {
+                    prompts
+                        .lock()
+                        .expect("prompt record mutex")
+                        .push(steer::first_text_block(&input.blocks));
+                    "prompt"
+                }
                 ClientCmd::Cancel => "cancel",
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop => "force_stop",
@@ -1269,6 +1288,17 @@ impl AcpClient {
         text: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
+        self.send_prompt_as(text, text, attachments).await
+    }
+
+    /// Sends `text` to the agent while a refusal hands back `original`, so
+    /// text added to the prompt never reaches the transcript or Retry.
+    pub async fn send_prompt_as(
+        &self,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<(), AcpError> {
         self.ensure_available()?;
         use base64::Engine as _;
         if self.cmd_tx.is_none() {
@@ -1297,6 +1327,7 @@ impl AcpClient {
         self.send_cmd(ClientCmd::Prompt(PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+            original: (original != text).then(|| original.to_string()),
         }))
         .await
     }

@@ -2448,7 +2448,10 @@ async fn control_connection_loss_reattaches_the_live_runner_mid_command() {
         .attach(id.into(), held.home.clone(), vec![], false, None)
         .await
         .unwrap();
-    supervisor.send_prompt(id, "keep going", &[]).await.unwrap();
+    supervisor
+        .send_prompt(id, "keep going", "keep going", &[])
+        .await
+        .unwrap();
     held.await_prompt_started().await;
     // Shut down the daemon end of the attested connection, not the runner.
     let control = connected_control_socket(&held.real_control).expect("connected daemon socket");

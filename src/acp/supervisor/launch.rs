@@ -5915,7 +5915,7 @@ time.sleep(60)
             .await;
         fixture
             .supervisor
-            .send_prompt(id, "next explicit input", &[])
+            .send_prompt(id, "next explicit input", "next explicit input", &[])
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

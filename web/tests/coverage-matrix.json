@@ -594,6 +594,7 @@
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
         "src/components/__tests__/LiveTerminalView.compose.test.tsx",
         "src/components/__tests__/MobileTerminalToolbar.test.tsx",
+        "src/components/__tests__/TerminalTypingBar.test.tsx",
         "src/components/__tests__/ArrowJoystick.test.tsx",
         "src/components/settings/__tests__/MobileKeysSettings.test.tsx",
         "tests/live-terminal-forward-scrollbar.spec.ts",
@@ -612,8 +613,10 @@
         "web/src/components/TerminalSettings.tsx",
         "web/src/hooks/useHoldRepeat.ts",
         "web/src/lib/terminalToolbarKeys.ts",
-        "web/src/lib/arrowJoystick.ts"
-      ]
+        "web/src/lib/arrowJoystick.ts",
+        "web/src/components/TerminalTypingBar.tsx"
+      ],
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; the default key row no longer has a Compose key. A row that adds the key leaves the bar without one. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. A row stored before the default changed that still equals the old default follows the new one, once."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -1239,7 +1242,7 @@
         "web/src/components/settings/settingsSearchRows.ts",
         "web/src/components/settings/settingsSidebar.ts"
       ],
-      "notes": "A row is found by its label, the summary it shows, its section and its field, not by the developer description. #5838."
+      "notes": "A row is found by its label, the summary it shows, its section and its field, not by the developer description. A field's web_tab, when the dashboard knows it, picks the jump tab over its section's. #5838."
     },
     {
       "id": "suggestions.review-and-start",
@@ -1344,6 +1347,14 @@
         "web/src/components/settings/SchemaSection.tsx"
       ],
       "notes": "The Updates tab shows the Daemon port (`serve.port`) under a Daemon heading; editing it saves `{ serve: { port } }` through the normal settings path. Global only; a new value applies after a stop and start. The same block renders the Funnel port select (`serve.funnel_port`) from the schema with no web code of its own. Folder-ignore entries (`sandbox.volume_ignores`) are checked client-side from the schema's `volume_ignore_list` rule: an absolute path, a `:` or a `..` segment is rejected inline and not saved, while a relative entry such as node_modules saves as `{ sandbox: { volume_ignores } }`. Port mappings (`sandbox.port_mappings`) reject a port above 65535 on either side inline and keep the draft, while `65535:65535` saves as `{ sandbox: { port_mappings } }`."
+    },
+    {
+      "id": "settings.default-instructions",
+      "kind": "deferred",
+      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6169",
+      "risk": "low",
+      "reason": "Schema only: Default instructions (`session.default_instructions`) renders as a generic optional_text field with no web code of its own; that widget's save path is covered by settings.advanced-fold. Which prompt takes the text is covered by the Rust default_instructions tests in server::session_service.",
+      "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
       "id": "settings.global-migration-and-persistence",
@@ -3023,7 +3034,7 @@
         "web/src/components/Tooltip.tsx",
         "web/src/components/sidebar/SidebarToolbar.tsx"
       ],
-      "notes": "The View options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, Filter sessions with its Needs you toggle, and Plugin facets; the trigger marks the grouping and sort and shows a dot off the default (#5896). On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
+      "notes": "The View options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, and Filter sessions, which shows the filter bar; the trigger marks the grouping and sort and shows a dot off the default (#5896). On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
     },
     {
       "id": "sidebar.new-group",
@@ -3076,9 +3087,10 @@
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/SidebarViewMenu.tsx",
+        "web/src/components/sidebar/FilterMenu.tsx",
         "web/src/components/plugin/PluginSlots.tsx"
       ],
-      "notes": "A facet no row matches shows \"No Sessions match\" and names the plugin filters."
+      "notes": "Facets are sections of the filter bar's Filter menu. A facet no row matches shows \"No Sessions match\" and says nothing passes the filters."
     },
     {
       "id": "sidebar.filter-bar",
@@ -3088,9 +3100,12 @@
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/GroupLists.tsx",
-        "web/src/components/sidebar/SidebarGroupHeader.tsx"
+        "web/src/components/sidebar/SidebarGroupHeader.tsx",
+        "web/src/components/sidebar/FilterMenu.tsx",
+        "web/src/components/sidebar/FilterChips.tsx",
+        "web/src/components/sidebar/useMenuFilters.ts"
       ],
-      "notes": "The result line, header counts in Sessions on the result line's basis, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, Clear all clearing a plugin facet, and 44px phone targets."
+      "notes": "The result line, header counts in Sessions on the result line's basis, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, and 44px phone targets. The Filter menu (#6451): Status, Agent, Project and plugin facet checkboxes with counts on the result line's basis, a chip per pick that removes it and hands focus on, Escape closing the popover without reaching the app, Clear all clearing picks and facets, and a pick combining with the text."
     },
     {
       "id": "plugins.link-navigation",
@@ -3829,9 +3844,13 @@
       "id": "app-shell.panel-defaults",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/right-panel-persistence.spec.ts", "src/lib/__tests__/paneLayout.test.ts"],
+      "specs": [
+        "tests/right-panel-persistence.spec.ts",
+        "src/lib/__tests__/paneLayout.test.ts",
+        "src/lib/__tests__/panelDefaults.test.ts"
+      ],
       "components": ["web/src/App.tsx", "web/src/components/PanelControl.tsx", "web/src/components/TopBar.tsx"],
-      "notes": "Diff and terminal follow the Daemon's web.auto_open_* defaults (off) until the user changes a Session's tabs; nothing is saved on view, so a changed default reaches Sessions already viewed. A closed Diff shows its changed-file count."
+      "notes": "Diff and terminal follow the Daemon's web.auto_open_* settings until the user changes a Session's tabs; nothing is saved on view, so a changed default reaches Sessions already viewed. A closed Diff shows its changed-file count."
     },
     {
       "id": "devices",
@@ -6949,7 +6968,7 @@
         "web/src/lib/typedLine.ts",
         "web/src/lib/secretPrompt.ts"
       ],
-      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It is there, disabled, before the socket opens, so tmux's first size leaves room for it. While the keyboard is up the bar shows the line typed so far, which Enter, a special key, closing the keyboard or another window taking control clears. At a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, it shows that typing is hidden, keeps nothing typed, and the hidden inputs drop it when the prompt ends; a typed line that itself ends in 'password:' isn't taken for a prompt. With no key row below it, before the socket opens, the bar keeps the row's gap above the screen edge plus the home-indicator inset. #6433, #6470."
+      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It is there, disabled, before the socket opens, so tmux's first size leaves room for it. While the keyboard is up the bar shows the line typed so far, which Enter, a special key, closing the keyboard or another window taking control clears. At a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, it shows that typing is hidden, keeps nothing typed, and the hidden inputs drop it when the prompt ends; a typed line that itself ends in 'password:' isn't taken for a prompt. With no key row below it, before the socket opens, the bar keeps the row's gap above the screen edge plus the home-indicator inset. A Compose button beside it opens the compose sheet (see terminal.compose-and-keys). #6433, #6470."
     },
     {
       "id": "settings.search-empty-state",
@@ -6975,6 +6994,18 @@
         "web/src/lib/sessionRowChrome.ts"
       ],
       "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line keeps only the branch. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
+    },
+    {
+      "id": "sidebar.row-actions",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/sidebar-row-actions.spec.ts",
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/lib/__tests__/sessionRowChrome.test.ts"
+      ],
+      "components": ["web/src/components/sidebar/SessionRow.tsx", "web/src/lib/sessionRowChrome.ts"],
+      "notes": "A desktop Session row has a ⋯ ('Actions for <title>'), shown on hover, on focus and always on the open row, that opens the row's right-click menu; Shift+F10 or the ContextMenu key on a focused row opens it too, and closing returns focus to whichever opened it. The row stays lit while the pointer is on its ⋯. #6425."
     },
     {
       "id": "acp.queued-strip-edit-hint",

@@ -43,6 +43,15 @@ test.describe("Live terminal mobile controls", () => {
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
+  test("with the keyboard up, the bar's Compose moves typing into the sheet", async ({ page }) => {
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
+    await expect(page.getByLabel("Live terminal input")).toBeFocused();
+
+    await page.getByRole("button", { name: "Compose" }).tap();
+    await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
+  });
+
   for (const chord of ["Control+Enter", "Meta+Enter"]) {
     test(`${chord} pastes once and hands focus to the terminal`, async ({ page }) => {
       const handle = await openLiveTerminal(page, { mobile: true });
@@ -82,8 +91,11 @@ test.describe("Live terminal mobile controls", () => {
 
   test("the default key row fits one line, and an eight-key row still does not scroll", async ({ page }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
-    const row = ["Escape", "Tab", "Ctrl", "Paste from clipboard", "Compose"];
+    const row = ["Escape", "Tab", "Ctrl", "Paste from clipboard"];
     for (const name of [...row, "Enter"]) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
+    // Compose sits in the typing bar, not the row.
+    await expect(page.locator("[data-terminal-toolbar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
+    await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toBeVisible();
     await page.getByRole("button", { name: "Tab", exact: true }).tap();
     await expect.poll(() => handle.liveInput.map((b) => b.toString())).toContain("\t");
 
@@ -95,6 +107,9 @@ test.describe("Live terminal mobile controls", () => {
     await clickSidebarSession(page, "pinch-test");
     const enter = page.getByRole("button", { name: "Enter", exact: true });
     await expect(enter).toBeVisible();
+    // A row with its own Compose key leaves the bar without one.
+    await expect(page.getByRole("button", { name: "Compose", exact: true })).toHaveCount(1);
+    await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
     expect((await enter.boundingBox())!.width).toBeGreaterThanOrEqual(40);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   });

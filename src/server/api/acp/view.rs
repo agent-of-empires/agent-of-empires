@@ -7070,12 +7070,10 @@ mod tests {
         Ok(())
     }
 
-    /// The sandbox pre-flight leaves a switch that adopts a live pane to the launch, which never
-    /// sets up the container.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_sandboxed_switch_that_adopts_a_live_pane_skips_the_container_pre_flight(
+    async fn a_sandboxed_switch_with_an_unattested_live_pane_skips_container_preflight(
     ) -> anyhow::Result<()> {
         let home = crate::session::test_support::isolate_app_dir();
         let (_runtime, calls) =
@@ -7125,13 +7123,17 @@ mod tests {
         .into_response();
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 8192).await?;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
         let stored = crate::session::Storage::open_unwatched("default")?
             .load()?
             .into_iter()
             .find(|r| r.id == row.id)
             .unwrap();
         assert_eq!(stored.view, View::Terminal);
+        assert_eq!(
+            stored.terminal_handoff.as_ref().unwrap().stage,
+            HandoffStage::TerminalLaunchOwed
+        );
         assert_eq!(crate::tmux::first_pane_id(&name), live);
         assert!(
             std::fs::read_to_string(&calls)

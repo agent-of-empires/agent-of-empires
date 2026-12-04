@@ -27,7 +27,7 @@ use crate::acp::acp_client::rate_limit::{
 };
 use crate::acp::acp_client::reset::ResetSessionOutcome;
 use crate::acp::acp_client::session_identity::{ordered_native_request, OrderedRequestResult};
-use crate::acp::acp_client::steer::{first_text_block, SteerOutcome, SteerRequest};
+use crate::acp::acp_client::steer::{SteerOutcome, SteerRequest};
 use crate::acp::acp_client::watchdog::{
     silent_orphan_check_interval, silent_orphan_fast_grace, silent_orphan_grace,
     terminal_stop_reason, SilentOrphanWatchdog, SilentOrphanWatchdogConfig,
@@ -163,9 +163,11 @@ impl Session {
     /// Runs one operation. A connection-loss event is itself terminal; it does
     /// not manufacture a second `Stopped` or a peer prompt failure.
     pub(super) async fn run_prompt(&mut self, prompt: PromptInput) -> AcpResult<bool> {
+        let prompt_text = prompt.text();
         let PromptInput {
             blocks,
             attachments,
+            ..
         } = prompt;
         let shared = self.shared.clone();
         let publication = shared.state.publication.lock().await;
@@ -239,7 +241,7 @@ impl Session {
         let mut turn = Turn {
             epoch,
             preceding: Vec::new(),
-            prompt_text: first_text_block(&blocks),
+            prompt_text,
             prompt_attachments: attachments,
             flags: TurnFlags::default(),
             watchdog: SilentOrphanWatchdog::default(),

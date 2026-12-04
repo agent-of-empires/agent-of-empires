@@ -121,6 +121,8 @@ export interface WizardMockOptions {
   /** Per-profile settings keyed by the `?profile=` query param. */
   profileSettings?: Record<string, Record<string, unknown>>;
   docker?: boolean;
+  /** `/api/settings/schema` body; served when Settings opens and cached per page load. */
+  schema?: unknown[];
   /** `/api/groups` body. */
   groups?: unknown[];
   projects?: unknown[];
@@ -145,6 +147,7 @@ export async function mockWizardApis(page: Page, opts: WizardMockOptions = {}) {
     const profile = new URL(r.request().url()).searchParams.get("profile");
     return r.fulfill({ json: (profile && opts.profileSettings?.[profile]) || opts.settings || {} });
   });
+  await page.route("**/api/settings/schema", (r) => r.fulfill({ json: opts.schema ?? [] }));
   await page.route("**/api/profiles", (r) =>
     r.fulfill({ json: opts.profiles ?? [{ name: "default", is_default: true }] }),
   );

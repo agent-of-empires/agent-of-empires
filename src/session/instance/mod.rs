@@ -55,7 +55,7 @@ pub use execution::{
 mod flags;
 mod hooks;
 pub(crate) use hooks::HostHookApprovalRequired;
-pub(crate) use status_update::CAPTURE_FAILED_RULE;
+pub(crate) use status_update::{ModeEvidence, CAPTURE_FAILED_RULE};
 mod identity_sidecar;
 mod kill;
 mod last_error;
@@ -564,6 +564,11 @@ pub struct Instance {
     /// as its own session name and clears this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_launch_names_agent: bool,
+    /// The session's first prompt of any kind has decided whether it gets
+    /// `session.default_instructions`; never reset, so event retention cannot
+    /// make a later prompt look first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_instructions_sent: bool,
     /// Set once a terminal (non-ACP) smart-rename one-shot has produced output
     /// for this session, so the poller-driven trigger never respawns a title
     /// generator on every later turn. Set only after the one-shot returns
@@ -1083,6 +1088,10 @@ pub struct Instance {
     /// arrives (#3642).
     #[serde(skip)]
     pub detection: DetectionState,
+    /// The agent's mode as the last capture read it from the mode line under its input box. Carried
+    /// with `detection`, but outside it, so a change reaches the projection fingerprint.
+    #[serde(skip)]
+    pub agent_mode: Option<String>,
 
     /// Runtime-only `KEY=VALUE` pairs minted by
     /// `host_hooks.before_session` for the host launch currently being

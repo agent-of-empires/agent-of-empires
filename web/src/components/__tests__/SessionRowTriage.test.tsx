@@ -7,7 +7,7 @@ import type { SessionResponse } from "../../lib/types";
 import { OPEN_SESSION_EVENT } from "../../lib/sessionRoute";
 import { clearPendingSwitchAccount, getPendingSwitchAccount } from "../../lib/switchAccountTrigger";
 import { OPEN_SWITCH_AGENT_EVENT, consumePendingSwitchAgent } from "../../lib/switchAgentTrigger";
-import { firstRequest, makeSession, makeWorkspace, openRowMenu, renderRow, stubFetch } from "./fixtures";
+import { appEscape, firstRequest, makeSession, makeWorkspace, openRowMenu, renderRow, stubFetch } from "./fixtures";
 
 const ws = (over: Partial<SessionResponse> = {}) => makeWorkspace("w", [makeSession(over)]);
 const PAST = "2026-01-01T00:00:00Z";
@@ -627,5 +627,121 @@ describe("a row waiting for you", () => {
       expect(testId("sidebar-row-status-line")!.textContent, name).toBe(line);
       cleanup();
     }
+  });
+});
+
+describe("the row's ⋯", () => {
+  const actions = () => testId("sidebar-row-actions") as HTMLButtonElement | null;
+  const menuText = () => testId("sidebar-context-menu")?.textContent ?? null;
+  const nextFrame = () => act(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
+
+  it("shows on desktop rows with a menu, always on the open row, named for the row", () => {
+    // (case, session, row options, has ⋯, always visible)
+    const cases: [string, Partial<SessionResponse>, Parameters<typeof renderRow>[1], boolean, boolean][] = [
+      ["a row", {}, {}, true, false],
+      ["the open row", {}, { isActive: true }, true, true],
+      ["a compact row", {}, { compact: true }, false, false],
+      ["a deleting row", { status: "Deleting" }, {}, false, false],
+    ];
+    for (const [name, over, options, has, always] of cases) {
+      renderRow(ws(over), options);
+      expect(actions() !== null, name).toBe(has);
+      if (has) {
+        const label = testId("sidebar-session-row")!.querySelector(".truncate")!.textContent;
+        expect(actions()!.getAttribute("aria-label"), name).toBe(`Actions for ${label}`);
+        expect(actions()!.className.includes("opacity-0"), name).toBe(!always);
+      }
+      cleanup();
+    }
+  });
+
+  it("opens the right-click menu, and Escape from the menu or the ⋯ closes it with focus back on the ⋯", async () => {
+    renderRow(ws());
+    fireEvent.contextMenu(testId("sidebar-session-row")!);
+    const rightClick = menuText();
+    expect(rightClick).not.toBeNull();
+    fireEvent.keyDown(testId("sidebar-context-menu")!, { key: "Escape" });
+    expect(menuText()).toBeNull();
+
+    actions()!.focus();
+    fireEvent.click(actions()!, { detail: 0 });
+    expect(menuText()).toBe(rightClick);
+    expect(actions()!.getAttribute("aria-expanded")).toBe("true");
+    // The actions are a plain popup like the sidebar's others, not a menu.
+    expect(actions()!.getAttribute("aria-haspopup")).toBeNull();
+    await nextFrame();
+    const menu = testId("sidebar-context-menu")!;
+    expect(menu.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(menuText()).toBeNull();
+    expect(document.activeElement).toBe(actions());
+
+    fireEvent.click(actions()!, { detail: 1 });
+    expect(menuText()).toBe(rightClick);
+    fireEvent.keyDown(actions()!, { key: "Escape" });
+    expect(menuText()).toBeNull();
+
+    // A mouse open closed by a click elsewhere leaves focus where the click put it, not on the ⋯.
+    actions()!.blur();
+    fireEvent.click(actions()!, { detail: 1 });
+    expect(menuText()).toBe(rightClick);
+    await nextFrame();
+    fireEvent.click(document.body);
+    expect(menuText()).toBeNull();
+    expect(document.activeElement, "a mouse open gives the ⋯ no focus on close").toBe(document.body);
+  });
+
+  it("keeps Escape from the open actions to themselves, so it clears no file and closes no sheet", () => {
+    const row = () => testId("sidebar-session-row")!;
+    const firstAction = () => testId("sidebar-context-menu")!.querySelector<HTMLElement>("button:not([disabled])")!;
+    // (where Escape is pressed, open the actions first, whether the app's Escape runs)
+    const cases: [string, () => HTMLElement, boolean, boolean][] = [
+      ["the ⋯", () => actions()!, true, false],
+      ["the row", row, true, false],
+      ["an action", firstAction, true, false],
+      ["the row with the actions closed", row, false, true],
+    ];
+    for (const [name, target, open, reachesApp] of cases) {
+      const onEscape = appEscape();
+      renderRow(ws());
+      if (open) fireEvent.click(actions()!, { detail: 1 });
+      fireEvent.keyDown(target(), { key: "Escape" });
+      expect(onEscape.mock.calls.length, name).toBe(reachesApp ? 1 : 0);
+      expect(menuText(), name).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("puts focus on the row when its menu closes after the ⋯ was hidden, as at phone width", async () => {
+    renderRow(ws());
+    const opener = actions()!;
+    opener.focus();
+    fireEvent.click(opener, { detail: 0 });
+    await nextFrame();
+    expect(testId("sidebar-context-menu")!.contains(document.activeElement)).toBe(true);
+    opener.checkVisibility = () => false;
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(menuText()).toBeNull();
+    expect(document.activeElement).toBe(testId("sidebar-session-row"));
+  });
+
+  it.each([
+    ["Shift+F10", { key: "F10", shiftKey: true }],
+    ["the ContextMenu key", { key: "ContextMenu" }],
+  ])("%s on a focused row opens the menu; closing it puts focus back on the row", async (_n, key) => {
+    renderRow(ws());
+    const row = testId("sidebar-session-row")!;
+    expect(row.getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
+    row.focus();
+    expect(fireEvent.keyDown(row, key)).toBe(false);
+    expect(menuText()).not.toBeNull();
+    await nextFrame();
+    expect(testId("sidebar-context-menu")!.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement, "focus skips the phone-only close button").not.toBe(
+      testId("sidebar-context-menu-close"),
+    );
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(menuText()).toBeNull();
+    expect(document.activeElement).toBe(row);
   });
 });
