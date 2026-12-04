@@ -100,6 +100,28 @@ pub(super) const UNKNOWN_ERROR_WINDOW_NEVER_PRESENT: std::time::Duration =
 pub(super) const UNKNOWN_ERROR_WINDOW_CONFIRMED_PRESENT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
+impl Instance {
+    /// Unknown on a live pane whose agent cannot report status, such as a shell or a custom
+    /// agent with neither `agent_detect_as` nor status rules. Clients show it as running.
+    pub fn is_live_without_detection(&self) -> bool {
+        if self.status != Status::Unknown {
+            return false;
+        }
+        let tool = crate::tmux::status_rules::detection_tool(
+            &self.source_profile,
+            &self.tool,
+            &self.detect_as,
+        );
+        let detected = tool == "prime-agent"
+            || crate::tmux::detect::has_manifest(&tool)
+            || crate::tmux::status_rules::has_rules(&self.source_profile, &tool)
+            || crate::agents::get_agent(&tool).is_some()
+            || crate::plugin::bundled_agents::definition(&tool).is_some()
+            || crate::plugin::agent_integration::configured(self);
+        !detected
+    }
+}
+
 /// A passively detected status transition queued for a batched disk write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PassiveStatusPatch {
@@ -143,5 +165,27 @@ mod tests {
         }
         assert_eq!(Status::from_api_str(""), None);
         assert_eq!(Status::from_api_str("Hibernating"), None);
+    }
+
+    #[test]
+    fn only_an_agent_without_detection_reads_unknown_as_live() {
+        let cases = [
+            ("my-shell", "", Status::Unknown, true),
+            ("my-shell", "", Status::Idle, false),
+            ("my-shell", "claude", Status::Unknown, false),
+            ("claude", "", Status::Unknown, false),
+        ];
+        for (tool, detect_as, status, want) in cases {
+            let mut inst = Instance::new("s", "/tmp");
+            inst.source_profile = "live-without-detection-test".into();
+            inst.tool = tool.into();
+            inst.detect_as = detect_as.into();
+            inst.status = status;
+            assert_eq!(
+                inst.is_live_without_detection(),
+                want,
+                "{tool} {detect_as:?} {status:?}"
+            );
+        }
     }
 }
