@@ -3,7 +3,9 @@
 #
 # Usage: GH_TOKEN=... GITHUB_REPOSITORY=owner/repo require-green-workflows.sh <sha>
 # Waits for runs still in progress. WAIT_TIMEOUT_SECONDS (default 1800) bounds
-# the wait and POLL_SECONDS (default 30) the poll interval.
+# the wait and POLL_SECONDS (default 30) the poll interval. A missing or
+# cancelled run is fixed with `gh workflow run <wf> --ref <tag or branch at SHA>`;
+# the workflow file at that ref needs the workflow_dispatch trigger.
 set -euo pipefail
 
 SHA="${1:?usage: $0 <sha>}"
@@ -46,7 +48,7 @@ judge() {
   case "$state" in
     success) return 0 ;;
     cancelled)
-      echo "::error::$wf was cancelled on $SHA ($url). Push-group concurrency cancels a run when a newer push lands; re-run $wf on this SHA, then rerun this job."
+      echo "::error::$wf was cancelled on $SHA ($url). Push-group concurrency cancels a run when a newer push lands; run 'gh workflow run $wf --ref <tag or branch at $SHA>' (the workflow file at that ref needs the workflow_dispatch trigger), then rerun this job."
       return 1
       ;;
     running | missing) return 2 ;;
@@ -70,7 +72,7 @@ while :; do
         pending=1
         waiting+=("Waiting for $wf on $SHA (status: $detail)")
         if [ "$state" = missing ]; then
-          timeouts+=("::error::No $wf run found for $SHA (push or workflow_dispatch; merge_group runs do not count). Run it on this commit, then rerun this job.")
+          timeouts+=("::error::No $wf run found for $SHA (push or workflow_dispatch; merge_group runs do not count). Run 'gh workflow run $wf --ref <tag or branch at $SHA>' (the workflow file at that ref needs the workflow_dispatch trigger), then rerun this job.")
         else
           timeouts+=("::error::$wf is still $detail on $SHA after ${TIMEOUT}s ($url).")
         fi
