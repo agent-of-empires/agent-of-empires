@@ -204,7 +204,7 @@ The local TUI and local `aoe acp` commands use the owner-verified Unix API, not 
 
 ### Running under systemd or launchd
 
-`aoe daemon start|stop|status|restart` are the `aoe serve`, `--stop`, `--status` and `--restart` controls. `aoe serve` starts the Daemon in the background; the deprecated `--daemon` does the same without opening a browser. To let the OS own the daemon instead, run `aoe serve --foreground --no-open` from a service unit, with no exposure flags. Substitute the absolute path from `command -v aoe`.
+`aoe daemon start|stop|status|restart` are the `aoe serve`, `--stop`, `--status` and `--restart` controls. `aoe serve` starts the Daemon in the background; the deprecated `--daemon` does the same without opening a browser. It stays in the foreground instead when `NOTIFY_SOCKET` is set, when it runs as a container's PID 1, and under a launchd job (an `XPC_SERVICE_NAME` other than `0` or an `application.` name). To let the OS own the daemon instead, run `aoe serve --foreground --no-open` from a service unit, with no exposure flags. Substitute the absolute path from `command -v aoe`.
 
 `~/.config/systemd/user/aoe.service`, enabled with `systemctl --user enable --now aoe.service`:
 
