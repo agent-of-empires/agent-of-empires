@@ -96,6 +96,8 @@ pub enum AdapterError {
     NpmUnavailable(PathBuf),
     #[error("npm ci exited with {0}")]
     NpmFailed(String),
+    #[error("npm ci did not finish within {}s", .0.as_secs())]
+    NpmTimedOut(std::time::Duration),
     #[error("adapter binary `{0}` missing after install")]
     BinaryMissing(String),
     #[error("`{adapter}` needs Node {major}.{minor} or newer to run its sources; found {found}")]
@@ -225,8 +227,13 @@ pub fn installation_is_current(app_dir: &Path, binary: &str) -> bool {
 }
 
 /// Install (or upgrade) one pinned adapter into the data dir using `node`'s
-/// npm.
-pub fn install(app_dir: &Path, node: &ResolvedNode, binary: &str) -> Result<(), AdapterError> {
+/// npm. With `timeout`, npm's process group is killed once it passes.
+pub fn install(
+    app_dir: &Path,
+    node: &ResolvedNode,
+    binary: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), AdapterError> {
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serialized = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
     let adapter = lookup(binary).ok_or_else(|| AdapterError::UnknownAdapter(binary.to_string()))?;
@@ -276,7 +283,14 @@ pub fn install(app_dir: &Path, node: &ResolvedNode, binary: &str) -> Result<(), 
     // The npm CLI itself is `#!/usr/bin/env node`; make sure the resolved
     // node is reachable when it is not already on PATH.
     prepend_dir_to_path(&mut cmd, node.path.parent());
-    let status = cmd.status().inspect_err(|_| {
+    let status = match timeout {
+        Some(limit) => crate::process::run_status_with_timeout_process_group(&mut cmd, limit, None)
+            .map(|status| status.ok_or(AdapterError::NpmTimedOut(limit))),
+        None => cmd.status().map(Ok),
+    }
+    .map_err(AdapterError::from)
+    .and_then(std::convert::identity)
+    .inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&tmp);
     })?;
     if !status.success() {
@@ -532,6 +546,40 @@ mod tests {
         assert_eq!(program, node_bin);
         assert_eq!(args[0], npm_cli.to_string_lossy());
         assert_eq!(&args[1..], &["ci", "--no-audit", "--no-fund"]);
+    }
+
+    /// A bounded install kills an npm that outlives its timeout and leaves no staging dir.
+    #[cfg(unix)]
+    #[test]
+    fn install_kills_npm_past_its_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("node");
+        let node_bin = root.join("bin").join("node");
+        std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        std::fs::write(&node_bin, b"#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_cli = root.join("lib/node_modules/npm/bin/npm-cli.js");
+        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
+        std::fs::write(&npm_cli, b"").unwrap();
+        let node = ResolvedNode {
+            path: node_bin,
+            version: "v99.0.0".to_string(),
+            source: NodeSource::Bundled,
+        };
+        let app_dir = tmp.path().join("app");
+        let limit = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let result = install(&app_dir, &node, "codex-acp", Some(limit));
+        assert!(
+            matches!(result, Err(AdapterError::NpmTimedOut(d)) if d == limit),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let staged: Vec<_> = std::fs::read_dir(bundled_adapters_dir(&app_dir))
+            .unwrap()
+            .collect();
+        assert!(staged.is_empty(), "{staged:?}");
     }
 
     #[test]

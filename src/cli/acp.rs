@@ -589,7 +589,7 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
     let mut all_installed = true;
     for binary in wanted {
         println!("Installing bundled ACP adapter {binary}...");
-        match crate::acp::adapters::install(app_dir, &node, binary) {
+        match crate::acp::adapters::install(app_dir, &node, binary, None) {
             Ok(()) => println!("{binary} ready."),
             Err(e) => {
                 println!("{binary} install failed: {e}");

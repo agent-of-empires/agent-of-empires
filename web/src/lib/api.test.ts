@@ -1423,6 +1423,11 @@ describe("installAgentAdapter", () => {
       { message: "npm ci failed.", retry: true },
     ],
     ["proxy timeout", new Response("", { status: 524 }), { message: "Server returned 524", retry: true }],
+    [
+      "stalled download or npm run",
+      json({ error: "install_timeout", message: "`npm ci` did not finish within 180s." }, 504),
+      { message: "`npm ci` did not finish within 180s.", retry: true },
+    ],
   ])("maps %s", async (_name, response, expected) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.installAgentAdapter("my agent")).toEqual(expected);
