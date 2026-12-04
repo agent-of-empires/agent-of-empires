@@ -3380,6 +3380,17 @@ mod tests {
         assert_eq!(fresh.acp_load_session_capable, Some(true));
     }
 
+    #[test]
+    fn merge_runtime_fields_does_not_carry_the_terminal_pre_flight_into_the_stored_row() {
+        let mut prior = Instance::new("seed", "/tmp/seed");
+        prior.terminal_destination_preflight = true;
+
+        let mut fresh = Instance::new("seed", "/tmp/seed");
+        merge_runtime_fields(prior, &mut fresh);
+
+        assert!(!fresh.terminal_destination_preflight);
+    }
+
     /// `plugin_revival_pending` is `#[serde(skip)]`, so every 2s status-poll tick's fresh
     /// disk load defaults it to `false`; without carrying it here, a revival slower than one
     /// tick would silently stop counting toward its plugin's concurrency cap.

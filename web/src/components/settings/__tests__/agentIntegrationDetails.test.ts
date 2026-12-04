@@ -2,6 +2,28 @@ import { describe, expect, it } from "vitest";
 import { agentIntegrationDetails, displayAgentText } from "../agentIntegrationDetails";
 
 describe("agentIntegrationDetails", () => {
+  it("shows a profile change on an otherwise identical integration", () => {
+    const base = { tool: "agent", replies: false };
+    const before = agentIntegrationDetails(base);
+    const after = agentIntegrationDetails({
+      ...base,
+      profile: {
+        skills: true,
+        card_aliases: { read: ["Open"] },
+        special_titles: { workflow_names: ["Flow"] },
+        memory_path_regex: "memory/[a-z]+$",
+      },
+    });
+    expect(after).toEqual([
+      "profile: skills",
+      "profile read cards: Open",
+      "profile workflow titles: Flow",
+      "profile memory path regex (runs in the browser): memory/[a-z]+$",
+      "native replies: no",
+    ]);
+    expect(before).toEqual(["native replies: no"]);
+  });
+
   it("discloses launch, detection and fallback behavior safely", () => {
     expect(
       agentIntegrationDetails({
