@@ -63,6 +63,8 @@ Renaming a profile in either Settings surface refreshes the served-profile
 authority before an implicit wizard reads profile settings or projects. Failed
 refreshes keep Launch disabled and offer Retry server profile without discarding edits.
 
+Closing a plain New session without launching keeps what you entered (the First message, project, agent, and any More options you changed) as a draft in this browser; the next plain New session opens with it, and launching clears it. A suggestion's form, or one reopened from a failure, neither uses nor replaces the draft.
+
 A plain New session opens on the project you last launched from this browser, or on Scratch if that session was a scratch one. With nothing to remember it picks your only registered Project, if there is just one; otherwise the Project chip reads **Choose a project**, and Launch opens the Project panel instead of creating the session.
 
 A suggestion's **Start with changes** fills the **First message** with its editable prompt, shown in either view and focused; it is sent to the agent once it is ready. In the Terminal view a custom agent, or one with a command override, never receives it, so the form says so under it. See [Suggested sessions](../suggested-sessions.md).
