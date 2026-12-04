@@ -117,6 +117,11 @@ impl ListPicker {
         self.active
     }
 
+    /// Reopen with the items, filter and highlight it closed with.
+    pub fn reopen(&mut self) {
+        self.active = true;
+    }
+
     pub fn activate(&mut self, items: Vec<String>) {
         self.active = true;
         self.items = items;
