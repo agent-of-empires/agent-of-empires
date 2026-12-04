@@ -88,6 +88,7 @@ describe("SessionWizard last-project memory", () => {
     ["picks the only registered project when nothing is remembered", null, ["/src/app"], "Project: app"],
     ["leaves the choice open with two projects", null, ["/src/app", "/src/api"], "Project: Choose a project"],
     ["keeps a remembered Scratch over the only project", "scratch", ["/src/app"], "Project: Scratch"],
+    ["keeps the last launched project over the only project", "/tmp/remembered", ["/src/app"], "Project: remembered"],
   ])("%s", async (_label, stored, paths, chip) => {
     if (stored) localStorage.setItem(PROJECT_KEY, stored);
     fetchProjects.mockResolvedValue(paths.map(project));
@@ -204,27 +205,35 @@ describe("SessionWizard last-project memory", () => {
 
     const projectChip = () => screen.getByTestId("wizard-project-row");
     const labelled = (label: string) => () => screen.getByLabelText(label);
-    it.each<[string, () => void, WizardPrefill | undefined, boolean, () => HTMLElement]>([
-      [
-        "a remembered project",
-        () => localStorage.setItem(PROJECT_KEY, "/tmp/remembered"),
-        undefined,
-        false,
-        projectChip,
-      ],
-      ["no project", () => {}, undefined, false, projectChip],
+    const remember = () => localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
+    const structured = [{ name: "claude", display_name: "claude", installed: true, acp_capable: true }];
+    it.each<[string, () => void, WizardPrefill | undefined, boolean, unknown[], () => HTMLElement]>([
+      ["a remembered project, Terminal only", remember, undefined, false, [], projectChip],
+      ["a remembered project, Structured", remember, undefined, false, structured, labelled("First message")],
+      ["no project, Structured", () => {}, undefined, false, structured, projectChip],
       [
         "More options open",
         () => localStorage.setItem("aoe-new-session-more-options", "1"),
         undefined,
         false,
+        [],
         projectChip,
       ],
-      ["a suggestion's prompt", () => {}, { path: "/tmp/other", initialPrompt: "do it" }, false, labelled("Prompt")],
-      ["a name-only form", () => {}, undefined, true, labelled("Title")],
-    ])("focuses the right control with %s", (_label, setup, prefill, nameOnly, target) => {
+      [
+        "a suggestion's prompt",
+        () => {},
+        { path: "/tmp/other", initialPrompt: "do it" },
+        false,
+        [],
+        labelled("First message"),
+      ],
+      ["a name-only form", () => {}, undefined, true, structured, labelled("Title")],
+    ])("focuses the right control with %s", async (_label, setup, prefill, nameOnly, agents, target) => {
       setup();
+      fetchProfileAgents.mockResolvedValue(agents);
       renderWizard(prefill, nameOnly);
+      await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
+      await act(async () => {});
       expect(document.activeElement).toBe(target());
     });
   });

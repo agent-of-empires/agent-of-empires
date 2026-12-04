@@ -100,7 +100,8 @@ test.describe("essentials", () => {
     // Scoped: the sidebar row behind the modal shows the same path.
     await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(wizard(page).getByRole("button", { name: /Launch session/ })).toBeEnabled();
-    await expect(wizard(page).getByTestId("wizard-project-row")).toBeFocused();
+    // A Structured session with its project chosen starts on the First message.
+    await expect(wizard(page).getByLabel("First message")).toBeFocused();
   });
 
   test("wizard overlay outranks the z-50 tooltip layer on mobile", async ({ page }) => {
@@ -139,7 +140,7 @@ test.describe("modal focus", () => {
       .getByRole("button", { name: /New session in /i });
     await opener.click();
     const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toBeFocused();
+    await expect(w.getByLabel("First message")).toBeFocused();
     const insideWizard = () => page.evaluate(() => !!document.activeElement?.closest('[data-testid="session-wizard"]'));
 
     // Focus left behind the overlay enters the wizard on Tab.
