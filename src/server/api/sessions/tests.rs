@@ -18682,6 +18682,53 @@ async fn project_current(state: &Arc<AppState>) -> Vec<SessionResponse> {
     project_sessions(state, &workers).await
 }
 
+/// A new Structured session's worker comes up as its first start, which the sidebar reads as
+/// Starting rather than Resuming.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_created_structured_session_lists_its_worker_as_a_first_start() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|state| state.has_acknowledged_agent_hooks = true)
+        .unwrap();
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let launcher: crate::acp::supervisor::Launcher = {
+        let (entered, release) = (entered.clone(), release.clone());
+        Arc::new(move |_config, _id| {
+            let (entered, release) = (entered.clone(), release.clone());
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Err(crate::acp::acp_client::AcpError::Spawn("released".into()))
+            })
+        })
+    };
+    let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, created) = post_create(
+        &state,
+        serde_json::json!({
+            "title": "first", "path": "", "tool": "claude",
+            "scratch": true, "view": "structured", "profile": "test",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the worker start reaches the launcher");
+    let listed = project_current(&state).await;
+    let row = listed
+        .iter()
+        .find(|session| session.id == created["id"])
+        .unwrap();
+    let row = serde_json::to_value(row).unwrap();
+    assert_eq!(row["acp_worker_start"]["kind"], "first_start", "{row}");
+    release.notify_one();
+}
+
 // The projection reports the caller's worker snapshot, not a fresh read, so a
 // recorded snapshot always matches what was published.
 #[tokio::test]
