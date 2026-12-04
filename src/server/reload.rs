@@ -1467,7 +1467,7 @@ pub(super) async fn reload_state_instances_from_disk(
 
 /// Hash of everything a reload can change that the projection reads from rows and the cache.
 /// The `Debug` output covers every field by default; the poll bookkeeping the projection never
-/// reads (`detection.captured_at` is restamped on every poll) is cleared first.
+/// reads (`detection.captured_at` changes with every capture) is cleared first.
 fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
     use std::fmt::Write as _;
     use std::hash::{Hash as _, Hasher as _};

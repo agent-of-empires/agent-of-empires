@@ -1079,8 +1079,7 @@ impl Instance {
         let Some(candidate) = detection.status else {
             // The screen is an agent-owned viewer; the last known status
             // stands rather than being overwritten by what a pager shows.
-            self.detection.activity = activity;
-            self.detection.captured_at = Some(captured_at);
+            self.stamp_capture(capture_ok, activity, captured_at);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
             if capture_ok {
@@ -1131,8 +1130,7 @@ impl Instance {
                 self.last_error.clear();
             }
         }
-        self.detection.activity = activity;
-        self.detection.captured_at = Some(captured_at);
+        self.stamp_capture(capture_ok, activity, captured_at);
         self.detection.rule = Some(detection.rule);
         self.detection.observation_key = observation_key;
         if capture_ok {
@@ -1143,6 +1141,12 @@ impl Instance {
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
             self.title, detection.rule, candidate, detection.visible, self.status);
         mode_evidence
+    }
+
+    /// A failed capture read nothing, so it leaves no stamp a later poll could skip on.
+    fn stamp_capture(&mut self, capture_ok: bool, activity: Option<i64>, captured_at: i64) {
+        self.detection.activity = activity.filter(|_| capture_ok);
+        self.detection.captured_at = capture_ok.then_some(captured_at);
     }
 
     /// What a poll saw of the pane a mode came from. Ownership is looked up only when there is a
@@ -1757,15 +1761,39 @@ provider_versions = ["^18"]
             assert_eq!(wrapped.agent_mode.as_deref(), mode, "{case}");
         }
 
-        // A capture that fails shows nothing, so the last read stands, then and on the skip after.
+        // A capture that fails shows nothing, so the last read stands, and leaves nothing to skip on:
+        // the screen that changed meanwhile is read at the same activity.
         settle(&mut inst);
         let gone = tmux::Session::generate_name("aoe_test_mode_gone", "mode-gone");
         let moved = live_pane_metadata(&session_name, "claude", activity.map(|a| a + 1));
-        for case in ["failed capture", "failed capture, skipped after"] {
+        for case in ["failed capture", "failed capture, retried after"] {
             cache.force_present(&[gone.as_str()]);
             inst.update_status_with_metadata_inner(Some(&moved), Some(&gone));
             assert_eq!(inst.agent_mode.as_deref(), Some("auto mode on"), "{case}");
         }
+        let plan_file = home.path().join("plan.txt");
+        std::fs::write(
+            &plan_file,
+            pane.replace("\u{23f5}\u{23f5} auto mode on", "\u{23f8} plan mode on"),
+        )
+        .expect("write plan fixture");
+        let plan_name = tmux::Session::generate_name("aoe_test_mode_plan", "mode-plan");
+        let _plan = spawn_pane(
+            &plan_name,
+            &format!("cat {}; sleep 300", shell_quote(&plan_file)),
+        );
+        assert!(wait_for_pane(&plan_name, "plan mode on"));
+        let plan_moved = live_pane_metadata(&plan_name, "claude", activity.map(|a| a + 1));
+        cache.force_present(&[plan_name.as_str()]);
+        inst.update_status_with_metadata_inner(Some(&plan_moved), Some(&plan_name));
+        assert_eq!(
+            (
+                inst.detection.rule != Some("screen_unchanged"),
+                inst.agent_mode.as_deref()
+            ),
+            (true, Some("plan mode on")),
+            "after a failed capture, the same activity reads the screen"
+        );
 
         // A viewer's screen is judged before its status return, like any read.
         let viewer = home.path().join("viewer.txt");
