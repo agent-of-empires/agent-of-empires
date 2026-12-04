@@ -157,6 +157,12 @@ fn drop_if_stale(state: &mut Option<ResolvedBeforeStart>, fingerprint: u64) {
     }
 }
 
+/// A switch's pre-flight found a running container built for another tool: the live
+/// Structured runner's. The destination's replaces it only after retirement.
+#[derive(Debug, thiserror::Error)]
+#[error("the sandbox container of the running agent cannot be replaced before the switch")]
+pub(crate) struct DestinationContainerDeferred;
+
 /// What the sandbox login admission of a launch ran with, kept on the row for the come-up
 /// of that launch. The request's environment may hold a key: it is never printed.
 #[derive(Clone)]
@@ -526,6 +532,9 @@ impl Instance {
                     session = %self.id,
                     "removing sandbox container built for another tool; it will be recreated"
                 );
+                if self.terminal_destination_preflight && container.is_running()? {
+                    return Err(DestinationContainerDeferred.into());
+                }
                 checkpoint()?;
                 container.remove(true)?;
             } else if let Err(error) = reloaded {
@@ -1448,6 +1457,11 @@ impl Instance {
         if let (Some(workdir), Some(sandbox)) = (live, self.sandbox_info.as_mut()) {
             sandbox.container_workdir = Some(workdir);
         }
+    }
+
+    /// Adopts the workdir of this session's live container without persisting it.
+    pub(crate) fn adopt_live_container_workdir(&mut self) {
+        self.reconcile_container_workdir(&containers::DockerContainer::from_session_id(&self.id));
     }
 
     /// Get the container working directory for this instance.

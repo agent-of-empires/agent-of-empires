@@ -182,13 +182,15 @@ async fn capabilities_get() -> Result<Value, DispatchError> {
                 })
                 .unwrap_or_default();
             models.sort_by(|a, b| a.id.cmp(&b.id));
+            let profile = crate::acp::agent_profiles::resolve(&id);
             let mut modes: Vec<AcpModeCapability> = entry
                 .map(|e| {
                     choices(e, ConfigOptionCategory::Mode)
                         .map(|choice| AcpModeCapability {
                             id: choice.value.clone(),
                             display_name: choice.name.clone(),
-                            approval_class: match classify_mode(&id, Some(&choice.value), entry) {
+                            approval_class: match classify_mode(profile, Some(&choice.value), entry)
+                            {
                                 ModeDecision::Class(class) => class,
                                 // Advertised modes always classify; fail
                                 // closed if that invariant ever breaks.
@@ -346,7 +348,10 @@ async fn admit_and_create(
     }
 
     // Host-side approval classification; the plugin cannot self-label.
-    let class = match classify_mode(&req.agent_id, req.mode_id.as_deref(), entry) {
+    // Only the core profile classifies: a plugin profile, a custom agent or an ACP command
+    // override cannot make an agent reviewed.
+    let profile = crate::acp::agent_profiles::resolve(&req.agent_id);
+    let class = match classify_mode(profile, req.mode_id.as_deref(), entry) {
         ModeDecision::Class(class) => class,
         ModeDecision::UnknownMode => {
             return Err(DispatchError::with_kind(

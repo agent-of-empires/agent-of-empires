@@ -238,6 +238,11 @@ export function workspaceAttentionCount(
   return n;
 }
 
+/** The Waiting Sessions among those `workspaceAttentionCount` counts. */
+export function workspaceWaitingCount(ws: Workspace): number {
+  return ws.sessions.filter((s) => s.status === "Waiting" && sessionNeedsAttention(s)).length;
+}
+
 /** The Error Sessions among those `workspaceAttentionCount` counts. */
 export function workspaceErrorCount(ws: Workspace): number {
   return ws.sessions.filter((s) => s.status === "Error" && sessionNeedsAttention(s)).length;
