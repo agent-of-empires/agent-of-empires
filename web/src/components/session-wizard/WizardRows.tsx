@@ -75,12 +75,13 @@ export function NavRow({
         highlightClass(highlight) || "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-brand-600"
       }`}
     >
+      {/* Chromium names the label's flex item apart ("Project : x"), so the name is in the value's. */}
       <Label>
-        {label}
-        <span className="sr-only">: </span>
+        <span aria-hidden="true">{label}</span>
       </Label>
       <span className="flex-1 min-w-0 truncate text-[15px] md:text-sm font-mono text-text-primary">
-        {value || <span className="text-text-dim">{placeholder}</span>}
+        {/* The space stays outside: accessible-name tools trim it from the hidden span. */}
+        <span className="sr-only">{label}:</span> {value || <span className="text-text-dim">{placeholder}</span>}
       </span>
       <Chevron />
     </button>

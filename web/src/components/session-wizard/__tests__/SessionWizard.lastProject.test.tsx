@@ -95,7 +95,7 @@ describe("SessionWizard last-project memory", () => {
     const { getByTestId } = renderWizard();
     await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
     await act(async () => {});
-    expect(getByTestId("wizard-project-row").textContent).toBe(row);
+    expect(screen.getByRole("button", { name: row })).toBe(getByTestId("wizard-project-row"));
   });
 
   it.each<[string, Record<string, unknown>, boolean]>([
@@ -154,7 +154,7 @@ describe("SessionWizard last-project memory", () => {
     for (const prefill of [undefined, { group: "alpha" }]) {
       createSession.mockClear();
       const { getByText, getByTestId } = renderWizard(prefill);
-      expect(getByTestId("wizard-project-row").textContent).toBe("Project: Scratch");
+      expect(screen.getByRole("button", { name: "Project: Scratch" })).toBe(getByTestId("wizard-project-row"));
       await clickLaunch(getByText);
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
       expect(createSession.mock.calls[0][0]).toMatchObject({ path: "", scratch: true });
@@ -168,7 +168,7 @@ describe("SessionWizard last-project memory", () => {
   ])("a remembered Scratch yields to %s", (_label, prefill, row) => {
     localStorage.setItem(PROJECT_KEY, "scratch");
     const { getByTestId } = renderWizard(prefill);
-    expect(getByTestId("wizard-project-row").textContent).toBe(row);
+    expect(screen.getByRole("button", { name: row })).toBe(getByTestId("wizard-project-row"));
   });
 
   it.each(["click", "shortcut"])(
@@ -178,7 +178,7 @@ describe("SessionWizard last-project memory", () => {
       localStorage.setItem(PROJECT_KEY, "not a path");
       const { getByText, getByTestId, findByRole } = renderWizard();
 
-      expect(getByTestId("wizard-project-row").textContent).toBe("Project: Choose a project");
+      expect(screen.getByRole("button", { name: "Project: Choose a project" })).toBe(getByTestId("wizard-project-row"));
       expect(getByTestId("wizard-project-row").className).toContain("outline-brand-600");
       expect(fetchIsGitRepo).not.toHaveBeenCalled();
       const button = launchButton(getByText);
@@ -189,7 +189,7 @@ describe("SessionWizard last-project memory", () => {
       expect(await findByRole("heading", { name: "Project" })).toBeTruthy();
       expect(createSession).not.toHaveBeenCalled();
       fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
-      expect(getByTestId("wizard-project-row").textContent).toBe("Project: proj");
+      expect(screen.getByRole("button", { name: "Project: proj" })).toBe(getByTestId("wizard-project-row"));
     },
   );
 
