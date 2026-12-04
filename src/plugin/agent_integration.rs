@@ -844,6 +844,18 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             display_command(regex)
         ));
     }
+    if let Some(options) = &profile.free_text_options {
+        lines.push(format!(
+            "    free-text options (highlighted by {}): {}",
+            display_command(&options.selected),
+            options
+                .labels
+                .iter()
+                .map(|label| display_command(label))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     lines
 }
 
@@ -3729,6 +3741,12 @@ command = "acme-omp-shim"
             skills: true,
             subagent_tool_names: vec!["Task".into()],
             memory_path_regex: Some(r"/memory/.*\.md$".into()),
+            free_text_options: Some(
+                aoe_plugin_api::agent_integration::AgentFreeTextOptionsDeclaration {
+                    selected: ">".into(),
+                    labels: vec!["Other".into(), "Tell me".into()],
+                },
+            ),
             ..Default::default()
         });
         let lines = consent_lines("acme.helper", &integration);
@@ -3736,6 +3754,7 @@ command = "acme-omp-shim"
             "  profile: todos, skills",
             "    subagent tools: Task",
             "    memory path regex (runs in the browser):",
+            "    free-text options (highlighted by >): Other, Tell me",
         ] {
             assert!(
                 lines.iter().any(|line| line.contains(expected)),
@@ -4527,7 +4546,7 @@ command = "acme-omp-shim"
 
     fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
         format!(
-            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 35\n\n\
+            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 36\n\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.profile]\n{extra_profile}"
@@ -4647,7 +4666,12 @@ command = "acme-omp-shim"
     fn a_custom_agent_named_like_a_plugin_tool_gets_no_plugin_profile() {
         use crate::acp::agent_profiles::{client_profile, resolve_for, ProfileSource};
         let registry = test_registry(&[(
-            profile_manifest("aoe.fresh", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
+            profile_manifest(
+                "aoe.fresh",
+                "fresh",
+                "subagent_tool_names = [\"Reset\"]\n\
+                 free_text_options = { selected = \">\", labels = [\"Other\"] }\n",
+            ),
             true,
         )]);
         let plugin = resolve_for(registry.clone(), "fresh", std::iter::empty());
@@ -4681,8 +4705,15 @@ command = "acme-omp-shim"
             )
         };
         assert!(wire(&session).subagent_tool_names.is_empty());
+        assert!(wire(&session).free_text_options.is_none());
         let plugin_only = crate::session::config::SessionConfig::default();
         assert_eq!(wire(&plugin_only).subagent_tool_names, ["Reset"]);
+        assert_eq!(
+            wire(&plugin_only)
+                .free_text_options
+                .map(|options| options.labels),
+            Some(vec!["Other".to_string()])
+        );
         assert!(wire(&plugin_only).memory_path_bounded);
     }
 
