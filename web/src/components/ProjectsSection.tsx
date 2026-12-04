@@ -12,8 +12,6 @@ import { usePersistedFlag } from "./usePersistedFlag";
 interface ProjectsSectionProps {
   // Registered projects to list, one entry per path (`unpinnedSavedProjects`).
   projects: RepoGroup[];
-  /** Any Project is registered; defaults to whether `projects` has one. */
-  hasProjects?: boolean;
   // Whether the sidebar grouping draws repository headers. Without them the section lists every Project, not
   // only those without a session (#5065), and its label says so.
   drawsRepoHeaders?: boolean;
@@ -29,7 +27,6 @@ interface ProjectsSectionProps {
 
 export function ProjectsSection({
   projects,
-  hasProjects = projects.length > 0,
   drawsRepoHeaders = true,
   query,
   readOnly,
@@ -46,10 +43,9 @@ export function ProjectsSection({
     ? projects.filter((p) => p.displayName.toLowerCase().includes(query) || p.repoPath.toLowerCase().includes(query))
     : projects;
 
-  // A new install has no Projects, so the section waits for the first one.
-  if (!hasProjects) return null;
+  // A header over no rows reads as broken, so the section shows only while it lists a Project.
+  if (visible.length === 0) return null;
   const canAdd = !readOnly && !offline;
-  if (visible.length === 0 && !canAdd) return null;
   const label = drawsRepoHeaders ? "Projects, no sessions" : "Projects";
 
   return (

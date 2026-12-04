@@ -17,7 +17,7 @@ async function serveWithRepo(
   const serve = await spawnServe({
     seedFn: ({ home, env }) => {
       projectPath = initWorkingRepo(join(home, name), env).path;
-      // The section, and its Add button, show once a Project is registered.
+      // The section, and its Add button, show while it lists a Project.
       const anchor = initWorkingRepo(join(home, "anchor"), env).path;
       const res = spawnSync(resolveAoeBinary(), ["project", "add", anchor], { env });
       if (res.status !== 0) throw new Error(`aoe project add failed: ${res.stderr?.toString() ?? "<none>"}`);
