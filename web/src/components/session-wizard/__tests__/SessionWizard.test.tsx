@@ -2770,7 +2770,7 @@ describe("SessionWizard View row", () => {
 describe("SessionWizard initial prompt", () => {
   it("seeds the field from the prefill and sends edits as initial_prompt", async () => {
     renderWizard({ path: "/tmp/proj", tool: "claude", initialPrompt: "draft" });
-    const field = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    const field = screen.getByLabelText("First message") as HTMLTextAreaElement;
     expect(field.value).toBe("draft");
     fireEvent.change(field, { target: { value: "edited" } });
     await launch();
@@ -2798,25 +2798,73 @@ describe("SessionWizard initial prompt", () => {
     const prepared = { title: "Fix it", initial_prompt: "do it", project: null } as unknown as SuggestionPrepared;
     renderWizard(toWizardPrefill(prepared, { label: "GitHub", title: "Fix it", url: "" }));
     expect(screen.getByTestId("wizard-project-row").textContent).toBe("Project: Choose a project");
-    expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("do it");
+    expect((screen.getByLabelText("First message") as HTMLTextAreaElement).value).toBe("do it");
   });
 
   it.each([
-    ["keeps a failed create's prompt", "fix it", "fix it"],
-    ["shows no prompt for a failed plain create", "", null],
-  ])("a reopened form %s", (_label, prompt, shown) => {
+    ["keeps a failed create's prompt in Terminal view", "fix it", "fix it"],
+    ["shows no prompt for a failed plain Terminal view create", "", null],
+  ])("a reopened form %s", async (_label, prompt, shown) => {
     const failure = { code: "create_failed", stage: "preparing", message: "boom", reference: null } as const;
-    const data = { ...initialData, path: "/tmp/proj", tool: "claude", initialPrompt: prompt };
+    const data = { ...initialData, path: "/tmp/proj", tool: "claude", initialPrompt: prompt, useStructuredView: false };
     render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={{ data, failure }} />);
-    expect((screen.queryByLabelText("Prompt") as HTMLTextAreaElement | null)?.value ?? null).toBe(shown);
+    await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
+    await act(async () => {});
+    expect((screen.queryByLabelText("First message") as HTMLTextAreaElement | null)?.value ?? null).toBe(shown);
   });
+});
 
-  it("shows no prompt on a plain open and sends none", async () => {
-    renderWizard({ path: "/tmp/proj", tool: "claude" });
-    expect(screen.queryByLabelText("Prompt")).toBeNull();
+describe("SessionWizard First message", () => {
+  const field = () => screen.queryByLabelText("First message") as HTMLTextAreaElement | null;
+  const type = (text: string) => fireEvent.change(field()!, { target: { value: text } });
+  const view = (name: string) => fireEvent.click(screen.getByRole("radio", { name }));
+  const pickAgent = (name: string) => {
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${name}`) }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  };
+
+  it.each<[string, () => void, boolean, string | undefined]>([
+    ["sends nothing when left empty", () => {}, true, undefined],
+    ["sends what was typed in Structured view", () => type("fix the test"), true, "fix the test"],
+    [
+      "hides in Terminal view and sends nothing",
+      () => {
+        type("fix the test");
+        view("Terminal view");
+      },
+      false,
+      undefined,
+    ],
+    [
+      "hides for an agent without Structured view and sends nothing",
+      () => {
+        type("fix the test");
+        pickAgent("aider");
+      },
+      false,
+      undefined,
+    ],
+    [
+      "keeps typed text through a trip to Terminal view",
+      () => {
+        type("fix the test");
+        view("Terminal view");
+        view("Structured view");
+      },
+      true,
+      "fix the test",
+    ],
+  ])("%s", async (_label, edit, shown, sent) => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("aider", { acp_capable: false })]);
+    renderWizard();
+    await waitFor(() => expect(field()).not.toBeNull());
+    edit();
+    await waitFor(() => expect(!!field()).toBe(shown));
+    if (shown) expect(field()!.value).toBe(sent ?? "");
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(payload().initial_prompt).toBeUndefined();
+    expect(payload().initial_prompt).toBe(sent);
   });
 });
 
@@ -2964,7 +3012,7 @@ describe("SessionWizard suggestion source", () => {
     const row = screen.getByTestId("wizard-issue-text-row");
     expect(row.textContent).toContain("Not checked by AoE.");
     expect(screen.getByTestId("wizard-source").textContent).not.toContain("issue body");
-    expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("draft");
+    expect((screen.getByLabelText("First message") as HTMLTextAreaElement).value).toBe("draft");
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload().issue_text).toBeUndefined();
