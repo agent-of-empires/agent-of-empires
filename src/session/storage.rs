@@ -1287,23 +1287,20 @@ pub(crate) struct NativeStoreUnavailable;
 #[error("session metadata was committed but canonical adoption failed")]
 pub(crate) struct SessionCommitApplied;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum LifecycleRelease {
     Reservation(super::LifecycleOperation),
-    IndeterminateLaunch,
+    IndeterminateLaunch(super::LaunchFinalizationPending),
 }
 
 impl LifecycleRelease {
-    pub(crate) fn apply(self, row: &mut Instance, generation: u64) {
-        let operation = match self {
-            Self::Reservation(operation) => operation,
-            Self::IndeterminateLaunch => super::LifecycleOperation::Launch,
-        };
-        if row.release_lifecycle_reservation_if_owned(operation, generation)
-            && matches!(self, Self::IndeterminateLaunch)
-            && row.status == super::Status::Creating
-        {
-            row.status = super::Status::Starting;
+    pub(crate) fn apply(&self, row: &mut Instance, generation: u64) -> Result<()> {
+        match self {
+            Self::Reservation(operation) => {
+                row.release_lifecycle_reservation_if_owned(*operation, generation);
+                Ok(())
+            }
+            Self::IndeterminateLaunch(pending) => pending.apply(row),
         }
     }
 }
@@ -1342,7 +1339,7 @@ pub(crate) trait SessionStore: Send + Sync {
         };
         self.commit(&mut |rows, _| {
             if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
-                release.apply(row, generation);
+                release.apply(row, generation)?;
             }
             Ok(())
         })

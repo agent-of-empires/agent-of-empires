@@ -894,7 +894,7 @@ pub(crate) async fn spawn_structured_session(
             if let Some(pending) = error.downcast_ref::<crate::session::LaunchFinalizationPending>() {
                 native.defer_lifecycle_release(
                     instance.id.clone(),
-                    crate::session::LifecycleRelease::IndeterminateLaunch,
+                    crate::session::LifecycleRelease::IndeterminateLaunch(pending.clone()),
                     pending.generation,
                     None,
                 );
@@ -2554,6 +2554,10 @@ mod tests {
             .unwrap();
         assert_eq!(finalized.status, crate::session::Status::Starting);
         assert!(finalized.lifecycle_reservation.is_none());
+        assert!(
+            finalized.unproven_native_birth_generation.is_none(),
+            "deferred finalization must publish proof for the original live pane"
+        );
         let second = crate::server::api::sessions::create_session(
             State(state.clone()),
             Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),

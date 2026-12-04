@@ -657,7 +657,7 @@ impl Session {
             ]);
         }
 
-        let output = crate::tmux::tmux_command().args(&args).output()?;
+        let output = crate::tmux::tmux_query_command().args(&args).output()?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(

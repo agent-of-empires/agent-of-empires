@@ -1535,6 +1535,12 @@ fn stop_aoe_sessions<'a>(
 /// Other query failures return `Err`; recovery and status pollers must retain
 /// possibly-live resources until a later successful inventory.
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
+    batch_pane_metadata_before(&TmuxCommandDeadline::new())
+}
+
+pub(crate) fn batch_pane_metadata_before(
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
     let format = concat!(
         "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
@@ -1543,7 +1549,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     );
     let mut command = tmux_query_command();
     command.args(["list-panes", "-a", "-F", format]);
-    let output = run_tmux_command_with_timeout(&mut command);
+    let output = deadline.run(&mut command);
 
     let result: anyhow::Result<HashMap<String, PaneMetadata>> = match output {
         Ok(out) if out.status.success() => {
@@ -1588,14 +1594,16 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
             Ok(panes)
         }
         Ok(out) => {
-            let confirmed_empty = std::str::from_utf8(&out.stderr)
-                .is_ok_and(|stderr| stderr.trim() == "no current target")
-                && run_tmux_command_with_timeout(tmux_query_command().args([
+            let confirmed_empty = if out.stderr.trim_ascii() == b"no current target" {
+                let inventory = deadline.run(tmux_query_command().args([
                     "list-sessions",
                     "-F",
                     "#{session_name}",
-                ]))
-                .is_ok_and(|inventory| inventory.status.success() && inventory.stdout.is_empty());
+                ]))?;
+                inventory.status.success() && inventory.stdout.is_empty()
+            } else {
+                false
+            };
             if tmux_no_server_running(&out.stderr) || confirmed_empty {
                 tracing::trace!(target: "tmux.pane", "tmux inventory confirms no panes");
                 Ok(HashMap::new())
@@ -1614,7 +1622,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
         }
         Err(e) => {
             tracing::warn!(target: "tmux.pane", error = %e, "list-panes spawn failed");
-            Err(anyhow::anyhow!("tmux list-panes spawn failed: {}", e))
+            Err(anyhow::Error::new(e).context("tmux list-panes spawn failed"))
         }
     };
 

@@ -204,6 +204,19 @@ impl Instance {
         pane: &crate::tmux::PaneMetadata,
         trust_hook_status: bool,
     ) -> Result<bool> {
+        self.pane_is_ready_before(
+            pane,
+            trust_hook_status,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )
+    }
+
+    fn pane_is_ready_before(
+        &self,
+        pane: &crate::tmux::PaneMetadata,
+        trust_hook_status: bool,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<bool> {
         if pane.pane_dead {
             return Ok(false);
         }
@@ -222,7 +235,7 @@ impl Instance {
         }) {
             return Ok(true);
         }
-        if trust_hook_status && self.current_launch_hook_status(pane).is_some() {
+        if trust_hook_status && self.current_launch_hook_status(pane, deadline).is_some() {
             return Ok(true);
         }
         anyhow::ensure!(
@@ -235,6 +248,7 @@ impl Instance {
     fn current_launch_hook_status(
         &self,
         pane: &crate::tmux::PaneMetadata,
+        deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<crate::session::Status> {
         let active = self.active_execution.as_ref()?;
         let binding = self.agent_session_binding.as_ref()?;
@@ -248,7 +262,7 @@ impl Instance {
         let status =
             crate::hooks::read_hook_status_for_launch(&self.id, &active.launch_id, session_id)?;
         let pid = pane.pane_pid?;
-        let output = crate::tmux::TmuxCommandDeadline::new()
+        let output = deadline
             .run(crate::tmux::tmux_query_command().args([
                 "display-message",
                 "-t",
@@ -290,8 +304,9 @@ impl Instance {
     /// Missing, dead, unknown and still-settling panes remain indeterminate.
     pub(crate) fn wait_for_pane_ready(&self) -> Result<(), LaunchIndeterminateCause> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
+        let tmux_deadline = crate::tmux::TmuxCommandDeadline::until(deadline);
         loop {
-            let panes = crate::tmux::batch_pane_metadata()
+            let panes = crate::tmux::batch_pane_metadata_before(&tmux_deadline)
                 .map_err(|error| self.probe_failure_cause(error))?;
             let Some((_, pane)) =
                 crate::tmux::agent_pane_metadata_in(&panes, &self.id, &self.title)
@@ -302,16 +317,17 @@ impl Instance {
             if pane.pane_dead {
                 return Err(LaunchIndeterminateCause::OwnershipUnproven);
             }
-            if self
-                .pane_is_ready(pane, true)
-                .map_err(|error| self.probe_failure_cause(error))?
-            {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
+            let ready = self
+                .pane_is_ready_before(pane, true, &tmux_deadline)
+                .map_err(|error| self.probe_failure_cause(error))?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
                 return Err(LaunchIndeterminateCause::StabilizationExpired);
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if ready {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
         }
     }
 }

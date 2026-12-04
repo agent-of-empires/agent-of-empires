@@ -1088,6 +1088,16 @@ epoch, with matching lifecycle generation, profile, and live terminal identity.
 A successful terminal restart can still have canonical status `Starting`.
 Clients must not wait for `Idle` as an additional attachment grant.
 
+An unproved terminal launch or readiness check can return HTTP `409` with
+`aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
+`observation_failed`, `stabilization_expired`, or `ownership_unproven`. This is
+not a ready target or a confirmed Agent exit. The response retains a mutation
+receipt when launch state was committed; no wake message or pending send is
+delivered. Clients validate any committed receipt before classifying this refusal,
+without requiring a response body. See
+[Native Session Resume](guides/session-resume.md#pinning-or-resetting-a-conversation)
+for preservation and inspection guidance.
+
 ## GET and PUT /api/sessions/{id}/file
 
 GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
@@ -1105,16 +1115,6 @@ Read-only and CityHall modes return 403. Escaping paths, binary files, and unver
 ## GET /api/sessions/{id}/diff/files and /diff/file
 
 Both take `?scope=` for what the working tree is compared against: `branch` (the default) is the merge-base with the session's diff base branch, and `uncommitted` is HEAD. Any other value is a `400`. `/diff/file` also takes `?path=` and, for a workspace session, `?repo=`.
-
-An unproved terminal launch or readiness check can return HTTP `409` with
-`aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
-`observation_failed`, `stabilization_expired`, or `ownership_unproven`. This is
-not a ready target or a confirmed Agent exit. The response retains a mutation
-receipt when launch state was committed; no wake message or pending send is
-delivered. Clients validate any committed receipt before classifying this refusal,
-without requiring a response body. See
-[Native Session Resume](guides/session-resume.md#pinning-or-resetting-a-conversation)
-for preservation and inspection guidance.
 
 ## POST /api/sessions/{id}/send
 

@@ -47,11 +47,40 @@ pub(crate) struct PreparedLaunchReservation {
     pub(super) revival: Option<RevivalTarget>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("Indeterminate launch is pending durable finalization: {cause}")]
 pub(crate) struct LaunchFinalizationPending {
     pub(crate) generation: u64,
     pub(crate) cause: LaunchIndeterminateCause,
+    evidence: std::sync::Arc<(Instance, LaunchProbe, Option<LaunchSandboxSnapshot>)>,
+}
+
+impl LaunchFinalizationPending {
+    pub(crate) fn apply(&self, row: &mut Instance) -> Result<()> {
+        if !row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, self.generation) {
+            return Ok(());
+        }
+        let (source, probe, sandbox_prior) = self.evidence.as_ref();
+        let birth_proven = match probe.pane.as_ref() {
+            Some(pane) if probe.expected.matches_launch_observation(row) => {
+                crate::tmux::utils::probe_owned_pane(
+                    &probe.tmux_session,
+                    pane,
+                    &crate::tmux::TmuxCommandDeadline::new(),
+                )?
+                .is_some_and(|observed| observed.state == crate::tmux::utils::PaneProbe::Alive)
+            }
+            _ => false,
+        };
+        source.apply_indeterminate_launch(
+            row,
+            self.generation,
+            &probe.expected,
+            sandbox_prior.as_ref(),
+            birth_proven,
+        );
+        Ok(())
+    }
 }
 /// Finite launch observations safe to expose without tmux diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +127,7 @@ enum ProbeResult {
 }
 
 /// Transient proof captured at physical launch, before publication can adopt peer state.
+#[derive(Debug, Clone)]
 pub(super) struct LaunchProbe {
     pub(super) tmux_session: String,
     pub(super) pane: Option<std::sync::Arc<LegacyToolObservation>>,
@@ -109,6 +139,7 @@ pub(super) struct LaunchFailure {
     pub(super) born: Option<(LaunchProbe, ConversationState)>,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct LaunchSandboxSnapshot {
     pub(super) container_name: String,
     pub(super) container_id: Option<String>,
@@ -609,7 +640,17 @@ impl Instance {
         self.last_error.set(cause.message().to_owned());
         self.last_error_check = Some(std::time::Instant::now());
         self.release_indeterminate_launch(storage, generation, probe, sandbox_prior)
-            .map_err(|error| error.context(LaunchFinalizationPending { generation, cause }))?;
+            .map_err(|error| {
+                error.context(LaunchFinalizationPending {
+                    generation,
+                    cause,
+                    evidence: std::sync::Arc::new((
+                        self.clone(),
+                        probe.clone(),
+                        sandbox_prior.cloned(),
+                    )),
+                })
+            })?;
         Ok(StartOutcome::Indeterminate { cause })
     }
     pub(crate) fn capture_before_restart_in(
