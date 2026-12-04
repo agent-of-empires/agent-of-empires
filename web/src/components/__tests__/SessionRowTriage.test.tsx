@@ -680,6 +680,19 @@ describe("the row's ⋯", () => {
     expect(menuText()).toBeNull();
   });
 
+  it("puts focus on the row when its menu closes after the ⋯ was hidden, as at phone width", async () => {
+    renderRow(ws());
+    const opener = actions()!;
+    opener.focus();
+    fireEvent.click(opener, { detail: 0 });
+    await nextFrame();
+    expect(testId("sidebar-context-menu")!.contains(document.activeElement)).toBe(true);
+    opener.checkVisibility = () => false;
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(menuText()).toBeNull();
+    expect(document.activeElement).toBe(testId("sidebar-session-row"));
+  });
+
   it.each([
     ["Shift+F10", { key: "F10", shiftKey: true }],
     ["the ContextMenu key", { key: "ContextMenu" }],
