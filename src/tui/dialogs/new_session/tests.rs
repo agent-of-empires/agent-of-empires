@@ -3246,19 +3246,35 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
     assert_eq!(yolo(&dialog), (false, false), "a reselected agent");
 }
 
-/// The project's own agent wins, then the one last launched here, then `default_tool`; an agent
-/// that is no longer installed is skipped.
+/// The project's own agent wins, then the profile's own `default_tool`, then the one last
+/// launched here, then the inherited `default_tool`; an agent that is no longer installed is
+/// skipped.
 #[test]
-fn the_agent_defaults_to_the_project_then_the_last_launch_then_the_config() {
-    // (project's agent, last launched, default_tool, preselected)
+fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_the_config() {
+    // (project's agent, profile's own, last launched, default_tool, preselected)
     let cases = [
-        (None, None, None, "claude"),
-        (None, None, Some("codex"), "codex"),
-        (None, Some("opencode"), Some("codex"), "opencode"),
-        (Some("codex"), Some("opencode"), None, "codex"),
-        (None, Some("uninstalled"), Some("codex"), "codex"),
+        (None, None, None, None, "claude"),
+        (None, None, None, Some("codex"), "codex"),
+        (None, None, Some("opencode"), Some("codex"), "opencode"),
+        (Some("codex"), None, Some("opencode"), None, "codex"),
+        (None, None, Some("uninstalled"), Some("codex"), "codex"),
+        (
+            None,
+            Some("codex"),
+            Some("opencode"),
+            Some("codex"),
+            "codex",
+        ),
+        (Some("opencode"), Some("codex"), None, None, "opencode"),
+        (
+            None,
+            Some("uninstalled"),
+            Some("opencode"),
+            None,
+            "opencode",
+        ),
     ];
-    for (project, last, configured, want) in cases {
+    for (project, profile, last, configured, want) in cases {
         let mut dialog = NewSessionDialog::new_with_tools(
             vec!["claude", "codex", "opencode"],
             TEST_PATH.to_string(),
@@ -3266,10 +3282,10 @@ fn the_agent_defaults_to_the_project_then_the_last_launch_then_the_config() {
         dialog.last_tool = last.map(str::to_string);
         let mut config = Config::default();
         config.session.default_tool = configured.map(str::to_string);
-        let index = dialog.default_tool_index(project, &config);
+        let index = dialog.default_tool_index(project, profile, &config);
         assert_eq!(
             dialog.available_tools[index], want,
-            "{project:?} {last:?} {configured:?}"
+            "{project:?} {profile:?} {last:?} {configured:?}"
         );
     }
 }

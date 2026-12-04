@@ -37,6 +37,15 @@ impl ProfileConfig {
     fn overrides_value(&self) -> serde_json::Value {
         serde_json::Value::Object(self.overrides.clone())
     }
+
+    /// The profile's own `session.default_tool`; `None` when it inherits the global one.
+    pub fn default_tool(&self) -> Option<&str> {
+        self.overrides
+            .get("session")?
+            .get("default_tool")?
+            .as_str()
+            .filter(|tool| !tool.is_empty())
+    }
 }
 
 /// Load profile-specific config. Returns empty config if file doesn't exist.
@@ -547,6 +556,23 @@ mod tests {
             status_map.get("Stop"),
             Some(&crate::agents::HookStatus::Error)
         );
+    }
+
+    #[test]
+    fn default_tool_is_only_the_profiles_own() {
+        let cases = [
+            (json!({}), None),
+            (json!({"session": {"yolo_mode_default": true}}), None),
+            (json!({"session": {"default_tool": ""}}), None),
+            (json!({"session": {"default_tool": "codex"}}), Some("codex")),
+        ];
+        for (overrides, want) in cases {
+            assert_eq!(
+                profile_from(overrides.clone()).default_tool(),
+                want,
+                "{overrides}"
+            );
+        }
     }
 
     #[test]
