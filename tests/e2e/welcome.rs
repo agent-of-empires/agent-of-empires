@@ -67,7 +67,7 @@ fn welcome_start_opens_the_form_and_ends_first_run() {
         &app_file(&h, "state.toml"),
         &["has_seen_welcome = true", "setup_finished = true"],
     );
-    // Hook approval is opt-in; Start with the box unticked grants nothing.
+    // The welcome grants no consent; hooks are asked when a session needs them.
     let state = std::fs::read_to_string(app_file(&h, "state.toml")).unwrap();
     assert!(
         !state.contains("has_acknowledged_agent_hooks = true"),
