@@ -133,7 +133,6 @@ import {
   trashSession,
   retryTrashSession,
   fetchPlugins,
-  updateSetup,
 } from "./lib/api";
 import type { DeleteSessionOptions, RuntimeCursor, ServerAbout, SettingsResponse } from "./lib/api";
 import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
@@ -329,7 +328,7 @@ import { MobileMainPane } from "./components/MobileMainPane";
 import { ProjectFormModal } from "./components/ProjectFormModal";
 import { ScratchOverridesModal } from "./components/ScratchOverridesModal";
 import { useTour } from "./hooks/useTour";
-import { useSetupStatus } from "./hooks/useSetupStatus";
+import { useFirstSessionOpen, useSetupStatus } from "./hooks/useSetupStatus";
 import { shouldOpenFirstSession } from "./lib/setup";
 import type { TourScope } from "./lib/tourSteps";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
@@ -1364,7 +1363,6 @@ function AppContent({
   const refreshServerAbout = aboutRequests.refresh;
   // First run applies to writable, non-CityHall dashboards; unknown until /api/about settles.
   const setup = useSetupStatus(serverAboutLoaded ? !caps.readOnly && !caps.cityhall : null);
-  // First run opens the New Session form once, then records it so neither surface asks again.
   const opensFirstSession = shouldOpenFirstSession({
     status: setup.status ?? null,
     readOnly: caps.readOnly,
@@ -1372,19 +1370,12 @@ function AppContent({
     automated: isAutomatedSession(),
     pathname: location.pathname,
   });
-  const firstRunOpenedRef = useRef(false);
   const firstRunPath = setup.status?.project_path;
-  const refreshSetup = setup.refresh;
-  useEffect(() => {
-    if (!opensFirstSession || firstRunOpenedRef.current) return;
-    firstRunOpenedRef.current = true;
-    // Off the effect body, as the tips auto-pop does, and never cancelled: the ref makes it one-shot.
-    requestAnimationFrame(() => {
-      setWizardPrefill(firstRunPath ? { path: firstRunPath } : undefined);
-      setShowSessionWizard(true);
-    });
-    void updateSetup({ finished: true }).then(() => refreshSetup());
-  }, [opensFirstSession, firstRunPath, refreshSetup]);
+  const openFirstSession = useCallback(() => {
+    setWizardPrefill(firstRunPath ? { path: firstRunPath } : undefined);
+    setShowSessionWizard(true);
+  }, [firstRunPath]);
+  const firstSessionPending = useFirstSessionOpen(opensFirstSession, openFirstSession, setup.refresh);
   const recoverServerAbout = aboutRequests.recover;
 
   // Kick off the initial server-about fetch on mount. The effect body only
@@ -3030,7 +3021,7 @@ function AppContent({
     serverAboutLoaded &&
     // The shell stays behind a placeholder until setup status answers, and first run opens the form first.
     setup.status !== undefined &&
-    !opensFirstSession &&
+    !firstSessionPending &&
     sessionsLoaded &&
     !activeSessionId &&
     !fullPageView &&
