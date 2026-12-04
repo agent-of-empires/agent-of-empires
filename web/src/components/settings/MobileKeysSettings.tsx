@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
 import { useWebSettings } from "../../hooks/useWebSettings";
-import { KEY_BAR_ROW, MOBILE_KEYS_ROW } from "./settingsSearchRows";
+import { MOBILE_KEYS_ROW } from "./settingsSearchRows";
 import {
   DEFAULT_TOOLBAR_KEYS,
   MAX_TOOLBAR_KEYS,
@@ -35,12 +35,7 @@ function RowButton({
   );
 }
 
-const KEY_BAR_OPTIONS = [
-  ["always", "Always"],
-  ["keyboard", "Only with keyboard"],
-] as const;
-
-/** Editor for the mobile live terminal's key row, when it shows, and the arrow joystick toggle. */
+/** Editor for the mobile live terminal's key row and the arrow joystick toggle. */
 export function MobileKeysSettings() {
   const { settings, update } = useWebSettings();
   const keys = settings.mobileToolbarKeys;
@@ -109,33 +104,6 @@ export function MobileKeysSettings() {
           </div>
         )}
       </div>
-
-      <fieldset>
-        <legend className={FIELD_LABEL} data-settings-anchor={KEY_BAR_ROW.id}>
-          {KEY_BAR_ROW.label}
-        </legend>
-        <p className="text-[13px] leading-normal text-text-secondary mt-0.5">
-          Only with keyboard hides the keys while the keyboard is closed; the typing bar stays.
-        </p>
-        <div className="mt-1 flex flex-wrap gap-x-5">
-          {KEY_BAR_OPTIONS.map(([value, text]) => (
-            <label
-              key={value}
-              className="flex items-center gap-2 min-h-11 md:min-h-8 cursor-pointer text-[15px] md:text-sm text-text-primary"
-            >
-              <input
-                type="radio"
-                name="mobile-key-bar"
-                value={value}
-                checked={settings.mobileKeyBar === value}
-                onChange={() => update({ mobileKeyBar: value })}
-                className="accent-brand-600 w-4 h-4 shrink-0"
-              />
-              {text}
-            </label>
-          ))}
-        </div>
-      </fieldset>
 
       <label className="flex items-center justify-between gap-3 cursor-pointer">
         <div>

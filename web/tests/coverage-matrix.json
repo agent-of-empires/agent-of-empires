@@ -6884,15 +6884,17 @@
       "risk": "low",
       "specs": [
         "tests/key-bar-visibility.spec.ts",
-        "src/components/settings/__tests__/MobileKeysSettings.test.tsx",
-        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx"
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
+        "src/components/settings/__tests__/settingsSearchIndex.test.ts",
+        "src/hooks/__tests__/useSettingsCommands.test.tsx"
       ],
       "components": [
-        "web/src/components/settings/MobileKeysSettings.tsx",
+        "web/src/components/SettingsView.tsx",
         "web/src/components/LiveTerminalView.tsx",
-        "web/src/hooks/useWebSettings.ts"
+        "web/src/components/TerminalTypingBar.tsx",
+        "web/src/lib/mobileKeyBar.ts"
       ],
-      "notes": "Settings › Terminal › Key bar: Always (default, the compact row stays with the keyboard closed) or Only with keyboard (the row shows only while the keyboard is up); the typing bar stays either way. #6435."
+      "notes": "Settings › Terminal › Key bar, the Daemon's web.mobile_key_bar for every browser: Always (default, the compact row stays with the keyboard closed) or Only with keyboard (the row shows while the keyboard is up, and on the tap before it reports; once it has opened, closing it hides the row even if the input keeps focus). The typing bar stays either way, and with no key row below it, it keeps the row's gap above the screen edge plus the home-indicator inset. #6435."
     },
     {
       "id": "settings.search-empty-state",

@@ -1,32 +1,46 @@
-// Settings › Terminal › Key bar (#6435): "Only with keyboard" hides the phone key row until the keyboard opens,
-// while the typing bar stays.
+// Settings › Terminal › Key bar (#6435), the Daemon's web.mobile_key_bar: "Only with keyboard" hides the phone key
+// row until the keyboard opens, while the typing bar stays, keeping the row's gap above the bottom edge.
 
 import { devices, type Page } from "@playwright/test";
 import { test, expect, observeFor } from "./helpers/mockedTest";
 import { openLiveSession } from "./helpers/liveTerminal";
 import { mockTerminalApis, type MockHandle } from "./helpers/terminal-mocks";
+import { mockSettingsApis } from "./helpers/apiMocks";
 
 test.use({ ...devices["iPhone 13"] });
 
 test("Only with keyboard shows the key bar just while the keyboard is up", async ({ page }) => {
   const handle = await mockTerminalApis(page);
+  await keyBarOnlyWithKeyboard(page);
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
-  await openLiveSession(page, handle, {
-    mobile: true,
-    settings: { autoOpenKeyboard: false, mobileKeyBar: "keyboard" },
-  });
+  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
 
   const keys = page.locator("[data-terminal-toolbar]");
   const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
   await expect(bar).toBeVisible();
   await expect(keys).toHaveCount(0);
+  // The row's gap stays under the bar, so its bottom border isn't cut off at the screen edge.
+  const viewportBottom = page.viewportSize()!.height;
+  const gapBelowBar = async (below: number) => below - (await bar.boundingBox().then((b) => b!.y + b!.height));
+  const gapAlone = await gapBelowBar(viewportBottom);
+  // The key row's 0.375rem top padding above its keys; Chromium reports no safe-area inset to add.
+  expect(gapAlone, "gap between the bar and the screen edge").toBeCloseTo(6, 0);
 
   await bar.tap();
   await expect(keys).toBeVisible();
+  expect(
+    await gapBelowBar((await keys.getByRole("button").first().boundingBox())!.y),
+    "the same gap above the key row",
+  ).toBeCloseTo(gapAlone, 0);
   await page.getByRole("button", { name: "Close keyboard" }).tap();
   await expect(keys).toHaveCount(0);
   await expect(bar).toBeVisible();
 });
+
+/** The Daemon's settings with Key bar set to Only with keyboard; after mockTerminalApis, so this route wins. */
+async function keyBarOnlyWithKeyboard(page: Page) {
+  await page.route("**/api/settings", (r) => r.fulfill({ json: { web: { mobile_key_bar: "keyboard" } } }));
+}
 
 const resizeCount = (handle: MockHandle) =>
   handle.liveMessages.filter((m) => m.toString("utf8").includes('"type":"resize"')).length;
@@ -36,11 +50,9 @@ const paneHeight = (page: Page) =>
 // The tap shows the key bar before iOS reports the keyboard, so the pane shrinks with nothing occluding it yet.
 test("showing and hiding the key bar never resizes tmux", async ({ page }) => {
   const handle = await mockTerminalApis(page);
+  await keyBarOnlyWithKeyboard(page);
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
-  await openLiveSession(page, handle, {
-    mobile: true,
-    settings: { autoOpenKeyboard: false, mobileKeyBar: "keyboard" },
-  });
+  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
   await expect.poll(() => resizeCount(handle)).toBeGreaterThan(0);
   const keys = page.locator("[data-terminal-toolbar]");
   await expect(keys).toHaveCount(0);
@@ -60,4 +72,51 @@ test("showing and hiding the key bar never resizes tmux", async ({ page }) => {
   await observeFor(page, 800, async () => {
     expect(resizeCount(handle), "the key bar hiding must not resize tmux").toBe(baseline);
   });
+});
+
+test("Settings › Terminal saves Key bar to the Daemon, for every browser", async ({ page }) => {
+  const patches: unknown[] = [];
+  let saved = "always";
+  await mockSettingsApis(page, {
+    schema: [
+      {
+        section: "web",
+        field: "mobile_key_bar",
+        label: "Key bar",
+        summary: "Only with keyboard hides the phone key row while the keyboard is closed; the typing bar stays.",
+        widget: {
+          kind: "select",
+          options: [
+            { value: "always", label: "Always" },
+            { value: "keyboard", label: "Only with keyboard" },
+          ],
+        },
+        category: "web",
+        description: "",
+        advanced: false,
+        profile_overridable: false,
+        web_only: true,
+        web_tab: "terminal",
+        validation: { rule: "none" },
+        web_write: { policy: "allow" },
+      },
+    ],
+    settings: () => ({ web: { mobile_key_bar: saved } }),
+  });
+  await page.route(
+    (url) => url.pathname === "/api/settings",
+    (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      const body = route.request().postDataJSON() as { web: { mobile_key_bar: string } };
+      patches.push(body);
+      saved = body.web.mobile_key_bar;
+      return route.fulfill({ json: { ok: true } });
+    },
+  );
+  await page.goto("/settings/terminal");
+
+  const select = page.getByRole("combobox").filter({ has: page.getByRole("option", { name: "Only with keyboard" }) });
+  await expect(select).toHaveValue("always");
+  await select.selectOption("keyboard");
+  await expect.poll(() => patches).toEqual([{ web: { mobile_key_bar: "keyboard" } }]);
 });

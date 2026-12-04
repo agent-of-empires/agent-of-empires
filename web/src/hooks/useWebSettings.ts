@@ -44,8 +44,6 @@ export interface WebSettings {
   mobileToolbarKeys: ToolbarKeyId[];
   /** The default-row revision `mobileToolbarKeys` was stored under. */
   mobileToolbarKeysRevision: number;
-  /** "keyboard" hides the key row while the soft keyboard is closed. */
-  mobileKeyBar: "always" | "keyboard";
   showArrowJoystick: boolean;
   /** Scroll control beside a full-screen mouse app, which has no scrollbar of its own. */
   showForwardScrollbar: boolean;
@@ -72,7 +70,6 @@ function getDefaults(): WebSettings {
     sidebarCompact: false,
     mobileToolbarKeys: [...DEFAULT_TOOLBAR_KEYS],
     mobileToolbarKeysRevision: TOOLBAR_KEYS_REVISION,
-    mobileKeyBar: "always",
     showArrowJoystick: true,
     showForwardScrollbar: false,
   };
@@ -100,7 +97,6 @@ function normalizeSnapshot(settings: WebSettings): WebSettings {
       upgradeToolbarKeys(settings.mobileToolbarKeys, settings.mobileToolbarKeysRevision),
     ),
     mobileToolbarKeysRevision: TOOLBAR_KEYS_REVISION,
-    mobileKeyBar: settings.mobileKeyBar === "keyboard" ? "keyboard" : defaults.mobileKeyBar,
     showArrowJoystick: normalizeBool(settings.showArrowJoystick, defaults.showArrowJoystick),
     showForwardScrollbar: normalizeBool(settings.showForwardScrollbar, defaults.showForwardScrollbar),
     markdownPreview:

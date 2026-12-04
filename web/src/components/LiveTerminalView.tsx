@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
+import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
@@ -143,8 +144,16 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const { keyboardHeight, keyboardOpen } = useMobileKeyboard(inputRef);
   const [inputFocused, setInputFocused] = useState(false);
   const { settings: webSettings } = useWebSettings();
+  const mobileKeyBar = useMobileKeyBar();
+  // Focus stands in for the keyboard only until it first opens, since a tap focuses before iOS reports the keyboard.
+  // After that the keyboard alone counts: Android's back gesture closes it but leaves the input focused.
+  const [keyboardSeen, setKeyboardSeen] = useState(false);
+  const seen = inputFocused && (keyboardSeen || keyboardOpen);
+  if (seen !== keyboardSeen) setKeyboardSeen(seen);
+  const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (inputFocused && !keyboardSeen);
   // With no keys the toolbar renders nothing, so the bar keeps the bottom edge.
-  const keyRowShown = !readOnly && coarse && live.state.connected && webSettings.mobileToolbarKeys.length > 0;
+  const keyRowShown =
+    !readOnly && coarse && live.state.connected && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
   const [proxyFocused, setProxyFocused] = useState(false);
   const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
   const notOwner = live.state.ownerKnown && !live.state.isOwner;
@@ -695,7 +704,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         />
       )}
 
-      {keyRowShown && (webSettings.mobileKeyBar === "always" || keyboardOpen || inputFocused) && (
+      {keyRowShown && (
         <MobileTerminalToolbar
           keys={webSettings.mobileToolbarKeys}
           captureWriteAdmission={captureWriteAdmission}
