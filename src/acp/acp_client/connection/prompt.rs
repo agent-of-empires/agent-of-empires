@@ -29,7 +29,7 @@ use crate::acp::acp_client::rate_limit::{
     take_rate_limit_from_captured_rejection,
 };
 use crate::acp::acp_client::reset::ResetSessionOutcome;
-use crate::acp::acp_client::steer::{first_text_block, SteerOutcome, SteerRequest};
+use crate::acp::acp_client::steer::{SteerOutcome, SteerRequest};
 use crate::acp::acp_client::watchdog::{
     silent_orphan_check_interval, silent_orphan_fast_grace, silent_orphan_grace,
     terminal_stop_reason, SilentOrphanWatchdog, SilentOrphanWatchdogConfig,
@@ -163,9 +163,11 @@ impl Session {
     /// Runs one turn and always emits its terminal `Stopped`. Returns whether
     /// the connection should shut down.
     pub(super) async fn run_prompt(&mut self, prompt: PromptInput) -> AcpResult<bool> {
+        let prompt_text = prompt.text();
         let PromptInput {
             blocks,
             attachments,
+            ..
         } = prompt;
         let shared = self.shared.clone();
         if let Some(control) = self.control.as_ref() {
@@ -225,7 +227,7 @@ impl Session {
         let orphan_check_period = silent_orphan_check_interval();
         let mut turn = Turn {
             epoch,
-            prompt_text: first_text_block(&blocks),
+            prompt_text,
             prompt_attachments: attachments,
             flags: TurnFlags::default(),
             watchdog: SilentOrphanWatchdog::default(),

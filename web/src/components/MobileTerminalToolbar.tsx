@@ -22,6 +22,8 @@ interface Props {
   captureWriteAdmission: () => () => boolean;
   /** Opens the compose sheet, also the fallback when the clipboard cannot be read. */
   onCompose: () => void;
+  /** At a password prompt the Compose key is disabled: the sheet would show and learn the secret. */
+  secretPrompt?: boolean;
   keyboardOpen: boolean;
   /** No soft keyboard: sit lower, smaller, inset from the rounded screen corners, and end with Enter if it fits. */
   compact: boolean;
@@ -93,6 +95,7 @@ export function MobileTerminalToolbar({
   sendPaste,
   captureWriteAdmission,
   onCompose,
+  secretPrompt = false,
   keyboardOpen,
   compact,
   ctrlActive,
@@ -178,7 +181,8 @@ export function MobileTerminalToolbar({
             key={spec.id}
             type="button"
             aria-label={spec.name}
-            className={COMPOSE_KEY_CLASS}
+            disabled={secretPrompt}
+            className={`${COMPOSE_KEY_CLASS} disabled:opacity-40`}
             onClick={() => {
               haptic();
               onCompose();
