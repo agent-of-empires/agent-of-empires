@@ -1609,6 +1609,11 @@ last_seen_version = "{}"
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.
             .env_remove("CLAUDE_CONFIG_DIR")
+            // `aoe serve` opens a browser by default; record it instead of launching one.
+            .env(
+                "AOE_OPEN_URL_TO",
+                self.home_dir.path().join("browser-opens.txt"),
+            )
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &self.extra_env_remove {
             command.env_remove(key);
