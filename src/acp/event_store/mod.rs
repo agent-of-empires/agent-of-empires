@@ -598,7 +598,10 @@ fn prune_background_tasks(
     let mut state = AcpState::default();
     let mut starts = std::collections::HashMap::new();
     let mut finishes = std::collections::HashMap::new();
+    // Per evicted id: the rows of the finished records that made it overflow.
+    let mut witnesses: Vec<(String, Vec<i64>)> = Vec::new();
     for (seq, event) in decoded.iter().cloned() {
+        let mut finished_id = None;
         match &event {
             Event::BackgroundTaskStarted { task_id, .. } => {
                 starts.insert(task_id.clone(), seq);
@@ -611,22 +614,54 @@ fn prune_background_tasks(
                     .any(|t| t.task_id == *task_id && t.status == Running) =>
             {
                 finishes.insert(task_id.clone(), seq);
+                finished_id = Some(task_id.clone());
             }
             _ => {}
         }
+        let before: Vec<(String, bool)> = match finished_id {
+            Some(_) => state
+                .background_tasks
+                .iter()
+                .map(|t| (t.task_id.clone(), t.workflow))
+                .collect(),
+            None => Vec::new(),
+        };
         state.apply_event(seq as u64, event)?;
+        let Some(trigger) = finished_id else { continue };
+        for (id, workflow) in before {
+            if state.background_tasks.iter().any(|t| t.task_id == id) {
+                continue;
+            }
+            let rows = state
+                .background_tasks
+                .iter()
+                .filter(|t| t.workflow == workflow && t.status != Running)
+                .map(|t| &t.task_id)
+                .chain([&trigger])
+                .flat_map(|id| [starts.get(id), finishes.get(id)])
+                .flatten()
+                .copied()
+                .collect();
+            witnesses.push((id, rows));
+        }
     }
+    let full_ids: std::collections::BTreeSet<&str> = state
+        .workflow_runs
+        .iter()
+        .map(|r| r.task_id.as_str())
+        .collect();
     let kept_seqs: Vec<i64> = state
         .background_tasks
         .iter()
         .flat_map(|t| [starts.get(&t.task_id), finishes.get(&t.task_id)])
         .flatten()
         .copied()
-        .collect();
-    let full_ids: std::collections::BTreeSet<&str> = state
-        .workflow_runs
-        .iter()
-        .map(|r| r.task_id.as_str())
+        .chain(
+            witnesses
+                .iter()
+                .filter(|(id, _)| full_ids.contains(id.as_str()))
+                .flat_map(|(_, rows)| rows.iter().copied()),
+        )
         .collect();
     let mut replayed = AcpState::default();
     for (seq, event) in decoded {
