@@ -105,6 +105,7 @@ workflows:
         - 'actions/github-script@v9.0.0'
     '.github/workflows/self-merge-guard.yml':
         - 'actions/github-script@v9.0.0'
+    '.github/workflows/smoke-pr-tmp.yml': []
     '.github/workflows/tessl.yml':
         - 'actions/checkout@v7.0.1'
         - 'tesslio/setup-tessl@v2'
