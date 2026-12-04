@@ -894,6 +894,7 @@ mod tests {
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
+            StaleTarget,
             ProfileMismatch,
             PendingTargetGone,
             StartFailed,
