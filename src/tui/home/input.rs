@@ -24,7 +24,7 @@ use crate::tui::dialogs::{
     HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
     RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog, TipsOutcome,
-    UnifiedDeleteDialog, WelcomeOutcome, WorktreeNameDialog,
+    UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -2153,46 +2153,25 @@ impl HomeView {
 
     /// Act on the first-run welcome. Any answer, even Skip, ends first run on both surfaces
     /// through the Daemon's setup record; Start opens the new-session form or hands off to
-    /// the web setup.
-    pub(super) fn apply_welcome_result(
-        &mut self,
-        result: DialogResult<WelcomeOutcome>,
-    ) -> Option<Action> {
+    /// the dashboard.
+    pub(super) fn apply_welcome_result(&mut self, result: DialogResult<Surface>) -> Option<Action> {
         if matches!(result, DialogResult::Continue) {
             return None;
         }
-        if let Some(opt_in) = self
-            .welcome_dialog
-            .take()
-            .and_then(|dialog| dialog.telemetry_answer())
-        {
-            crate::tui::telemetry::set_consent(opt_in);
-        }
+        self.welcome_dialog = None;
         // The gate reads the local state file, so the answer sticks even if the Daemon
         // misses the setup patches below.
         if let Err(e) = update_app_state(|state| state.has_seen_welcome = true) {
             tracing::warn!(target: "tui.input", "Failed to mark the welcome answered: {e}");
         }
-        let DialogResult::Submit(outcome) = result else {
+        let DialogResult::Submit(surface) = result else {
             crate::tui::first_run::report(serde_json::json!({ "deferred": true }));
             return None;
         };
-        // The same consent the hooks dialog records, given up front so the first session
-        // starts without it.
-        if outcome.allow_hooks {
-            if let Err(e) = crate::session::config::update_app_state(|state| {
-                state.has_acknowledged_agent_hooks = true;
-            }) {
-                tracing::warn!(target: "tui.input", "Failed to save hook consent: {e}");
-            }
-        }
-        if outcome.pre_trust {
-            crate::tui::first_run::enable_pre_trust(self.config_profile());
-        }
         let project_path = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match outcome.surface {
+        match surface {
             Surface::Terminal => {
                 // Separate patches: a refused `finished` (the Daemon sees no agent yet)
                 // must not drop the folder.
@@ -2202,13 +2181,6 @@ impl HomeView {
                 None
             }
             Surface::Browser => {
-                // `local_only`: the settings API never writes it, so it goes to the local
-                // config, which the dashboard the handoff starts then reads.
-                if outcome.allow_agent_install {
-                    if let Err(e) = update_config(|config| config.acp.allow_agent_install = true) {
-                        tracing::warn!(target: "tui.input", "Failed to allow agent installs: {e}");
-                    }
-                }
                 self.browser_handoff = Some(crate::tui::first_run::BrowserHandoff { project_path });
                 Some(Action::Quit)
             }
