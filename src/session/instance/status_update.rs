@@ -788,7 +788,7 @@ impl Instance {
         tmux::detect::input_line(&self.input_line_tool(), capture)
     }
 
-    fn input_line_tool(&self) -> std::borrow::Cow<'_, str> {
+    pub(crate) fn input_line_tool(&self) -> std::borrow::Cow<'_, str> {
         let alias = tmux::status_rules::effective_detect_as(
             &self.source_profile,
             &self.tool,

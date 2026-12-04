@@ -137,6 +137,62 @@ pub enum LiveServerMessage {
         #[cfg_attr(feature = "typescript", ts(optional))]
         reason: Option<LiveTransportReason>,
     },
+    /// The agent's input box, for a client that sent `caps.prompt`.
+    #[serde(rename = "prompt")]
+    Prompt {
+        state: LivePromptState,
+        /// Typed text, rows joined by `\n`; empty unless `draft`.
+        text: String,
+        /// The agent's mode row under the box; null when it shows none.
+        mode: Option<LiveModeLine>,
+    },
+}
+
+/// The mode row, `row` rows up from the frame's last row. Columns are terminal cells.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+pub struct LiveModeLine {
+    pub row: usize,
+    pub label: String,
+    /// The mode's short name, or the label when the agent declares none.
+    pub short: String,
+    pub start: usize,
+    pub len: usize,
+    /// The agent's own key hint on the row; null when it isn't there.
+    pub hint: Option<LiveSpan>,
+}
+
+/// Terminal cells on one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+pub struct LiveSpan {
+    pub start: usize,
+    pub len: usize,
+}
+
+/// What the agent's input box holds; `unknown` when it can't be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum LivePromptState {
+    Empty,
+    Draft,
+    Unknown,
+}
+
+impl LiveServerMessage {
+    pub fn prompt(read: &crate::tmux::PromptRead, mode: Option<LiveModeLine>) -> Self {
+        use crate::tmux::InputLine;
+        Self::Prompt {
+            state: match read.line {
+                InputLine::Empty => LivePromptState::Empty,
+                InputLine::Draft => LivePromptState::Draft,
+                InputLine::Unknown => LivePromptState::Unknown,
+            },
+            text: read.text.clone(),
+            mode,
+        }
+    }
 }
 
 /// Client to daemon. Binary messages are pane input and carry no envelope.
@@ -161,13 +217,16 @@ pub enum LiveClientMessage {
     #[serde(rename = "claim")]
     Claim,
     /// `deflate` switches frames to the compressed binary stream; `patch`
-    /// enables row patches.
+    /// enables row patches; `prompt` asks for `prompt` messages.
     #[serde(rename = "caps")]
     Caps {
         #[serde(default)]
         deflate: bool,
         #[serde(default)]
         patch: bool,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(as = "Option<bool>", optional))]
+        prompt: bool,
     },
     /// Patch continuity is lost; send a full frame.
     #[serde(rename = "resync")]
@@ -192,6 +251,9 @@ pub fn typescript_declarations() -> String {
         LivePaneMeta::decl(&cfg),
         LiveTransportReason::decl(&cfg),
         LiveOwnerKind::decl(&cfg),
+        LivePromptState::decl(&cfg),
+        LiveSpan::decl(&cfg),
+        LiveModeLine::decl(&cfg),
         LiveServerMessage::decl(&cfg),
         LiveClientMessage::decl(&cfg),
     ];
@@ -299,6 +361,31 @@ mod tests {
                 },
                 serde_json::json!({"type": "transport", "grid": false, "reason": "pipe_owned"}),
             ),
+            (
+                LiveServerMessage::Prompt {
+                    state: LivePromptState::Empty,
+                    text: String::new(),
+                    mode: Some(LiveModeLine {
+                        row: 1,
+                        label: "auto mode on".into(),
+                        short: "auto".into(),
+                        start: 5,
+                        len: 12,
+                        hint: Some(LiveSpan { start: 17, len: 21 }),
+                    }),
+                },
+                serde_json::json!({"type": "prompt", "state": "empty", "text": "", 
+                    "mode": {"row": 1, "label": "auto mode on", "short": "auto", "start": 5, "len": 12,
+                        "hint": {"start": 17, "len": 21}}}),
+            ),
+            (
+                LiveServerMessage::Prompt {
+                    state: LivePromptState::Draft,
+                    text: "a\nb".into(),
+                    mode: None,
+                },
+                serde_json::json!({"type": "prompt", "state": "draft", "text": "a\nb", "mode": null}),
+            ),
         ];
         for (message, expected) in cases {
             assert_eq!(
@@ -354,8 +441,9 @@ mod tests {
                 LiveClientMessage::Caps {
                     deflate: true,
                     patch: true,
+                    prompt: true,
                 },
-                serde_json::json!({"type": "caps", "deflate": true, "patch": true}),
+                serde_json::json!({"type": "caps", "deflate": true, "patch": true, "prompt": true}),
             ),
             (
                 LiveClientMessage::Resync,
@@ -388,7 +476,8 @@ mod tests {
             caps,
             LiveClientMessage::Caps {
                 deflate: false,
-                patch: false
+                patch: false,
+                prompt: false,
             }
         );
         let paste: LiveClientMessage =

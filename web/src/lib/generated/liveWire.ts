@@ -36,6 +36,20 @@ export type LiveTransportReason = "pipe_owned";
 
 export type LiveOwnerKind = "web" | "tui";
 
+export type LivePromptState = "empty" | "draft" | "unknown";
+
+export type LiveSpan = { start: number, len: number, };
+
+export type LiveModeLine = { row: number, label: string, 
+/**
+ * The mode's short name, or the label when the agent declares none.
+ */
+short: string, start: number, len: number, 
+/**
+ * The agent's own key hint on the row; null when it isn't there.
+ */
+hint: LiveSpan | null, };
+
 export type LiveServerMessage = { "type": "frame", seq: number, content: string, 
 /**
  * Rows of live screen at the end of `content`; the rest is history.
@@ -88,6 +102,14 @@ mouseSgr: boolean, pane0: LivePane0 | null,
  * the next row (a soft wrap), ascending. Absent when none do, or when the
  * transport cannot tell (a composited split window).
  */
-wrapped?: Array<number>, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "clipboard", text: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason, };
+wrapped?: Array<number>, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "clipboard", text: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason, } | { "type": "prompt", state: LivePromptState, 
+/**
+ * Typed text, rows joined by `\n`; empty unless `draft`.
+ */
+text: string, 
+/**
+ * The agent's mode row under the box; null when it shows none.
+ */
+mode: LiveModeLine | null, };
 
-export type LiveClientMessage = { "type": "resize", cols: number, rows: number, } | { "type": "window", lines: number, } | { "type": "cadence", fast: boolean, } | { "type": "claim_if_vacant" } | { "type": "claim" } | { "type": "caps", deflate: boolean, patch: boolean, } | { "type": "resync" } | { "type": "paste", text: string, submit: boolean, };
+export type LiveClientMessage = { "type": "resize", cols: number, rows: number, } | { "type": "window", lines: number, } | { "type": "cadence", fast: boolean, } | { "type": "claim_if_vacant" } | { "type": "claim" } | { "type": "caps", deflate: boolean, patch: boolean, prompt?: boolean, } | { "type": "resync" } | { "type": "paste", text: string, submit: boolean, };

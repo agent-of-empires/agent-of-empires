@@ -134,8 +134,12 @@ struct RawManifest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMode {
-    /// Matched against each trimmed row below the input box; its `label` group is the mode.
+    /// Matched against each trimmed row below the input box; its `label` group is the mode,
+    /// and an optional `short` group names it briefly.
     line: String,
+    /// The agent's own key hint on the mode row, after the label, which a Client may hide.
+    #[serde(default)]
+    hint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,7 +204,27 @@ pub(super) struct Manifest {
     pub(super) rules: Vec<Rule>,
     pub(super) input_line: Option<regex::Regex>,
     pub(super) input_box: Option<InputBox>,
-    mode: Option<regex::Regex>,
+    mode: Option<Mode>,
+}
+
+#[derive(Debug)]
+struct Mode {
+    line: regex::Regex,
+    hint: Option<regex::Regex>,
+}
+
+/// The live mode row, with spans in terminal cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeLine<'a> {
+    /// Index into the screen's lines.
+    pub row: usize,
+    pub label: &'a str,
+    /// The `short` group, or the label when the manifest declares none.
+    pub short: &'a str,
+    pub start: usize,
+    pub len: usize,
+    /// `(start, len)` of the declared hint; `None` when it isn't on the row.
+    pub hint: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -545,7 +569,17 @@ impl Manifest {
     /// matching its prompt, so a mode line in the scrollback is not read, and the rule bounds a
     /// multiline draft, so a draft line is not read either. The rule starts at column 0, where
     /// typed rows are indented.
+    pub(super) fn declares_mode(&self) -> bool {
+        self.mode.is_some()
+    }
+
     pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
+        self.mode_line(screen).map(|mode| mode.label)
+    }
+
+    /// [`Self::mode_label`] with where it sits.
+    pub(super) fn mode_line<'a>(&self, screen: &'a str) -> Option<ModeLine<'a>> {
+        use unicode_width::UnicodeWidthStr;
         let mode = self.mode.as_ref()?;
         let prompt = &self.input_box.as_ref()?.prompt;
         let lines: Vec<&str> = screen.lines().collect();
@@ -555,10 +589,42 @@ impl Manifest {
             + lines[box_row + 1..]
                 .iter()
                 .position(|line| super::region::line_is_horizontal_rule(line.trim_end()))?;
-        lines[rule_row + 1..].iter().find_map(|line| {
-            let label = mode.captures(line.trim())?.name("label")?.as_str().trim();
-            (!label.is_empty()).then_some(label)
-        })
+        lines
+            .iter()
+            .enumerate()
+            .skip(rule_row + 1)
+            .find_map(|(row, line)| {
+                let lead = line.len() - line.trim_start().len();
+                let captures = mode.line.captures(line.trim())?;
+                let group = captures.name("label")?;
+                let label = group.as_str().trim();
+                if label.is_empty() {
+                    return None;
+                }
+                let at = lead
+                    + group.start()
+                    + (group.as_str().len() - group.as_str().trim_start().len());
+                let end = at + label.len();
+                let cells = |bytes: usize| line[..bytes].width();
+                let short = captures
+                    .name("short")
+                    .map(|m| m.as_str().trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(label);
+                let hint = mode.hint.as_ref().and_then(|hint| {
+                    let found = hint.find(&line[end..])?.range();
+                    let (from, to) = (end + found.start, end + found.end);
+                    Some((cells(from), line[from..to].width()))
+                });
+                Some(ModeLine {
+                    row,
+                    label,
+                    short,
+                    start: cells(at),
+                    len: label.width(),
+                    hint,
+                })
+            })
     }
 
     pub(super) fn parse(source: &str, evidence_names: &[&str]) -> anyhow::Result<Self> {
@@ -678,7 +744,15 @@ impl Manifest {
                         "[mode] reads below the input box, but the manifest has no [input_box]"
                     );
                 }
-                Ok(re)
+                let hint = mode
+                    .hint
+                    .map(|hint| {
+                        regex::Regex::new(&hint).map_err(|e| {
+                            anyhow::anyhow!("mode hint {hint:?} is not a valid regex: {e}")
+                        })
+                    })
+                    .transpose()?;
+                Ok(Mode { line: re, hint })
             })
             .transpose()?;
         if input_box.is_none() {
@@ -954,6 +1028,63 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
             None,
             "no input box on screen"
         );
+
+        // (footer, label, short, start, len, hint) in cells; the footer is row 4, indented 2.
+        for (footer, label, short, start, len, hint) in [
+            (
+                "⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+                "auto mode on",
+                "auto",
+                5,
+                12,
+                Some((17, 21)),
+            ),
+            (
+                "⏵⏵ auto mode on · 1 shell · shift+tab to cycle",
+                "auto mode on",
+                "auto",
+                5,
+                12,
+                Some((27, 21)),
+            ),
+            // Wide glyphs before the hint take two cells each.
+            (
+                "⏵⏵ auto mode on · 漢字 · shift+tab to cycle",
+                "auto mode on",
+                "auto",
+                5,
+                12,
+                Some((24, 21)),
+            ),
+            (
+                "⏵⏵ bypass permissions on · PR #444 · 1 monitor",
+                "bypass permissions on",
+                "bypass permissions",
+                5,
+                21,
+                None,
+            ),
+            ("⏸ plan mode on", "plan mode on", "plan", 4, 12, None),
+        ] {
+            assert_eq!(
+                manifest.mode_line(&live(footer)),
+                Some(ModeLine {
+                    row: 4,
+                    label,
+                    short,
+                    start,
+                    len,
+                    hint
+                }),
+                "{footer:?}"
+            );
+        }
+        assert!(super::super::has_mode("claude"));
+        assert!(!super::super::has_mode("codex"));
+        let mut aliased = crate::session::Instance::new("aliased", "/tmp/aliased");
+        aliased.tool = "wrapper".into();
+        aliased.detect_as = "claude".into();
+        assert!(super::super::has_mode(&aliased.input_line_tool()));
     }
 
     #[test]
@@ -989,6 +1120,13 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
                 .unwrap_or_else(|e| panic!("{fixture}: {e}"));
             let screen = crate::tmux::utils::strip_ansi(&capture);
             assert_eq!(manifest.mode_label(&screen), want, "{fixture}");
+            // Bypass footers print the hint in parentheses; manual ones print none.
+            let hint = (want == bypass).then_some((26, 21));
+            assert_eq!(
+                manifest.mode_line(&screen).and_then(|mode| mode.hint),
+                hint,
+                "{fixture}"
+            );
         }
     }
 
@@ -1007,6 +1145,10 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
             (with("(?P<label>on", true), "invalid regex"),
             (with("(on)", true), "no label group"),
             (with("(?P<label>on)", false), "no input box"),
+            (
+                format!("{}hint = '(x'\n", with("(?P<label>on)", true)),
+                "invalid hint regex",
+            ),
         ] {
             assert!(Manifest::parse(&source, &[]).is_err(), "{why}");
         }

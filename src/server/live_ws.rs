@@ -67,6 +67,14 @@
 //!   `{"type":"clipboard","text":"..."}`: an OSC 52 clipboard write emitted
 //!     by the pane. The browser resolves it against the user gesture that
 //!     triggered the agent's copy action.
+//!   `{"type":"prompt","state":"empty"|"draft"|"unknown","text":..,
+//!     "mode":{"row":..,"label":..,"short":..,"start":..,"len":..,"hint":{"start":..,"len":..}|null}|null}`:
+//!     the agent's input box, for a client that sent `caps.prompt`. Sent once after
+//!     `caps`, then whenever it changes. `text` is a draft's typed rows joined by `\n`;
+//!     a box showing only faint text is `empty`. `unknown` when the agent declares
+//!     no `[input_line]` or the box can't be read. `mode` is the `[mode]` row under the
+//!     box, `row` rows up from the frame's last row, with the label's and the declared
+//!     hint's spans in terminal cells.
 //!
 //! Client -> server:
 //!   Binary frames: raw bytes for the pane (keystrokes, escape
@@ -92,8 +100,9 @@
 //!     against a stable position via its spacer model.
 //!   `{"type":"resync"}`: the client lost patch continuity; the next publish
 //!     is a full frame.
-//!   `{"type":"caps","deflate":bool,"patch":bool}`: client capability
-//!     advertisement. `patch:true` enables row patches (above).
+//!   `{"type":"caps","deflate":bool,"patch":bool,"prompt":bool}`: client capability
+//!     advertisement. `patch:true` enables row patches and `prompt:true` the
+//!     `prompt` messages (above).
 //!     With `deflate:true`, frame messages switch from JSON text to
 //!     BINARY: a connection-lifetime raw-deflate stream, sync-flushed per
 //!     frame, carrying `u32-LE length || frame JSON` records in the
@@ -122,9 +131,10 @@ use super::pane::{
 };
 use super::AppState;
 use crate::daemon::live::{
-    LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta, LiveServerMessage,
-    LiveTransportReason,
+    LiveClientMessage, LiveCursor, LiveModeLine, LiveOwnerKind, LivePane0, LivePaneMeta,
+    LiveServerMessage, LiveSpan, LiveTransportReason,
 };
+use crate::tmux::PromptRead;
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
 /// Capture cadence while the client is at the live edge. Matches the
@@ -406,6 +416,8 @@ struct LiveSettings {
     patch: AtomicBool,
     /// The next publish must be a full frame (client resync).
     force_full: AtomicBool,
+    /// Client advertised `caps.prompt`: send `prompt` messages. Set-once.
+    prompt: AtomicBool,
     /// [`live_now_ms`] until which frames at a pane geometry other than the
     /// requested grid are withheld after an owner resize; 0 when none.
     resize_settle_until_ms: AtomicU64,
@@ -429,6 +441,7 @@ impl LiveSettings {
             deflate: AtomicBool::new(false),
             patch: AtomicBool::new(false),
             force_full: AtomicBool::new(false),
+            prompt: AtomicBool::new(false),
             resize_settle_until_ms: AtomicU64::new(0),
             #[cfg(unix)]
             grid_rearm_until_ms: AtomicU64::new(0),
@@ -717,6 +730,28 @@ async fn refresh_size_holder(
     }
 }
 
+/// The input box and mode row as the bottom of `lines` shows them, as a `prompt` message.
+fn prompt_json(agent: Option<&str>, lines: &[&str]) -> String {
+    // The box sits on the live screen, so a scrolled-up window's history is never walked.
+    const SCREEN_TAIL: usize = 200;
+    let Some(agent) = agent else {
+        return live_json(&LiveServerMessage::prompt(&PromptRead::UNKNOWN, None));
+    };
+    let tail = &lines[lines.len().saturating_sub(SCREEN_TAIL)..];
+    let capture = tail.join("\n");
+    let read = crate::tmux::detect::prompt_read(agent, &capture);
+    let screen = crate::tmux::utils::strip_ansi(&capture);
+    let mode = crate::tmux::detect::mode_line(agent, &screen).map(|mode| LiveModeLine {
+        row: tail.len() - 1 - mode.row,
+        label: mode.label.to_string(),
+        short: mode.short.to_string(),
+        start: mode.start,
+        len: mode.len,
+        hint: mode.hint.map(|(start, len)| LiveSpan { start, len }),
+    });
+    live_json(&LiveServerMessage::prompt(&read, mode))
+}
+
 fn clipboard_json(text: &str) -> String {
     live_json(&LiveServerMessage::Clipboard { text: text.into() })
 }
@@ -840,10 +875,16 @@ pub async fn live_terminal_ws(
         )
     });
     drop(instances);
-    // The pace is read from configuration for a plugin-declared tool, so it
-    // resolves after the guard is dropped: resolving it under the read guard
+    // The pace and the detection alias are read from configuration, so they
+    // resolve after the guard is dropped: resolving them under the read guard
     // blocks a worker, and every writer of `instances` behind it, on disk I/O.
-    let target = target.map(|(tmux_name, instance)| (tmux_name, instance.send_keys_enter_delay()));
+    let target = target.map(|(tmux_name, instance)| {
+        (
+            tmux_name,
+            instance.send_keys_enter_delay(),
+            instance.input_line_tool().into_owned(),
+        )
+    });
 
     let read_only = state.read_only;
     let shutdown = state.shutdown.clone();
@@ -852,7 +893,7 @@ pub async fn live_terminal_ws(
     // Input into the pane is the operator typing in this session, which wakes it.
     let wake = Some((state.clone(), id.clone()));
     match target {
-        Some((tmux_name, enter_delay_ms)) => ws
+        Some((tmux_name, enter_delay_ms, agent)) => ws
             .protocols(["aoe-auth"])
             .on_upgrade(move |socket| async move {
                 let _ = work
@@ -861,7 +902,11 @@ pub async fn live_terminal_ws(
                         handle_live_ws(
                             socket,
                             tmux_name,
-                            LiveInput { read_only, wake },
+                            LiveInput {
+                                read_only,
+                                wake,
+                                agent: Some(agent),
+                            },
                             shutdown,
                             LiveTransport::Grid,
                             enter_delay_ms,
@@ -1014,7 +1059,11 @@ async fn live_shell_ws(
                     handle_live_ws(
                         socket,
                         tmux_name,
-                        LiveInput { read_only, wake },
+                        LiveInput {
+                            read_only,
+                            wake,
+                            agent: None,
+                        },
                         shutdown,
                         LiveTransport::Snapshot,
                         0,
@@ -1030,6 +1079,8 @@ async fn live_shell_ws(
 struct LiveInput {
     read_only: bool,
     wake: Option<(Arc<AppState>, String)>,
+    /// The agent whose input box `prompt` messages read; `None` for a plain shell.
+    agent: Option<String>,
 }
 
 /// `enter_delay_ms` is the agent's paste-burst guard before a submitting Enter; 0 for shells.
@@ -1090,7 +1141,11 @@ async fn handle_live_ws_inner(
     enter_delay_ms: u64,
     #[cfg(test)] test_hooks: TestHooks,
 ) {
-    let LiveInput { read_only, wake } = input;
+    let LiveInput {
+        read_only,
+        wake,
+        agent,
+    } = input;
     let wake = wake.map(InputWake::spawn);
     match wait_for_tmux_ready(&tmux_name).await {
         PaneReadiness::Ready => {}
@@ -1240,6 +1295,7 @@ async fn handle_live_ws_inner(
         // Created on the first frame after the client advertises deflate;
         // lives for the connection so the dictionary spans frames.
         let mut deflater: Option<FrameDeflater> = None;
+        let mut sent_prompt: Option<String> = None;
         let mut dead_probes: u32 = 0;
         let mut last_reassert = std::time::Instant::now() - REASSERT_MIN_INTERVAL;
         #[cfg(unix)]
@@ -1954,6 +2010,19 @@ async fn handle_live_ws_inner(
                         if capture_tx.send(msg).await.is_err() {
                             break; // socket gone
                         }
+                        if capture_settings.prompt.load(Ordering::Relaxed) {
+                            let json = prompt_json(agent.as_deref(), &lines);
+                            if sent_prompt.as_ref() != Some(&json) {
+                                if capture_tx
+                                    .send(Message::Text(json.clone().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                sent_prompt = Some(json);
+                            }
+                        }
                         last_published = Some(frame);
                     }
                 }
@@ -2252,13 +2321,22 @@ async fn handle_live_ws_inner(
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
-                            LiveClientMessage::Caps { deflate, patch } => {
+                            LiveClientMessage::Caps {
+                                deflate,
+                                patch,
+                                prompt,
+                            } => {
                                 // Set-once.
                                 if deflate {
                                     settings.deflate.store(true, Ordering::Relaxed);
                                 }
                                 if patch {
                                     settings.patch.store(true, Ordering::Relaxed);
+                                }
+                                // Republish so a still screen still sends its first prompt.
+                                if prompt && !settings.prompt.swap(true, Ordering::Relaxed) {
+                                    settings.force_full.store(true, Ordering::Relaxed);
+                                    nudge.notify_one();
                                 }
                             }
                             LiveClientMessage::Paste { text, submit } => {
@@ -3418,6 +3496,7 @@ mod tests {
                                 LiveInput {
                                     read_only: true,
                                     wake: None,
+                                    agent: None,
                                 },
                                 shutdown,
                                 LiveTransport::Grid,
@@ -3600,7 +3679,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn spawn_live_server_with_hook(name: &str, rearm_hook: Option<RearmHook>) -> LiveServer {
-        spawn_live_server_as(name, rearm_hook, false).await
+        spawn_live_server_as(name, rearm_hook, false, None).await
     }
 
     #[cfg(unix)]
@@ -3608,7 +3687,9 @@ mod tests {
         name: &str,
         rearm_hook: Option<RearmHook>,
         read_only: bool,
+        agent: Option<&str>,
     ) -> LiveServer {
+        let agent = agent.map(str::to_string);
         let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
         let shutdown = tokio_util::sync::CancellationToken::new();
         let route_shutdown = shutdown.clone();
@@ -3620,6 +3701,7 @@ mod tests {
                 let shutdown = route_shutdown.clone();
                 let closed_tx = closed_tx.clone();
                 let rearm_hook = rearm_hook.clone();
+                let agent = agent.clone();
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         handle_live_ws_inner(
@@ -3628,6 +3710,7 @@ mod tests {
                             LiveInput {
                                 read_only,
                                 wake: None,
+                                agent,
                             },
                             shutdown,
                             LiveTransport::Grid,
@@ -3815,7 +3898,7 @@ mod tests {
         let mut servers = Vec::new();
         let mut clients = Vec::new();
         for read_only in [first_read_only, second_read_only] {
-            let server = spawn_live_server_as(pane, None, read_only).await;
+            let server = spawn_live_server_as(pane, None, read_only, None).await;
             let (client, _) =
                 tokio_tungstenite::connect_async(format!("ws://{}/live", server.address))
                     .await
@@ -4082,6 +4165,156 @@ mod tests {
             served.expect("HTTP server exits");
         });
         session.release_size_owner(tui_size);
+    }
+
+    /// `prompt` goes only to a client that asked: once after `caps` on a still screen, then
+    /// when the box changes, and not again for a frame that leaves the box as it was.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn prompt_messages_follow_the_input_box_for_an_opted_in_client() {
+        use futures_util::FutureExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        // Claude's box and mode footer: a faint suggestion, then typed text once a line is read.
+        let script = tempfile::NamedTempFile::new().unwrap();
+        let rule = "─".repeat(30);
+        let draw = |body: &str| {
+            format!(
+                "printf '{rule}\\n\u{276f}\u{a0}{body}\\n{rule}\\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\\n'\n"
+            )
+        };
+        std::fs::write(
+            script.path(),
+            format!(
+                "{}read line\n{}exec cat\n",
+                draw("\\033[2mGHOST\\033[0m"),
+                draw("TYPED")
+            ),
+        )
+        .unwrap();
+        let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_prompt");
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                pane.name(),
+                "-x",
+                "40",
+                "-y",
+                "10",
+            ])
+            .arg(format!("sh '{}'", script.path().display()))
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let server = spawn_live_server_as(pane.name(), None, false, Some("claude")).await;
+            let url = format!("ws://{}/live", server.address);
+            let (mut asked, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            let (mut silent, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            let shell_server = spawn_live_server_as(pane.name(), None, false, None).await;
+            let (mut shell, _) =
+                tokio_tungstenite::connect_async(format!("ws://{}/live", shell_server.address))
+                    .await
+                    .unwrap();
+            let checked = std::panic::AssertUnwindSafe(async {
+                let ghost = |v: &serde_json::Value| {
+                    v["type"] == "frame" && v["content"].as_str().is_some_and(|c| c.contains("GHOST"))
+                };
+                // The screen is drawn and still before caps, so only caps can trigger the first.
+                until(&mut asked, timeout, "the suggestion frame", ghost).await;
+                silent
+                    .send(Ws::Text(r#"{"type":"caps","patch":false}"#.into()))
+                    .await
+                    .unwrap();
+                asked
+                    .send(Ws::Text(r#"{"type":"caps","prompt":true}"#.into()))
+                    .await
+                    .unwrap();
+                let first = until(&mut asked, timeout, "the first prompt", |v| v["type"] == "prompt")
+                    .await;
+                assert_eq!(
+                    first,
+                    serde_json::json!({"type": "prompt", "state": "empty", "text": "", 
+                        "mode": {"row": 6, "label": "auto mode on", "short": "auto", "start": 5, "len": 12, "hint": {"start": 17, "len": 21}}})
+                );
+
+                // The echoed keystroke changes the frame but not the box: no prompt for it.
+                let typed = crate::tmux::tmux_command()
+                    .args(["send-keys", "-t", &target, "-l", "k"])
+                    .output()
+                    .expect("type into pane");
+                assert!(typed.status.success());
+                until(&mut asked, timeout, "the echo frame", |v| {
+                    assert_ne!(v["type"], "prompt", "{v}");
+                    v["type"] == "frame" && v["content"].as_str().is_some_and(|c| c.contains("\nk"))
+                })
+                .await;
+                let entered = crate::tmux::tmux_command()
+                    .args(["send-keys", "-t", &target, "Enter"])
+                    .output()
+                    .expect("press Enter in pane");
+                assert!(entered.status.success());
+                // A half-drawn box reads as unknown; an empty one again would be a resend.
+                let next = until(&mut asked, timeout, "the draft prompt", |v| {
+                    v["type"] == "prompt" && v["state"] != "unknown"
+                })
+                    .await;
+                assert_eq!(
+                    next,
+                    serde_json::json!({"type": "prompt", "state": "draft", "text": "TYPED", 
+                        "mode": {"row": 1, "label": "auto mode on", "short": "auto", "start": 5, "len": 12, "hint": {"start": 17, "len": 21}}})
+                );
+
+                // Over the same screens, up to the one that drew the draft.
+                until(&mut silent, timeout, "the draft frame without a prompt", |v| {
+                    assert_ne!(v["type"], "prompt", "{v}");
+                    v["type"] == "frame" && v["content"].as_str().is_some_and(|c| c.contains("TYPED"))
+                })
+                .await;
+
+                // A plain shell has no box to read, and says so once.
+                shell
+                    .send(Ws::Text(r#"{"type":"caps","prompt":true}"#.into()))
+                    .await
+                    .unwrap();
+                let unknown = until(&mut shell, timeout, "the shell's prompt", |v| {
+                    v["type"] == "prompt"
+                })
+                .await;
+                assert_eq!(
+                    unknown,
+                    serde_json::json!({"type": "prompt", "state": "unknown", "text": "", "mode": null})
+                );
+                for client in [&mut asked, &mut silent, &mut shell] {
+                    let _ = client.close(None).await;
+                }
+            })
+            .catch_unwind()
+            .await;
+            server.shutdown.cancel();
+            shell_server.shutdown.cancel();
+            let _ = shell_server.server.await;
+            let served = server.server.await;
+            if let Err(panic) = checked {
+                std::panic::resume_unwind(panic);
+            }
+            served.expect("HTTP server exits");
+        });
     }
 
     /// Every path that makes a fallback socket the size owner moves it onto the grid, and a

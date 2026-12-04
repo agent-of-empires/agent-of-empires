@@ -1546,6 +1546,7 @@ mod workspace_ordering_tests {
             tool: "claude".to_string(),
             detect_as: String::new(),
             agent_mode: None,
+            mode_line: false,
             command: String::new(),
             extra_args: String::new(),
             status: "Idle".to_string(),
