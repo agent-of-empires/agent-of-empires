@@ -70,7 +70,8 @@ import { failureFields, failureView, type FailureAction } from "./createFailureV
 import { CreateProgressView } from "./CreateProgressView";
 import { ChipButton, FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { LaunchFooter } from "./LaunchFooter";
-import { agentsView, initialData, reducer, type WizardData } from "./wizardReducer";
+import { agentsView, applyEdits, initialData, reducer, type WizardData } from "./wizardReducer";
+import { clearDraft, loadDraft, saveDraft } from "./sessionDraft";
 import { slugifyBranch } from "./sessionNames";
 import { buildCreateRequest, launchEligible } from "./createRequest";
 import { commandMapsFromSettings, EMPTY_COMMAND_MAPS, type CommandMaps } from "./commandMaps";
@@ -411,8 +412,13 @@ export function SessionWizard({
         ? !!restore.data.initialPrompt.trim() || !!restore.suggestion
         : !!(prefill?.initialPrompt || prefill?.source || prefill?.template)),
   );
+  // Only a plain open keeps a draft: a suggestion, a reopened failure or CityHall's form has its own content.
+  const [plain] = useState(() => !prefill && !restore && !nameOnly);
+  const [draft] = useState(() => (plain ? loadDraft() : []));
+  const editedRef = useRef(new Set(draft.map(([field]) => field)));
+  const draftDoneRef = useRef(false);
   const [state, dispatch] = useReducer(reducer, {
-    data: restore?.data ?? initialWizardData(prefill, nameOnly),
+    data: restore?.data ?? applyEdits(initialWizardData(prefill, nameOnly), draft),
     servedProfile: servedProfile ?? "",
     isSubmitting: false,
     error: null,
@@ -535,6 +541,20 @@ export function SessionWizard({
   useEffect(() => {
     dataRef.current = state.data;
   }, [state.data]);
+  // Saved as the form closes: Esc, the backdrop, Close and the app all close it by unmounting.
+  useEffect(
+    () => () => {
+      // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+      if (plain && !draftDoneRef.current && !dataRef.current.importAcpSessionId)
+        saveDraft(dataRef.current, editedRef.current);
+    },
+    [plain],
+  );
+  const dropDraft = () => {
+    if (!plain) return;
+    draftDoneRef.current = true;
+    clearDraft();
+  };
   const [resolvingServedProfile, setResolvingServedProfile] = useState(
     !servedProfile && !prefill?.profile && Boolean(onRetryServedProfile),
   );
@@ -722,6 +742,7 @@ export function SessionWizard({
   const directEdits = useRef({ sandboxEnabled: 0, useWorktree: 0, useWorkspace: 0 });
   const handleChange = useCallback((field: string, value: unknown) => {
     if (field === "sandboxEnabled" || field === "useWorktree" || field === "useWorkspace") directEdits.current[field]++;
+    editedRef.current.add(field);
     dispatch({ type: "SET_FIELD", field, value });
   }, []);
 
@@ -754,7 +775,8 @@ export function SessionWizard({
       const [only, ...others] = projects ?? [];
       const now = dataRef.current;
       if (cancelled || !only || others.length > 0 || now.path || now.scratch) return;
-      handleChange("path", only.path);
+      // Not an edit, so it stays out of the draft.
+      dispatch({ type: "SET_FIELD", field: "path", value: only.path });
       adoptSavedProject(only.overrides, only.path);
     });
     return () => {
@@ -969,6 +991,7 @@ export function SessionWizard({
       }
       if (result.ok) {
         dispatch({ type: "SUBMIT_SUCCESS" });
+        dropDraft();
         if (isAcpCapable(agents.find((a) => a.name === tool)?.acp_capable)) safeSetItem(LAST_USED_TOOL_KEY, tool);
         safeSetItem(LAST_USED_INSTRUCTION_KEY, body.custom_instruction ?? "");
         if (body.scratch) safeSetItem(LAST_USED_PROJECT_KEY, LAST_PROJECT_SCRATCH);

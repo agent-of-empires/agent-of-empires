@@ -264,6 +264,61 @@ describe("SessionWizard last-project memory", () => {
     expect(seen.filter((text) => text.includes("terminal view"))).toEqual([]);
   });
 
+  describe("draft", () => {
+    const DRAFT_KEY = "aoe-new-session-draft";
+    const structured = [{ name: "claude", display_name: "claude", installed: true, acp_capable: true }];
+    const message = () => screen.getByLabelText("First message") as HTMLTextAreaElement;
+    const yolo = () => screen.getByRole("switch", { name: "Yolo mode" });
+    const ready = async () => {
+      await waitFor(() => expect(message().disabled).toBe(false));
+    };
+
+    beforeEach(() => {
+      localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
+      fetchProfileAgents.mockResolvedValue(structured);
+    });
+
+    it("a closed plain form comes back as left, and a launch clears it", async () => {
+      renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "fix the flaky test" } });
+      fireEvent.click(screen.getByTestId("wizard-more-options"));
+      fireEvent.click(yolo());
+      cleanup();
+
+      const { getByText } = renderWizard();
+      await ready();
+      expect(message().value).toBe("fix the flaky test");
+      expect(yolo().getAttribute("aria-checked")).toBe("true");
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ initial_prompt: "fix the flaky test", yolo_mode: true });
+      await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
+    });
+
+    it("a refused launch keeps it", async () => {
+      createSession.mockResolvedValue({ ok: false, error: "nope" });
+      const { getByText } = renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "keep me" } });
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      cleanup();
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "keep me"]]);
+    });
+
+    it("a suggestion's form neither restores nor replaces it", async () => {
+      const saved = JSON.stringify([["initialPrompt", "plain draft"]]);
+      localStorage.setItem(DRAFT_KEY, saved);
+      renderWizard({ path: "/tmp/other", initialPrompt: "from the suggestion" });
+      await ready();
+      expect(message().value).toBe("from the suggestion");
+      fireEvent.change(message(), { target: { value: "edited suggestion" } });
+      cleanup();
+      expect(localStorage.getItem(DRAFT_KEY)).toBe(saved);
+    });
+  });
+
   it("never seeds the hidden path of a name-only (CityHall) wizard", async () => {
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
     const { getByText } = renderWizard(undefined, true);
