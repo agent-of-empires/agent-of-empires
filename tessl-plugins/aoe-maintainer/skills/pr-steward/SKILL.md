@@ -272,15 +272,11 @@ fi
 if [ -n "$PREVIOUS_COMMENT_ID" ]; then
   gh api "repos/$REPO/issues/comments/$PREVIOUS_COMMENT_ID" --jq .body > previous-digest.md || exit 1
 fi
-NOTIFY=()
-if [ "$DIGEST_ISSUE" = "$HANDOFF_ISSUE" ]; then
-  NOTIFY=(--notify "$MAINTAINER_IDS")
-fi
-node "$STEWARD/queue-follow-up.cjs" previous-digest.md "${NOTIFY[@]}" > queue-follow-up.md || exit 1
+node "$STEWARD/queue-follow-up.cjs" previous-digest.md --notify "$MAINTAINER_IDS" > queue-follow-up.md || exit 1
 ```
 
-Handoff notifications stay pinned to the configured issue. A replacement
-digest still receives a report without notifications.
+Handoff notifications stay pinned to the configured issue, regardless of report
+destination. A closed handoff issue disables notifications, not the report.
 If snapshot or receipt collection fails, stop and leave the existing report
 unchanged. The helper posts any handoff batch directly after revalidation.
 Do not post, edit or repeat a handoff comment by hand. Assemble the report with

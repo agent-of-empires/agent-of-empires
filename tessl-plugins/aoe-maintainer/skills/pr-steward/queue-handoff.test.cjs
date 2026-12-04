@@ -1,8 +1,8 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join, delimiter } = require('node:path');
+const { dirname, join, delimiter } = require('node:path');
 const { test } = require('node:test');
 
 const repo = 'repos/agent-of-empires/agent-of-empires';
@@ -23,7 +23,8 @@ function pr(overrides = {}) {
     reviewDecision: 'APPROVED', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
     assignees: { nodes: [], pageInfo: { hasNextPage: false } },
     autoMergeRequest: null, mergeQueueEntry: null, queueEvents: { nodes: [] },
-    headQueueEvents: { nodes: [] }, latestHeadChange: { nodes: [] }, currentApprovals: { nodes: [] }, ...overrides,
+    headQueueEvents: { nodes: [] }, latestHeadChange: { nodes: [] },
+    currentApprovals: { nodes: [], pageInfo: { hasPreviousPage: false } }, ...overrides,
   };
 }
 
@@ -121,6 +122,12 @@ if (args[1] === repo + '/rules/branches/main') {
   });
 } else if (args[1].startsWith(repo + '/actions/jobs/')) {
   data = opts.jobs[args[1].split('/').at(-1)];
+} else if (args[1] === 'graphql' && args.some(a => a.startsWith('reviewCursor='))) {
+  const cursor = args.find(a => a.startsWith('reviewCursor=')).slice('reviewCursor='.length);
+  const currentApprovals = opts.reviewPages[cursor];
+  if (!currentApprovals) throw new Error('Unexpected review cursor ' + cursor);
+  const pullRequest = { ...fixture, currentApprovals };
+  data = {data: {repository: {defaultBranchRef: {name: 'main'}, pullRequest}}};
 } else if (args[1] === 'graphql') {
   const repository = {defaultBranchRef: {name: 'main'}};
   if (args.includes('--paginate')) {
@@ -143,17 +150,18 @@ else if (args[1] === issue + '/comments' && args.includes('POST')) {
 } else throw new Error('Unexpected forge operation: ' + args.join(' '));
 process.stdout.write(JSON.stringify(data));
 `, { mode: 0o700 });
-    const command = (pull, check = {}, checkHead = '', opts = {}, ...args) => execFileSync(process.execPath,
-      [join(__dirname, 'queue-follow-up.cjs'), previous, ...args], { encoding: 'utf8', env: { ...process.env,
-        PATH: `${temp}${delimiter}${process.env.PATH}`, WRITE_LOG: log, FAKE_PULL: JSON.stringify(pull),
-        FAKE_CHECK: JSON.stringify(check), FAKE_CHECK_HEAD: checkHead, FAKE_OPTIONS: JSON.stringify(opts) } });
+    const env = (pull, check = {}, checkHead = '', opts = {}) => ({ ...process.env,
+      PATH: `${temp}${delimiter}${process.env.PATH}`, WRITE_LOG: log, FAKE_PULL: JSON.stringify(pull),
+      FAKE_CHECK: JSON.stringify(check), FAKE_CHECK_HEAD: checkHead, FAKE_OPTIONS: JSON.stringify(opts) });
+    const command = (pull, check, checkHead, opts, ...args) => execFileSync(process.execPath,
+      [join(__dirname, 'queue-follow-up.cjs'), previous, ...args], { encoding: 'utf8', env: env(pull, check, checkHead, opts) });
     assert.match(command(ejected()), /#6243.*failed_checks/);
     assert.equal(readFileSync(log, 'utf8'), '');
     const report = command(ejected(), {}, '', {}, '--notify', [...maintainers].join(' '));
     const writes = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
     assert.equal(writes.length, 1, 'scheduled sweep must issue one targeted notification');
     assert.deepEqual(writes[0].slice(0, 5), ['api', `${issue}/comments`, '--method', 'POST', '-f']);
-    expectPost(writes[0][5].slice(5), 'initial', primary.login, /Inspect the failed merge-group attempt/);
+    expectPost(writes[0][5].slice(5), 'initial', primary.login, /If you confirm it applies to the current head, decide whether to fix the failure or retry manually/);
     assert.match(report, /#6243.*failed_checks/);
 
     const unstable = pr({ mergeStateStatus: 'UNSTABLE' });
@@ -179,6 +187,15 @@ process.stdout.write(JSON.stringify(data));
     const legacy = { id: 'legacy', __typename: 'StatusContext', context: 'Build', isRequired: true, state: 'SUCCESS' };
     writeFileSync(log, '');
     assert.match(command(unstable, {}, '', { pages: [[older, build]], jobs }, ...notify), /queue manually/);
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1);
+    const setup = { ...build, id: 'setup', name: 'Setup', isRequired: false, status: 'IN_PROGRESS', conclusion: null,
+      checkSuite: { ...build.checkSuite, workflowRun: { ...build.checkSuite.workflowRun, databaseId: 82, runNumber: 9 } } };
+    writeFileSync(log, '');
+    assert.match(command(unstable, {}, '', { pages: [[build], [setup]] }, ...notify), /Eligibility not confirmed/);
+    assert.equal(readFileSync(log, 'utf8'), '');
+    const separateSetup = { ...setup, checkSuite: { ...setup.checkSuite,
+      workflowRun: { ...setup.checkSuite.workflowRun, workflow: { databaseId: 13 } } } };
+    assert.match(command(unstable, {}, '', { pages: [[build, separateSetup]] }, ...notify), /queue manually/);
     assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1);
     const merge = { oid: 'c'.repeat(40), statusCheckRollup: { contexts: { totalCount: 1 } } };
     for (const opts of [{ pages: [[older, { ...build, conclusion: 'FAILURE' }]], jobs },
@@ -222,6 +239,46 @@ process.stdout.write(JSON.stringify(data));
     assert.match(command(assigned, {}, '', { comments }, ...notify), /Assignees \| Accepted handoff/);
     assert.match(command(assigned, {}, '', { comments }, ...notify), /\| visitor \| jerome-benoit \|/);
     assert.equal(readFileSync(log, 'utf8'), '');
+
+    const revisedHead = 'b'.repeat(40);
+    const reviewed = after => Array.from({ length: 10 }, (_, i) =>
+      approval(revisedHead, `2026-12-04T${after}:00:${String(i).padStart(2, '0')}Z`));
+    const latest = { nodes: reviewed('18'), pageInfo: { hasPreviousPage: true, startCursor: 'latest' } };
+    const priorReceipt = { id: 1, user: actor,
+      body: `<!-- pr-steward-handoff 6243:${head}:failed-${exit.id} initial jerome-benoit -->`, created_at: exit.createdAt };
+    const reviewPages = {
+      latest: { nodes: reviewed('17'), pageInfo: { hasPreviousPage: true, startCursor: 'earlier' } },
+      earlier: { nodes: [approval(head, '2026-12-03T15:00:00Z', 'DISMISSED')],
+        pageInfo: { hasPreviousPage: true, startCursor: 'not-needed' } },
+    };
+    const revised = ejected({ headRefOid: revisedHead, currentApprovals: latest });
+    assert.throws(() => command(revised, {}, '', { comments: [priorReceipt], reviewPages: {
+      ...reviewPages, earlier: { nodes: [] },
+    } }, ...notify), /incomplete Github queue snapshot/i);
+    assert.equal(readFileSync(log, 'utf8'), '');
+    command(revised, {}, '', { comments: [priorReceipt], reviewPages }, ...notify);
+    const [renewedWrite] = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+    expectPost(renewedWrite[5].slice(5), 'initial', primary.login, /prior queue removal.*use the native merge queue if still eligible/);
+
+    const steward = join(temp, 'tessl-plugins/aoe-maintainer/skills/pr-steward');
+    mkdirSync(dirname(steward), { recursive: true });
+    symlinkSync(__dirname, steward);
+    const skill = readFileSync(join(__dirname, 'SKILL.md'), 'utf8');
+    const script = skill.match(/```sh\n(: > previous-digest\.md\n[\s\S]+?)\n```/)[1];
+    for (const closed of [false, true]) {
+      writeFileSync(log, '');
+      execFileSync('bash', ['-s'], { cwd: temp, input: `set -eo pipefail\n${script}\n`, env: {
+        ...env(pr(), {}, '', { closed }), REPO: repo.slice('repos/'.length), ME: actor.login,
+        DIGEST_ISSUE: '6000', COMMENT_ID: '', MAINTAINER_IDS: [...maintainers].join(' '),
+      } });
+      assert.match(readFileSync(join(temp, 'queue-follow-up.md'), 'utf8'), /queue manually/);
+      if (closed) assert.equal(readFileSync(log, 'utf8'), '');
+      else {
+        const [notification] = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+        assert.deepEqual(notification.slice(0, 5), ['api', `${issue}/comments`, '--method', 'POST', '-f']);
+        expectPost(notification[5].slice(5), 'initial', primary.login, /use the native merge queue/);
+      }
+    }
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

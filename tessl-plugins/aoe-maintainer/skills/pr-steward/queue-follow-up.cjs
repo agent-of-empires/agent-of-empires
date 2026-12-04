@@ -3,17 +3,26 @@ const { readFileSync } = require('node:fs');
 const { handoff, queueEligible, removalReason, removalRenewal } = require('./queue-handoff.cjs');
 
 const heading = '### Queue follow-up';
+const queueEventsField = `queueEvents: timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+  nodes {
+    __typename
+    ... on RemovedFromMergeQueueEvent { id reason createdAt }
+  }
+}`;
+
+function approvalFields(before = '') {
+  return `currentApprovals: reviews(last: 10${before}, states: [APPROVED, DISMISSED]) {
+    nodes { submittedAt state authorCanPushToRepository commit { oid } }
+    pageInfo { hasPreviousPage startCursor }
+  }`;
+}
+
 const fields = `
   number state isDraft headRefOid baseRefName reviewDecision mergeable mergeStateStatus
   assignees(first: 20) { nodes { login databaseId } pageInfo { hasNextPage } }
   mergeQueueEntry { state }
   autoMergeRequest { enabledAt }
-  queueEvents: timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
-    nodes {
-      __typename
-      ... on RemovedFromMergeQueueEvent { id reason createdAt }
-    }
-  }
+  ${queueEventsField}
   latestHeadChange: timelineItems(last: 1, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
     nodes {
       ... on Node { id }
@@ -22,9 +31,7 @@ const fields = `
       ... on BaseRefForcePushedEvent { createdAt }
     }
   }
-  currentApprovals: reviews(last: 10, states: [APPROVED, DISMISSED]) {
-    nodes { submittedAt state authorCanPushToRepository commit { oid } }
-  }
+  ${approvalFields()}
 `;
 const repository = 'repository(owner: "agent-of-empires", name: "agent-of-empires")';
 const openQuery = `query($endCursor: String) {
@@ -37,8 +44,9 @@ const openQuery = `query($endCursor: String) {
   }
 }`;
 
-function graph(query, paginated = false) {
+function graph(query, paginated = false, variables = {}) {
   const args = ['api', 'graphql', '-f', `query=${query}`];
+  for (const [name, value] of Object.entries(variables)) args.push('-f', `${name}=${value}`);
   if (paginated) args.push('--paginate', '--slurp');
   return JSON.parse(execFileSync('gh', args, { encoding: 'utf8', timeout: 60_000 }));
 }
@@ -58,11 +66,26 @@ const passing = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const workflowEvents = new Set(['push', 'pull_request', 'pull_request_review', 'pull_request_target',
   'deployment', 'deployment_status']);
 
-function effectiveRuns(checks, sha, readJob) {
+function workflowKey(check) {
+  return `${check.checkSuite?.app?.databaseId}:${check.checkSuite.workflowRun.workflow?.databaseId}`;
+}
+
+function latestWorkflowRuns(contexts) {
+  const newest = new Map();
+  for (const check of contexts) {
+    const run = check.checkSuite?.workflowRun;
+    if (!workflowEvents.has(run?.event) || !Number.isSafeInteger(run.workflow?.databaseId)) continue;
+    const key = workflowKey(check);
+    const number = Number.isSafeInteger(run.runNumber) ? run.runNumber : NaN;
+    newest.set(key, Math.max(newest.get(key) ?? 0, number));
+  }
+  return newest;
+}
+
+function effectiveRuns(checks, newest, sha, readJob) {
   const workflows = new Map();
   const current = [];
   for (const check of checks) {
-    const app = check.checkSuite?.app?.databaseId;
     const run = check.checkSuite?.workflowRun;
     if (!run) {
       current.push(check);
@@ -71,12 +94,14 @@ function effectiveRuns(checks, sha, readJob) {
     requireSnapshot(typeof run.event === 'string');
     if (!workflowEvents.has(run.event)) continue;
     requireSnapshot(Number.isSafeInteger(run.workflow?.databaseId) && Number.isSafeInteger(run.runNumber));
-    const key = `${app}:${run.workflow.databaseId}`;
-    const latest = workflows.get(key);
-    if (!latest || run.runNumber > latest.number) workflows.set(key, { number: run.runNumber, checks: [check] });
-    else if (run.runNumber === latest.number) latest.checks.push(check);
+    const key = workflowKey(check);
+    requireSnapshot(Number.isSafeInteger(newest.get(key)));
+    if (run.runNumber !== newest.get(key)) continue;
+    const group = workflows.get(key);
+    if (group) group.push(check);
+    else workflows.set(key, [check]);
   }
-  for (const { checks: group } of workflows.values()) {
+  for (const group of workflows.values()) {
     if (group.length === 1) {
       current.push(group[0]);
       continue;
@@ -154,12 +179,14 @@ function readContexts(pr, read, mergeOid) {
     }
   }
   requireSnapshot(contexts.size === total);
-  return { sha, contexts: [...contexts.values()].filter(check => check.isRequired) };
+  return { sha, contexts: [...contexts.values()] };
 }
 
 function requiredChecksPass(pr, required, read) {
   if (!required.length) return false;
-  const { sha, contexts: requiredContexts } = readContexts(pr, read);
+  const { sha, contexts } = readContexts(pr, read);
+  const newest = latestWorkflowRuns(contexts);
+  const requiredContexts = contexts.filter(check => check.isRequired);
   return required.every(({ context, integration_id }) => {
     const matching = requiredContexts.filter(check => {
       if ((check.name ?? check.context) !== context) return false;
@@ -170,7 +197,7 @@ function requiredChecksPass(pr, required, read) {
     const statuses = matching.filter(check => check.__typename === 'StatusContext');
     if (integration_id != null && statuses.length) return false;
     const runs = effectiveRuns(matching.filter(check => check.__typename === 'CheckRun' &&
-      (integration_id == null || check.checkSuite?.app?.databaseId === integration_id)), sha, actionsJob);
+      (integration_id == null || check.checkSuite?.app?.databaseId === integration_id)), newest, sha, actionsJob);
     return runs.length + statuses.length > 0 && statuses.every(check => check.state === 'SUCCESS') &&
       runs.every(check => check.status === 'COMPLETED' && passing.has(check.conclusion));
   });
@@ -197,6 +224,47 @@ function checkUnstablePulls(pulls, base, read, readRules) {
   return pulls;
 }
 
+function readApprovalHistory(pulls, base, read) {
+  for (const pr of pulls.values()) {
+    const [exit] = pr.queueEvents.nodes;
+    if (pr.state !== 'OPEN' || pr.isDraft || pr.baseRefName !== base || pr.mergeQueueEntry ||
+        pr.reviewDecision !== 'APPROVED' || exit?.__typename !== 'RemovedFromMergeQueueEvent' ||
+        removalReason(exit.reason) === 'merged' || !pr.currentApprovals.pageInfo.hasPreviousPage ||
+        removalRenewal(pr)) continue;
+    const { nodes } = pr.currentApprovals;
+    let { pageInfo } = pr.currentApprovals;
+    const cursors = new Set();
+    while (pageInfo.hasPreviousPage && !nodes.some(review => review.authorCanPushToRepository &&
+        review.commit && review.submittedAt <= exit.createdAt)) {
+      const { startCursor } = pageInfo;
+      requireSnapshot(typeof startCursor === 'string' && startCursor && !cursors.has(startCursor));
+      cursors.add(startCursor);
+      const live = readRepository(read(`query($reviewCursor: String!) {
+        ${repository} {
+          defaultBranchRef { name }
+          pullRequest(number: ${pr.number}) {
+            state isDraft headRefOid baseRefName reviewDecision mergeQueueEntry { state }
+            ${queueEventsField}
+            ${approvalFields(', before: $reviewCursor')}
+          }
+        }
+      }`, false, { reviewCursor: startCursor }));
+      const current = live.pullRequest;
+      requireSnapshot(live.defaultBranchRef?.name === base && current?.state === pr.state &&
+        current.isDraft === pr.isDraft && current.headRefOid === pr.headRefOid &&
+        current.baseRefName === pr.baseRefName && current.reviewDecision === pr.reviewDecision &&
+        current.mergeQueueEntry === null && current.queueEvents?.nodes?.length === 1 &&
+        current.queueEvents.nodes[0]?.id === exit.id && current.queueEvents.nodes[0]?.createdAt === exit.createdAt &&
+        current.queueEvents.nodes[0]?.reason === exit.reason);
+      const older = verifyApprovals(current.currentApprovals);
+      requireSnapshot(older.nodes.length > 0);
+      nodes.push(...older.nodes);
+      pageInfo = older.pageInfo;
+    }
+  }
+  return pulls;
+}
+
 function requireSnapshot(ok) {
   if (!ok) throw new Error('incomplete GitHub queue snapshot');
 }
@@ -212,6 +280,15 @@ function previousRows(body) {
     ([, n, row]) => [Number(n), /<!-- queue-history -->|last exit:|In queue \(|Queue entry not confirmed/.test(row)]));
 }
 
+function verifyApprovals(approvals) {
+  requireSnapshot(Array.isArray(approvals?.nodes) && approvals.nodes.length <= 10 &&
+    typeof approvals.pageInfo?.hasPreviousPage === 'boolean' &&
+    approvals.nodes.every(review => typeof review?.submittedAt === 'string' &&
+      ['APPROVED', 'DISMISSED'].includes(review.state) && typeof review.authorCanPushToRepository === 'boolean' &&
+      (review.commit === null || typeof review.commit?.oid === 'string')));
+  return approvals;
+}
+
 function verifyPull(pr) {
   requireSnapshot(Number.isSafeInteger(pr?.number) && pr.number > 0 &&
     ['OPEN', 'CLOSED', 'MERGED'].includes(pr.state) && typeof pr.isDraft === 'boolean' &&
@@ -225,11 +302,8 @@ function verifyPull(pr) {
     (pr.autoMergeRequest === null || typeof pr.autoMergeRequest === 'object' && !Array.isArray(pr.autoMergeRequest)) &&
     Array.isArray(pr.queueEvents?.nodes) && pr.queueEvents.nodes.length <= 1 &&
     Array.isArray(pr.latestHeadChange?.nodes) && pr.latestHeadChange.nodes.length <= 1 &&
-    pr.latestHeadChange.nodes.every(event => typeof event?.id === 'string' && typeof event.createdAt === 'string') &&
-    Array.isArray(pr.currentApprovals?.nodes) &&
-    pr.currentApprovals.nodes.every(review => typeof review?.submittedAt === 'string' &&
-      ['APPROVED', 'DISMISSED'].includes(review.state) && typeof review.authorCanPushToRepository === 'boolean' &&
-      (review.commit === null || typeof review.commit?.oid === 'string')));
+    pr.latestHeadChange.nodes.every(event => typeof event?.id === 'string' && typeof event.createdAt === 'string'));
+  verifyApprovals(pr.currentApprovals);
   const [event] = pr.queueEvents.nodes;
   if (pr.queueEvents.nodes.length) {
     requireSnapshot(event?.__typename === 'AddedToMergeQueueEvent' ||
@@ -314,6 +388,7 @@ function readSnapshot(previous, read, readRules) {
       requireSnapshot(pr.queueEvents.nodes.length > 0);
     }
   }
+  readApprovalHistory(snapshot.pulls, snapshot.base, read);
   checkUnstablePulls(snapshot.pulls, snapshot.base, read, readRules);
   return { ...snapshot, tracked };
 }
@@ -349,7 +424,8 @@ if (require.main === module) {
     let result;
     if (flag) {
       const refresh = (numbers, base) => {
-        const pulls = checkUnstablePulls(lookup(numbers, graph, base), base, graph, branchRules);
+        const pulls = readApprovalHistory(lookup(numbers, graph, base), base, graph);
+        checkUnstablePulls(pulls, base, graph, branchRules);
         for (const [number, pr] of pulls) {
           const previous = snapshot.pulls.get(number);
           const hadQueue = Boolean(snapshot.tracked.get(number) || previous.mergeQueueEntry || previous.queueEvents.nodes.length);

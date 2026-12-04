@@ -183,9 +183,9 @@ function commentBody(actions) {
     const login = action.recipient.login;
     const group = groups.get(login);
     const task = action.event
-      ? `Inspect the failed merge-group attempt (removed at ${action.event.createdAt}). Confirm whether it applies to the current head before deciding what to fix.`
+      ? `Inspect the failed merge-group attempt (removed at ${action.event.createdAt}). If you confirm it applies to the current head, decide whether to fix the failure or retry manually. Otherwise, keep the attempt open for diagnosis.`
       : action.prior
-        ? 'Check whether the prior queue removal still applies, then verify the current merge box.'
+        ? 'Check whether the prior queue removal still applies, then verify the current merge box and use the native merge queue if still eligible.'
         : 'Verify the merge box and use the native merge queue if still eligible.';
     const lines = [
       `- #${action.pr.number} (${action.stage === 'initial' ? 'handoff' : 'escalation'}): ${task}`,

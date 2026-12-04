@@ -15,7 +15,7 @@ function pull(overrides = {}) {
     reviewDecision: 'APPROVED', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
     assignees: { nodes: [], pageInfo: { hasNextPage: false } },
     autoMergeRequest: null, mergeQueueEntry: null, latestHeadChange: { nodes: [] },
-    currentApprovals: { nodes: [] }, ...events(), ...overrides,
+    currentApprovals: { nodes: [], pageInfo: { hasPreviousPage: false } }, ...events(), ...overrides,
   };
 }
 
