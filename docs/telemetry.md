@@ -28,7 +28,7 @@ The install id exists only to count distinct installs: a random UUID generated l
 - **TUI**: Settings, System, Telemetry
 - **Web**: Settings, Telemetry, or the one-time consent prompt on first load
 
-New users answer it in the web setup, or in a one-time opt-in popup on the TUI's first launch after first run; it is off until they opt in.
+New users answer it in the web setup, or on a one-line prompt at the bottom of the TUI's Home from the launch after first run: `+` shares, `-` declines, and every other key keeps working. It stays until answered there or in Settings, and it is off until they opt in. Under `DO_NOT_TRACK` the prompt never shows.
 
 Setting `DO_NOT_TRACK` to `1`, `true`, or `yes` suppresses telemetry absolutely: nothing is sent and no install id is generated, whatever the config says. Every surface shows that suppressed state.
 
