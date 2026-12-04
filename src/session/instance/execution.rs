@@ -1961,12 +1961,13 @@ impl Instance {
         Ok(actual)
     }
 
-    /// Whether the target conversation was launched by the bundled identity.
+    /// Whether the target conversation records the bundled identity's own route.
     ///
     /// A declaration that appears later must not reinterpret that launch: the
     /// store and configuration it recorded are the route recovery validates, so
     /// an explicit use or fork would otherwise fail the binding check and a
-    /// default restart would lose the recorded store.
+    /// default restart would lose the recorded store. A store-backed declaration
+    /// resolves that same route itself, so it still answers the launch.
     fn retains_bundled_execution(
         &self,
         target: Option<(&str, Option<&ConversationBinding>, bool)>,
@@ -2019,7 +2020,6 @@ impl Instance {
                 .agent_command_override
                 .get(&self.tool)
                 .is_some_and(|command| !command.trim().is_empty())
-            && !self.retains_bundled_execution(target)
         {
             if let Some(declared) = crate::plugin::agent_integration::declared_agent(
                 crate::plugin::registry(),
@@ -2036,16 +2036,24 @@ impl Instance {
                     || agent.contribution().command.as_deref() == Some(self.command.as_str())
             }) {
                 let identity = NativeAgent::Declared(declared.clone());
-                return declared
-                    .with_definition(|agent| {
-                        anyhow::ensure!(
-                            !Self::contains_active_shell_syntax(&self.get_tool_command())
-                                && self.launch_invokes_resolved_agent_directly(agent),
-                            "managed conversation requires the declared direct executable"
-                        );
-                        self.resolve_native_execution_for(target, &config, agent, identity)
-                    })
-                    .context("invalid agent declaration")?;
+                let resolved = declared.with_definition(|agent| {
+                    anyhow::ensure!(
+                        !Self::contains_active_shell_syntax(&self.get_tool_command())
+                            && self.launch_invokes_resolved_agent_directly(agent),
+                        "managed conversation requires the declared direct executable"
+                    );
+                    self.resolve_native_execution_for(target, &config, agent, identity)
+                });
+                // A declaration that records no store cannot answer a binding the
+                // bundled identity launched, so that launch keeps the recorded
+                // route; a store-backed declaration resolves it itself.
+                let records_a_store = matches!(
+                    &resolved,
+                    Some(Ok(execution)) if !execution.binding.stores.is_empty()
+                );
+                if records_a_store || !self.retains_bundled_execution(target) {
+                    return resolved.context("invalid agent declaration")?;
+                }
             }
         }
         let agent =
@@ -4503,8 +4511,10 @@ sandbox = "unsupported"
     /// Installs a sidecar-backed declaration for `tool`. A bundled fallback such
     /// as `omp` is only replaced by a reserved-namespace id.
     fn install_declared_sidecar_plugin(id: &str, tool: &str) {
-        let manifest = format!(
-            r#"
+        install_declared_manifest(
+            id,
+            &format!(
+                r#"
 id = "{id}"
 name = "Sidecar"
 version = "1.0.0"
@@ -4520,10 +4530,40 @@ backend = "extension_sidecar"
 host = "pane_scoped"
 sandbox = "pane_scoped"
 "#
+            ),
         );
+    }
+
+    /// Installs a declaration for `tool` that keeps OMP's store-backed capture
+    /// and its own resume flag.
+    fn install_declared_omp_capture_plugin(id: &str, tool: &str) {
+        install_declared_manifest(
+            id,
+            &format!(
+                r#"
+id = "{id}"
+name = "Omp capture"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#
+            ),
+        );
+    }
+
+    fn install_declared_manifest(id: &str, manifest: &str) {
         let dir = crate::plugin::plugins_dir().unwrap().join(id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
             .unwrap()
             .is_reserved_namespace();
@@ -4790,6 +4830,97 @@ sandbox = "pane_scoped"
         instance
             .validate_conversation_target(&fork.binding, Some(sid))
             .expect("the fork validates against the parent binding");
+    }
+
+    /// A store-backed declaration stays the launch's own contract. It records the
+    /// store family the bundled fallback would, so it can answer that binding and
+    /// its resume flag must not become the fallback's.
+    #[test]
+    #[serial_test::serial]
+    fn a_store_backed_omp_declaration_keeps_its_resume_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_omp_capture_plugin("aoe.omp", "omp");
+        assert!(crate::agents::get_agent("omp").is_none());
+
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("omp-store-declaration", project.to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+
+        let launch = instance
+            .resolve_native_execution(None)
+            .expect("a store-backed OMP declaration resolves");
+        assert!(matches!(launch.agent, NativeAgent::Declared(_)));
+        let recorded = launch.binding.clone();
+        assert!(
+            !recorded.stores.is_empty(),
+            "the declaration records a store"
+        );
+
+        let sid = "33333333-4444-4555-8666-777777777777";
+        let transcript = recorded.stores[0].join(format!("2026-08-05T00-00-00-000Z_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": sid,
+                    "cwd": project.to_str().unwrap(),
+                })
+            ),
+        )
+        .unwrap();
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(recorded),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(transcript),
+        });
+
+        let resumed = instance
+            .resolve_native_execution(instance.conversation_target())
+            .expect("an unchanged declaration resumes its own launch");
+        assert!(
+            matches!(resumed.agent, NativeAgent::Declared(_)),
+            "the declaration launches, not the fallback it took over"
+        );
+        assert_eq!(resumed.target_session_id.as_deref(), Some(sid));
+        instance
+            .validate_conversation_target(&resumed.binding, Some(sid))
+            .expect("the recorded store still validates");
+        let flags = match &resumed.agent {
+            NativeAgent::Declared(declared) => declared
+                .with_definition(|agent| {
+                    super::super::launch_command::build_resume_flags(Some(agent), sid, true)
+                })
+                .unwrap(),
+            NativeAgent::Builtin(agent) => {
+                super::super::launch_command::build_resume_flags(Some(*agent), sid, true)
+            }
+        };
+        assert_eq!(
+            flags,
+            format!("--continue {sid}"),
+            "the fallback's flag must not replace the declaration's"
+        );
     }
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated
