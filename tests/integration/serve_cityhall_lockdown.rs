@@ -77,13 +77,7 @@ async fn assert_cityhall_blocked(method: Method, uri: &str, body: Body) {
 #[serial_test::parallel]
 async fn sensitive_routes_are_blocked() {
     let cases: &[(Method, &str, &str)] = &[
-        // Git clone plus the path probes: write $HOME, fetch the network,
-        // probe the filesystem.
-        (
-            Method::POST,
-            "/api/git/clone",
-            r#"{"url":"https://example.com/x.git"}"#,
-        ),
+        // Git path probes: probe the filesystem.
         (Method::GET, "/api/git/branches?path=/tmp", ""),
         (Method::GET, "/api/git/worktrees?path=/tmp", ""),
         (Method::GET, "/api/git/is-repo?path=/tmp", ""),

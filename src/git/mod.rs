@@ -14,8 +14,7 @@ pub(crate) mod test_support;
 mod worktree;
 
 pub use remote::{
-    clone_bare_repo, clone_repo, get_remote_owner, get_remote_owner_with_key, get_remote_slug,
-    get_remote_url,
+    clone_repo, get_remote_owner, get_remote_owner_with_key, get_remote_slug, get_remote_url,
 };
 pub(crate) use worktree::WorktreeCreation;
 pub use worktree::{GitWorktree, PurgeClaim, WorktreeEntry};
