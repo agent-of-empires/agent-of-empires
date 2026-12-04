@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use agent_of_empires::acp::acp_client::{AcpClient, SpawnConfig};
 use agent_of_empires::acp::agent_registry::AgentSpec;
+use agent_of_empires::acp::event_sender::SdkEvent;
 use agent_of_empires::acp::state::{AcpSessionId, Event};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -197,13 +198,15 @@ async fn aoe_agent_streams_stub_reply_and_stops() {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(500), client.next_event()).await {
-            Ok(Some(event)) => {
+            Ok(Some(SdkEvent::Data(data))) => {
+                let event = std::sync::Arc::unwrap_or_clone(data.event);
                 let stopped = matches!(event, Event::Stopped { .. });
                 events.push(event);
                 if stopped {
                     break;
                 }
             }
+            Ok(Some(_)) => {}
             Ok(None) => break,
             Err(_) => {}
         }

@@ -37,7 +37,8 @@ pub(crate) use dir_guard::{
     write_session_id_via_guard,
 };
 pub(crate) use status_file::{
-    parse_status, read_hook_session_id_within, read_hook_sidecar_at, SESSION_ID_SIDECAR_MAX_AGE,
+    parse_status, read_hook_session_id_within, read_hook_sidecar_at, read_hook_status_for_launch,
+    SESSION_ID_SIDECAR_MAX_AGE,
 };
 /// A launch's id, exported only to that launch's Agent exec and inherited by everything it starts.
 /// It names the launch's `session_id` sidecar and, in a sandbox, picks the processes a restart
