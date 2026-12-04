@@ -3067,6 +3067,11 @@ fn an_unresolved_project_waits_for_a_path_before_submitting() {
     dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
     dialog.require_path();
     assert_eq!(dialog.focused_field, dialog.field_indices().path);
+    let screen = screen_of(&mut dialog, 100, 40);
+    assert!(
+        screen.contains("(type or paste a folder; Ctrl+P to browse, Ctrl+T for scratch)"),
+        "{screen}"
+    );
     assert!(matches!(
         dialog.handle_key(key(KeyCode::Enter)),
         DialogResult::Continue
@@ -3285,10 +3290,10 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
 /// The project's own agent wins, then the profile's own `default_tool`, then the one last
 /// launched here, then the inherited `default_tool`; an agent that is no longer installed is
 /// skipped.
-/// skipped.
+#[test]
 fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_the_config() {
     // (project's agent, profile's own, last launched, default_tool, preselected)
-    // (project's agent, profile's own, last launched, default_tool, preselected)
+    let cases = [
         (None, None, None, None, "claude"),
         (None, None, None, Some("codex"), "codex"),
         (None, None, Some("opencode"), Some("codex"), "opencode"),
@@ -3306,22 +3311,6 @@ fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_
             None,
             Some("uninstalled"),
             Some("opencode"),
-            None,
-            "opencode",
-        ),
-        (None, None, Some("uninstalled"), Some("codex"), "codex"),
-    for (project, profile, last, configured, want) in cases {
-            None,
-            Some("codex"),
-            Some("opencode"),
-            Some("codex"),
-            "codex",
-        ),
-        (Some("opencode"), Some("codex"), None, None, "opencode"),
-        let index = dialog.default_tool_index(project, profile, &config);
-            None,
-            Some("uninstalled"),
-            "{project:?} {profile:?} {last:?} {configured:?}"
             None,
             "opencode",
         ),
@@ -3345,7 +3334,7 @@ fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_
 /// What a dialog launched with and the fold the user picked come back in the next one.
 #[test]
 #[serial_test::serial]
-    dialog.remember_choices();
+fn the_next_dialog_opens_on_the_last_launched_agent_and_the_chosen_fold() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
     let open = || {
@@ -3353,8 +3342,7 @@ fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_
             AvailableTools::with_tools(&["claude", "codex"]),
             Vec::new(),
             "default",
-    dialog.remember_choices();
-    remember_launch("codex", &project);
+            vec!["default".to_string()],
         )
     };
     let mut dialog = open();
@@ -3362,15 +3350,16 @@ fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_
     assert!(!dialog.more_options);
     // An error's unfold is not the user's choice.
     dialog.reveal(|f| f.title);
-    dialog.remember_choices(None);
-    remember_launch("codex", "");
+    dialog.remember_choices();
+    assert!(!open().more_options);
 
     focus_more(&mut dialog);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(!dialog.more_options);
     dialog.handle_key(key(KeyCode::Char(' ')));
     let project = temp_home.path().to_string_lossy().to_string();
-    dialog.remember_choices(Some(("codex", &project)));
+    dialog.remember_choices();
+    remember_launch("codex", &project);
     let next = open();
     assert_eq!(next.selected_tool(), "codex");
     assert!(next.more_options);
@@ -3379,22 +3368,22 @@ fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_
     assert_eq!(state.new_session_last_path, Some(temp_home.path().into()));
 
     // A scratch launch sends no path and keeps the last project.
-    next.remember_choices(Some(("codex", "")));
+    remember_launch("codex", "");
     let state = load_config().unwrap().unwrap().app_state;
     assert_eq!(state.new_session_last_path, Some(temp_home.path().into()));
 }
 
 #[test]
-fn path_seeds_from_a_repo_working_directory_else_the_last_project() {
+fn path_seeds_from_a_repo_working_directory_else_the_last_project_else_nothing() {
     let cases = [
-        (true, Some("/last"), "/cwd"),
-        (false, Some("/last"), "/last"),
-        (false, None, "/cwd"),
-        (true, None, "/cwd"),
+        (true, Some("/last"), Some("/cwd")),
+        (false, Some("/last"), Some("/last")),
+        (false, None, None),
+        (true, None, Some("/cwd")),
     ];
     for (in_repo, last, want) in cases {
         let got = seed_path("/cwd".into(), in_repo, last.map(str::to_string));
-        assert_eq!(got, want, "{in_repo} {last:?}");
+        assert_eq!(got.as_deref(), want, "{in_repo} {last:?}");
     }
 }
 
