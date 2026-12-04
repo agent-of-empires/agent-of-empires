@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn daemon_verbs_resolve_to_the_serve_lifecycle_flags() {
         for (verb, expect) in [
-            ("start", &["aoe", "serve"][..]),
+            ("start", &["aoe", "serve", "--no-open"][..]),
             ("stop", &["aoe", "serve", "--stop"]),
             ("status", &["aoe", "serve", "--status"]),
             ("restart", &["aoe", "serve", "--restart"]),
@@ -476,6 +476,7 @@ mod tests {
                 (
                     got.daemon,
                     got.foreground,
+                    got.no_open,
                     got.stop,
                     got.status,
                     got.restart
@@ -483,6 +484,7 @@ mod tests {
                 (
                     want.daemon,
                     want.foreground,
+                    want.no_open,
                     want.stop,
                     want.status,
                     want.restart
