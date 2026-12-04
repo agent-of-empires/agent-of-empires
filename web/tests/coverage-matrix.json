@@ -414,7 +414,7 @@
         "web/src/components/sidebar/SidebarSuggestions.tsx",
         "web/src/lib/sidebarGroups.ts"
       ],
-      "notes": "A new install's Home is one line with a New session button and no Clone URL card; the Suggested sessions section waits for a first suggestion. The sidebar hides Projects while none is registered and a lone Ungrouped's header, and group and section headers show a count only while folded."
+      "notes": "A new install's Home is one line with a New session button and no Clone URL card; the Suggested sessions section waits for a first suggestion. The sidebar hides the Projects section while it lists no Project, as when every registered one has a Session above, and a lone Ungrouped's header, and group and section headers show a count only while folded."
     },
     {
       "id": "mobile.session-stack",

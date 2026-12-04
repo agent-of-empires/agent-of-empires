@@ -149,7 +149,7 @@ With more than one row selected, open any selected row's actions (its **⋯**, a
 
 ## Projects
 
-A Projects section near the bottom of the sidebar (above "Snoozed & archived") lists your registered Projects. It is the same registry the new-session wizard's "Projects" list reads, and it shows under both groupings once a Project is registered (`aoe project add`, or **Add project** in a session row's menu). The section is expanded by default; its collapsed state persists per-browser.
+A Projects section near the bottom of the sidebar (above "Snoozed & archived") lists your registered Projects. It is the same registry the new-session wizard's "Projects" list reads, and it shows under both groupings while it has a Project to list (register one with `aoe project add`, or **Add project** in a session row's menu). The section is expanded by default; its collapsed state persists per-browser.
 
 What it lists depends on whether the grouping draws repository headers:
 

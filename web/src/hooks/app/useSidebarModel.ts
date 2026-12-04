@@ -700,7 +700,6 @@ export function useSidebarModel({
     selectPluginSort,
     repoGroups: repo.groups,
     savedProjects: repo.savedProjects,
-    hasProjects: projects.length > 0,
     toggleRepoCollapsed: repo.toggleRepoCollapsed,
     groups: session.groups,
     toggleGroupCollapsed: session.toggleGroupCollapsed,
