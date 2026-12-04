@@ -326,8 +326,7 @@ import { ProjectFormModal } from "./components/ProjectFormModal";
 import { ScratchOverridesModal } from "./components/ScratchOverridesModal";
 import { useTour } from "./hooks/useTour";
 import { useSetupStatus } from "./hooks/useSetupStatus";
-import { bannerSteps, shouldRedirectToSetup } from "./lib/setup";
-import { SetupBanner } from "./components/setup/SetupBanner";
+import { shouldRedirectToSetup } from "./lib/setup";
 import type { TourScope } from "./lib/tourSteps";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import { DialogLoading } from "./components/DialogLoading";
@@ -2831,7 +2830,6 @@ function AppContent({
           onCloneFromUrl={handleCloneFromUrl}
           readOnly={caps.readOnly}
           canManageProjects={caps.canManageProjects}
-          banner={setupBanner}
           canLinkSuggestions={!caps.nameOnlyWizard}
           canManageSuggestions={caps.canManageSuggestions}
           onEditSuggestionPreset={
@@ -3106,15 +3104,6 @@ function AppContent({
     cityhall: caps.cityhall,
     automated: isAutomatedSession(),
   };
-  const setupBannerSteps = bannerSteps(setupViewer);
-  const setupBanner =
-    setupBannerSteps.length > 0 && setup.status ? (
-      <SetupBanner
-        steps={setup.status.steps}
-        open={setupBannerSteps}
-        onDismiss={() => void setup.update({ banner_dismissed: true })}
-      />
-    ) : null;
 
   // On / and /setup, also hold it until setup status answers, so a fresh install never sees the dashboard
   // flash before /setup. Deep links render without it, so a stalled /api/setup can't blank them.
@@ -3126,7 +3115,6 @@ function AppContent({
     return (
       <SetupWizardPage
         status={setup.status}
-        about={serverAbout}
         profile={serverAbout?.profile ?? ""}
         refresh={setup.refresh}
         onLeave={(firstSession) => {
