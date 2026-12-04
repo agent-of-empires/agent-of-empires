@@ -383,7 +383,7 @@ pub(crate) async fn spawn_structured_session(
             !hook_plan.on_create().is_empty(),
             pull_latest_image,
         );
-        let params = InstanceParams {
+        let mut params = InstanceParams {
             title,
             title_typed,
             path,
@@ -446,6 +446,14 @@ pub(crate) async fn spawn_structured_session(
         };
         let title_refs: Vec<&str> = existing_titles.iter().map(String::as_str).collect();
         let branch_refs: Vec<&str> = existing_branches.iter().map(String::as_str).collect();
+        // An untitled session is named after its first message, and its worktree branch after that.
+        let prompt_title = (params.title.trim().is_empty() && !params.generated_name)
+            .then_some(pending_initial_turn.as_ref())
+            .flatten()
+            .and_then(|(text, _)| builder::title_from_prompt(text, &title_refs));
+        if let Some(title) = &prompt_title {
+            params.title = title.clone();
+        }
         let mut plan = builder::plan_instance(
             params,
             sandbox_readiness,
@@ -455,6 +463,8 @@ pub(crate) async fn spawn_structured_session(
         )?;
         let instance = &mut plan.result.instance;
         instance.source_profile = profile.clone();
+        // Still an automatic title, so a smart rename may replace it.
+        instance.last_auto_title = prompt_title;
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
         if let Some(parent) = cli.as_ref().and_then(|options| options.parent.as_deref()) {

@@ -1381,7 +1381,7 @@ export function SessionWizard({
         autoFocus={hasFinePointer() && nameOnly}
         value={d.title}
         onChange={(e) => handleChange("title", e.target.value)}
-        placeholder="Auto-generated if empty"
+        placeholder={messageShown ? "From the first message if empty" : "Auto-generated if empty"}
         className={ROW_INPUT}
       />
     </FieldRow>

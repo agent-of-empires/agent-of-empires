@@ -30,7 +30,7 @@ test.describe("essentials", () => {
     await startWizard(page, WORKTREE_ON);
     const w = wizard(page);
     await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toHaveValue("");
+    await expect(w.locator("#wizard-title")).toHaveValue("");
     await expect(w.getByTestId("wizard-agent-row")).toContainText("claude");
     await expect(wizard(page).getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
     await expect(switchNamed(page, "Yolo mode")).toHaveAttribute("aria-checked", "false");
