@@ -1060,6 +1060,7 @@ impl HomeView {
         // Hidden bars and takeover views must not retain clickable regions.
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
+        self.telemetry_ask_targets.clear();
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
             self.footer_hover = None;
@@ -1317,7 +1318,7 @@ impl HomeView {
             self.render_last_prompt_footer(frame, main_chunks[idx], theme, text);
         }
         if let Some(idx) = telemetry_ask_idx {
-            render_telemetry_ask(frame, main_chunks[idx], theme);
+            self.render_telemetry_ask(frame, main_chunks[idx], theme);
         }
         if let Some(idx) = status_idx {
             self.render_status_bar(frame, main_chunks[idx], theme);
@@ -5005,28 +5006,47 @@ impl HomeView {
             .style(Style::default().bg(theme.selection));
         frame.render_widget(bar, area);
     }
-}
 
-fn render_telemetry_ask(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let key = Style::default().fg(theme.accent).bold();
-    let line = Line::from(vec![
-        Span::styled(
+    fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let key = Style::default().fg(theme.accent).bold();
+        let hint = Style::default().fg(theme.hint);
+        let question = Span::styled(
             " Share anonymous usage counts? ",
             Style::default().fg(theme.text),
-        ),
-        Span::styled("+", key),
-        Span::styled(" share · ", Style::default().fg(theme.hint)),
-        Span::styled("-", key),
-        Span::styled(" no", Style::default().fg(theme.hint)),
-        Span::styled(
+        );
+        let share = [Span::styled("+", key), Span::styled(" share", hint)];
+        let separator = Span::styled(" · ", hint);
+        let decline = [Span::styled("-", key), Span::styled(" no", hint)];
+
+        let mut x = area.x.saturating_add(question.width() as u16);
+        for (opt_in, spans) in [(true, &share[..]), (false, &decline[..])] {
+            let width = spans.iter().map(Span::width).sum::<usize>() as u16;
+            let rect = Rect {
+                x,
+                y: area.y,
+                width,
+                height: 1,
+            }
+            .intersection(area);
+            if !rect.is_empty() {
+                self.telemetry_ask_targets.push((opt_in, rect));
+            }
+            x = x.saturating_add(width + separator.width() as u16);
+        }
+
+        let mut spans = vec![question];
+        spans.extend(share);
+        spans.push(separator);
+        spans.extend(decline);
+        spans.push(Span::styled(
             "  ·  counts only, never prompts or paths",
             Style::default().fg(theme.dimmed),
-        ),
-    ]);
-    frame.render_widget(
-        Paragraph::new(line).style(Style::default().bg(theme.selection)),
-        area,
-    );
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.selection)),
+            area,
+        );
+    }
 }
 
 pub(super) fn live_pane_origin(
