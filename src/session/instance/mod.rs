@@ -966,8 +966,9 @@ pub struct Instance {
     pub agent_name: Option<String>,
     /// Optional model id, injected at spawn as `AOE_AGENT_MODEL` (e.g.,
     /// "claude-opus-4-7", "gpt-5", "gemini-2.5-pro"). Only `aoe-agent` reads
-    /// it, and it routes Anthropic, OpenAI and Google ids only, by bare
-    /// prefix or an explicit `anthropic:`/`openai:`/`google:` prefix.
+    /// it: it routes Anthropic, OpenAI and Google ids by bare prefix or an
+    /// explicit `anthropic:`/`openai:`/`google:` prefix, and
+    /// `openai-compatible:<vendor>/<model>` to an OpenAI-compatible gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model: Option<String>,
     /// LLM backend this session is pinned to, one of
@@ -1153,6 +1154,20 @@ pub struct Instance {
     /// constructions remain functional without an explicit injection.
     #[serde(skip, default)]
     pub(crate) file_watch: Option<std::sync::Arc<crate::file_watch::FileWatchService>>,
+}
+
+impl aoe_daemon_client::SessionRef for Instance {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn project_path(&self) -> &str {
+        &self.project_path
+    }
 }
 
 impl Instance {

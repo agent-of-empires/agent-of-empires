@@ -138,6 +138,9 @@ pub struct RuntimeInfo {
     /// Supports CLI selection intent and deferred terminal creation.
     #[serde(default)]
     pub cli_creation: bool,
+    /// Supports strict, epoch-fenced CLI diff-base writes with selector revalidation.
+    #[serde(default)]
+    pub cli_set_base_selection: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

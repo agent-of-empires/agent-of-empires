@@ -138,7 +138,7 @@ describe("SidebarViewMenu", () => {
         // The View options menu keeps the Escape that closes it.
         0,
       ],
-      // The row context menu already marks its Escape handled (ContextMenu.tsx).
+      // A context menu that closes on Escape keeps it too (ContextMenu.tsx).
       [
         "row context menu",
         () => {
@@ -158,7 +158,7 @@ describe("SidebarViewMenu", () => {
           return screen.getByRole("button", { name: "Rename" });
         },
         () => closedMenu(),
-        1,
+        0,
       ],
     ];
     for (const [popup, open, closed, seen] of cases) {

@@ -10,7 +10,7 @@ import { MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { PluginUiProvider } from "../../lib/pluginUiContext";
 import type { PluginUiEntry } from "../../lib/api";
 import type { SessionStatus, Workspace } from "../../lib/types";
-import { makeSession, makeWorkspace } from "./fixtures";
+import { appEscape, makeSession, makeWorkspace } from "./fixtures";
 
 const { entriesRef } = vi.hoisted(() => ({ entriesRef: { current: [] as PluginUiEntry[] } }));
 vi.mock("../../hooks/usePluginUiState", () => ({
@@ -295,6 +295,15 @@ describe("SidebarGroupHeader", () => {
     expect(screen.getByTestId("sidebar-group-header").getAttribute("data-draggable")).toBe("true");
     rerender({});
     expect(screen.getByTestId("sidebar-group-header").getAttribute("data-draggable")).toBeNull();
+  });
+
+  it("keeps Escape in its open menu to the menu", () => {
+    const onEscape = appEscape();
+    renderHeader({ onPin: vi.fn() });
+    fireEvent.contextMenu(screen.getByTestId("sidebar-group-header"));
+    fireEvent.keyDown(screen.getByTestId("sidebar-group-context-menu-pin"), { key: "Escape" });
+    expect(screen.queryByTestId("sidebar-group-context-menu")).toBeNull();
+    expect(onEscape).not.toHaveBeenCalled();
   });
 
   it("offers 'Edit settings' for the synthetic Scratch group despite capabilities.create being 'generic'", () => {

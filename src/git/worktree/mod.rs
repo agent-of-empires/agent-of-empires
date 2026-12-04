@@ -183,7 +183,7 @@ impl GitWorktree {
     /// Whether the admin dir's `gitdir` file names `<workdir>/.git`. A worktree is
     /// mounted read-write into a sandbox, so its own `gitdir:` line proves nothing:
     /// only the admin dir, outside that mount, can vouch that the link is real.
-    fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
+    pub(super) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
         let Ok(raw) = std::fs::read_to_string(admin.join("gitdir")) else {
             return false;
         };
