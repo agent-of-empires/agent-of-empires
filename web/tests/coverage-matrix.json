@@ -6876,6 +6876,23 @@
       "notes": "While there's a query the field shows the result count and a clear button; the count is the one status region and, at zero, says what matched nothing. No match shows the empty state in the search panel, whose Clear search empties the field and keeps focus. #6413."
     },
     {
+      "id": "sidebar.waiting-rows",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/sidebar-waiting.spec.ts",
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SidebarGroupHeader.test.tsx",
+        "src/lib/__tests__/sessionRowChrome.test.ts"
+      ],
+      "components": [
+        "web/src/components/sidebar/SessionRow.tsx",
+        "web/src/components/sidebar/SidebarGroupHeader.tsx",
+        "web/src/lib/sessionRowChrome.ts"
+      ],
+      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line keeps only the branch. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
+    },
+    {
       "id": "acp.queued-strip-edit-hint",
       "kind": "mocked-playwright",
       "risk": "low",
