@@ -274,6 +274,11 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
   return next;
 }
 
+/** Replays field edits as direct ones, dirty flags included. */
+export function applyEdits(data: WizardData, edits: Array<[string, unknown]>): WizardData {
+  return edits.reduce((d, [field, value]) => setField(d, field, value), data);
+}
+
 /** An import (structured on disk) outranks everything; `off` outranks a hand-set view. */
 function seededStructuredView(data: WizardData, action: { useStructuredView?: boolean }, offered: boolean): boolean {
   if (data.importAcpSessionId) return data.useStructuredView;
