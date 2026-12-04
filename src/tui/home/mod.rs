@@ -386,7 +386,7 @@ pub struct HomeView {
     pub(super) volume_ignores_glob_dialog: Option<ConfirmDialog>,
     pub(super) pending_volume_ignores_glob_data: Option<NewSessionData>,
     pub(super) welcome_dialog: Option<WelcomeDialog>,
-    /// Set when the welcome hands first run to the web setup; read after the TUI exits.
+    /// Set when the welcome hands first run to the dashboard; read after the TUI exits.
     pub(super) browser_handoff: Option<crate::tui::first_run::BrowserHandoff>,
     pub(super) no_agents_dialog: Option<NoAgentsDialog>,
     pub(super) changelog_dialog: Option<ChangelogDialog>,

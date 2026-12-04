@@ -16,23 +16,16 @@ afterEach(() => {
 });
 afterAll(() => server.close());
 
-const status = (configured: boolean) => ({
-  finished: true,
-  deferred: false,
-  tmux: true,
-  git: true,
-  agent_hooks_acknowledged: true,
-  steps: [{ key: "project", required: false, configured, confirmed: false, skipped: false }],
-});
+const status = (agent: boolean) => ({ finished: false, deferred: false, agent_installed: agent });
 
 it("re-reads setup status after a settings save", async () => {
-  let configured = false;
-  server.use(http.get("*/api/setup", () => HttpResponse.json(status(configured))));
+  let agent = false;
+  server.use(http.get("*/api/setup", () => HttpResponse.json(status(agent))));
   const { result } = renderHook(() => useSetupStatus(true));
-  await waitFor(() => expect(result.current.status?.steps[0]?.configured).toBe(false));
-  configured = true;
+  await waitFor(() => expect(result.current.status?.agent_installed).toBe(false));
+  agent = true;
   act(() => notifySettingsChanged());
-  await waitFor(() => expect(result.current.status?.steps[0]?.configured).toBe(true));
+  await waitFor(() => expect(result.current.status?.agent_installed).toBe(true));
 });
 
 it("a failed reload keeps the last status", async () => {
@@ -44,7 +37,7 @@ it("a failed reload keeps the last status", async () => {
   await waitFor(() => expect(result.current.status).toBeTruthy());
   fail = true;
   await act(() => result.current.refresh());
-  expect(result.current.status?.steps[0]?.configured).toBe(true);
+  expect(result.current.status?.agent_installed).toBe(true);
 });
 
 it("an older read that answers late can't replace a newer one", async () => {
@@ -67,7 +60,7 @@ it("an older read that answers late can't replace a newer one", async () => {
     await newer;
   });
   await act(async () => replies[0]!(false));
-  expect(result.current.status?.steps[0]?.configured).toBe(true);
+  expect(result.current.status?.agent_installed).toBe(true);
 });
 
 it("a first read that never answers counts as failed after the deadline", async () => {

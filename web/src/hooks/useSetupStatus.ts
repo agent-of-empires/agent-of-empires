@@ -3,9 +3,9 @@ import { fetchSetup, type SetupStatus } from "../lib/api";
 import { onSettingsChanged } from "../lib/settingsEvents";
 
 /**
- * Setup status for writable dashboards. `undefined` while loading; `null` when
- * setup doesn't apply (read-only, CityHall) or the read failed, which callers
- * treat as finished so nobody is trapped in the wizard.
+ * First-run status for writable dashboards. `undefined` while loading; `null` when
+ * first run doesn't apply (read-only, CityHall) or the read failed, which callers
+ * treat as finished.
  * `enabled` is `null` until `/api/about` answers. A first read that outlasts
  * the deadline counts as failed; a later failed read keeps the last status.
  */
@@ -35,7 +35,7 @@ export function useSetupStatus(enabled: boolean | null) {
       setStatus((prev) => (prev === undefined ? null : prev));
     }, SETUP_READ_DEADLINE_MS);
     void refresh();
-    // Steps derive from config, so a save made in Settings can change them.
+    // A custom Agent saved in Settings can change `agent_installed`.
     const unsubscribe = onSettingsChanged(() => void refresh());
     return () => {
       clearTimeout(reads.deadline);

@@ -18,7 +18,7 @@ const IOS_STEPS = [
 const presentAsRealBrowser = (page: Page) =>
   page.addInitScript(() => Object.defineProperty(navigator, "webdriver", { get: () => false }));
 
-/** Leaves setup for later and turns tips off, so `/` opens the dashboard with no other modal. */
+/** Skips first run and turns tips off, so `/` opens the dashboard with no modal. */
 async function openDashboard(page: Page, baseUrl: string) {
   expect((await page.request.patch(`${baseUrl}/api/setup`, { data: { deferred: true } })).ok()).toBeTruthy();
   expect((await page.request.post(`${baseUrl}/api/tips/show`, { data: { enabled: false } })).ok()).toBeTruthy();
