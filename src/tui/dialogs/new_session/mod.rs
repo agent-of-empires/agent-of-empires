@@ -521,8 +521,32 @@ fn build_inherited_settings(sandbox: &SandboxConfig) -> Vec<(String, String)> {
     settings
 }
 
+/// Saves the agent and project of a launch the Daemon accepted, for the next dialog to open on.
+/// A scratch launch has an empty path and keeps the last project.
+pub fn remember_launch(tool: &str, path: &str) {
+    let result = update_app_state(|state| {
+        state.new_session_last_tool = Some(tool.to_string());
+        if let Some(path) = (!path.is_empty())
+            .then(|| std::path::absolute(path).ok())
+            .flatten()
+        {
+            state.new_session_last_path = Some(path);
+        }
+    });
+    if let Err(e) = result {
+        tracing::warn!(target: "tui.dialog", "Failed to save New Session choices: {e}");
+    }
+}
+
 fn profile_default_tool(profile: &str) -> Option<String> {
     crate::session::load_profile_config(profile)
+        .ok()?
+        .default_tool()
+        .map(str::to_string)
+}
+
+fn profile_default_tool(profile: &str) -> Option<String> {
+fn first_available(available: &[String], candidates: [Option<&str>; 4]) -> usize {
         .ok()?
         .default_tool()
         .map(str::to_string)
@@ -622,6 +646,7 @@ impl NewSessionDialog {
                     (None, true, None)
                 }
             };
+                profile_default_tool(profile).as_deref(),
         let last_tool = app_state.new_session_last_tool;
         let tool_index = first_available(
             &available_tools,
@@ -1121,6 +1146,7 @@ impl NewSessionDialog {
         self.refresh_path_agent_config(&config);
         // Unknown overrides leave the tool and toggles alone: a guess could pick the wrong agent
         // or disable a sandbox the project asks for.
+                profile_default_tool(&profile).as_deref(),
         let ProjectOverridesLookup::Known(overrides) = self.resolve_overrides(&profile) else {
             return;
         };
@@ -1335,17 +1361,19 @@ impl NewSessionDialog {
             more: take(true),
             title: take(open),
             profile: take(open && self.has_profile_selection()),
-            structured: take(open && self.structured_capable),
-            yolo: take(open && !self.selected_tool_always_yolo()),
+    /// The agent the form starts on: the project's own, then the profile's own `default_tool`,
+    /// then the one last launched here, then the configured default.
             worktree: take(open && !is_host_only),
             sandbox: take(open && self.docker_available && !is_host_only),
             group: take(open),
+        profile_tool: Option<&str>,
             count: next,
         }
     }
 
     /// The agent the form starts on: the project's own, then the profile's own `default_tool`,
     /// then the one last launched here, then the configured default.
+                profile_tool,
     fn default_tool_index(
         &self,
         project_tool: Option<&str>,
@@ -1387,26 +1415,12 @@ impl NewSessionDialog {
             (!group.is_empty()).then(|| format!("group {group}")),
         ]
         .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(", ")
-    }
+    /// Saves the fold picked here for the next dialog.
+    pub fn remember_choices(&self) {
+        let Some(open) = self.more_options_choice else {
 
-    /// Fold or unfold More options as the user asked, remembered for the next dialog.
-    fn set_more_options(&mut self, open: bool) {
-        self.more_options = open;
-        self.more_options_choice = Some(open);
-    }
-
-    /// Saves what the next dialog opens with: the fold picked here and, on launch, the
-    /// agent and project path. A scratch launch has an empty path and keeps the last one.
-    pub fn remember_choices(&self, launched: Option<(&str, &str)>) {
-        if self.more_options_choice.is_none() && launched.is_none() {
-            return;
-        }
-        let result = update_app_state(|state| {
-            if let Some(open) = self.more_options_choice {
-                state.new_session_more_options = Some(open);
+        };
+        if let Err(e) = update_app_state(|state| state.new_session_more_options = Some(open)) {
             }
             if let Some((tool, path)) = launched {
                 state.new_session_last_tool = Some(tool.to_string());
@@ -1452,6 +1466,7 @@ impl NewSessionDialog {
     fn reload_config_defaults(&mut self) {
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
+            profile_default_tool(&profile).as_deref(),
         let config = self.resolve_config_for_path(&profile);
 
         // Each profile has its own registry, so an earlier resolution says nothing about this one. A
@@ -2015,7 +2030,11 @@ impl NewSessionDialog {
         // Scratch is mutually exclusive with worktrees and extra-repo
         // workspaces, so turning it on clears them.
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.scratch = !self.scratch;
+                    let index = self.default_tool_index(
+                        None,
+                        profile_default_tool(&profile).as_deref(),
+                        &config,
+                    );
             if self.scratch {
                 self.worktree_enabled = false;
                 self.workspace_repos.clear();

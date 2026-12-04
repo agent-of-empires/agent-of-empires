@@ -134,7 +134,7 @@ impl HomeView {
             self.update_selected();
         }
         if let Some(dialog) = self.new_dialog.take() {
-            dialog.remember_choices(Some((&data.tool, &data.path)));
+            dialog.remember_choices();
         }
 
         // The dialog owns the tool, so the ACP agent is the one it submitted.
@@ -532,6 +532,10 @@ impl HomeView {
             CreationConfirmation::Receipt(receipt) => &receipt.outcome,
             CreationConfirmation::Canonical(row) => row,
         };
+        crate::tui::dialogs::remember_launch(
+            &pending.request.data.tool,
+            &pending.request.data.path,
+        );
         let loaded = if self
             .active_profile
             .as_deref()

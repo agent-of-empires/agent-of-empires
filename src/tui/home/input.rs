@@ -2201,7 +2201,7 @@ impl HomeView {
                     self.cancel_creation();
                 } else {
                     if let Some(dialog) = self.new_dialog.take() {
-                        dialog.remember_choices(None);
+                        dialog.remember_choices();
                     }
                     // Backing out of `n` with a selection is the most contextual
                     // moment for the new-from-selection tip; queue it (a no-op until
