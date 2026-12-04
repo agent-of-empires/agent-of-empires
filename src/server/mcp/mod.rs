@@ -93,6 +93,7 @@ impl McpServer {
             }),
             group: params.group,
             children_of: params.children_of,
+            profile: None,
         };
         let confined = scoped_caller_id(&context).is_some();
         list_sessions_envelope(&self.state, filter)

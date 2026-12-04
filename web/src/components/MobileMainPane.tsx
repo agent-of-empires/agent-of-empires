@@ -40,6 +40,7 @@ interface Props {
   onStartSession?: (sessionId: string) => void;
   onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
   readOnly: boolean;
+  recoveryCurrentIds?: readonly string[];
   view: RightPanelView;
   pluginPanes: PluginPane[];
   onBackToAgent: () => void;
@@ -104,6 +105,7 @@ export function MobileMainPane({
   onStartSession,
   onRestoreTrashed,
   readOnly,
+  recoveryCurrentIds,
   view,
   pluginPanes,
   onBackToAgent,
@@ -184,6 +186,7 @@ export function MobileMainPane({
                   active={active}
                   selected={selected}
                   sessionId={session.id}
+                  readOnly={readOnly}
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}
                   rateLimitFailoverTo={session.rate_limit_failover_to}
@@ -218,6 +221,7 @@ export function MobileMainPane({
             <div className="home-indicator-clearance flex-1 flex flex-col min-h-0 overflow-hidden">
               <TerminalSessionStack
                 readOnly={readOnly}
+                recoveryCurrentIds={recoveryCurrentIds}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
                 sessions={sessions.filter((session) => session.view !== "structured")}

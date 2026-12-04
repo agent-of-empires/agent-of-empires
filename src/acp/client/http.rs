@@ -414,7 +414,7 @@ impl HttpClient {
                         }
                         _ => coverage.push((frame.seq, frame.seq)),
                     }
-                    model.apply_event(frame.seq, &frame.event);
+                    model.apply_scoped_event(frame.seq, &frame.event, &frame.view_metadata());
                 }
             })
             .await?;
@@ -490,6 +490,15 @@ impl HttpClient {
             .await?;
         check_status(res, session_id)?;
         Ok(())
+    }
+
+    /// Explicit composition for an existing owned terminal only; never revive or prepare a runtime.
+    pub async fn send_terminal_existing(
+        &self,
+        session_id: &str,
+        text: &str,
+    ) -> Result<(), HttpError> {
+        self.send_message(session_id, text, true).await
     }
 
     /// `GET /api/plugins/ui-state`. The daemon-wide plugin UI snapshot
@@ -658,13 +667,21 @@ impl HttpClient {
     }
 
     /// `POST /api/sessions/{id}/acp/cancel`.
-    pub async fn cancel(&self, session_id: &str) -> Result<(), HttpError> {
+    pub async fn cancel(
+        &self,
+        session_id: &str,
+        host_prompt_intent: Option<uuid::Uuid>,
+    ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/cancel",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self.execute(self.http.post(&url)).await?;
+        let mut request = self.http.post(&url);
+        if let Some(id) = host_prompt_intent {
+            request = request.json(&serde_json::json!({"host_prompt_intent": id}));
+        }
+        let res = self.execute(request).await?;
         check_status(res, session_id)?;
         Ok(())
     }
@@ -1492,6 +1509,7 @@ mod tests {
                         text: text.clone(),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -1503,6 +1521,7 @@ mod tests {
                 &Event::Stopped {
                     reason: "prompt_complete".into(),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         let content = format!("{}tool-tail-🦀", "y".repeat(17 * 1024 * 1024));
@@ -1523,6 +1542,7 @@ mod tests {
                     completed_at,
                     async_subagent: false,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
 
@@ -1672,6 +1692,7 @@ mod tests {
                         text: format!("retained-{seq}"),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -1815,7 +1836,12 @@ mod tests {
         for (index, event) in events.iter().enumerate() {
             state
                 .acp_event_store
-                .record(&id, index as u64 + 1, event)
+                .record(
+                    &id,
+                    index as u64 + 1,
+                    event,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
                 .unwrap();
         }
         let app = Router::new()
@@ -1882,7 +1908,12 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![instance]);
         state
             .acp_event_store
-            .record(&id, 1, &Event::ThinkingStarted)
+            .record(
+                &id,
+                1,
+                &Event::ThinkingStarted,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
         let app = Router::new()
             .route(
@@ -1910,7 +1941,12 @@ mod tests {
             .unwrap();
         state
             .acp_event_store
-            .record(&id, 2, &Event::ThinkingEnded)
+            .record(
+                &id,
+                2,
+                &Event::ThinkingEnded,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
         let response = http
             .get(&url)
@@ -1942,7 +1978,7 @@ mod tests {
             move || {
                 let page = calls.fetch_add(1, Ordering::SeqCst);
                 async move { axum::Json(serde_json::json!({
-                    "frames": [{"session_id": "fixture", "seq": page + 1, "event": {"AgentMessageChunk": {"text": "readable", "message_id": null}}}],
+                    "frames": [{"session_id": "fixture", "seq": page + 1, "scope": "history_only", "event": {"AgentMessageChunk": {"text": "readable", "message_id": null}}}],
                     "lost": false, "highest_seq": 2, "lowest_seq": 1,
                     "next_cursor": page + 1, "has_more": page == 0,
                     "history_identity": if page == 0 { "first-snapshot" } else { "different-snapshot" }
@@ -2028,6 +2064,7 @@ mod tests {
                         text: format!("retained-{seq}\n\n"),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -2052,6 +2089,7 @@ mod tests {
                                             text: "retained-4".into(),
                                             message_id: None,
                                         },
+                                        &crate::acp::event_sender::EventMetadata::history(),
                                     )
                                     .unwrap();
                             }
@@ -2106,7 +2144,12 @@ mod tests {
         for seq in 1..=3 {
             state
                 .acp_event_store
-                .record(&id, seq, &chunk(format!("retained-{seq}\n\n")))
+                .record(
+                    &id,
+                    seq,
+                    &chunk(format!("retained-{seq}\n\n")),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
                 .unwrap();
         }
         let appended = Arc::new(AtomicBool::new(false));
@@ -2123,7 +2166,12 @@ mod tests {
                             if q.since == 2 && !appended.swap(true, Ordering::SeqCst) {
                                 state
                                     .acp_event_store
-                                    .record(&id, 4, &chunk("retained-4".into()))
+                                    .record(
+                                        &id,
+                                        4,
+                                        &chunk("retained-4".into()),
+                                        &crate::acp::event_sender::EventMetadata::history(),
+                                    )
                                     .unwrap();
                             }
                             crate::server::api::acp_replay(State(state), Path(id), Query(q)).await
@@ -2163,8 +2211,9 @@ mod tests {
         use crate::acp::{event_store::EventStore, state::Event};
         use axum::{routing::get, Router};
         let dir = tempfile::tempdir().unwrap();
-        let store =
-            std::sync::Arc::new(EventStore::open(&dir.path().join("events.db"), 3).unwrap());
+        let store = std::sync::Arc::new(
+            EventStore::open(&dir.path().join("events.db"), 3, Default::default()).unwrap(),
+        );
         let inst = crate::session::Instance::new("pinned metadata", "/tmp");
         let id = inst.id.clone();
         store
@@ -2174,6 +2223,7 @@ mod tests {
                 &Event::AvailableCommandsUpdated {
                     commands: Vec::new(),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         for seq in 2..=20 {
@@ -2185,14 +2235,16 @@ mod tests {
                         text: format!("message-{seq}"),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
         assert_eq!(
             store
                 .replay_from(&id, 0)
+                .unwrap()
                 .iter()
-                .map(|(seq, _)| *seq)
+                .map(|stored| stored.seq)
                 .collect::<Vec<_>>(),
             [1, 18, 19, 20]
         );
@@ -2759,34 +2811,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_revive_refusal_explains_the_conflict_without_reading_its_body() {
+    async fn no_revive_refusal_is_typed_without_waiting_for_its_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            assert!(stream.read(&mut request).await.unwrap() > 0);
-            stream.write_all(b"HTTP/1.1 409 Conflict\r\nAoE-Error-Code: no_revive\r\nContent-Length: 100\r\n\r\n").await.unwrap();
-            std::future::pending::<()>().await;
-        });
-        let client =
-            HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            client.prompt("session", "hello", true, crate::daemon::PromptOrigin::Cli),
-        )
-        .await;
-        server.abort();
-        let error = result
-            .expect("classification must not wait for the stalled body")
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("reviving the session is required"),
-            "{error}"
-        );
+        for structured in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(b"HTTP/1.1 409 Conflict\r\nAoE-Error-Code: no_revive\r\nContent-Length: 100\r\n\r\n").await.unwrap();
+                std::future::pending::<()>().await;
+            });
+            let client =
+                HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(1), async {
+                if structured {
+                    client
+                        .prompt(
+                            "session",
+                            "explicit input",
+                            true,
+                            crate::daemon::PromptOrigin::Cli,
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    client
+                        .send_terminal_existing("session", "explicit input")
+                        .await
+                }
+            })
+            .await;
+            server.abort();
+            let error = result
+                .expect("classification must not wait for the stalled body")
+                .unwrap_err();
+            assert!(matches!(error, HttpError::RevivalRequired));
+        }
     }
 
     #[tokio::test]

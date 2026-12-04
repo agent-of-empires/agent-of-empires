@@ -359,9 +359,8 @@ export function WorkspaceSidebar(props: Props) {
     props.onOpenPalette?.();
   };
 
-  // A phone lists sessions as Muse does, in a drawer under the page, which slides aside to uncover it and hides once
-  // it has slid back. It runs the full height on a solid colour, which iOS 26 extends under its bars. Only hiding is
-  // delayed: a visibility transition starts hidden, so an opening one would refuse focus for its first frame.
+  // Delay hiding until the page slides back over the drawer. Show it immediately so it can receive focus.
+  // The drawer runs the full height on a solid colour, which iOS 26 extends under its bars.
   const phoneClass = props.drawer
     ? `max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-0 max-md:!w-[var(--aoe-drawer-w)] max-md:pt-[env(safe-area-inset-top)] max-md:bg-surface-950 ${
         open ? "" : `max-md:invisible max-md:transition-[visibility] ${DRAWER_MOTION}`

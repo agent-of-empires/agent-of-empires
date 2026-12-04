@@ -72,26 +72,34 @@ describe("useDiffFiles", () => {
     expect(mockReportSeen).not.toHaveBeenCalled();
   });
 
-  it("reports diff_panel as soon as the panel opens, without waiting for a poll", async () => {
-    mockGetFiles.mockResolvedValue(resp());
-    const { rerender } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
-    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
-    await act(async () => {});
+  it("revalidates a prefetched diff on open and reports it once", async () => {
+    mockGetFiles.mockResolvedValueOnce(resp());
+    const { result, rerender } = renderHook(({ enabled }) => useDiffFiles("s1", enabled), {
+      initialProps: { enabled: false },
+    });
+    await waitFor(() => expect(result.current.revision).toBe(1));
     expect(mockReportSeen).not.toHaveBeenCalled();
 
-    rerender({ on: true });
-    await waitFor(() => expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]));
+    const revalidation = Promise.withResolvers<RichDiffFilesResponse>();
+    mockGetFiles.mockReturnValueOnce(revalidation.promise);
+    rerender({ enabled: true });
+    expect(mockReportSeen).not.toHaveBeenCalled();
     expect(mockGetFiles).toHaveBeenCalledTimes(2);
+    rerender({ enabled: false });
+    rerender({ enabled: true });
+    expect(mockGetFiles).toHaveBeenCalledTimes(2);
+    await act(async () => revalidation.resolve(resp()));
+    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
   });
 
   it("lets a load already in flight report when the panel opens, instead of superseding it", async () => {
-    let finish: (r: RichDiffFilesResponse) => void = () => {};
-    mockGetFiles.mockReturnValueOnce(new Promise((r) => (finish = r)));
+    const load = Promise.withResolvers<RichDiffFilesResponse>();
+    mockGetFiles.mockReturnValueOnce(load.promise);
     const { rerender, result } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
     await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
 
     rerender({ on: true });
-    await act(async () => finish(resp()));
+    await act(async () => load.resolve(resp()));
     await waitFor(() => expect(result.current.revision).toBe(1));
     expect(mockGetFiles).toHaveBeenCalledTimes(1);
     expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
