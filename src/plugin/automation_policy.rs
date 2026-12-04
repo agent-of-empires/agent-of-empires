@@ -8,6 +8,7 @@ use rusqlite::Connection;
 
 use aoe_plugin_api::acp::ApprovalClass;
 
+use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::option_catalog::AgentOptionEntry;
 use crate::acp::state::ConfigOptionCategory;
 use crate::events;
@@ -40,12 +41,11 @@ pub(crate) enum ModeDecision {
 }
 
 pub(crate) fn classify_mode(
-    agent_key: &str,
+    profile: &AgentProfile,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
 ) -> ModeDecision {
-    let profile = crate::acp::agent_profiles::resolve(agent_key);
-    let reviewed = crate::acp::agent_profiles::is_reviewed(agent_key);
+    let reviewed = profile.reviewed;
 
     let Some(mode_id) = mode_id else {
         return ModeDecision::Class(if reviewed {
@@ -54,7 +54,7 @@ pub(crate) fn classify_mode(
             ApprovalClass::Unattended
         });
     };
-    if profile.yolo_mode_id == Some(mode_id) {
+    if profile.yolo_mode_id.as_deref() == Some(mode_id) {
         return ModeDecision::Class(ApprovalClass::Unattended);
     }
     if let Some((_, class)) = TRUSTED_MODE_TABLE.iter().find(|(id, _)| *id == mode_id) {
@@ -286,7 +286,8 @@ mod tests {
             ("shady-agent", Some("acceptEdits"), false, Class(Unattended)),
         ];
         for (agent, mode, discovered, expected) in cases {
-            let seen = classify_mode(agent, mode, discovered.then_some(&catalog));
+            let profile = crate::acp::agent_profiles::resolve(agent);
+            let seen = classify_mode(profile, mode, discovered.then_some(&catalog));
             assert_eq!(seen, expected, "{agent} {mode:?} discovered={discovered}");
         }
     }

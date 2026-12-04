@@ -30,7 +30,15 @@ impl Instance {
             .into_iter()
             .find(|row| row.id == self.id)
             .ok_or(LifecycleReservationError::Superseded)?;
+        let preflight = self.terminal_destination_preflight;
         self.reconcile_loaded(disk, storage.storage().profile());
+        self.terminal_destination_preflight = preflight;
+        if preflight {
+            self.view = View::Terminal;
+            if self.terminal_rebind_pending {
+                self.rebind_for_terminal_launch()?;
+            }
+        }
         Ok(())
     }
 
@@ -41,7 +49,6 @@ impl Instance {
         } else {
             profile.to_owned()
         };
-        // Runtime custody follows the same held conversation rules as a disk reload.
         let prior = std::mem::replace(self, disk);
         self.inherit_runtime(prior, preserve_errors);
     }
@@ -131,6 +138,50 @@ mod tests {
             .into_iter()
             .find(|row| row.id == id)
             .unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn a_terminal_destination_pre_flight_keeps_its_view_and_rebind_across_a_reload() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let profile = "reconcile-preflight";
+        let mut stored = Instance::new("destination", "/tmp/x");
+        stored.source_profile = profile.to_string();
+        stored.view = View::Structured;
+        stored.agent_name = Some("codex".into());
+        stored.terminal_rebind_pending = true;
+        let storage = seeded(profile, &stored);
+
+        let mut preflight = disk_row(&storage, &stored.id);
+        preflight.terminal_destination_preflight = true;
+        preflight.reconcile_from_store(&storage).unwrap();
+        assert_eq!(preflight.view, View::Terminal);
+        assert_eq!(preflight.tool, "codex");
+        assert!(!preflight.terminal_rebind_pending);
+
+        let mut ordinary = disk_row(&storage, &stored.id);
+        ordinary.reconcile_from_store(&storage).unwrap();
+        assert_eq!(ordinary.view, View::Structured);
+        assert!(ordinary.terminal_rebind_pending);
+    }
+
+    #[test]
+    #[serial]
+    fn a_terminal_destination_pre_flight_without_a_rebind_keeps_its_view_across_a_reload() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let profile = "reconcile-preflight-plain";
+        let mut stored = Instance::new("plain destination", "/tmp/x");
+        stored.source_profile = profile.to_string();
+        stored.view = View::Structured;
+        let storage = seeded(profile, &stored);
+
+        let mut preflight = disk_row(&storage, &stored.id);
+        preflight.terminal_destination_preflight = true;
+        preflight.reconcile_from_store(&storage).unwrap();
+        assert_eq!(preflight.view, View::Terminal);
+        assert_eq!(preflight.tool, stored.tool);
     }
 
     #[test]
