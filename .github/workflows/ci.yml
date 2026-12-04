@@ -93,7 +93,7 @@ jobs:
         with:
           path: target/x86_64-pc-windows-msvc
           key: daemon-client-msvc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - run: cargo check --locked -p aoe-daemon-client --target x86_64-pc-windows-msvc
+      - run: cargo check --locked --tests -p aoe-daemon-client --target x86_64-pc-windows-msvc
 
   changes:
     # Path-gates Clippy and MSRV on pull requests with the same script as

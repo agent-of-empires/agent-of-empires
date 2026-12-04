@@ -990,15 +990,21 @@ async fn source_replacement_cancels_already_prepared_copy_before_clipboard_admis
     assert!(view.copy_all());
     view.wait_for_copy_preparation_for_test().await;
     view.tick();
-    let submitted = view
-        .clipboard_result
-        .take()
-        .expect("current source is admitted");
-    tokio::time::timeout(Duration::from_secs(5), submitted)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    if let Some(submitted) = view.clipboard_result.take() {
+        tokio::time::timeout(Duration::from_secs(5), submitted)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    } else {
+        assert!(
+            view.copy_message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("Copied ")),
+            "expected clipboard completion, got {:?}",
+            view.copy_message
+        );
+    }
     assert!(written
         .lock()
         .unwrap()

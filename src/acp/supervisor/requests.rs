@@ -98,10 +98,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
         text: &str,
+        original: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), SupervisorError> {
         let client = self.ready_client(session_id).await?;
-        client.send_prompt(text, attachments).await?;
+        client.send_prompt_as(text, original, attachments).await?;
         Ok(())
     }
 
@@ -408,7 +409,7 @@ mod tests {
         );
         assert!(
             matches!(
-                sup.send_prompt("s-3401", "hi", &[]).await,
+                sup.send_prompt("s-3401", "hi", "hi", &[]).await,
                 Err(SupervisorError::Acp(AcpError::AgentExited))
             ),
             "a prompt that did not land keeps its typed reason"
