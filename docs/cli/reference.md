@@ -187,7 +187,7 @@ Run without arguments to launch the TUI dashboard.
 * `skill` — Query and manage agent skills
 * `hooks` — Let AoE write agent hooks into each agent's own config, for every agent and every profile
 * `serve` — Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that embed it
-* `daemon` — Control the background aoe daemon; `start` is plain `aoe serve`, the other verbs are its `--stop`, `--status` and `--restart` flags
+* `daemon` — Control the background aoe daemon; `start` is `aoe serve --no-open`, the other verbs are its `--stop`, `--status` and `--restart` flags
 * `url` — Print the URL of a running `aoe serve` daemon
 * `acp` — Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `uninstall` — Uninstall Agent of Empires
@@ -1890,13 +1890,13 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 
 ## `aoe daemon`
 
-Control the background aoe daemon; `start` is plain `aoe serve`, the other verbs are its `--stop`, `--status` and `--restart` flags
+Control the background aoe daemon; `start` is `aoe serve --no-open`, the other verbs are its `--stop`, `--status` and `--restart` flags
 
 **Usage:** `aoe daemon <COMMAND>`
 
 ###### **Subcommands:**
 
-* `start` — Start the daemon in the background (`aoe serve`)
+* `start` — Start the daemon in the background without opening a browser (`aoe serve --no-open`)
 * `stop` — Stop the running daemon (`aoe serve --stop`)
 * `status` — Print the daemon's PID, mode, URLs and log path, or remote reachability with `AOE_DAEMON_URL` (`aoe serve --status`)
 * `restart` — Restart the daemon with its persisted launch config (`aoe serve --restart`)
@@ -1905,7 +1905,7 @@ Control the background aoe daemon; `start` is plain `aoe serve`, the other verbs
 
 ## `aoe daemon start`
 
-Start the daemon in the background (`aoe serve`)
+Start the daemon in the background without opening a browser (`aoe serve --no-open`)
 
 **Usage:** `aoe daemon start`
 

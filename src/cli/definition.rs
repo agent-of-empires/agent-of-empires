@@ -260,7 +260,7 @@ pub enum Commands {
     /// builds that embed it
     Serve(ServeArgs),
 
-    /// Control the background aoe daemon; `start` is plain `aoe serve`, the
+    /// Control the background aoe daemon; `start` is `aoe serve --no-open`, the
     /// other verbs are its `--stop`, `--status` and `--restart` flags
     Daemon {
         #[command(subcommand)]
@@ -313,7 +313,7 @@ pub enum Commands {
 
 #[derive(Subcommand, Clone, Copy)]
 pub enum DaemonCommands {
-    /// Start the daemon in the background (`aoe serve`)
+    /// Start the daemon in the background without opening a browser (`aoe serve --no-open`)
     Start,
     /// Stop the running daemon (`aoe serve --stop`)
     Stop,
