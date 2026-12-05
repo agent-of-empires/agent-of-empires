@@ -147,6 +147,9 @@ pub(crate) fn strip_startup_messages(command: &[String], extra_args: &str) -> Op
 /// Positional words are dropped wherever they sit after the program, so
 /// `omp 'hello' --thinking high` keeps its flag and loses the turn.
 ///
+/// The program word matches by file name, so a declaration with a path-valued command
+/// (`/opt/bin/omp`) is the same agent as `omp`.
+///
 /// `None` means the argv could not be read, or the program word is not `program`: a wrapper
 /// (`env FOO=1 omp 'hi'`) hides the agent's own argv, so the caller keeps it verbatim rather
 /// than guess which of the wrapper's words are messages.
@@ -165,11 +168,7 @@ pub(crate) fn strip_startup_prompt(command: &str, program: &str) -> Option<Strin
         program_word += 1;
     }
     let word = argv.get(program_word)?;
-    if std::path::Path::new(word)
-        .file_name()
-        .and_then(|name| name.to_str())
-        != Some(program)
-    {
+    if program_name(word) != program_name(program) {
         return None;
     }
     let mut kept: Vec<&str> = (0..=program_word).map(raw).collect();
@@ -197,6 +196,12 @@ pub(crate) fn strip_startup_prompt(command: &str, program: &str) -> Option<Strin
         index += 1;
     }
     Some(kept.join(" "))
+}
+
+/// The executable name a command word or a declared command names, without its directory.
+fn program_name(word: &str) -> Option<&str> {
+    let name = std::path::Path::new(word).file_name()?.to_str()?;
+    (!name.is_empty()).then_some(name)
 }
 
 /// A leading `NAME=value` the launch shell applies without becoming the program word.
@@ -561,6 +566,14 @@ mod tests {
                 strip_startup_prompt(command, "omp").as_deref(),
                 Some(expected),
                 "{command}"
+            );
+        }
+        // A path-valued declaration command is the same program as its bare name.
+        for program in ["/opt/bin/omp", "omp"] {
+            assert_eq!(
+                strip_startup_prompt("/opt/bin/omp --yolo 'review this'", program).as_deref(),
+                Some("/opt/bin/omp --yolo"),
+                "{program}"
             );
         }
         for unchanged in [
