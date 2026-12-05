@@ -2046,9 +2046,9 @@ impl PluginManifest {
                     ),
                 );
                 check(
-                    launch.blocked_markers.is_empty() || self.api_version >= 37,
+                    launch.blocked_markers.is_empty() || self.api_version >= 36,
                     format!(
-                        "agent_integrations[{i}].launch.blocked_markers requires api_version >= 37"
+                        "agent_integrations[{i}].launch.blocked_markers requires api_version >= 36"
                     ),
                 );
             }

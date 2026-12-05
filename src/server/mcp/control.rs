@@ -1330,7 +1330,7 @@ mod tests {
 id = "acme.blocked-mcp"
 name = "Blocked"
 version = "1.0.0"
-api_version = 37
+api_version = 36
 
 [[agent_integrations]]
 tool = "blocked-helper"
