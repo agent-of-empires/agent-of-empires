@@ -234,6 +234,53 @@ mod tests {
         assert!(AppStateConfig::load().unwrap().has_acknowledged_agent_hooks);
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn finishing_needs_an_agent_on_the_served_profile() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        for agent in crate::agents::listed_agents() {
+            memo.seed(agent.name, false);
+        }
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let profile = state.served_profile().clone();
+        let finish = || {
+            let state = state.clone();
+            async move {
+                patch_setup(
+                    State(state),
+                    Ok(Json(
+                        serde_json::from_value(serde_json::json!({ "finished": true })).unwrap(),
+                    )),
+                )
+                .await
+                .into_response()
+            }
+        };
+
+        let refused = finish().await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "no_agent_installed");
+        let app = AppStateConfig::load().unwrap();
+        assert!(!app.setup_finished && !app.has_seen_welcome);
+
+        crate::session::config::profile_config::update_profile_config(&profile, |config| {
+            config.overrides.insert(
+                "session".into(),
+                serde_json::json!({ "custom_agents": { "mine": "sh" } }),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(finish().await.status(), StatusCode::NO_CONTENT);
+        let app = AppStateConfig::load().unwrap();
+        assert!(app.setup_finished && app.has_seen_welcome);
+    }
+
     #[test]
     #[serial_test::serial]
     fn agents_come_from_the_served_profile() {
