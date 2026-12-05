@@ -2468,9 +2468,13 @@ async fn a_late_terminal_never_ends_a_newer_turn() {
             )),
         ),
         None,
+        Arc::new(ConnectionState::default()),
+        None,
+        Default::default(),
     );
     let old = shared.start_turn().await;
     let newer = shared.start_turn().await;
+    assert!(shared.terminal_claim.claim());
 
     shared
         .publish_terminal(Some(old), "agent_idle".into(), Vec::new())
@@ -2504,6 +2508,9 @@ async fn an_adopted_turn_keeps_the_armed_cancel_grace() {
             )),
         ),
         None,
+        Arc::new(ConnectionState::default()),
+        None,
+        Default::default(),
     );
     *shared.cancel_deadline.lock().unwrap() = Some(tokio::time::Instant::now());
     let adopted = shared.start_turn().await;

@@ -339,7 +339,7 @@ async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
         }
         let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
         if cancel {
-            first.cancel_prompt().await.unwrap();
+            first.cancel_prompt(None).await.unwrap();
             assert!(matches!(runner.frame().await, ControlBody::Cancel));
             while !matches!(
                 first.next_event().await,
@@ -528,7 +528,7 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
 #[tokio::test]
 async fn unconditional_cancel_returns_while_the_send_is_stalled() {
     let _env = crate::session::test_support::EnvGuard::read_lock();
-    let mut runner = Runner::new();
+    let mut runner = Runner::new().await;
     let first = runner.attach(false).await;
     let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
     first.send_prompt("run", &[]).await.unwrap();
@@ -546,7 +546,7 @@ async fn unconditional_cancel_returns_while_the_send_is_stalled() {
 #[tokio::test]
 async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
     let _env = crate::session::test_support::EnvGuard::read_lock();
-    let runner = Runner::new();
+    let runner = Runner::new().await;
     let mut first = runner.attach(false).await;
     runner
         .send(ControlBody::Notify {
@@ -568,7 +568,7 @@ async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
     .await
     .expect("the agent-initiated turn must start");
     let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
-    // The runner is gone, so the control write fails.
+    // Ordered control loss must refuse cancellation without publishing a terminal.
     runner.send.send(None).await.unwrap();
     timeout(Duration::from_secs(5), async {
         while first.control_loss().is_none() {
@@ -579,7 +579,7 @@ async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
     .expect("the client must see the runner go");
     let outcome = first.cancel_prompt(Some(live)).await;
     assert!(
-        matches!(outcome, Err(AcpError::AgentExited | AcpError::NotRunning)),
+        matches!(outcome, Err(AcpError::ConnectionUnavailable(_))),
         "{outcome:?}"
     );
     while let Ok(Some(event)) = timeout(Duration::from_millis(200), first.next_event()).await {
@@ -593,7 +593,7 @@ async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
 #[tokio::test]
 async fn a_failed_named_cancel_of_a_prompted_turn_arms_no_escalation() {
     let _env = crate::session::test_support::EnvGuard::read_lock();
-    let mut runner = Runner::new();
+    let mut runner = Runner::new().await;
     let mut first = runner.attach(false).await;
     let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
     first.send_prompt("run", &[]).await.unwrap();
@@ -649,7 +649,7 @@ async fn a_failed_named_cancel_of_a_prompted_turn_arms_no_escalation() {
 #[tokio::test]
 async fn a_named_idle_cancel_leaves_the_tracker_of_a_turn_that_began_during_its_write() {
     let _env = crate::session::test_support::EnvGuard::read_lock();
-    let runner = Runner::new();
+    let runner = Runner::new().await;
     let first = runner.attach(false).await;
     runner
         .send(ControlBody::Notify {
