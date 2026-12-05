@@ -42,12 +42,14 @@ Select a structured session and press `a` to answer its first pending approval w
 
 ## Questions (AskUserQuestion)
 
-Some agents ask a structured question mid-turn rather than guessing. The daemon advertises the ACP form-elicitation capability, so with `claude-agent-acp` the built-in `AskUserQuestion` tool renders as a question card, and an MCP server attached to the agent can collect arbitrary structured input through the same card.
+Some agents ask a structured question mid-turn rather than guessing. The daemon advertises the ACP elicitation capability in both modes (form and url), so with `claude-agent-acp` the built-in `AskUserQuestion` tool renders as a question card, and an MCP server attached to the agent can collect arbitrary structured input through the same card.
 
 - **Single-choice** questions render as radio buttons and **multi-choice** as checkboxes, each with its own free-text "Other" box. An option's explanation renders as a second line.
 - MCP forms can add **text** fields (typed by format, so email / URL / date get the matching control), **number** and **integer** fields, and yes/no checkboxes, pre-filled with any default the agent supplies.
 - **Submit** sends your answers and the turn continues. **Skip** answers nothing and leaves a short note; **Cancel** aborts the tool call.
 - Your answer is recorded in the transcript as your turn, so the history shows what you chose.
+- A URL-mode elicitation renders as an **Open link** card in the web dashboard, showing the link's host and full URL. Open link opens it in a new tab and confirms with an explicit `open` action: that means you opened the link (consent), not that the sign-in finished. A generic `accept` on a URL request is rejected. The card never opens the link by itself, and only `http` and `https` links open (`http` shows a warning). **Decline** and **Cancel** behave as above.
+- In the TUI a URL request never opens anything by itself. A toast and a status-line hint mark it pending. `a` in the transcript pane opens a picker with the full URL and the agent's message. Enter on **Open link** opens it in the browser and confirms with `open`, **Decline** declines, and Esc dismisses the picker and leaves the request pending. A failed open toasts and leaves the request pending. After a disconnect or lag, Open keeps the picker open until fresh session state arrives and asks you to try again.
 - Required fields and every schema constraint (selection min/max, text length, pattern, numeric range) are enforced before Submit, and the daemon re-validates, so a stale or malformed answer never reaches the agent.
 
 The rich form is web-first. The TUI answers the common case natively: when every required question is single-select, `a` in the transcript pane opens a picker per question and submits the choices (the free-text box is omitted). Forms with required text, multi-select, or number fields point at the dashboard, and `s` / `c` skip or cancel, so a TUI-only session never stalls on a question.

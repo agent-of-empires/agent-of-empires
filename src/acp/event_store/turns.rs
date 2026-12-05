@@ -1410,7 +1410,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: None,
-                questions: Vec::new(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: crate::time::Timestamp::now(),
                 resolved: None,
             },
@@ -2060,7 +2062,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: None,
-                questions: Vec::new(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: crate::time::Timestamp::now(),
                 resolved: None,
             },

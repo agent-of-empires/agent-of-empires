@@ -5,6 +5,7 @@ import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
 import {
   emptyAcpState,
   normaliseTurnState,
+  withElicitationMode,
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
@@ -256,6 +257,7 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
       } else {
         // Merge over defaults so entries from an older bundle gain newly added fields.
         base = { ...emptyAcpState(), ...(state as AcpState) };
+        base.pendingElicitations = base.pendingElicitations.map(withElicitationMode);
       }
     }
     // Unconfirmed rows outlive a missing or evicted transcript.

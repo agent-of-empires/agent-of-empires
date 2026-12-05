@@ -131,8 +131,26 @@ impl WsHandle {
         }
     }
 
+    /// A handle fed by the test, with no socket behind it.
+    #[cfg(test)]
+    pub(crate) fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        Self {
+            rx,
+            task: tokio::spawn(async {}),
+            _drop_guard: shutdown.clone().drop_guard(),
+            shutdown,
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<Result<WsMessage, WsError>> {
         self.rx.recv().await
+    }
+
+    /// Non-blocking receive. Unlike polling `recv()` once, it never reports
+    /// "empty" for a queued frame because tokio's cooperative budget ran out.
+    pub fn try_recv(&mut self) -> Result<Result<WsMessage, WsError>, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
     }
 
     /// Ask the reader task to send a Close frame and finish cleanly.

@@ -324,9 +324,9 @@ pub(super) async fn handle_permission_request(
     Ok(RequestPermissionResponse::new(outcome))
 }
 
-/// `elicitation/create`, surfaced because we advertise `elicitation.form`.
-/// Mirrors `handle_permission_request`. A cancel and an unparseable schema
-/// both fall back to a graceful response so the agent's turn never hangs.
+/// `elicitation/create`, surfaced because we advertise `elicitation.form` and
+/// `elicitation.url`. Mirrors `handle_permission_request`. A cancel and an
+/// unparseable form schema or unsafe URL both fall back to a graceful response so the agent's turn never hangs.
 pub(super) async fn handle_elicitation_request(
     request: CreateElicitationRequest,
     event_tx: mpsc::Sender<Event>,
@@ -341,6 +341,14 @@ pub(super) async fn handle_elicitation_request(
                 // Cancel, not Decline: the question was never shown, so "user
                 // skipped" would misrepresent it.
                 warn!(target: "acp.protocol", "unsupported elicitation, cancelling: {e}");
+                let _ = event_tx
+                    .send(Event::SessionNotice {
+                        severity: "warning".to_string(),
+                        title: "The agent's request was cancelled".to_string(),
+                        description: Some(format!("AoE could not show it: {e}.")),
+                        key: None,
+                    })
+                    .await;
                 return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
             }
         };
@@ -617,5 +625,40 @@ mod tests {
             handle.abort();
             assert_eq!(approval.plan.is_some(), want_plan, "{title}");
         }
+    }
+
+    #[tokio::test]
+    async fn unsafe_url_elicitation_cancels_with_a_notice_and_no_url() {
+        use agent_client_protocol::v1::schema::{ElicitationSessionScope, ElicitationUrlMode};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let secret = "file:///etc/passwd?token=s3cret";
+        let request = CreateElicitationRequest::new(
+            ElicitationUrlMode::new(ElicitationSessionScope::new("s-url"), "el-1", secret),
+            "sign in",
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let pending: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
+        let response = handle_elicitation_request(request, event_tx, pending, None)
+            .await
+            .expect("handler ok");
+        assert!(matches!(response.action, ElicitationAction::Cancel));
+        let Event::SessionNotice {
+            severity,
+            title,
+            description,
+            ..
+        } = event_rx.recv().await.expect("notice")
+        else {
+            panic!("session notice expected");
+        };
+        assert_eq!(severity, "warning");
+        let text = format!("{title} {}", description.unwrap_or_default());
+        assert!(
+            !text.contains("s3cret") && !text.contains("passwd"),
+            "{text}"
+        );
     }
 }

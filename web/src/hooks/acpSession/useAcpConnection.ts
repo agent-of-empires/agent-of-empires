@@ -88,6 +88,8 @@ export function useAcpConnection(
   const [hasEverOpened, setHasEverOpened] = useState(false);
   // A replay delivered events while the socket was not open, so history is live over HTTP only.
   const [replayedWhileDown, setReplayedWhileDown] = useState(false);
+  // The current dial has delivered an authoritative reduced_state; until then cached pending state may be stale.
+  const [snapshotSeen, setSnapshotSeen] = useState(false);
 
   const lastSeqRef = useLatestRef(state.lastSeq);
   const oldestSeqRef = useLatestRef(state.oldestSeq);
@@ -111,6 +113,7 @@ export function useAcpConnection(
     setRetryCount,
     setHasEverOpened,
     setReplayedWhileDown,
+    setSnapshotSeen,
   });
 
   const clearRetryTimers = useCallback(() => {
@@ -205,6 +208,7 @@ export function useAcpConnection(
     setLoadingOlder(false);
     setHasEverOpened(false);
     setReplayedWhileDown(false);
+    setSnapshotSeen(false);
   }
 
   useEffect(() => {
@@ -216,7 +220,8 @@ export function useAcpConnection(
     dispatch({ kind: "hydrate", state: cached ?? emptyAcpState() });
     retryCountRef.current = 0;
     let cancelled = false;
-    const { setStatus, setReconnecting, setRetryCount, setHasEverOpened, setReplayedWhileDown } = settersRef.current;
+    const { setStatus, setReconnecting, setRetryCount, setHasEverOpened, setReplayedWhileDown, setSnapshotSeen } =
+      settersRef.current;
 
     const scheduleReconnect = () => {
       if (cancelled) return;
@@ -261,6 +266,7 @@ export function useAcpConnection(
         case "heartbeat":
           return;
         case "lagged":
+          setSnapshotSeen(false);
           dispatch({
             kind: "lagged",
             skipped: (data as { skipped?: number }).skipped ?? 0,
@@ -279,6 +285,7 @@ export function useAcpConnection(
           };
           if (!reduced) return;
           lastActivityRef.current = Date.now();
+          setSnapshotSeen(true);
           dispatch({
             kind: "reduced_state",
             state: reduced,
@@ -319,6 +326,7 @@ export function useAcpConnection(
       const myGen = dialGenRef.current;
       const isCurrentDial = () => !cancelled && dialGenRef.current === myGen;
       setStatus("connecting");
+      setSnapshotSeen(false);
       void (async () => {
         // Replay is best effort and the socket's `since=` covers the gap, so a hung fetch must not block the dial.
         // On timeout the replay is aborted so a late snapshot cannot overwrite rows the socket has since updated.
@@ -363,12 +371,15 @@ export function useAcpConnection(
           setRetryCount(0);
         };
         ws.onerror = () => {
-          if (isCurrentDial()) setStatus("error");
+          if (!isCurrentDial()) return;
+          setStatus("error");
+          setSnapshotSeen(false);
         };
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
           setStatus("closed");
+          setSnapshotSeen(false);
           wsRef.current = null;
           scheduleReconnect();
         };
@@ -410,6 +421,7 @@ export function useAcpConnection(
     manualReconnect,
     hasEverOpened,
     replayedWhileDown,
+    snapshotSeen,
     loadOlder,
     hasMoreOlder,
     loadingOlder,
