@@ -951,11 +951,12 @@ impl SuggestionsView {
             self.help = false;
             return SuggestionsAction::Continue;
         }
+        // Any key but the confirming `X` cancels a permanent dismissal in waiting,
+        // including one this mode does not bind.
+        let forever_pending = self.forever_pending.take();
         let Some(code) = self.unstrict(key) else {
             return SuggestionsAction::Continue;
         };
-        // Any key but the confirming `X` cancels a permanent dismissal in waiting.
-        let forever_pending = self.forever_pending.take();
         match code {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Esc | KeyCode::Char('q') => return SuggestionsAction::Unfocus,
@@ -1023,7 +1024,10 @@ impl SuggestionsView {
                     let origin = store.origin();
                     self.begin();
                     if permanent {
-                        self.notice = Some("Dismissed for good already; z restores it.".into());
+                        self.notice = Some(format!(
+                            "Dismissed for good already; {} restores it.",
+                            self.key_label('z')
+                        ));
                     } else if forever_pending
                         .as_ref()
                         .is_some_and(|(pending, listed, armed)| {
@@ -4334,22 +4338,30 @@ mod tests {
         );
     }
 
+    /// One suggestion, listed under a daemon and profile, recording what it asks for.
+    fn forever_rig() -> (
+        SuggestionsView,
+        SuggestionsFeed,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (sink, requests) = std::sync::mpsc::channel();
+        let snapshot = serde_json::json!({
+            "providers": [{ "id": "p", "name": "GitHub" }],
+            "items": [{
+                "provider_id": "p", "id": "a", "title": "a", "reason": "r",
+                "source_url": "https://example.test/a", "source_ref": "#a",
+                "preview": "", "draft": { "prompt": "x" }
+            }],
+        });
+        let mut store = SuggestionsFeed::recording_for_test(snapshot.clone(), sink);
+        store.set_snapshot_for_test(snapshot);
+        let view = SuggestionsView::new(&store);
+        (view, store, requests)
+    }
+
     #[test]
     fn a_held_x_never_confirms_dismissing_forever() {
-        let (sink, requests) = std::sync::mpsc::channel();
-        let snapshot = || {
-            serde_json::json!({
-                "providers": [{ "id": "p", "name": "GitHub" }],
-                "items": [{
-                    "provider_id": "p", "id": "a", "title": "a", "reason": "r",
-                    "source_url": "https://example.test/a", "source_ref": "#a",
-                    "preview": "", "draft": { "prompt": "x" }
-                }],
-            })
-        };
-        let mut store = SuggestionsFeed::recording_for_test(snapshot(), sink);
-        store.set_snapshot_for_test(snapshot());
-        let mut view = SuggestionsView::new(&store);
+        let (mut view, mut store, requests) = forever_rig();
         let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE);
         let at = Instant::now();
         view.handle_key(x, None, &mut store, at);
@@ -4370,6 +4382,34 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap(),
             "dismiss forever p/a"
+        );
+    }
+
+    #[test]
+    fn a_key_this_mode_leaves_unbound_cancels_the_confirmation() {
+        let (mut view, mut store, requests) = forever_rig();
+        view.strict = true;
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let at = Instant::now();
+        view.handle_key(ctrl_x, None, &mut store, at);
+        assert!(view.forever_pending.is_some());
+        // Bare x is unbound here, so it cancels rather than leaves the ask armed.
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            None,
+            &mut store,
+            at + Duration::from_millis(10),
+        );
+        assert!(view.forever_pending.is_none());
+        view.handle_key(ctrl_x, None, &mut store, at + SEPARATE_PRESS);
+        assert!(
+            requests.try_recv().is_err(),
+            "the confirmation started over"
+        );
+        assert!(
+            view.notice.as_deref().is_some_and(|n| n.contains("again")),
+            "{:?}",
+            view.notice
         );
     }
 
