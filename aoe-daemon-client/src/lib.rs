@@ -699,13 +699,40 @@ impl DaemonClient {
         mutation: &SessionMutation,
         epoch: &str,
     ) -> Result<RuntimeCursor, DaemonClientError> {
+        self.request_mutation(self.session_mutation_request(session_id, mutation)?, epoch)
+            .await
+    }
+
+    pub async fn move_session_group(
+        &self,
+        session_id: &str,
+        destination: GroupLocation,
+        identifier: String,
+        epoch: &str,
+    ) -> Result<MutationReceipt<MoveSessionGroupOutcome>, DaemonClientError> {
+        let mutation = SessionMutation::Group(UpdateGroupBody::Move {
+            destination,
+            identifier,
+        });
+        self.request_mutation_with_outcome(
+            self.session_mutation_request(session_id, &mutation)?,
+            epoch,
+        )
+        .await
+    }
+
+    fn session_mutation_request(
+        &self,
+        session_id: &str,
+        mutation: &SessionMutation,
+    ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
         let url = format!(
             "{}/{}/{}",
             self.sessions_url,
             transport::path_segment(session_id)?,
             mutation.route(),
         );
-        let request = match mutation {
+        Ok(match mutation {
             SessionMutation::Start(body) => self
                 .http
                 .post(url)
@@ -721,8 +748,7 @@ impl DaemonClient {
             SessionMutation::Stop => self.http.post(url),
             SessionMutation::Access => self.http.patch(url),
             _ => self.http.patch(url).json(mutation),
-        };
-        self.request_mutation(request, epoch).await
+        })
     }
 
     pub async fn restore_session(

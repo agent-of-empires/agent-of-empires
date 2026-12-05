@@ -5,19 +5,15 @@ use crate::daemon::SetBaseRefusal;
 use crate::server::api::api_error_with_code_header;
 use crate::session::diff_base::{apply_diff_base_update, DiffBaseUpdateError};
 
-pub(super) fn apply_session_group(inst: &mut Instance, group: String) {
-    inst.group_path = group;
-}
-
-/// `PATCH /api/sessions/:id/group`. Moves an existing session to another
-/// group, creates a new group by assigning its path, or clears the group
-/// (empty string). Web parity with the TUI rename dialog and `aoe session
-/// rename --group`, which already support post-create group edits.
+/// Assign an implicit group, or move a Session and persist its destination.
 pub async fn update_session_group(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     body: Result<Json<UpdateGroupBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
+    use crate::daemon::{ApiErrorCode, MoveSessionGroupOutcome, RUNTIME_EPOCH_HEADER};
+
     if state.read_only {
         return crate::server::api::read_only_response();
     }
@@ -25,23 +21,31 @@ pub async fn update_session_group(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    let group = body.group;
-    // Match `create_session`'s group handling exactly: display-label check on a
-    // non-empty path, no trimming or slash normalization. The empty string is
-    // the ungroup sentinel and skips validation.
-    if !group.is_empty() {
-        if let Err(msg) = validate_display_label(&group, "group") {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "message": msg })),
-            )
-                .into_response();
+    let (group, selection) = match body {
+        UpdateGroupBody::Assign { group } => (group, None),
+        UpdateGroupBody::Move {
+            destination,
+            identifier,
+        } => {
+            if !headers.contains_key(RUNTIME_EPOCH_HEADER) {
+                return api_error_with_code_header(
+                    ApiErrorCode::RuntimeEpochMismatch,
+                    "An epoch is required to persist a Session's group.",
+                );
+            }
+            (destination.path, Some((destination.profile, identifier)))
         }
+    };
+    if let Err(message) = validate_display_label(&group, "group") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "message": message })),
+        )
+            .into_response();
     }
 
-    let namespace = state.profile_namespace.read().await;
-    let lock = state.instance_lock(&id).await;
-    let _guard = lock.lock().await;
+    let namespace = state.profile_namespace.clone().read_owned().await;
+    let guard = state.instance_lock(&id).await.lock_owned().await;
     if let Some(response) = cityhall_block_non_structured(&state, &id).await {
         return response;
     }
@@ -53,28 +57,65 @@ pub async fn update_session_group(
         };
         inst.source_profile.clone()
     };
+    let stale_target =
+        || api_error_with_code_header(ApiErrorCode::StaleTarget, "Session selection changed");
+    if selection
+        .as_ref()
+        .is_some_and(|(selected, _)| *selected != profile)
+    {
+        return stale_target();
+    }
+    let identifier = selection.map(|(_, identifier)| identifier);
+    let cityhall = state.cityhall_mode;
 
     let persist_id = id.clone();
     let value = group.clone();
-    let committed = commit_profile_update(
+    let committed = commit_profile_update_with_store(
         &state,
         profile,
         "group update",
-        move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
-                apply_session_group(inst, group);
+        move |rows, groups| {
+            let Some(identifier) = identifier else {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == persist_id) {
+                    row.group_path = group;
+                }
+                return Ok(None);
+            };
+            let (index, _) = aoe_daemon_client::lookup_session(
+                &identifier,
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| !cityhall || row.is_structured()),
+            )
+            .ok()
+            .filter(|(_, row)| row.id == persist_id)
+            .ok_or_else(stale_target)?;
+            let persist_group = !group.is_empty();
+            let previous_group = std::mem::replace(&mut rows[index].group_path, group);
+            if persist_group {
+                *groups = crate::session::GroupTree::new_with_groups(rows, groups).get_all_groups();
             }
+            Ok(Some(MoveSessionGroupOutcome { previous_group }))
         },
         None,
+        None,
+        (guard, namespace),
     )
     .await;
-    if let Err(response) = committed {
-        return response;
-    }
+    let outcome = match committed {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
     tracing::info!(target: "session.sync", session = %id, field = "group", %value, "session updated");
-    drop(_guard);
-    drop(namespace);
-    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+    match outcome {
+        Some(outcome) => match state.runtime.publish(&state).await {
+            Ok(snapshot) => {
+                crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(outcome))
+            }
+            Err(_) => outcome_unconfirmed_response(),
+        },
+        None => crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await,
+    }
 }
 
 /// Return the mutation result and its complete committed profile bundle.
@@ -161,7 +202,16 @@ where
     F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
     R: Send + 'static,
 {
-    commit_profile_update_with_store(state, profile, label, mutate, status_id, None, ()).await
+    commit_profile_update_with_store(
+        state,
+        profile,
+        label,
+        move |rows, _| mutate(rows),
+        status_id,
+        None,
+        (),
+    )
+    .await
 }
 
 async fn commit_profile_update_with_store<F, R>(
@@ -174,7 +224,12 @@ async fn commit_profile_update_with_store<F, R>(
     exclusion: impl Send + 'static,
 ) -> Result<R, axum::response::Response>
 where
-    F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
+    F: FnOnce(
+            &mut Vec<Instance>,
+            &mut Vec<crate::session::Group>,
+        ) -> Result<R, axum::response::Response>
+        + Send
+        + 'static,
     R: Send + 'static,
 {
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
@@ -197,9 +252,9 @@ where
         };
         let mut mutate = Some(mutate);
         let mut refusal = None;
-        let result = (&store as &dyn crate::session::SessionStore).update(|rows, _| {
+        let result = (&store as &dyn crate::session::SessionStore).update(|rows, groups| {
             let mutate = mutate.take().expect("profile mutation invoked twice");
-            match mutate(rows) {
+            match mutate(rows, groups) {
                 Ok(value) => Ok(value),
                 Err(response) => {
                     refusal = Some(response);
@@ -684,7 +739,7 @@ pub async fn set_session_diff_base(
         &state,
         profile,
         "strict diff-base update",
-        move |rows| {
+        move |rows, _| {
             let target = select(rows, &id, repo.as_deref(), selected_repo.as_deref())?;
             check_validated_target(validated.as_ref(), &target)?;
             let generation = apply_diff_base_update(
@@ -1326,7 +1381,7 @@ mod set_base_target_tests {
             &state,
             "default".into(),
             "set-base bound profile test",
-            |rows| {
+            |rows, _| {
                 rows[0].title = "must not commit".into();
                 Ok(())
             },

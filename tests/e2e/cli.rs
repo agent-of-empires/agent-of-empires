@@ -2703,3 +2703,172 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         assert!(!container_effect.exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_group_move_refuses_to_write_without_a_daemon() {
+    let h = TuiTestHarness::new_in_tmp("cli_group_move_offline");
+    let row =
+        agent_of_empires::session::Instance::new("offline", h.project_path().to_str().unwrap());
+    std::fs::write(h.sessions_path(), serde_json::to_vec(&[row]).unwrap()).unwrap();
+    h.run_cli_ok(&["migrate"]);
+    let sessions = h.sessions_path();
+    let groups = sessions.with_file_name("groups.json");
+    let before = (
+        std::fs::read(&sessions).unwrap(),
+        std::fs::read(&groups).ok(),
+    );
+
+    let error = h.run_cli_err(&["--no-autostart", "group", "move", "offline", "team/new"]);
+    assert!(error.contains("no local daemon is running"), "{error}");
+    assert_eq!(
+        (std::fs::read(sessions).unwrap(), std::fs::read(groups).ok()),
+        before
+    );
+    assert!(!app_dir_in(h.home_path()).join("serve.pid").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[parallel]
+async fn cli_group_move_keeps_empty_groups_in_the_selected_profile() {
+    use agent_of_empires::daemon::{local_unix_client, RUNTIME_EPOCH_HEADER};
+    use agent_of_empires::session::Instance;
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_group_move_online");
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    let mut main = Instance::new("shared title", h.project_path().to_str().unwrap());
+    main.group_path = "default-only".into();
+    let mut target = Instance::new("shared title", h.project_path().to_str().unwrap());
+    target.id = "ab100000-0000-4000-8000-000000000000".into();
+    let mut peer = Instance::new("other session", h.project_path().to_str().unwrap());
+    peer.id = "ab200000-0000-4000-8000-000000000000".into();
+    let id = target.id.clone();
+    std::fs::write(h.sessions_path(), serde_json::to_vec(&[main]).unwrap()).unwrap();
+    let work = app.join("profiles/work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(
+        work.join("sessions.json"),
+        serde_json::to_vec(&[target, peer]).unwrap(),
+    )
+    .unwrap();
+    h.append_config("default_profile = \"work\"");
+    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+
+    let socket = app.join("daemon/api.sock");
+    let daemon = local_unix_client(&socket).unwrap();
+    let epoch = daemon.runtime_info().await.unwrap().epoch;
+    let http = reqwest::Client::builder()
+        .unix_socket(socket.as_path())
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://localhost/api/sessions/{id}/group");
+    for (group, count) in [("web/temporary", Some(1)), ("", None)] {
+        let response = http
+            .patch(&url)
+            .json(&json!({"group": group}))
+            .send()
+            .await
+            .unwrap();
+        let body: Value = response.error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(body["group_path"], group);
+        assert!(body.get("outcome").is_none());
+        let groups = json_out(&h, &["--profile", "work", "group", "list", "--json"]);
+        let temporary = groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == "web/temporary");
+        assert_eq!(
+            temporary.map(|row| row["session_count"].as_u64().unwrap()),
+            count
+        );
+    }
+
+    let before = std::fs::read(work.join("sessions.json")).unwrap();
+    let groups_before = std::fs::read(work.join("groups.json")).ok();
+    let move_body =
+        json!({"destination": {"profile": "work", "path": "refused"}, "identifier": &id});
+    for request_epoch in [None, Some("stale-epoch")] {
+        let mut request = http.patch(&url).json(&move_body);
+        if let Some(epoch) = request_epoch {
+            request = request.header(RUNTIME_EPOCH_HEADER, epoch);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()["aoe-error-code"],
+            "runtime_epoch_mismatch"
+        );
+    }
+    for (profile, identifier) in [
+        ("default", id.as_str()),
+        ("work", "ab"),
+        ("work", "other session"),
+    ] {
+        let response = http
+            .patch(&url)
+            .header(RUNTIME_EPOCH_HEADER, &epoch)
+            .json(&json!({"destination": {"profile": profile, "path": "refused"}, "identifier": identifier}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(response.headers()["aoe-error-code"], "stale_target");
+    }
+    let error = h.run_cli_err(&["--profile", "work", "group", "move", "ab", "refused"]);
+    assert!(error.contains("Ambiguous session identifier"), "{error}");
+    assert_eq!(std::fs::read(work.join("sessions.json")).unwrap(), before);
+    assert_eq!(std::fs::read(work.join("groups.json")).ok(), groups_before);
+
+    let moved = h.run_cli_ok(&[
+        "--profile",
+        "work",
+        "group",
+        "move",
+        " shared title ",
+        " team/nested ",
+    ]);
+    assert_eq!(moved.trim(), "✓ Moved session to group: team/nested");
+    let work_groups = || json_out(&h, &["--profile", "work", "group", "list", "--json"]);
+    assert!(work_groups()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| { row["path"] == "team/nested" && row["session_count"] == 1 }));
+
+    let cleared = h.run_cli_ok(&["group", "move", &id, ""]);
+    assert_eq!(cleared.trim(), "✓ Moved session from 'team/nested' to ''");
+    let rows: Value =
+        serde_json::from_slice(&std::fs::read(work.join("sessions.json")).unwrap()).unwrap();
+    assert_eq!(
+        crate::harness::session_by_title(&rows, "shared title")["group_path"],
+        ""
+    );
+    let groups = work_groups();
+    for path in ["team", "team/nested"] {
+        assert!(
+            groups
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["path"] == path && row["session_count"] == 0 }),
+            "{path} absent or occupied: {groups}"
+        );
+    }
+    let default_groups = json_out(&h, &["--profile", "default", "group", "list", "--json"]);
+    assert!(default_groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["path"] != "team"));
+    assert_eq!(
+        crate::harness::session_by_title(&h.read_sessions(), "shared title")["group_path"],
+        "default-only"
+    );
+}
