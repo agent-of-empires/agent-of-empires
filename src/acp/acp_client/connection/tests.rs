@@ -5,12 +5,13 @@ use super::prompt::{SelectProbe, SELECT_PROBE};
 use super::*;
 use crate::acp::acp_client::commands::PromptInput;
 use crate::acp::acp_client::reset::ResetSessionOutcome;
+use crate::acp::acp_client::CancelOutcome;
 use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
 use crate::acp::agent_compat::ProxyCompat;
 use crate::acp::approvals::ApprovalDecision;
 use crate::acp::approvals::Nonce;
 use crate::acp::fs_handler::FsPolicy;
-use crate::acp::state::{IntegrationLostReason, StartupErrorDetail, SubagentState};
+use crate::acp::state::{IntegrationLostReason, StartupErrorDetail, SubagentState, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
 use std::collections::HashMap;
@@ -18,6 +19,23 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 type SharedWrite = Arc<Mutex<tokio::io::DuplexStream>>;
+
+fn unconditional_cancel() -> (
+    ClientCmd,
+    oneshot::Receiver<Result<CancelOutcome, AcpError>>,
+) {
+    cancel_cmd(None)
+}
+
+fn cancel_cmd(
+    expect: Option<TurnIdentity>,
+) -> (
+    ClientCmd,
+    oneshot::Receiver<Result<CancelOutcome, AcpError>>,
+) {
+    let (respond_to, outcome) = oneshot::channel();
+    (ClientCmd::Cancel { expect, respond_to }, outcome)
+}
 
 async fn write_line(w: &SharedWrite, line: &str) {
     let mut guard = w.lock().await;
@@ -141,6 +159,7 @@ async fn cancel_under_flood() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let connection =
         tokio::spawn(SELECT_PROBE.scope(probe, run_connection_task(transport, params)));
@@ -185,7 +204,7 @@ async fn cancel_under_flood() {
     })
     .await
     .expect("connection reaches the selection barrier");
-    cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+    cmd_tx.send(unconditional_cancel().0).await.unwrap();
     resume_tx.send(()).unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -311,6 +330,7 @@ async fn auth_events(mode: ConnectMode, report_count: usize) -> Vec<bool> {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
@@ -393,7 +413,10 @@ struct FakeConnection {
     agent: tokio::task::JoinHandle<()>,
     /// Values of each `session/set_config_option` the agent received.
     set_options: Arc<Mutex<Vec<String>>>,
+    /// `session/cancel` notifications the agent has read.
+    cancels: Arc<std::sync::atomic::AtomicUsize>,
     shutdown: tokio_util::sync::CancellationToken,
+    state: Arc<SessionState>,
     _cwd: tempfile::TempDir,
 }
 
@@ -502,6 +525,7 @@ async fn spawn_fake_connection_raw(
     let pending_responders: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
     let (response_tx, responses) = mpsc::unbounded_channel();
     let shutdown = tokio_util::sync::CancellationToken::new();
+    let state = Arc::<SessionState>::default();
     let params = ConnectionParams {
         connection_state: Arc::clone(&connection_state),
         claude_home: None,
@@ -533,6 +557,7 @@ async fn spawn_fake_connection_raw(
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: state.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
         shutdown: shutdown.clone(),
     };
@@ -541,6 +566,8 @@ async fn spawn_fake_connection_raw(
     let reply_write = agent_write.clone();
     let set_options = Arc::new(Mutex::new(Vec::new()));
     let recorded = set_options.clone();
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancels_read = cancels.clone();
     let options_json = config_options.unwrap_or("[]");
     let received = Arc::new(Mutex::new(Vec::new()));
     let received_frames = received.clone();
@@ -585,6 +612,10 @@ async fn spawn_fake_connection_raw(
                     )]
                 }
                 Some("session/prompt") => on_prompt(id),
+                Some("session/cancel") => {
+                    cancels_read.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
                 None => {
                     let _ = response_tx.send(msg);
                     continue;
@@ -631,7 +662,9 @@ async fn spawn_fake_connection_raw(
         connection,
         agent,
         set_options,
+        cancels,
         shutdown,
+        state,
         _cwd: temp,
     };
     (ready, fake)
@@ -993,7 +1026,7 @@ async fn adapter_started_idle_compaction_ends_without_a_prompt() {
         !prompted.load(std::sync::atomic::Ordering::SeqCst),
         "no aoe prompt may be in flight"
     );
-    fake.cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+    fake.cmd_tx.send(unconditional_cancel().0).await.unwrap();
     fake.cmd_tx
         .send(ClientCmd::Prompt(Vec::new().into()))
         .await
@@ -1109,7 +1142,7 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             );
             assert_ne!(stopped_reason, "rate_limited", "{seen:?}");
         }
-        fake.cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+        fake.cmd_tx.send(unconditional_cancel().0).await.unwrap();
         fake.cmd_tx
             .send(ClientCmd::Prompt(Vec::new().into()))
             .await
@@ -1215,7 +1248,7 @@ async fn request_errors_fail_the_turn_without_replacing_the_connection() {
             );
         }
         assert!(!fake.connection.is_finished());
-        fake.cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+        fake.cmd_tx.send(unconditional_cancel().0).await.unwrap();
         fake.cmd_tx
             .send(ClientCmd::Prompt(Vec::new().into()))
             .await
@@ -1293,7 +1326,7 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
                 .unwrap();
         }
         if mode == "cancelling" {
-            fake.cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+            fake.cmd_tx.send(unconditional_cancel().0).await.unwrap();
         }
         if mode != "after_error" {
             fake.agent_write.lock().await.shutdown().await.unwrap();
@@ -2211,6 +2244,318 @@ async fn rejected_prompt_keeps_the_connection_and_returns_the_text() {
     let _ = fake.agent.await;
 }
 
+/// Cancels the agent has read so far. The agent reads in order, so a config
+/// write sent after the cancels is read only once every earlier one is counted.
+async fn cancels_read(fake: &FakeConnection) -> usize {
+    let value = format!("probe-{}", fake.set_options.lock().await.len());
+    fake.cmd_tx
+        .send(ClientCmd::SetConfigOption {
+            config_id: "probe".into(),
+            value: value.clone(),
+            remember: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fake.set_options.lock().await.contains(&value) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the agent reads the probe");
+    fake.cancels.load(Ordering::SeqCst)
+}
+
+/// Sends a prompt and returns the identity its `TurnStarted` announced.
+async fn start_turn(fake: &mut FakeConnection) -> TurnIdentity {
+    fake.cmd_tx
+        .send(ClientCmd::Prompt(PromptInput::from(vec![
+            ContentBlock::Text(TextContent::new("work")),
+        ])))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::TurnStarted {
+                generation,
+                ordinal,
+            } = fake.event_rx.recv().await.expect("connection remains open")
+            {
+                return TurnIdentity {
+                    generation,
+                    ordinal,
+                };
+            }
+        }
+    })
+    .await
+    .expect("the turn announces itself")
+}
+
+async fn cancel_outcome(fake: &FakeConnection, expect: Option<TurnIdentity>) -> CancelOutcome {
+    let (cmd, outcome) = cancel_cmd(expect);
+    fake.cmd_tx.send(cmd).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), outcome)
+        .await
+        .expect("the cancel is answered")
+        .expect("the connection answers")
+        .expect("the cancel is not a write failure")
+}
+
+fn queued_events(fake: &mut FakeConnection) -> Vec<Event> {
+    std::iter::from_fn(|| fake.event_rx.try_recv().ok()).collect()
+}
+
+fn cancel_requests(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::CancelRequested { .. }))
+        .count()
+}
+
+/// Events a cancel leaves behind, whether it asked or ended the turn.
+fn cancel_traces(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::CancelRequested { .. } | Event::Stopped { .. }))
+        .count()
+}
+
+/// A cancel naming another turn is refused where it would execute: the agent
+/// hears nothing and the log gains nothing.
+#[tokio::test]
+async fn a_cancel_naming_another_turn_changes_nothing() {
+    let mut fake = spawn_fake_connection("s-stale", None, false, |_| Vec::new()).await;
+    let live = start_turn(&mut fake).await;
+    let other = TurnIdentity {
+        ordinal: live.ordinal + 1,
+        ..live
+    };
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(other)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// The first matching cancel acts; a repeat reports the cancel in progress
+/// without a second request or a second `session/cancel`. An unconditional
+/// cancel still resends.
+#[tokio::test]
+async fn a_repeated_matching_cancel_is_reported_and_not_resent() {
+    let mut fake = spawn_fake_connection("s-repeat", None, false, |_| Vec::new()).await;
+    let live = start_turn(&mut fake).await;
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Requested
+    );
+    assert_eq!(cancel_requests(&queued_events(&mut fake)), 1);
+    assert_eq!(cancels_read(&fake).await, 1);
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Cancelling
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 1);
+
+    assert_eq!(cancel_outcome(&fake, None).await, CancelOutcome::Requested);
+    assert_eq!(cancels_read(&fake).await, 2);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// With no turn, a conditional cancel is stale and emits nothing, where the
+/// unconditional one still ends the UI's turn with a synthetic `Stopped`.
+#[tokio::test]
+async fn an_idle_cancel_is_stale_only_when_conditional() {
+    let mut fake = spawn_fake_connection("s-idle", None, false, |_| Vec::new()).await;
+    let nobody = TurnIdentity {
+        generation: 0,
+        ordinal: 1,
+    };
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(nobody)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    assert_eq!(
+        cancel_outcome(&fake, None).await,
+        CancelOutcome::CancelledIdle
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            fake.event_rx.recv().await.expect("connection remains open"),
+            Event::Stopped { reason } if reason == "cancelled"
+        ) {}
+    })
+    .await
+    .expect("the idle cancel publishes a terminal");
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// A cancel naming a live agent-initiated turn after its terminal was claimed
+/// but before the tracker saw it end is stale: it neither reaches the agent nor
+/// adds a second terminal through the idle path.
+#[tokio::test]
+async fn a_cancel_after_the_terminal_was_claimed_is_stale() {
+    let mut fake = spawn_fake_connection("s-claimed", None, false, |_| Vec::new()).await;
+    write_line(
+        &fake.agent_write,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-claimed","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}}}"#,
+    )
+    .await;
+    let live = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::TurnStarted {
+                generation,
+                ordinal,
+            } = fake.event_rx.recv().await.expect("connection remains open")
+            {
+                return TurnIdentity {
+                    generation,
+                    ordinal,
+                };
+            }
+        }
+    })
+    .await
+    .expect("agent traffic opens a turn");
+    assert!(fake.state.terminal_claim.claim());
+    let _ = queued_events(&mut fake);
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// A terminal ends the turn that owned it, not whichever turn is live when it
+/// is published.
+#[tokio::test]
+async fn a_late_terminal_never_ends_a_newer_turn() {
+    let state = Arc::new(SessionState::default());
+    let (event_tx, _events) = mpsc::channel(16);
+    let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
+    let shared = Shared::new(
+        event_tx,
+        "late-terminal".into(),
+        &crate::acp::agent_profiles::CLAUDE,
+        lifecycle_tx,
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(
+            crate::acp::acp_client::session_identity::SessionIngress::new(Some(
+                "root".to_string().into(),
+            )),
+        ),
+        None,
+        Arc::new(ConnectionState::default()),
+        None,
+        Default::default(),
+    );
+    let old = shared.start_turn().await;
+    let newer = shared.start_turn().await;
+    assert!(shared.terminal_claim.claim());
+
+    shared
+        .publish_terminal(Some(old), "agent_idle".into(), Vec::new())
+        .await;
+    assert_eq!(state.turns.current(), Some(newer));
+
+    shared
+        .publish_terminal(Some(newer), "agent_idle".into(), Vec::new())
+        .await;
+    assert_eq!(state.turns.current(), None);
+}
+
+/// A turn adopted while a cancel grace is armed stays cancelling, so a repeat
+/// named cancel does not resend `session/cancel`.
+#[tokio::test]
+async fn an_adopted_turn_keeps_the_armed_cancel_grace() {
+    let (event_tx, _events) = tokio::sync::mpsc::channel(16);
+    let (lifecycle_tx, _lifecycle) = tokio::sync::mpsc::channel(16);
+    let state = Arc::<SessionState>::default();
+    let shared = Shared::new(
+        event_tx,
+        "adopted".into(),
+        &crate::acp::agent_profiles::CLAUDE,
+        lifecycle_tx,
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(
+            crate::acp::acp_client::session_identity::SessionIngress::new(Some(
+                "root".to_string().into(),
+            )),
+        ),
+        None,
+        Arc::new(ConnectionState::default()),
+        None,
+        Default::default(),
+    );
+    *shared.cancel_deadline.lock().unwrap() = Some(tokio::time::Instant::now());
+    let adopted = shared.start_turn().await;
+    assert_eq!(
+        state.turns.begin_cancel(Some(adopted)),
+        crate::acp::acp_client::CancelClaim::InProgress
+    );
+    *shared.cancel_deadline.lock().unwrap() = None;
+    let fresh = shared.start_turn().await;
+    assert_eq!(
+        state.turns.begin_cancel(Some(fresh)),
+        crate::acp::acp_client::CancelClaim::Proceed
+    );
+}
+
+/// A finished turn no longer answers to its identity.
+#[tokio::test]
+async fn a_finished_turn_is_stale() {
+    let mut fake = spawn_fake_connection("s-done", None, false, |id| {
+        vec![format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#
+        )]
+    })
+    .await;
+    let live = start_turn(&mut fake).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            fake.event_rx.recv().await.expect("connection remains open"),
+            Event::Stopped { .. }
+        ) {}
+    })
+    .await
+    .expect("the turn ends");
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
 /// A child cancel reaches the agent addressed to the child and only when the
 /// child announced `cancel`; the root turn's cancel stays a separate command.
 #[tokio::test]
@@ -2304,6 +2649,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
@@ -2337,7 +2683,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
 
     // The root cancel is a sentinel: the agent reads in order, so everything
     // sent before it has been recorded once it shows up.
-    cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+    cmd_tx.send(unconditional_cancel().0).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while !cancels.lock().unwrap().contains(&"root".to_string()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2448,6 +2794,7 @@ async fn reset_waits_for_a_running_subagent() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));

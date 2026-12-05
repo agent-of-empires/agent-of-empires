@@ -320,31 +320,40 @@ fn tui_disconnect_hides_sessions_and_explicit_reconnect_restores_them() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("offline_reconnect");
     h.stop_daemon_on_drop();
-    let row = agent_of_empires::session::Instance::new(
-        "offline-visible-session",
-        h.project_path().to_str().unwrap(),
-    );
-    let app = crate::harness::app_dir_in(h.home_path());
+    let old_title = "offline-visible-session";
+    let new_title = "renamed-while-offline";
+    let mut row =
+        agent_of_empires::session::Instance::new(old_title, h.project_path().to_str().unwrap());
+    let sessions_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
     std::fs::write(
-        app.join("profiles/default/sessions.json"),
-        serde_json::to_vec(&[row]).unwrap(),
+        &sessions_path,
+        serde_json::to_vec(std::slice::from_ref(&row)).unwrap(),
     )
     .unwrap();
     h.spawn_tui();
-    h.wait_for("offline-visible-session");
-    let stopped = h.run_cli(&["serve", "--stop"]);
+    h.wait_for(old_title);
+
+    let stopped = h.run_cli_ok(&["serve", "--stop"]);
     assert!(
-        stopped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stopped.stderr)
+        stopped.contains("Stopped aoe serve daemon (PID "),
+        "{stopped}"
     );
-    h.wait_for("Not responding");
-    assert!(!h.capture_screen().contains("offline-visible-session"));
+    h.wait_for("[ r Reconnect ]");
+    h.assert_screen_not_contains(old_title);
+
+    row.title = new_title.into();
+    std::fs::write(&sessions_path, serde_json::to_vec(&[row]).unwrap()).unwrap();
+
     h.send_keys("n");
-    assert!(h.capture_screen().contains("Not responding"));
+    let screen = h.capture_screen();
+    assert!(screen.contains("Not responding"), "{screen}");
+    assert!(!screen.contains(new_title), "{screen}");
+
     h.send_keys("r");
-    h.wait_for_timeout("offline-visible-session", Duration::from_secs(30));
-    assert!(!h.capture_screen().contains("Not responding"));
+    h.wait_for_timeout(new_title, Duration::from_secs(30));
+    let screen = h.capture_screen();
+    assert!(!screen.contains(old_title), "{screen}");
+    assert!(!screen.contains("Not responding"), "{screen}");
 }
 
 #[cfg(unix)]

@@ -300,6 +300,10 @@ Older Daemons may omit the diagnostic `path`; native clients still observe
 the job's status and tail without displaying an empty locator. Consent
 disclosures and fingerprints remain required, including update source notices.
 Generic preview failures return `502` with `AoE-Error-Code: preview_failed`.
+A reserved-namespace candidate the featured index will not vouch for names its
+reason instead, all `502`: `plugin_reserved_namespace` (the id is not in the
+index), `plugin_version_unpinned` (the version has no vetted tree in this build)
+and `plugin_tree_hash_mismatch` (the version is pinned at a different tree).
 An already-installed install preview returns `409` with
 `AoE-Error-Code: plugin_already_installed`; conflicting Daemon jobs return `409`
 with `AoE-Error-Code: plugin_job_active`. Native clients show fixed recovery
@@ -1433,6 +1437,14 @@ Admitted stop work survives HTTP cancellation; its committed native fence surviv
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
+
+## Turn-conditioned cancel and stop
+
+`POST /api/sessions/{id}/acp/cancel` and `POST /api/sessions/{id}/stop` take an optional JSON body `{"if_turn_seq": n}`; `POST /api/sessions/{id}/acp/cancel/{n}` is the same conditional cancel as its own route, which the CLI uses so a daemon that predates it answers `404` instead of cancelling unconditionally. Only that route fails closed: a daemon that predates this change ignores the body on the other two routes and the query on `DELETE`, and acts unconditionally, so send a condition there only to a daemon that has this change. `DELETE /api/sessions/{id}/acp` takes it as `?if_turn_seq=n`. `n` is the seq of the `TurnStarted` event of the turn the caller saw. The action runs only while that turn is still the live one. Otherwise the answer is `409` with header `aoe-error-code: stale_target` and `{"error":"stale_target","turn_seq":null,"highest_seq":42,"message":"That turn is no longer running; nothing was changed"}` (`turn_seq` is the live turn's seq or `null`), and nothing was sent or stopped. A 409 can also mean the daemon has not yet folded an event the client already saw from the stream; retry the same target once if the turn still shows as running. Without the body the action is unconditional, as before.
+
+A cancel answers `202` with `{"disposition": "requested"}`. A conditional cancel answers `{"disposition": "cancelling"}` instead when the turn was already being cancelled or stopped and nothing more was sent; an unconditional cancel always sends.
+
+A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`. A conditional cancel is checked in the Daemon before its control write reaches the runner; a turn that ends and is replaced during that write can receive the cancel ([#6293](https://github.com/agent-of-empires/agent-of-empires/issues/6293)).
 
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 

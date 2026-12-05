@@ -4286,6 +4286,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             provider: None,
+            workspace_root_identity: None,
         });
         config.workspace_info = Some(workspace_info(
             temp.path(),
@@ -4683,6 +4684,12 @@ mod tests {
         let settle = settle_gate.write().await;
         client.send_prompt("run", &[]).await.unwrap();
         started_rx.await.unwrap();
+        // The turn's start must not take a slot the full channel is counted from.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(inbound.recv().await, Some(Event::TurnStarted { .. })) {}
+        })
+        .await
+        .unwrap();
         fill_tx.send(inbound.max_capacity()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while !client.test_terminal_claimed() {

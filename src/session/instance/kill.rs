@@ -899,6 +899,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let session = inst.tmux_session().unwrap().name().to_owned();
         let _pane = TmuxTestSession::from_name(&session);

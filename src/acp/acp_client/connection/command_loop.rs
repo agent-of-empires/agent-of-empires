@@ -1,7 +1,7 @@
 //! The between-prompt command loop over an established session, including
 //! the driven conversation reset.
 
-use crate::acp::state::Event;
+use crate::acp::state::{Event, TurnIdentity};
 use agent_client_protocol::v1::schema::{
     CancelNotification, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
     SessionConfigOption, SessionConfigValueId, SessionId, SetSessionConfigOptionRequest,
@@ -27,6 +27,7 @@ use crate::acp::acp_client::config_options::{
 };
 use crate::acp::acp_client::control::DaemonControlClient;
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
+use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::errors::{acp_internal_error, public_error_message};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
@@ -36,6 +37,7 @@ use crate::acp::acp_client::reset::{
 use crate::acp::acp_client::session_identity::{
     ordered_native_request, ordered_session_request, OrderedRequestResult,
 };
+use crate::acp::acp_client::turns::CancelOutcome;
 
 pub(super) struct Session {
     pub(super) connection: ConnectionTo<Agent>,
@@ -62,8 +64,29 @@ pub(super) struct Session {
     pub(super) pending_prompts: VecDeque<PromptInput>,
 }
 
+/// A named cancel whose control write failed: the turn is still live, so the
+/// caller is told the worker is not ready, never that the turn is gone.
+pub(super) fn control_write_failed(error: &agent_client_protocol::Error) -> AcpError {
+    warn!(target: "acp.protocol", %error, "named session/cancel was not written to the runner");
+    AcpError::NotRunning
+}
+
 impl Session {
     pub(super) async fn send_cancel(&self) -> Result<(), agent_client_protocol::Error> {
+        self.send_cancel_checked(false).await
+    }
+
+    /// A cancel naming a turn must not report `Requested` for a frame the
+    /// runner never got, so its failed control write is an error. An
+    /// unconditional cancel ignores it.
+    pub(super) async fn send_cancel_for(
+        &self,
+        expect: Option<TurnIdentity>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.send_cancel_checked(expect.is_some()).await
+    }
+
+    async fn send_cancel_checked(&self, strict: bool) -> Result<(), agent_client_protocol::Error> {
         #[cfg(test)]
         let _gate = tokio::select! {
             gate = self.shared.cancel_send_gate.read() => gate,
@@ -72,10 +95,10 @@ impl Session {
             }
         };
         match self.control.as_ref() {
-            Some(control) => {
-                control.cancel().await;
-                Ok(())
-            }
+            Some(control) => match control.cancel().await {
+                Err(e) if strict => Err(acp_internal_error(e.to_string())),
+                _ => Ok(()),
+            },
             None => self
                 .shared
                 .connection_state
@@ -185,10 +208,10 @@ impl Session {
             ClientCmd::CancelChild { respond_to, .. } => {
                 let _ = respond_to.send(false);
             }
-            ClientCmd::Prompt(_)
-            | ClientCmd::Cancel
-            | ClientCmd::SetMode(_)
-            | ClientCmd::SetConfigOption { .. } => {}
+            ClientCmd::Cancel { respond_to, .. } => {
+                let _ = respond_to.send(Err(AcpError::NotRunning));
+            }
+            ClientCmd::Prompt(_) | ClientCmd::SetMode(_) | ClientCmd::SetConfigOption { .. } => {}
             independent_or_stop => {
                 *command = Some(independent_or_stop);
                 return false;
@@ -231,6 +254,7 @@ impl Session {
                             None => std::future::pending().await,
                         }
                     } => {
+                        let owner = shared.turns.current();
                         if !shared.prompt_in_flight.load(Ordering::Acquire)
                             || shared.terminal_claim.claimed()
                         {
@@ -259,6 +283,7 @@ impl Session {
                         }).map_err(|_| acp_internal_error("agent connection unavailable".into()))?;
                         drop(publication);
                         if published {
+                            shared.turns.end(owner);
                             break;
                         }
                         *shared.cancel_deadline.lock().unwrap() = None;
@@ -285,33 +310,66 @@ impl Session {
                 }) => {
                     let _ = respond_to.send(self.cancel_child(session_id).await);
                 }
-                Some(ClientCmd::Cancel) => {
+                Some(ClientCmd::Cancel { expect, respond_to }) => {
+                    // A claimed terminal is already being published, so the
+                    // named turn is over even while the tracker still lists it.
+                    if expect.is_some() && shared.terminal_claim.claimed() {
+                        let _ = respond_to.send(Ok(CancelOutcome::Stale));
+                        continue;
+                    }
+                    if let Some(outcome) = shared.turns.begin_cancel(expect).refusal() {
+                        let _ = respond_to.send(Ok(outcome));
+                        continue;
+                    }
+                    let claimed = shared.turns.current();
                     if shared.adopted_turn_active.load(Ordering::Relaxed)
                         && shared.prompt_in_flight.load(Ordering::Relaxed)
                         && !shared.terminal_claim.claimed()
                     {
-                        // Arm first: a control loss during the send keeps the deadline.
-                        self.request_cancel().await;
-                        self.send_cancel().await?;
+                        // An unconditional cancel arms first, so a control loss
+                        // during the send keeps the deadline; a named one arms
+                        // after, so a failed write leaves the turn unescalated.
+                        if expect.is_none() {
+                            self.request_cancel().await;
+                        }
+                        if let Err(e) = self.send_cancel_for(expect).await {
+                            shared.turns.release_cancel(claimed);
+                            let _ = respond_to.send(Err(control_write_failed(&e)));
+                            continue;
+                        }
+                        if expect.is_some() {
+                            self.request_cancel().await;
+                        }
+                        let _ = respond_to.send(Ok(CancelOutcome::Requested));
                         continue;
                     }
                     info!(target: "acp.protocol", "sending session/cancel (no prompt in flight)");
-                    // Not `?`: a dead connection is when the UI most needs
-                    // the synthetic Stopped below.
-                    if let Err(e) = self.send_cancel().await {
+                    // Not `?` for an unconditional cancel: a dead connection is
+                    // when the UI most needs the synthetic Stopped below. A named
+                    // cancel must not report a frame the runner never got.
+                    if let Err(e) = self.send_cancel_for(expect).await {
+                        if expect.is_some() {
+                            shared.turns.release_cancel(claimed);
+                            let _ = respond_to.send(Err(control_write_failed(&e)));
+                            continue;
+                        }
                         warn!(
                             target: "acp.protocol",
                             error = %e,
                             "session/cancel (no prompt in flight) notification failed; still emitting Stopped"
                         );
                     }
-                    if self.stand_down_idle_completion() {
-                        self.shared
+                    if shared.turns.current() == claimed
+                        && self.stand_down_idle_completion()
+                        && shared
                             .emit_while_available([Event::Stopped {
                                 reason: "cancelled".into(),
                             }])
-                            .await;
+                            .await
+                    {
+                        shared.turns.end(claimed);
                     }
+                    let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
                 Some(ClientCmd::ForceStop) => {
                     // The supervisor publishes the terminal here (#1100).
@@ -400,6 +458,8 @@ impl Session {
             }
         }
         shared.expire_silent_subagents(now_ms()).await;
+        // Before the idle fire resets tracking, after which a new turn may arm.
+        let owner = shared.turns.current();
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
             shared.aoe.leases.working(now_ms()),
@@ -424,14 +484,17 @@ impl Session {
             if !shared.terminal_claim.claim_failed() {
                 return;
             }
-            shared
+            if shared
                 .emit_while_available([
                     Event::RateLimit { info },
                     Event::Stopped {
                         reason: "rate_limited".into(),
                     },
                 ])
-                .await;
+                .await
+            {
+                shared.turns.end(owner);
+            }
             return;
         }
         if !shared.terminal_claim.claim() {
@@ -444,11 +507,14 @@ impl Session {
             reason,
             "between-prompt idle watchdog: synthesizing Stopped for completed turn"
         );
-        shared
+        if shared
             .emit_while_available([Event::Stopped {
                 reason: reason.into(),
             }])
-            .await;
+            .await
+        {
+            shared.turns.end(owner);
+        }
     }
 
     /// Open a fresh session on the live worker for a clear command whose

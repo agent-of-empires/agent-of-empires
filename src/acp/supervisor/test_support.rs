@@ -9,7 +9,7 @@ use super::{
     lock_recover, BroadcastSink, ChannelSink, Launcher, ResumeKind, ResumeReservation,
     ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, SpawnConfig};
+use crate::acp::acp_client::{AcpClient, SpawnConfig, TurnTracker};
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::EventStore;
@@ -180,6 +180,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             .test_observe_native_ready();
     }
 
+    /// The turn tracker of an installed fake worker.
+    pub(crate) async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
+        let client = self
+            .client_for_session(session_id)
+            .await
+            .expect("worker installed");
+        Arc::clone(client.turns())
+    }
+
     /// Admit a prompt without storing it, as `publish_user_prompt` does first.
     pub(crate) fn test_note_admission(
         &self,
@@ -251,6 +260,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
             .expect("test worker");
         client.test_park_approval(Nonce(nonce.to_string())).await
+    }
+
+    /// A fake worker whose runner write fails for every named cancel.
+    pub(crate) async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
+        let (client, _tx) =
+            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{session_id}")));
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
     }
 
     /// A fake worker whose command loop records every command it receives.
@@ -524,6 +541,7 @@ pub(super) fn sandbox_info() -> crate::session::SandboxInfo {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     }
 }
 

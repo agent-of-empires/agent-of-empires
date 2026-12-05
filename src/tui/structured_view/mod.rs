@@ -984,8 +984,8 @@ async fn apply_intent(
             Ok(false)
         }
         Intent::CancelInFlight => {
-            match state.http.cancel(&state.session_id).await {
-                Ok(()) => set_toast(state, toast_deadline, "cancel sent".into(), ToastKind::Info),
+            match state.http.cancel(&state.session_id, None).await {
+                Ok(_) => set_toast(state, toast_deadline, "cancel sent".into(), ToastKind::Info),
                 Err(e) => set_toast(
                     state,
                     toast_deadline,

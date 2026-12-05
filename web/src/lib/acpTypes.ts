@@ -338,16 +338,13 @@ export interface AcpConnectionUnavailability {
   phase: "initializing" | "establishing" | "established";
 }
 
+
 export type AcpEvent =
-  | { PlanUpdated: { plan: Plan } }
-  | {
+  | { PlanUpdated: { plan: Plan } }| {
       TodoListUpdated: {
         todos: Array<{ id: string; text: string; completed: boolean }>;
       };
-    }
-  | { SessionTitleSuggested: { title: string } }
-  | { ToolCallStarted: { tool_call: ToolCall } }
-  | {
+    }| { SessionTitleSuggested: { title: string } }| { ToolCallStarted: { tool_call: ToolCall } }| {
       ToolCallCompleted: {
         tool_call_id: string;
         is_error: boolean;
@@ -359,12 +356,10 @@ export type AcpEvent =
         /** Synchronous launch of an async sub-agent whose real work never reports back on this stream. */
         async_subagent?: boolean;
       };
-    }
-  | {
+    }| {
       /** Latest full content snapshot (a replacement, not an append). */
       ToolCallContent: { tool_call_id: string; content: string };
-    }
-  | {
+    }| {
       /** Late inputs/title for a started tool call; claude-agent-acp fills in the command here. */
       ToolCallUpdated: {
         tool_call_id: string;
@@ -377,57 +372,31 @@ export type AcpEvent =
         /** A non-empty list replaces the card's diffs; null leaves them untouched. */
         diffs?: DiffPreview[] | null;
       };
-    }
-  | { ApprovalRequested: { approval: Approval } }
-  | { ApprovalResolved: { nonce: string; decision: ApprovalDecision } }
-  | { ElicitationRequested: { elicitation: Elicitation } }
-  | {
+    }| { ApprovalRequested: { approval: Approval } }| { ApprovalResolved: { nonce: string; decision: ApprovalDecision } }| { ElicitationRequested: { elicitation: Elicitation } }| {
       ElicitationResolved: {
         nonce: string;
         outcome: ElicitationOutcome;
         answers?: ElicitationAnswer[];
       };
-    }
-  | "SessionCleared"
-  | "ConversationCompactionStarted"
-  | "ConversationCompacted"
-  | "ConversationCompactionFailed"
-  | { ConversationCompactionSummary: { compaction_id: string; text: string } }
-  | { DiffEmitted: { diff: DiffPreview } }
-  | "ThinkingStarted"
-  | "ThinkingEnded"
-  | { RateLimit: { info: RateLimitInfo } }
-  | { RateLimitAutoResumed: { resets_at: string; manual?: boolean } }
-  | {
+    }| "SessionCleared"| "ConversationCompactionStarted"| "ConversationCompacted"| "ConversationCompactionFailed"| { ConversationCompactionSummary: { compaction_id: string; text: string } }| { DiffEmitted: { diff: DiffPreview } }| "ThinkingStarted"| "ThinkingEnded"| { RateLimit: { info: RateLimitInfo } }| { RateLimitAutoResumed: { resets_at: string; manual?: boolean } }| {
       SessionNotice: {
         severity: string;
         title: string;
         description?: string | null;
         key?: string | null;
       };
-    }
-  | { UsageUpdated: { usage: SessionUsage } }
-  | { ModeChanged: { mode: SessionMode } }
-  | {
+    }| { UsageUpdated: { usage: SessionUsage } }| { ModeChanged: { mode: SessionMode } }| {
       ModesAvailable: {
         current_mode_id: string;
         modes: Array<{ id: string; name: string; description?: string | null }>;
       };
-    }
-  | { CurrentModeChanged: { current_mode_id: string } }
-  | { ModeSwitchFailed: { mode_id: string; reason: string } }
-  | { AvailableCommandsUpdated: { commands: AvailableCommand[] } }
-  | { ConfigOptionsUpdated: { options: ConfigOptionDescriptor[] } }
-  | {
+    }| { CurrentModeChanged: { current_mode_id: string } }| { ModeSwitchFailed: { mode_id: string; reason: string } }| { AvailableCommandsUpdated: { commands: AvailableCommand[] } }| { ConfigOptionsUpdated: { options: ConfigOptionDescriptor[] } }| {
       ConfigOptionSwitchFailed: {
         config_id: string;
         value: string;
         reason: string;
       };
-    }
-  | { AuthStatusUpdated: { status: AuthStatus | null } }
-  | { RawAgentUpdate: { payload: unknown } }
-  | {
+    }| { AuthStatusUpdated: { status: AuthStatus | null } }| { RawAgentUpdate: { payload: unknown } }| {
       BackgroundAgentLaunched: {
         agent_id: string;
         tool_call_id: string;
@@ -437,8 +406,7 @@ export type AcpEvent =
         workflow?: WorkflowRef | null;
         started_at: string;
       };
-    }
-  | {
+    }| {
       BackgroundAgentProgress: {
         agent_id: string;
         status: BackgroundAgentStatus;
@@ -448,8 +416,7 @@ export type AcpEvent =
         last_text?: string | null;
         at: string;
       };
-    }
-  | {
+    }| {
       BackgroundAgentCompleted: {
         agent_id: string;
         status: BackgroundAgentStatus;
@@ -458,17 +425,7 @@ export type AcpEvent =
         warning?: string | null;
         ended_at: string;
       };
-    }
-  | { SubagentUpdated: { subagent: SubagentRecord; at: string } }
-  | { AgentMessageChunk: { text: string; message_id?: string } }
-  | { AgentThoughtChunk: { text: string; message_id?: string } }
-  | { CancelRequested: { escalates_at: string } }
-  | { Stopped: { reason: string } }
-  | { AgentStartupError: { message: string; cause?: StartupCause } }
-  | { PromptRuntimeError: { message: string; evidence?: OperationErrorEvidence | null } }
-  | { IncompatibleAgent: { detail: IncompatibleAgentDetail } }
-  | { IntegrationLost: { reason: IntegrationLostReason } }
-  | {
+    }| { SubagentUpdated: { subagent: SubagentRecord; at: string } }| { AgentMessageChunk: { text: string; message_id?: string } }| { AgentThoughtChunk: { text: string; message_id?: string } }| { CancelRequested: { escalates_at: string } }| { Stopped: { reason: string } }| { AgentStartupError: { message: string; cause?: StartupCause } }| { PromptRuntimeError: { message: string; evidence?: OperationErrorEvidence | null } }| { IncompatibleAgent: { detail: IncompatibleAgentDetail } }| { IntegrationLost: { reason: IntegrationLostReason } }| {
       UserPromptSent: {
         text: string;
         attachments?: PromptAttachmentRefWire[];
@@ -479,8 +436,7 @@ export type AcpEvent =
         /** Where the prompt entered AoE; absent or "unknown" must be treated as untrusted. */
         origin?: PromptOrigin;
       };
-    }
-  | {
+    }| {
       UserDiffCommentsPrompt: {
         intro: string;
         outro: string;
@@ -488,8 +444,7 @@ export type AcpEvent =
         comments: DiffComment[];
         assembledMarkdown: string;
       };
-    }
-  | {
+    }| {
       PromptCapabilities: {
         image: boolean;
         audio: boolean;
@@ -497,12 +452,7 @@ export type AcpEvent =
         /** Absent on older events; treat as false. */
         steering?: boolean;
       };
-    }
-  | { AcpSessionAssigned: Record<string, unknown> }
-  | { SessionContextReset: { reason: string } }
-  | { WakeupScheduled: { at: string; reason: string | null } }
-  | { MonitorArmed: { description: string | null } }
-  | {
+    }| { AcpSessionAssigned: Record<string, unknown> }| { SessionContextReset: { reason: string } }| { WakeupScheduled: { at: string; reason: string | null } }| { MonitorArmed: { description: string | null } }| {
       BackgroundTaskStarted: {
         task_id: string;
         tool_call_id?: string;
@@ -510,17 +460,7 @@ export type AcpEvent =
         workflow?: { run_id: string; name: string; summary?: string | null } | null;
         started_at?: string | null;
       };
-    }
-  | { BackgroundTaskFinished: { task_id: string; ended_at?: string | null } }
-  | { WorkflowRunStarted: { run_id: string; started_at?: string | null } }
-  | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
-  | { WorkflowRunFinished: { run_id: string } }
-  | { AgentSwitched: { from: string; to: string; reason: string } }
-  | { AcpConnectionUnavailable: AcpConnectionUnavailability }
-  | { AcpSessionAssigned: { acp_session_id: string; connection_ready?: boolean | null } }
-  | { PlanRemoved: { plan_id: string } }
-  | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
-  | { ConversationSummary: { text: string; summarized_until_seq: number } };
+    }| { BackgroundTaskFinished: { task_id: string; ended_at?: string | null } }| { WorkflowRunStarted: { run_id: string; started_at?: string | null } }| { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }| { WorkflowRunFinished: { run_id: string } }| { AgentSwitched: { from: string; to: string; reason: string } }| { AcpConnectionUnavailable: AcpConnectionUnavailability }| { AcpSessionAssigned: { acp_session_id: string; connection_ready?: boolean | null } }| { PlanRemoved: { plan_id: string } }| { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }| { ConversationSummary: { text: string; summarized_until_seq: number } }| { TurnStarted: { generation: number; ordinal: number } };
 
 export interface PromptAttachmentRefWire {
   id: string;
@@ -600,6 +540,8 @@ export interface ReducedState {
   current_mode_id: string | null;
   auth_status?: AuthStatus | null;
   turn_active: boolean;
+  /** Seq of the live turn's `TurnStarted` event, the `if_turn_seq` of a conditional cancel or stop; absent when idle. */
+  turn_seq?: number | null;
   cancelling: boolean;
   compacting: boolean;
   /** Absent on a daemon that predates session notices. */
