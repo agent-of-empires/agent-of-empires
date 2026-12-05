@@ -10,7 +10,7 @@ import { openInNewTab } from "../../lib/openInNewTab";
 import { ArtifactImage } from "./artifactMedia";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
-import { SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
+import { type GroupReasoning, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { Markdown } from "./Markdown";
@@ -309,7 +309,15 @@ function useGroupPayload(argsText?: string) {
 }
 
 function AssistantToolGroup({ argsText }: ToolPart) {
-  return <ToolGroupCard items={useGroupPayload(argsText).children ?? []} />;
+  const { payload, children } = useGroupPayload(argsText);
+  const thinkingBefore = useMemo(() => {
+    const byIndex = new Map<number, string>();
+    for (const r of Array.isArray(payload?.reasoning) ? (payload.reasoning as GroupReasoning[]) : []) {
+      byIndex.set(r.before, byIndex.has(r.before) ? `${byIndex.get(r.before)}\n\n${r.text}` : r.text);
+    }
+    return new Map([...byIndex].map(([i, text]) => [i, <AssistantReasoning key={i} text={text} />]));
+  }, [payload]);
+  return <ToolGroupCard items={children ?? []} thinkingBefore={thinkingBefore} />;
 }
 
 function AssistantTodoGroup({ argsText }: ToolPart) {
