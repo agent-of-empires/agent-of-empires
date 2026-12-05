@@ -1097,7 +1097,15 @@ impl NewSessionDialog {
         let mut probe = crate::session::Instance::new("", "/");
         probe.tool = self.selected_tool().to_string();
         probe.command = self.command_override.value().trim().to_string();
-        probe.expects_shell() || !probe.launches_agent_itself()
+        // The dialog's config for its profile and path, not the probe's: no disk read per frame.
+        let config = crate::session::config::SessionConfig {
+            custom_agents: self.custom_agents.clone(),
+            agent_command_override: self.agent_command_override.clone(),
+            ..Default::default()
+        };
+        let declared = probe.declared_agent_in(&config);
+        probe.expects_shell_with(declared.as_ref())
+            || !probe.launches_agent_itself_with(|| declared)
     }
 
     pub fn selected_tool(&self) -> &str {
