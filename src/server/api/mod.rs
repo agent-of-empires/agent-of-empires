@@ -453,16 +453,7 @@ pub(super) fn validate_no_shell_injection(value: &str, field_name: &str) -> Resu
     Ok(())
 }
 
-/// Unicode bidirectional-format characters (category Cf): `char::is_control()`
-/// only covers Cc, so these pass through unblocked otherwise. Left in a
-/// display label, they let the rendered text reorder relative to what's
-/// stored (Trojan-Source-style spoofing, e.g. CVE-2021-42574) in shared UI
-/// surfaces. This is the same set rustc's own bidi lint blocks in source
-/// literals.
-const BIDI_CONTROL_CHARS: &[char] = &[
-    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', // LRE RLE PDF LRO RLO
-    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', // LRI RLI FSI PDI
-];
+use crate::session::BIDI_CONTROL_CHARS;
 
 /// Validate a pure display label (session title, group path): these are
 /// never passed to a shell or interpreted as a path (#2624), so unlike
