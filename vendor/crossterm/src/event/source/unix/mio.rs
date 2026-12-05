@@ -79,6 +79,8 @@ pub(crate) struct UnixInternalEventSource {
     waker: Waker,
     #[cfg(feature = "event-stream")]
     wake_receiver: UnixStream,
+    #[cfg(feature = "event-stream")]
+    pending_wake: bool,
     #[cfg(all(
         test,
         feature = "event-stream",
@@ -121,6 +123,8 @@ impl UnixInternalEventSource {
             waker,
             #[cfg(feature = "event-stream")]
             wake_receiver,
+            #[cfg(feature = "event-stream")]
+            pending_wake: false,
             #[cfg(all(
                 test,
                 feature = "event-stream",
@@ -129,6 +133,14 @@ impl UnixInternalEventSource {
             probe: ConsumerProbe::default(),
         })
     }
+}
+
+#[cfg(feature = "event-stream")]
+fn wake_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "Poll operation was woken up by `Waker::wake`",
+    )
 }
 
 impl EventSource for UnixInternalEventSource {
@@ -140,6 +152,10 @@ impl EventSource for UnixInternalEventSource {
         let immediate = timeout == Some(Duration::ZERO);
         #[cfg(feature = "event-stream")]
         let wakeable = timeout.is_none();
+        #[cfg(feature = "event-stream")]
+        if wakeable && std::mem::take(&mut self.pending_wake) {
+            return Err(wake_error());
+        }
         let timeout = PollTimeout::new(timeout);
         let mut fresh_batch = false;
         let mut retried_at_deadline = false;
@@ -270,11 +286,9 @@ impl EventSource for UnixInternalEventSource {
                             Interest::READABLE,
                         )?;
                         if wakeable {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "Poll operation was woken up by `Waker::wake`",
-                            ));
+                            return Err(wake_error());
                         }
+                        self.pending_wake = true;
                     }
                     _ => unreachable!("Synchronize Evented handle registration & token handling"),
                 }
@@ -1151,6 +1165,15 @@ mod forced_batch_tests {
         assert_eq!(pty.source.probe.read_attempts, 0);
     }
 
+    fn run_timed_poll_preserves_wake() {
+        let mut pty = PrivateInput::new();
+        pty.source.waker().wake().unwrap();
+        assert_eq!(pty.source.try_read(Some(Duration::ZERO)).unwrap(), None);
+        assert!(pty.source.probe.raw_batches[0].contains(&WAKE_TOKEN));
+        assert_interrupted(&pty.source.try_read(None));
+        assert_eq!(pty.source.try_read(Some(Duration::ZERO)).unwrap(), None);
+    }
+
     const CHILD_CASE: &str = "CROSSTERM_MIO_CHILD_CASE";
 
     struct OwnedChild(Option<Child>);
@@ -1555,6 +1578,7 @@ mod forced_batch_tests {
     fn run_child_case(case: &str) {
         match case {
             "wake-only" => run_wake_only_preserves_cancellation(),
+            "timed-poll-wake" => run_timed_poll_preserves_wake(),
             "tty-before-wake" => run_tty_before_wake_delivers_key(),
             "wake-before-tty" => run_wake_before_tty_retains_prequeued_key(),
             "incomplete-timeout" => run_incomplete_input(false),
@@ -1602,6 +1626,7 @@ mod forced_batch_tests {
     );
     owned_case!(forced_batch_tty_before_wake_delivers_key, "tty-before-wake");
     owned_case!(forced_batch_wake_only_preserves_cancellation, "wake-only");
+    owned_case!(forced_batch_timed_poll_preserves_wake, "timed-poll-wake");
     owned_case!(
         forced_batch_input_incomplete_timeout_preserves_sequence,
         "incomplete-timeout"

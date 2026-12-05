@@ -81,6 +81,11 @@ windows = [
 name = "crossterm"
 path = "src/lib.rs"
 
+[[test]]
+name = "event_stream_dead_tty"
+path = "tests/event_stream_dead_tty.rs"
+required-features = ["event-stream"]
+
 [[example]]
 name = "copy-to-clipboard"
 path = "examples/copy-to-clipboard.rs"

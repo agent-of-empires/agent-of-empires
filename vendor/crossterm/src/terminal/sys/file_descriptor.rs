@@ -32,6 +32,20 @@ pub enum FileDesc<'a> {
     Borrowed(BorrowedFd<'a>),
 }
 
+#[cfg(all(target_os = "macos", feature = "events", feature = "use-dev-tty"))]
+impl FileDesc<'_> {
+    pub(crate) fn is_borrowed(&self) -> bool {
+        #[cfg(feature = "libc")]
+        {
+            !self.close_on_drop
+        }
+        #[cfg(not(feature = "libc"))]
+        {
+            matches!(self, Self::Borrowed(_))
+        }
+    }
+}
+
 #[cfg(feature = "libc")]
 impl FileDesc<'_> {
     /// Constructs a new `FileDesc` with the given `RawFd`.
