@@ -176,9 +176,9 @@ fn print_disclosure(profile: &str) {
         println!("No agent under this profile installs hooks, so there is nothing to");
         println!("approve.");
     } else if status_hooks_active {
-        println!("AoE installs agent hooks into each agent's own config. Some detect");
-        println!("session status (running/waiting/idle); the identity hooks record the");
-        println!("conversation id native resume needs.");
+        println!("AoE installs agent hooks into each agent's own config. Some hooks");
+        println!("detect session status (running/waiting/idle); the identity hooks");
+        println!("record the conversation id native resume needs.");
     } else {
         println!("No hook that detects session status survives this profile, so AoE");
         println!("installs only the identity hooks native resume needs.");
