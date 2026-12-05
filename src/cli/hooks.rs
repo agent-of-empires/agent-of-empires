@@ -91,9 +91,10 @@ fn installs_hooks(profile: &str) -> bool {
 
 /// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
 /// unapproved hooks. Enter accepts; end of input declines, and the web can still approve later.
+/// An unreadable config skips the question rather than stopping `aoe serve`.
 pub fn offer_approval(profile: &str) -> Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
-    if !std::io::stdin().is_terminal() || approved()? || !installs_hooks(profile) {
+    if !std::io::stdin().is_terminal() || approved().unwrap_or(true) || !installs_hooks(profile) {
         return Ok(());
     }
     print!(
