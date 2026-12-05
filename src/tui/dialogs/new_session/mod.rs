@@ -2829,6 +2829,17 @@ impl NewSessionDialog {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        // An open picker is on top and owns typing, so it owns a paste too.
+        for picker in [
+            &mut self.group_picker,
+            &mut self.branch_picker,
+            &mut self.recent_picker,
+        ] {
+            if picker.is_active() {
+                picker.handle_paste(text);
+                return;
+            }
+        }
         let main_form = !(self.tool_config_mode
             || self.worktree_config_mode
             || self.sandbox_config_mode

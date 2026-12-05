@@ -122,6 +122,12 @@ impl ListPicker {
         self.active = true;
     }
 
+    /// Pasted text goes to the filter, as typed keys do.
+    pub fn handle_paste(&mut self, text: &str) {
+        crate::tui::dialogs::paste_into_input(&mut self.filter, text);
+        self.selected = 0;
+    }
+
     pub fn activate(&mut self, items: Vec<String>) {
         self.active = true;
         self.items = items;
