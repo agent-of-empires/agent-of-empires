@@ -1553,7 +1553,9 @@ pub(crate) async fn create_session_with(
         body.path = paths.next().unwrap();
         body.extra_repo_paths = paths.collect();
         body.workspace = false;
+        // CityHall owns the view, so the caller cannot mark it a default that falls back.
         body.view = Some(crate::session::View::Structured);
+        body.view_implicit = false;
         // Fork and import resume an existing agent session and would bypass the
         // server-derived path and ACP gate, so they are not honored here.
         body.fork_from = None;
@@ -1799,6 +1801,11 @@ pub(crate) async fn create_session_with(
         if let Some(msg) = missing_structured_adapter(&body, validation_profile).await {
             resolution_warnings.push(format!("{msg}; using terminal view"));
             body.view = Some(crate::session::View::Terminal);
+            // An effort is an ACP setting, and a terminal Session would keep it without
+            // ever applying it.
+            if body.agent_effort.take().is_some() {
+                resolution_warnings.push("the Agent's effort was not applied".to_string());
+            }
         }
     }
 
