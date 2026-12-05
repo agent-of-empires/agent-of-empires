@@ -402,6 +402,7 @@ async fn run(
             let profile = cli.profile.as_deref().unwrap_or_default();
             return exit_zero(cli::add::run(profile, *args).await);
         }
+        Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
         Some(Commands::Session {
             command:
                 command @ (cli::session::SessionCommands::Pin(_)

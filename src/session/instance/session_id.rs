@@ -1878,7 +1878,7 @@ work-opencode = "opencode"
     #[serial(hook_base)]
     fn daemon_backfills_legacy_capture_and_scoped_publications_without_writes_on_misses() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         const PROFILE: &str = "daemon-finished-capture";

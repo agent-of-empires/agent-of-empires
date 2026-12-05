@@ -5,6 +5,7 @@
 import type { Page } from "@playwright/test";
 import { test, expect, pressShortcut, observeFor } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { diffFileResponse } from "./helpers/diffMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 
@@ -139,6 +140,9 @@ test("a retained plan modal in a covered session ignores Escape meant for the ac
 });
 
 test("a plan file link closes the modal and leaves Tab alone while the approval stays pending", async ({ page }) => {
+  await page.route(/\/api\/sessions\/sess-1\/diff\/file\?/, (route) =>
+    route.fulfill({ json: diffFileResponse({ path: "PLAN.md" }, "", PLAN) }),
+  );
   const { dialog } = await openPlanModal(page);
 
   await dialog.getByRole("link", { name: "PLAN.md" }).click();

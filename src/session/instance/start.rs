@@ -675,7 +675,7 @@ impl Instance {
         let launch = intent
             .launch
             .clone()
-            .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+            .ok_or(crate::session::UnreceiptedTerminalPane)?;
         anyhow::ensure!(launch.generation >= intent.target_generation,
         "previous handoff pane is live but does not apply the explicitly selected target; pane retained");
         let session = self.tmux_session()?;
@@ -818,6 +818,13 @@ impl Instance {
             self.capture_poller.clear();
             if !self.is_sandboxed() {
                 self.with_hook_agent(|this, agent| this.install_agent_status_hooks(agent));
+                // A plugin-declared tool's extension ships with the plugin, so core
+                // installs no hook file that would mark it launched.
+                if self.resolved_capture_backend()
+                    == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                {
+                    self.identity_publisher_launched = true;
+                }
             }
             self.report_store_override(prepared.execution.as_ref());
             let canonicalized = prepared.canonical_conversation.is_some();
@@ -1805,6 +1812,7 @@ mod tests {
             only_pane_id, pane_field, tmux_available, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -1971,9 +1979,11 @@ mod tests {
             return;
         }
         let Ok(python) = which::which("python3") else {
+            crate::test_require::skip_or_fail("python3 not available");
             return;
         };
         if which::which("tmux").is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, tool_instance};

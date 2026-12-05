@@ -24,6 +24,10 @@ mod groups;
 pub mod idle_reap;
 pub mod import;
 mod instance;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Terminal view cannot adopt an existing pane without a launch receipt. Inspect the pane and close it when safe before switching again.")]
+pub(crate) struct UnreceiptedTerminalPane;
 pub mod lifecycle;
 pub mod mcp;
 mod move_journal;
@@ -46,6 +50,8 @@ mod storage;
 pub(crate) mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
 pub mod trash;
 pub mod worktree_edit;
 pub mod worktree_reconcile;

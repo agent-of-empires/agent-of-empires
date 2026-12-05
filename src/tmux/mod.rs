@@ -1535,6 +1535,12 @@ fn stop_aoe_sessions<'a>(
 /// Other query failures return `Err`; recovery and status pollers must retain
 /// possibly-live resources until a later successful inventory.
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
+    batch_pane_metadata_before(&TmuxCommandDeadline::new())
+}
+
+pub(crate) fn batch_pane_metadata_before(
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
     let format = concat!(
         "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
@@ -1543,7 +1549,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     );
     let mut command = tmux_query_command();
     command.args(["list-panes", "-a", "-F", format]);
-    let output = run_tmux_command_with_timeout(&mut command);
+    let output = deadline.run(&mut command);
 
     let result: anyhow::Result<HashMap<String, PaneMetadata>> = match output {
         Ok(out) if out.status.success() => {
@@ -1588,14 +1594,16 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
             Ok(panes)
         }
         Ok(out) => {
-            let confirmed_empty = std::str::from_utf8(&out.stderr)
-                .is_ok_and(|stderr| stderr.trim() == "no current target")
-                && run_tmux_command_with_timeout(tmux_query_command().args([
+            let confirmed_empty = if out.stderr.trim_ascii() == b"no current target" {
+                let inventory = deadline.run(tmux_query_command().args([
                     "list-sessions",
                     "-F",
                     "#{session_name}",
-                ]))
-                .is_ok_and(|inventory| inventory.status.success() && inventory.stdout.is_empty());
+                ]))?;
+                inventory.status.success() && inventory.stdout.is_empty()
+            } else {
+                false
+            };
             if tmux_no_server_running(&out.stderr) || confirmed_empty {
                 tracing::trace!(target: "tmux.pane", "tmux inventory confirms no panes");
                 Ok(HashMap::new())
@@ -1614,7 +1622,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
         }
         Err(e) => {
             tracing::warn!(target: "tmux.pane", error = %e, "list-panes spawn failed");
-            Err(anyhow::anyhow!("tmux list-panes spawn failed: {}", e))
+            Err(anyhow::Error::new(e).context("tmux list-panes spawn failed"))
         }
     };
 
@@ -3667,6 +3675,16 @@ impl AvailableTools {
         !self.available.is_empty()
     }
 
+    /// This set plus `tool`, for a surface that has another way to start a
+    /// session besides a terminal command.
+    pub(crate) fn with_tool(&self, tool: &str) -> Self {
+        let mut available = self.available.clone();
+        if !available.iter().any(|name| name == tool) {
+            available.push(tool.to_string());
+        }
+        Self { available }
+    }
+
     #[cfg(test)]
     pub fn with_tools(tools: &[&str]) -> Self {
         Self {
@@ -5570,6 +5588,7 @@ mod tests {
     #[serial_test::serial]
     fn session_exists_does_not_accept_a_sibling_name_prefix() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -5978,7 +5997,7 @@ mod tests {
         // fork per row per frame (~1.7ms each), which is what stalled the
         // Terminal-view list at ~19fps.
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -6012,7 +6031,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_adopts_peer_renamed_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Fix login bug");
@@ -6045,7 +6064,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_refreshes_the_status_bar_title() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Britons");
@@ -6084,7 +6103,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_reports_false_for_vanished_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // Keep the isolated tmux server alive after the target is killed, so

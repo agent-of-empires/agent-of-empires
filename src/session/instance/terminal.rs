@@ -874,7 +874,7 @@ exec /usr/bin/env -i PATH="$TARGET_PATH" SHELL="$FALLBACK_SHELL" "$@"
             use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_dead, TmuxTestSession};
 
             if !tmux_available() {
-                eprintln!("Skipping: tmux not available");
+                crate::test_require::skip_or_fail("tmux not available");
                 return;
             }
 

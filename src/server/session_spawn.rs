@@ -894,7 +894,7 @@ pub(crate) async fn spawn_structured_session(
             if let Some(pending) = error.downcast_ref::<crate::session::LaunchFinalizationPending>() {
                 native.defer_lifecycle_release(
                     instance.id.clone(),
-                    crate::session::LifecycleRelease::IndeterminateLaunch,
+                    crate::session::LifecycleRelease::IndeterminateLaunch(pending.clone()),
                     pending.generation,
                     None,
                 );
@@ -2309,6 +2309,18 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn indeterminate_creation_write_failure_cannot_be_hidden_by_a_healthy_reload() {
+        deferred_creation_finalization(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn deferred_creation_probe_does_not_block_writes_or_settle_a_new_reservation() {
+        deferred_creation_finalization(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn deferred_creation_finalization(supersede: bool) {
         if std::env::var_os("AOE_FROZEN_NATIVE_TEST_CHILD").is_some() {
             crate::process::exec_frozen_environment().unwrap();
             return;
@@ -2391,13 +2403,18 @@ mod tests {
         let sends = root.path().join("real-input");
         let probe = root.path().join("post-finalization-owned-probe");
         let release = root.path().join("write-failure-armed");
+        let pause = root.path().join("pause-deferred-probe");
+        let paused = root.path().join("deferred-probe-paused");
+        let proceed = root.path().join("resume-deferred-probe");
         let quote = crate::session::environment::shell_escape_script_word;
         let shim = bin.join("tmux");
         std::fs::write(&shim, format!(
-            "#!/bin/sh\nOWNED=; for arg do\ncase \"$arg\" in\nnew-session) printf 'birth\\n' >> {};;\nsend-keys|paste-buffer) printf 'input\\n' >> {};;\n*'#{{window_linked}}'*) OWNED=1;;\nesac\ndone\nif [ -n \"$OWNED\" ] && [ ! -e {} ]; then\n: > {}; while [ ! -e {} ]; do sleep 0.01; done\nprintf '%s\\n' 'owned pane observation temporarily inaccessible' >&2; exit 1\nfi\nexec {} \"$@\"\n",
+            "#!/bin/sh\nOWNED=; for arg do\ncase \"$arg\" in\nnew-session) printf 'birth\\n' >> {};;\nsend-keys|paste-buffer) printf 'input\\n' >> {};;\n*'#{{window_linked}}'*) OWNED=1;;\nesac\ndone\nif [ -n \"$OWNED\" ] && [ ! -e {} ]; then\n: > {}; while [ ! -e {} ]; do sleep 0.01; done\nprintf '%s\\n' 'owned pane observation temporarily inaccessible' >&2; exit 1\nfi\nif [ -n \"$OWNED\" ] && [ -e {} ]; then\n: > {}; while [ ! -e {} ]; do sleep 0.01; done\nfi\nexec {} \"$@\"\n",
             quote(&creations.to_string_lossy()), quote(&sends.to_string_lossy()),
             quote(&probe.to_string_lossy()), quote(&probe.to_string_lossy()),
-            quote(&release.to_string_lossy()), quote(&real_tmux.to_string_lossy()),
+            quote(&release.to_string_lossy()), quote(&pause.to_string_lossy()),
+            quote(&paused.to_string_lossy()), quote(&proceed.to_string_lossy()),
+            quote(&real_tmux.to_string_lossy()),
         )).unwrap();
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _path = crate::session::test_support::path_prepended(&bin);
@@ -2544,7 +2561,51 @@ mod tests {
         })
         .await
         .expect("the deferred finalization also fails before storage recovers");
+        std::fs::write(&pause, b"pause the next deferred probe").unwrap();
         drop(deferred_failure.lock().unwrap().take().unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !paused.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("deferred replay reached its physical probe");
+        let child_id = before.id.clone();
+        let parent_id = parent.id.clone();
+        let concurrent = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let publication = state.publication.read().await;
+            drop(publication);
+            tokio::task::spawn_blocking(move || {
+                let store = crate::session::Storage::open_unwatched("test")?;
+                let _lifecycle = store.acquire_instance_lifecycle_lock(&child_id)?;
+                store.update(|rows, _| {
+                    rows.iter_mut()
+                        .find(|row| row.id == parent_id)
+                        .unwrap()
+                        .title = "independent write during deferred probe".into();
+                    if !supersede {
+                        return Ok(None);
+                    }
+                    let row = rows.iter_mut().find(|row| row.id == child_id).unwrap();
+                    assert!(row.release_lifecycle_reservation_if_owned(
+                        crate::session::LifecycleOperation::Launch,
+                        generation,
+                    ));
+                    Ok(Some(row.try_acquire_lifecycle_reservation(
+                        crate::session::LifecycleOperation::Launch,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        crate::time::Timestamp::now(),
+                    )?))
+                })
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+        std::fs::write(&proceed, b"finish probe").unwrap();
+        let replacement = concurrent
+            .expect("probe held a publication or storage lock")
+            .unwrap();
         state.runtime.work.drain().await;
         let finalized = storage
             .load()
@@ -2552,8 +2613,21 @@ mod tests {
             .into_iter()
             .find(|row| row.id == before.id)
             .unwrap();
+        if let Some(replacement) = replacement {
+            assert!(finalized.lifecycle_reservation_is_owned(
+                crate::session::LifecycleOperation::Launch,
+                replacement,
+            ));
+            assert_eq!(finalized.unproven_native_birth_generation, Some(generation));
+            assert_eq!(crate::tmux::test_helpers::only_pane_id(&name), pane);
+            return;
+        }
         assert_eq!(finalized.status, crate::session::Status::Starting);
         assert!(finalized.lifecycle_reservation.is_none());
+        assert!(
+            finalized.unproven_native_birth_generation.is_none(),
+            "deferred finalization must publish proof for the original live pane"
+        );
         let second = crate::server::api::sessions::create_session(
             State(state.clone()),
             Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),

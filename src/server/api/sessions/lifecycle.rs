@@ -4065,14 +4065,12 @@ async fn prepare_agent_session_inner(
                         None
                     }
                 };
-                if outcome
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.is::<crate::session::LaunchFinalizationPending>())
-                {
+                if let Some(pending) = outcome.as_ref().err().and_then(
+                    |error| error.downcast_ref::<crate::session::LaunchFinalizationPending>(),
+                ) {
                     native.defer_lifecycle_release(
                         started.id.clone(),
-                        crate::session::LifecycleRelease::IndeterminateLaunch,
+                        crate::session::LifecycleRelease::IndeterminateLaunch(pending.clone()),
                         generation,
                         None,
                     );
@@ -4718,6 +4716,7 @@ mod durable_stop_tests {
             only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir_in("/tmp").unwrap();

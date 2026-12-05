@@ -123,7 +123,7 @@ content. It is denser and quieter than the marketing site.
   sit on the canvas without borders. Tabs are plain text, the active one
   brighter; a count follows its label (`Diff 3`).
 - The sidebar reads like Claude Code desktop's: **New session** and **Search**
-  rows first, one View options menu by the Sessions label, quiet sentence-case
+  rows first, one List options button by the Sessions label, quiet sentence-case
   section labels, inset rounded rows, and the open session as a soft filled
   pill with brighter text. The header names the open session as
   `project / title`.
