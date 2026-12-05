@@ -149,20 +149,27 @@ jobs:
           cat release-notes.md
 
       # action-gh-release keeps an existing release's draft state on update, so
-      # a rebuild of a published tag must be re-drafted explicitly.
+      # a rebuild of a published tag must be re-drafted explicitly. Publishing
+      # makes a release latest by default, so record whether to keep that status
+      # before drafting: a draft hides the current latest.
       - name: Re-draft an already published release
+        id: redraft
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.version }}
         run: |
+          make_latest=legacy
           if out="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1)"; then
             if [ "$out" = "false" ]; then
+              latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+              if [ "$latest" = "$TAG" ]; then make_latest=true; else make_latest=false; fi
               gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft
             fi
           elif [ "$out" != "release not found" ]; then
             echo "::error::Could not look up release $TAG: $out"
             exit 1
           fi
+          echo "make_latest=$make_latest" >> "$GITHUB_OUTPUT"
 
       - name: Create Release
         uses: softprops/action-gh-release@v3.0.4
@@ -179,6 +186,7 @@ jobs:
 
     outputs:
       version: ${{ steps.version.outputs.version }}
+      make_latest: ${{ steps.redraft.outputs.make_latest }}
 
   promote:
     name: Publish Release
@@ -189,6 +197,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.release.outputs.version }}
+      MAKE_LATEST: ${{ needs.release.outputs.make_latest }}
     steps:
       # Drafts are invisible to tag lookups, so find the draft by listing releases.
       - name: Download draft release assets
@@ -223,7 +232,7 @@ jobs:
           done
 
       - name: Publish release
-        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest="$MAKE_LATEST"
 
   publish-clawhub:
     name: Publish to ClawHub
