@@ -13,7 +13,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 FORK = ROOT / "vendor" / "crossterm"
 MANIFEST = FORK / "Cargo.toml"
-EXPECTED_TESTS = 21 + int(sys.platform.startswith("linux"))
+EXPECTED_TESTS = 22 + int(sys.platform.startswith("linux"))
 
 
 def main():
@@ -97,6 +97,13 @@ def main():
         summary = f"test result: ok. {expected_count} passed; 0 failed; 0 ignored;"
         if summary not in result.stdout:
             raise RuntimeError("all input regressions must execute without skips")
+
+    for features in ("event-stream", "event-stream,use-dev-tty"):
+        subprocess.run(
+            ["cargo", "test", "--manifest-path", str(MANIFEST), "--locked",
+             "--features", features, "--test", "event_stream_dead_tty", "--", "--test-threads=1"],
+            check=True, cwd=ROOT,
+        )
 
 
 if __name__ == "__main__":

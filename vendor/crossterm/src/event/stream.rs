@@ -29,8 +29,8 @@ use crate::event::{
 /// Check the [examples](https://github.com/crossterm-rs/crossterm/tree/master/examples) folder to see how to use
 /// it (`event-stream-*`).
 ///
-/// Input errors are yielded once, then the stream ends. Construct a new stream
-/// after restoring terminal access.
+/// Terminal EOF is yielded once, then the stream ends. Other I/O errors leave
+/// the stream usable. Construct a new stream after restoring terminal access.
 #[derive(Debug)]
 pub struct EventStream {
     poll_internal_waker: Waker,

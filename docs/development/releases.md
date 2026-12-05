@@ -80,9 +80,8 @@ The first nightly appears after the next scheduled run, or `gh workflow run nigh
 The Crossterm patch is an experiment in [draft PR #5593](https://github.com/agent-of-empires/agent-of-empires/pull/5593),
 not an approved fork or supported-release commitment.
 The Unix Mio reader and wake socket track [Crossterm #1179 at `e409fa05`](https://github.com/crossterm-rs/crossterm/pull/1179/commits/e409fa05aa9e7d446d773a1ad3f78f2c8db319c2).
-The 0.29 import layout and the draft's test probes are local adaptations. The
-prototype also includes filtered-event preservation and `EventStream` delivery
-changes that are not part of upstream #1179.
+The deferred wake and macOS stdin hangup fixes track [Crossterm #1196 at `0aea779`](https://github.com/crossterm-rs/crossterm/pull/1196/commits/0aea779dcef33fffa9187dca051c0ffde81219a3).
+The 0.29 import layout and the draft's test probes are local adaptations.
 The cursor and keyboard query changes backport poll-error propagation from
 [Crossterm #1067](https://github.com/crossterm-rs/crossterm/pull/1067) and
 [Crossterm #1176](https://github.com/crossterm-rs/crossterm/pull/1176), respectively.
@@ -105,15 +104,9 @@ diff -ruN --exclude=Cargo.lock --exclude=target \
   "$temporary/crossterm-0.29.0" vendor/crossterm
 ```
 
-The local delta covers Unix Mio input, filtered-event conservation, EventStream
-error/waker delivery, and the query backports above. Standalone workspace
-metadata and test-only dependencies do not affect runtime behavior. Parser
-behavior, optional backends, and published feature choices remain intact. Saved
-controls retain their order. Each TTY readiness permits one read; incomplete input retains its
-parser bytes while polling the remaining deadline. EOF and hard read errors
-reach the stream once, then end that stream. Its worker wakes the latest task.
-Readiness is reevaluated through the existing registration and poll. This does
-not eliminate every race with a concurrent competing input consumer.
+The local delta also preserves filtered events and wakes the latest
+`EventStream` task. EOF ends the stream after one error; other I/O errors leave
+it usable. The Unix input path does not eliminate races with competing readers.
 
 Preserve the complete MIT notices while this source is present. When selecting
 an official replacement, verify the relevant behavior rather than requiring the
