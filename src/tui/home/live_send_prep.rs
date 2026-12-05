@@ -4,16 +4,10 @@
 use super::*;
 
 impl HomeView {
-    /// Skip the revival toast when the agent pane is already up. An `Error`
-    /// can describe either the last request or the process: use the daemon's
-    /// pane observation to tell them apart.
-    pub fn agent_pane_is_warm(&self, session_id: &str) -> bool {
+    fn agent_pane_is_warm(&self, session_id: &str) -> bool {
         let Some(inst) = self.get_instance(session_id) else {
             return false;
         };
-        if inst.status == crate::session::Status::Error {
-            return inst.agent_pane.state == crate::session::PanePresence::Alive;
-        }
         if !matches!(
             inst.status,
             crate::session::Status::Running
@@ -45,12 +39,26 @@ impl HomeView {
         presence == PanePresence::Alive
     }
 
-    pub fn live_entry_is_warm(&self, session_id: &str) -> bool {
-        self.target_pane_is_warm(session_id, &self.pending_live_send_target)
-    }
-
-    pub fn send_entry_is_warm(&self, session_id: &str) -> bool {
-        self.target_pane_is_warm(session_id, &self.pending_send_target)
+    pub(in crate::tui) fn input_preparation_feedback(
+        &mut self,
+        id: &str,
+        target: &live_send::LiveSendTarget,
+    ) -> Option<&'static str> {
+        // An Error with a surviving pane may be a failed request or a shell
+        // left by a dead agent. Only the daemon's Ensure can distinguish them.
+        if matches!(target, live_send::LiveSendTarget::Agent)
+            && self.get_instance(id).is_some_and(|inst| {
+                inst.status == crate::session::Status::Error
+                    && inst.agent_pane.state == crate::session::PanePresence::Alive
+            })
+        {
+            return Some("Checking agent...");
+        }
+        if self.target_pane_is_warm(id, target) {
+            return None;
+        }
+        self.set_instance_status(id, crate::session::Status::Starting);
+        Some("Reviving session...")
     }
 
     /// Size to boot a cold/dead pane at on live-send entry: the visible
