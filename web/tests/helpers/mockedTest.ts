@@ -34,6 +34,11 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/plugins/commands", { commands: [] });
   await inert("/api/plugins", { plugins: [], load_errors: [] });
   await inert("/api/push/status", { enabled: false });
+  // The Daemon answers 404 for a create it has not registered; specs that show progress route it themselves.
+  await page.route(
+    (url) => url.pathname.startsWith("/api/sessions/create-progress/"),
+    (r) => (r.request().method() === "GET" ? r.fulfill({ status: 404, body: "" }) : r.fallback()),
+  );
   await inert("/api/tips", { enabled: false, tips: [] });
   await inert("/api/projects", []);
   await inert("/api/suggestions/presets", { presets: [] });
