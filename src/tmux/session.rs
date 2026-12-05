@@ -1521,12 +1521,25 @@ impl Session {
     /// escapes (unlike `capture_pane`, which passes `-e`), so callers match on the
     /// text rather than on embedded SGR sequences. Used to scrape the pane.
     pub fn capture_plain(&self, lines: usize) -> Result<String> {
-        // The existence probe and capture share one deadline.
+        self.capture_plain_for_preview(lines, None)
+    }
+
+    pub(crate) fn capture_plain_for_preview(
+        &self,
+        lines: usize,
+        pinned_pane: Option<&str>,
+    ) -> Result<String> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        if !self.exists_with_deadline(&deadline) {
-            return Ok(String::new());
-        }
-        let target = format!("={}:^", self.name);
+        let target = match pinned_pane {
+            Some(pane) if self.confirms_live_agent_in(pane, &deadline) => {
+                std::borrow::Cow::Borrowed(pane)
+            }
+            Some(_) => return Ok(String::new()),
+            None if self.exists_with_deadline(&deadline) => {
+                std::borrow::Cow::Owned(format!("={}:^", self.name))
+            }
+            None => return Ok(String::new()),
+        };
         let mut command = crate::tmux::tmux_command();
         command.args([
             "capture-pane",
@@ -1588,7 +1601,7 @@ impl Session {
     /// agrees and the cursor never blinks.
     pub fn capture_pane_with_cursor(&self, lines: usize) -> Result<(String, Option<PaneCursor>)> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        self.capture_pane_with_cursor_with_deadline(lines, &deadline)
+        self.capture_pane_with_cursor_with_deadline(lines, None, &deadline)
     }
 
     /// The pane a held VT channel owns, which input and capture must keep targeting.
@@ -1656,9 +1669,16 @@ impl Session {
     pub(crate) fn capture_pane_with_cursor_with_deadline(
         &self,
         lines: usize,
+        pinned_pane: Option<&str>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
-        let target = self.live_pane_target_with_deadline(deadline)?;
+        let target = match pinned_pane {
+            Some(pane) if self.confirms_live_agent_in(pane, deadline) => {
+                std::borrow::Cow::Borrowed(pane)
+            }
+            Some(_) => return Ok((String::new(), None)),
+            None => std::borrow::Cow::Owned(self.live_pane_target_with_deadline(deadline)?),
+        };
         let start = format!("-{}", lines);
         const HEADER_FMT: &str = CURSOR_FMT;
         let joined_mark = crate::tmux::wraps::sentinel();

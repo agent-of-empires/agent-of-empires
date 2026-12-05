@@ -89,7 +89,7 @@ impl HomeView {
     }
 
     /// Enter live send against a pane the daemon has already confirmed ready.
-    /// Recovery keeps the receipt's physical pane for the lifetime of the input worker.
+    /// Recovery keeps the receipt's physical pane for both preview and input.
     pub(in crate::tui) fn enter_live_send_with(
         &mut self,
         session_id: &str,
@@ -127,6 +127,12 @@ impl HomeView {
                 return Err(());
             }
         };
+        if pinned_pane.as_deref() != self.live_pinned_pane() {
+            self.preview_cache = PreviewCache::default();
+            self.preview_scroll_offset = 0;
+            self.preview_explicit_tail = false;
+            self.clear_preview_selection();
+        }
         let tmux_name = tmux_name.to_string();
         let prev_tmux_name = self
             .live_send

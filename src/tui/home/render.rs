@@ -2496,9 +2496,13 @@ impl HomeView {
         }
     }
 
-    /// The tmux session name backing the pane the preview shows, from the selection and
-    /// view mode (and, for Terminal, the host/container sub-mode). Live-send pins the
-    /// pane captured at entry. Drives `sync_preview_capture_worker`.
+    pub(super) fn live_pinned_pane(&self) -> Option<&str> {
+        self.live_send.as_ref()?;
+        self.live_send_worker.as_ref()?.pinned_pane()
+    }
+
+    /// The displayed tmux session, accounting for view mode, sub-mode and live entry.
+    /// A recovered live session also has a physical pane pin.
     pub(super) fn displayed_pane_tmux_name(&self) -> Option<String> {
         if let Some(state) = &self.live_send {
             return Some(state.tmux_name.clone());
@@ -2591,13 +2595,23 @@ impl HomeView {
             return;
         };
         let forward_empty = !matches!(self.view_mode, ViewMode::Terminal);
+        // A formerly focused recovery pane is not the passive agent window's capture.
+        if !forward_empty
+            && self
+                .preview_cache
+                .capture_target
+                .as_ref()
+                .is_some_and(|old| old != &target)
+        {
+            self.preview_cache = super::PreviewCache::default();
+        }
         let worker = self.split_capture_worker.get_or_insert_with(|| {
             let worker = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
             worker.set_vt_enabled(false);
             worker
         });
         if self.split_capture_target.as_deref() != Some(target.as_str()) {
-            worker.set_target(target.clone());
+            worker.set_target(&target, None);
             self.split_capture_target = Some(target);
         }
         worker.set_forward_empty(forward_empty);
@@ -2793,6 +2807,10 @@ impl HomeView {
     /// and retargeted in place; an empty target idles it. Idempotent and cheap when the
     /// target is unchanged, so render calls it every frame.
     pub(super) fn sync_preview_capture_worker(&mut self, desired: Option<String>) {
+        let live = self
+            .live_send
+            .as_ref()
+            .is_some_and(|s| Some(s.tmux_name.as_str()) == desired.as_deref());
         if self.preview_capture_target != desired {
             self.preview_explicit_tail = false;
         }
@@ -2818,10 +2836,15 @@ impl HomeView {
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_native_input_lease(self.session_feed.native_input_lease());
         }
-        if self.preview_capture_target != desired {
-            if let Some(worker) = self.preview_capture_worker.as_ref() {
-                worker.set_target(desired.clone().unwrap_or_default());
-            }
+        let pinned = self
+            .live_send_worker
+            .as_ref()
+            .and_then(live_send::LiveSendWorker::pinned_pane)
+            .filter(|_| live);
+        let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
+            worker.set_target(desired.as_deref().unwrap_or_default(), pinned)
+        });
+        if retargeted || self.preview_capture_target != desired {
             let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {
                 self.selected_session
                     .as_ref()
@@ -2845,7 +2868,7 @@ impl HomeView {
                     TerminalMode::Host => &mut self.terminal_preview_cache,
                 },
             };
-            if cache.capture_target.as_deref() != desired.as_deref() {
+            if cache.capture_target.as_deref() != pinned.or(desired.as_deref()) {
                 *cache = super::PreviewCache::default();
             } else {
                 cache.cursor = None;
@@ -2859,15 +2882,7 @@ impl HomeView {
             self.hover_forward_cell = None;
             self.mouse_forward_btn = None;
         }
-        // Fast cadence only when the displayed pane is the live-send target; a preview
-        // of some other pane stays on the idle interval instead of forking every 25ms.
-        let live = self
-            .live_send
-            .as_ref()
-            .is_some_and(|s| self.preview_capture_target.as_deref() == Some(s.tmux_name.as_str()));
-        // Terminal / container panes forward empty captures so a cleared shell drops its
-        // stale text; agent / tool panes preserve the last-good frame (the #1501 kill
-        // switch). The policy follows the displayed pane, not the live-send target.
+        // Shells forward clears; the worker handles a missing receipt pane independently.
         let forward_empty = matches!(self.view_mode, ViewMode::Terminal);
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_live(live);
@@ -2932,7 +2947,7 @@ impl HomeView {
             worker.restore_latest(frame);
             return;
         }
-        if frozen {
+        if frozen && !(self.live_pinned_pane().is_some() && frame.content.is_empty()) {
             // While frozen, a routine fresh frame would shift the held content out from
             // under the reader, so apply only when the held snapshot cannot cover the read
             // and this frame extends coverage, or was captured at the full budget and
@@ -3342,7 +3357,11 @@ impl HomeView {
     pub(super) fn active_preview_cursor(&self) -> Option<crate::tmux::PaneCursor> {
         let cache = self.active_preview_cache();
         let target = cache.capture_target.as_deref()?;
-        if self.preview_capture_target.as_deref() != Some(target) {
+        if self
+            .live_pinned_pane()
+            .or(self.preview_capture_target.as_deref())
+            != Some(target)
+        {
             return None;
         }
         let worker = self.preview_capture_worker.as_ref()?;
