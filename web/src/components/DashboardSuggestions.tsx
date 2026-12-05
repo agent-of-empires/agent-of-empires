@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import { useReportFeatureOnce } from "../hooks/useReportFeatureOnce";
 import { liveSession } from "../lib/suggestionPlan";
@@ -49,6 +50,7 @@ export function DashboardSuggestions({
   focusHeading = false,
 }: Props) {
   const wide = useIsWideViewport();
+  const [shown, setShown] = useState(false);
   // Nothing to show: no provider installed, or the homepage section is off, so a
   // hidden dashboard tab has no reason to keep re-reading the snapshot.
   const ctrl = useSuggestions(onPrepare, onOpenSession, (s) => s.providers.length === 0 || !s.prefs.homepage);
@@ -75,10 +77,13 @@ export function DashboardSuggestions({
     );
   if (!snapshot || snapshot.providers.length === 0 || !snapshot.prefs.homepage) return null;
   // A new install has nothing to suggest yet, so the section waits for its first item, unless setup just finished
-  // and its heading takes the focus, or a failure explains why the list is empty.
+  // and its heading takes the focus, or a failure explains why the list is empty. Once shown it stays, so an
+  // emptied list never pulls focus out from under View all or Refresh.
   const failing =
     !!notice || loadFailed || refreshFailed || snapshot.providers.some((p) => p.enabled && p.status === "error");
-  if (snapshot.items.length === 0 && !focusHeading && !failing) return null;
+  if (snapshot.items.length > 0 || focusHeading || failing) {
+    if (!shown) setShown(true);
+  } else if (!shown) return null;
 
   const active = snapshot.items.filter((item) => !item.dismissed);
   const rows = active.slice(0, wide ? 3 : 2);
