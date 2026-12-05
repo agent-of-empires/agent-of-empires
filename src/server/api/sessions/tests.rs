@@ -6308,54 +6308,32 @@ fn a_create_body_without_a_view_leaves_it_to_the_daemon() {
 async fn a_create_that_names_no_view_takes_the_agents_configured_view() -> anyhow::Result<()> {
     use crate::session::config::StructuredView;
     let _home = crate::session::test_support::isolate_app_dir();
-    let project = tempfile::tempdir()?;
-    // One Agent whose adapter exists, so it can start, and one whose does not.
-    let adapter = project.path().join("adapter");
-    std::fs::write(&adapter, "#!/bin/sh\nexit 0\n")?;
     crate::session::config::update_config(|config| {
         config.acp.structured_view = StructuredView::Terminal;
-        config.acp.structured_view_agents =
-            vec!["ready".into(), "no-adapter".into(), "not-an-agent".into()];
-        config
-            .session
-            .agent_acp_cmd
-            .insert("ready".into(), adapter.to_string_lossy().into_owned());
-        config
-            .session
-            .agent_acp_cmd
-            .insert("no-adapter".into(), "./missing-adapter".into());
+        config.acp.structured_view_agents = vec!["claude".into(), "not-an-agent".into()];
     })?;
+    let project = tempfile::tempdir()?;
     let profile = crate::session::config::effective_profile("");
     let path = project.path();
     assert_eq!(
-        default_view_for(&profile, path, "ready", None, "", false).await,
+        default_view_for(&profile, path, "claude", None).await,
         crate::session::View::Structured,
-        "the Agent's own opt-in, with its adapter installed"
+        "the Agent's own opt-in"
     );
     assert_eq!(
-        default_view_for(&profile, path, "claude", None, "", false).await,
+        default_view_for(&profile, path, "codex", None).await,
         crate::session::View::Terminal,
         "an Agent left to the profile setting"
     );
     assert_eq!(
-        default_view_for(&profile, path, "not-an-agent", None, "", false).await,
+        default_view_for(&profile, path, "not-an-agent", None).await,
         crate::session::View::Terminal,
         "an Agent that cannot run Structured view"
     );
     assert_eq!(
-        default_view_for(&profile, path, "no-adapter", None, "", false).await,
-        crate::session::View::Terminal,
-        "an Agent whose adapter is missing"
-    );
-    assert_eq!(
-        default_view_for(&profile, path, "no-adapter", None, "", true).await,
+        default_view_for(&profile, path, "not-an-agent", Some("claude")).await,
         crate::session::View::Structured,
-        "a sandboxed Session runs the adapter from its image"
-    );
-    assert_eq!(
-        default_view_for(&profile, path, "claude", Some("ready"), "", false).await,
-        crate::session::View::Structured,
-        "an explicit ACP Agent the Session runs instead, not the tool"
+        "the explicit ACP Agent the Session runs instead of the tool"
     );
     Ok(())
 }
@@ -6395,6 +6373,16 @@ async fn a_defaulted_view_opens_terminal_without_an_adapter() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
+    // The warning proves the default resolved Structured and fell back, not that the config
+    // never named this Agent.
+    let warnings = created["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap_or_default()
+            .contains("using terminal view")),
+        "{created}"
+    );
     let id = created["id"].as_str().unwrap();
     let row = state
         .instances
@@ -6406,6 +6394,33 @@ async fn a_defaulted_view_opens_terminal_without_an_adapter() {
         .unwrap();
     assert_eq!(row.view, crate::session::View::Terminal);
     assert_eq!(row.status, crate::session::Status::Stopped);
+}
+
+/// A fork names its own view. An omitted view on one stays terminal rather than taking the
+/// Agent's configured default, so the fork checks judge the same request as before.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_fork_that_names_no_view_stays_terminal() {
+    use crate::session::config::StructuredView;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = StructuredView::Structured;
+    })
+    .unwrap();
+    let profile = crate::session::config::effective_profile("");
+    let fork = create_body_from_json(serde_json::json!({
+        "path": "/tmp/p", "tool": "claude", "fork_from": "parent-id",
+    }));
+    assert_eq!(
+        resolve_omitted_view(&fork, &profile).await,
+        crate::session::View::Terminal
+    );
+    let plain = create_body_from_json(serde_json::json!({"path": "/tmp/p", "tool": "claude"}));
+    assert_eq!(
+        resolve_omitted_view(&plain, &profile).await,
+        crate::session::View::Structured,
+        "a plain create still takes the profile's default"
+    );
 }
 
 #[test]

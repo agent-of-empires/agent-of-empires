@@ -678,7 +678,11 @@ An omitted `view` opens the Agent's configured default view:
 `acp.structured_view_agents` first, then `acp.structured_view`, with `auto` read
 as terminal view here. An Agent that cannot run structured view opens terminal
 instead of failing, so the default is never a request. Send `"view": "structured"`
-or `"view": "terminal"` to choose the view for that session.
+or `"view": "terminal"` to choose the view for that session, and
+`"view_implicit": true` with a `view` the client resolved from the same setting
+when the default should still fall back to terminal. A create that names a
+`fork_from` or `fork_session_id` keeps the terminal view an omitted `view` has
+always meant.
 
 Disconnecting after admission does not cancel creation. Retry with the same
 `idempotency_key` to recover its result without creating another session.

@@ -120,7 +120,7 @@ present. See [Structured View Quickstart](structured-view/quickstart.md) for the
 the model id forms (`claude-`, `gpt-`, `gemini-`, `anthropic:`, `openai:`, `google:`, and
 `openai-compatible:<vendor>/<model>` for a gateway) and undo instructions.
 
-In the web dashboard, create a session and choose an ACP-capable agent; **Structured** defaults on. In the TUI dialog the default is terminal view; tick Structured there. Set `acp.structured_view` to `terminal` to preselect terminal view, or `off` to hide the option. To keep one Agent in structured view while the others stay terminal, name it in `acp.structured_view_agents`, for example `structured_view_agents = ["omp"]`. The CLI takes the same default; to opt in for a single session use:
+In the web dashboard, create a session and choose an ACP-capable agent; **Structured** defaults on. In the TUI dialog the default is terminal view; tick Structured there. Set `acp.structured_view` to `terminal` to preselect terminal view, or `off` to hide the option. To keep one Agent in structured view while the others stay terminal, set `acp.structured_view = "terminal"` and name it in `acp.structured_view_agents`, for example `structured_view_agents = ["omp"]`. The CLI takes the same default; to opt in for a single session use:
 
 ```bash
 aoe acp doctor

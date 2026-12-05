@@ -744,6 +744,7 @@ fn wizard_create_body(
         } else {
             crate::session::View::Terminal
         }),
+        view_implicit: false,
         agent_name,
         agent_model: None,
         agent_effort: None,

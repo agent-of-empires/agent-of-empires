@@ -412,51 +412,33 @@ const FORK_PROFILE_MISMATCH: &str =
     "A structured fork of a custom agent must stay in the profile of the session it forks";
 
 /// The view a create that names none opens in: the Agent's configured default view when
-/// that Agent can start it, else terminal. The default is a preference, so an Agent whose
-/// adapter is missing still opens a terminal Session rather than refusing the create.
-/// Reads the config the Daemon serves for `profile`, so `aoe add`, the MCP
-/// `create_session` tool and every other client resolve it the same way.
+/// that Agent can run Structured view at all, else terminal. Reads the config the Daemon
+/// serves for `profile`, so `aoe add`, the MCP `create_session` tool and every other client
+/// resolve it the same way. Whether the adapter is installed is judged by the create itself,
+/// which knows the hooks and launch directory the default cannot.
 pub(crate) async fn default_view_for(
     profile: &str,
     project_path: &std::path::Path,
     tool: &str,
     agent_name: Option<&str>,
-    command_override: &str,
-    sandboxed: bool,
 ) -> crate::session::View {
     let profile = profile.to_string();
     let project_path = project_path.to_path_buf();
     let tool = tool.to_string();
     let agent_name = agent_name.map(str::to_string);
-    let command_override = command_override.to_string();
     let structured = tokio::task::spawn_blocking(move || {
-        use crate::session::builder::structured::{validate_structured_choice, StructuredChoice};
         let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &profile,
             &project_path,
         );
-        // The Agent the create runs, which an explicit ACP `agent_name` can change, as the
-        // capability check below judges it.
+        // The Agent the create runs, which an explicit ACP `agent_name` can change.
         let agent = agent_name.as_deref().unwrap_or(&tool);
         // A caller that names no view is the command line or an agent's MCP call, so
         // `auto` reads as terminal view here.
-        if !config
+        config
             .acp
             .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
-        {
-            return false;
-        }
-        // A directory that does not exist yet, as a worktree or scratch Session's launch
-        // directory does not, gives the choice the benefit of the doubt.
-        let choice = StructuredChoice {
-            tool: &tool,
-            agent_name: agent_name.as_deref(),
-            command_override: &command_override,
-            sandboxed,
-            project_path: Some(&project_path),
-            preparation_hooks: &|| false,
-        };
-        validate_structured_choice(&choice, &config).is_ok()
+            && crate::session::builder::structured::tool_acp_capable(agent, &config)
     })
     .await
     .unwrap_or(false);
@@ -465,6 +447,84 @@ pub(crate) async fn default_view_for(
     } else {
         crate::session::View::Terminal
     }
+}
+
+/// Whether a create names a fork source, which picks its own view rather than the Agent's
+/// configured default.
+fn names_a_fork_source(body: &CreateSessionBody) -> bool {
+    body.fork_from
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+        || body
+            .fork_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+}
+
+/// The view a create that names none opens in. A fork names its source instead, so an omitted
+/// view on one stays terminal as it always has and the fork checks then match that view
+/// against the source; every other create takes the Agent's configured default.
+pub(crate) async fn resolve_omitted_view(
+    body: &CreateSessionBody,
+    profile: &str,
+) -> crate::session::View {
+    if names_a_fork_source(body) {
+        return crate::session::View::Terminal;
+    }
+    default_view_for(
+        profile,
+        std::path::Path::new(&body.path),
+        &body.tool,
+        body.agent_name.as_deref(),
+    )
+    .await
+}
+
+/// Why a Structured-view create cannot start: its adapter resolves nowhere. Judged in the
+/// create's own context, with the hooks and launch directory it will launch with.
+async fn missing_structured_adapter(body: &CreateSessionBody, profile: &str) -> Option<String> {
+    let profile = profile.to_string();
+    let project_path = std::path::PathBuf::from(&body.path);
+    // These launch in a directory provisioned later, not `body.path`.
+    let launch_dir_known =
+        !(body.scratch || create_body_uses_worktree(body) || !body.extra_repo_paths.is_empty());
+    let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+    let (command_override, sandboxed) = (body.command_override.clone(), body.sandbox);
+    let (scratch, trust_hooks, skip_on_create) =
+        (body.scratch, body.trust_hooks, body.skip_on_create);
+    tokio::task::spawn_blocking(move || {
+        use crate::session::builder::structured::{
+            preparation_hooks_apply, validate_structured_choice, StructuredChoice,
+            StructuredChoiceError,
+        };
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &profile,
+            &project_path,
+        );
+        let choice = StructuredChoice {
+            tool: &tool,
+            agent_name: agent_name.as_deref(),
+            command_override: &command_override,
+            sandboxed,
+            project_path: launch_dir_known.then_some(project_path.as_path()),
+            // The repository's hooks are merged into `config` whatever their trust.
+            preparation_hooks: &|| {
+                preparation_hooks_apply(
+                    &crate::session::config::profile_config::resolve_config_or_warn(&profile).hooks,
+                    &project_path,
+                    scratch,
+                    trust_hooks,
+                    skip_on_create,
+                )
+            },
+        };
+        match validate_structured_choice(&choice, &config) {
+            Err(StructuredChoiceError::AdapterMissing(msg)) => Some(msg),
+            _ => None,
+        }
+    })
+    .await
+    .unwrap_or(None)
 }
 
 /// True iff the agent can run a structured (ACP) session in this project: a
@@ -1414,7 +1474,7 @@ pub(crate) async fn create_session_with(
     };
     let namespace = state.profile_namespace.read().await;
     let default_profile = state.served_profile().to_string();
-    let (mut body, cli_warnings) = match super::cli_create::resolve_cli_creation(
+    let (mut body, mut resolution_warnings) = match super::cli_create::resolve_cli_creation(
         &state,
         body,
         &default_profile,
@@ -1680,22 +1740,14 @@ pub(crate) async fn create_session_with(
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
 
     // A create that names no view opens in the Agent's configured default view, read
-    // from the config the Daemon serves so every client resolves it the same way. An
-    // Agent that cannot start Structured view opens terminal: the default is a
-    // preference, not a request. Resolved before the tool-identity check, which reads the
-    // same context, because the fork, policy and adapter checks below depend on the view.
+    // from the config the Daemon serves so every client resolves it the same way, while a
+    // fork keeps the terminal view an omitted view has always meant.
+    //
+    // A client that resolved the default itself, as the MCP tool and the web wizard do,
+    // marks it as one, so the adapter fallback below treats it as a preference.
+    let implicit_view = body.view.is_none() || body.view_implicit;
     if body.view.is_none() {
-        body.view = Some(
-            default_view_for(
-                validation_profile,
-                std::path::Path::new(&body.path),
-                &body.tool,
-                body.agent_name.as_deref(),
-                &body.command_override,
-                body.sandbox,
-            )
-            .await,
-        );
+        body.view = Some(resolve_omitted_view(&body, validation_profile).await);
     }
 
     if !validate_session_tool_identity(
@@ -1735,6 +1787,21 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    // An import is always structured, and its listing below would launch the adapter.
+    let importing = body
+        .import_acp_session_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+    // A defaulted view is a preference, not a request: an Agent whose adapter is missing
+    // opens terminal. Judged here, before the policy refusal below, because the policy only
+    // governs Sessions that actually run ACP.
+    if implicit_view && !importing && body.view == Some(crate::session::View::Structured) {
+        if let Some(msg) = missing_structured_adapter(&body, validation_profile).await {
+            resolution_warnings.push(format!("{msg}; using terminal view"));
+            body.view = Some(crate::session::View::Terminal);
+        }
+    }
+
     // Operator agent allowlist (#3241), answered here rather than failing at
     // spawn. Applies outside CityHall too, whose create path only proves the
     // agent is ACP-capable, not that the operator permits it. Placed after the
@@ -1763,57 +1830,9 @@ pub(crate) async fn create_session_with(
     }
 
     // A structured session whose adapter resolves nowhere could only fail to
-    // start, so refuse it before anything is provisioned. An import is
-    // always structured, and its listing below would launch the adapter.
-    let importing = body
-        .import_acp_session_id
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty());
-    if body.view == Some(crate::session::View::Structured) || importing {
-        let profile = validation_profile.to_string();
-        let project_path = std::path::PathBuf::from(&body.path);
-        // These launch in a directory provisioned later, not `body.path`.
-        let launch_dir_known = !(body.scratch
-            || create_body_uses_worktree(&body)
-            || !body.extra_repo_paths.is_empty());
-        let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
-        let (command_override, sandboxed) = (body.command_override.clone(), body.sandbox);
-        let (scratch, trust_hooks, skip_on_create) =
-            (body.scratch, body.trust_hooks, body.skip_on_create);
-        let missing = tokio::task::spawn_blocking(move || {
-            use crate::session::builder::structured::{
-                preparation_hooks_apply, validate_structured_choice, StructuredChoice,
-                StructuredChoiceError,
-            };
-            let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                &profile,
-                &project_path,
-            );
-            let choice = StructuredChoice {
-                tool: &tool,
-                agent_name: agent_name.as_deref(),
-                command_override: &command_override,
-                sandboxed,
-                project_path: launch_dir_known.then_some(project_path.as_path()),
-                // The repository's hooks are merged into `config` whatever their trust.
-                preparation_hooks: &|| {
-                    preparation_hooks_apply(
-                        &crate::session::config::profile_config::resolve_config_or_warn(&profile)
-                            .hooks,
-                        &project_path,
-                        scratch,
-                        trust_hooks,
-                        skip_on_create,
-                    )
-                },
-            };
-            match validate_structured_choice(&choice, &config) {
-                Err(StructuredChoiceError::AdapterMissing(msg)) => Some(msg),
-                _ => None,
-            }
-        })
-        .await
-        .unwrap_or(None);
+    // start, so refuse it before anything is provisioned.
+    if (body.view == Some(crate::session::View::Structured) && !implicit_view) || importing {
+        let missing = missing_structured_adapter(&body, validation_profile).await;
         if let Some(msg) = missing {
             return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", msg);
         }
@@ -2161,7 +2180,7 @@ pub(crate) async fn create_session_with(
                 let _ = wait_until_left_starting(&state, &instance.id, WAIT_READY_TIMEOUT).await;
             }
             let mut warnings = outcome.warnings;
-            warnings.extend(cli_warnings);
+            warnings.extend(resolution_warnings);
             created_session_response(&state, &instance.id, warnings, StatusCode::CREATED).await
         }
         Err(e) => {

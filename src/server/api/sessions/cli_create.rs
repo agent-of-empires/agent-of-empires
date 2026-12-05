@@ -452,7 +452,22 @@ fn resolve_host_creation(
     {
         bail!("--effort cannot be empty");
     }
-    if body.agent_effort.is_some() && body.view != Some(crate::session::View::Structured) {
+    // An omitted view takes the Agent's configured default, so `--effort` is judged against
+    // the view the Session will open in rather than the one the caller left unset.
+    let starts_structured = match body.view {
+        Some(view) => view == crate::session::View::Structured,
+        None => {
+            let agent = body
+                .agent_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&body.tool);
+            config
+                .acp
+                .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
+        }
+    };
+    if body.agent_effort.is_some() && !starts_structured {
         bail!("--effort needs the structured view; pass --agent or --structured-view");
     }
     if let Some(effort) = body.agent_effort.as_deref() {

@@ -244,8 +244,10 @@ impl McpServer {
                 .await;
         }
         // An omitted view takes the Agent's configured default, which decides how the prompt
-        // is delivered below as well as what the create opens.
-        if params.view.is_none() {
+        // is delivered below as well as what the create opens. The create is told the view is
+        // a default, so a missing adapter opens terminal rather than refusing it.
+        let implicit_view = params.view.is_none();
+        if implicit_view {
             let profile = params
                 .profile
                 .clone()
@@ -256,8 +258,6 @@ impl McpServer {
                     std::path::Path::new(&params.path),
                     &params.tool,
                     params.agent_name.as_deref(),
-                    "",
-                    params.sandbox,
                 )
                 .await,
             );
@@ -274,7 +274,8 @@ impl McpServer {
         if params.prompt.is_some() && prompt.is_none() {
             return Err(tool_error("invalid_request", "The prompt is empty"));
         }
-        let body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
+        let mut body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
+        body.view_implicit = implicit_view;
         let initial_turn = prompt
             .clone()
             .filter(|_| structured)
