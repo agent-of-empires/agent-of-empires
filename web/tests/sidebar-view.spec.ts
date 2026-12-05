@@ -5,7 +5,7 @@
 import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, workspaceId, type MockSessionInput } from "./helpers/sidebarMocks";
-import { dragRow, readVisibleSessionTitles } from "./helpers/sidebar";
+import { dragRow, openMobileSidebar, readVisibleSessionTitles } from "./helpers/sidebar";
 
 const TOGGLE = "[data-testid='sidebar-view-toggle']";
 const WRAPPERS = "[aria-roledescription='Press and hold to reorder']";
@@ -107,6 +107,10 @@ test.describe("shared sidebar view (#5896)", () => {
 
     await toggle.click();
     await expect(page.getByRole("menu", { name: "List options" })).toBeVisible();
+    // Read once the colour transition has finished, so a mid-way blend can't stand in for the settled colour.
+    await expect
+      .poll(() => toggle.evaluate((el) => el.getAnimations().filter((a) => a.playState === "running").length))
+      .toBe(0);
     // Compared with the brand colour as the page resolves it, so a theme change can't make it pass by accident.
     const [color, brand] = await toggle.evaluate((el) => {
       const probe = document.createElement("span");
@@ -117,6 +121,45 @@ test.describe("shared sidebar view (#5896)", () => {
       return [getComputedStyle(el).color, b];
     });
     expect(color).not.toBe(brand);
+  });
+
+  test("the list options tooltip wraps inside a 320px phone under a long plugin sort label", async ({ page }) => {
+    const label = "Time since the last deploy to production";
+    await page.route("**/api/plugins/ui-state", (r) =>
+      r.fulfill({
+        json: {
+          entries: [
+            { plugin_id: "acme.kit", slot: "sort-key", id: "by-deploy", payload: { label, column: "deploy" } },
+            ...sessions.map((s, i) => ({
+              plugin_id: "acme.kit",
+              slot: "row-column",
+              id: "deploy",
+              session_id: s.id,
+              payload: { text: String(i), sort_value: i },
+            })),
+          ],
+          notifications: [],
+        },
+      }),
+    );
+    await installSidebarMocks(page, { sessions });
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.goto("/");
+    await openMobileSidebar(page);
+    const toggle = page.locator(TOGGLE);
+    await toggle.click();
+    await page.getByTestId("sidebar-sort-option-plugin-by-deploy").click();
+    await expect(toggle).toHaveAccessibleName(`List options: by repository, sorted by ${label}`);
+    await toggle.hover();
+    const tooltip = page.getByRole("tooltip");
+    await expect(tooltip).toHaveText(`List options: by repository, sorted by ${label}`);
+    const box = await tooltip.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, overflow: el.scrollWidth - el.clientWidth };
+    });
+    expect(box.overflow).toBe(0);
+    expect(box.left).toBeGreaterThanOrEqual(0);
+    expect(box.right).toBeLessThanOrEqual(320);
   });
 
   test("New group ends the Group by list, past a divider, where the arrow keys reach it", async ({ page }) => {
