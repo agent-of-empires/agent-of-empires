@@ -2778,6 +2778,13 @@ async fn cli_group_move_keeps_empty_groups_in_the_selected_profile() {
     let diagnostic = invalid.text().await.unwrap();
     assert!(diagnostic.contains("group: invalid type"), "{diagnostic}");
 
+    let stored_group = || {
+        let rows: Value =
+            serde_json::from_slice(&std::fs::read(work.join("sessions.json")).unwrap()).unwrap();
+        crate::harness::session_by_title(&rows, "shared title")["group_path"].clone()
+    };
+    let groups_before = std::fs::read(work.join("groups.json")).ok();
+
     for (group, count) in [("web/temporary", Some(1)), ("", None)] {
         let response = http
             .patch(&url)
@@ -2788,6 +2795,8 @@ async fn cli_group_move_keeps_empty_groups_in_the_selected_profile() {
         let body: Value = response.error_for_status().unwrap().json().await.unwrap();
         assert_eq!(body["group_path"], group);
         assert!(body.get("outcome").is_none());
+        assert_eq!(stored_group(), group);
+        assert_eq!(std::fs::read(work.join("groups.json")).ok(), groups_before);
         let groups = json_out(&h, &["--profile", "work", "group", "list", "--json"]);
         let temporary = groups
             .as_array()
@@ -2801,9 +2810,26 @@ async fn cli_group_move_keeps_empty_groups_in_the_selected_profile() {
     }
 
     let before = std::fs::read(work.join("sessions.json")).unwrap();
-    let groups_before = std::fs::read(work.join("groups.json")).ok();
     let move_body =
         json!({"destination": {"profile": "work", "path": "refused"}, "identifier": &id});
+    for path in [
+        agent_of_empires::session::TRASH_SECTION_PATH,
+        agent_of_empires::session::ARCHIVED_SECTION_PATH,
+        agent_of_empires::session::SCRATCH_GROUP_PATH,
+    ] {
+        let response = http
+            .patch(&url)
+            .header(RUNTIME_EPOCH_HEADER, &epoch)
+            .json(&json!({"destination": {"profile": "work", "path": path}, "identifier": &id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
     let destination = r#"{"profile":"work","path":"refused"}"#;
     for body in [
         format!(
@@ -2879,12 +2905,7 @@ async fn cli_group_move_keeps_empty_groups_in_the_selected_profile() {
 
     let cleared = h.run_cli_ok(&["group", "move", &id, ""]);
     assert_eq!(cleared.trim(), "✓ Moved session from 'team/nested' to ''");
-    let rows: Value =
-        serde_json::from_slice(&std::fs::read(work.join("sessions.json")).unwrap()).unwrap();
-    assert_eq!(
-        crate::harness::session_by_title(&rows, "shared title")["group_path"],
-        ""
-    );
+    assert_eq!(stored_group(), "");
     let groups = work_groups();
     for path in ["team", "team/nested"] {
         assert!(

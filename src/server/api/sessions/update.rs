@@ -22,7 +22,16 @@ pub async fn update_session_group(
         Err(rej) => return rej.into_response(),
     };
     let (group, selection) = match body {
-        UpdateGroupBody::Assign { group } => (group, None),
+        UpdateGroupBody::Assign { group } => {
+            if let Err(message) = validate_display_label(&group, "group") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "message": message })),
+                )
+                    .into_response();
+            }
+            (group, None)
+        }
         UpdateGroupBody::Move {
             destination,
             identifier,
@@ -33,16 +42,14 @@ pub async fn update_session_group(
                     "An epoch is required to persist a Session's group.",
                 );
             }
+            if !destination.path.is_empty() {
+                if let Err(response) = crate::server::api::groups::validate_location(&destination) {
+                    return response;
+                }
+            }
             (destination.path, Some((destination.profile, identifier)))
         }
     };
-    if let Err(message) = validate_display_label(&group, "group") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "message": message })),
-        )
-            .into_response();
-    }
 
     let namespace = state.profile_namespace.clone().read_owned().await;
     let guard = state.instance_lock(&id).await.lock_owned().await;
