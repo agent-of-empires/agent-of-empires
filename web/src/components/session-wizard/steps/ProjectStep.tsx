@@ -73,7 +73,8 @@ export function ProjectStep({
     )
       return;
     (searchRef.current ?? filterRef.current ?? importRef.current)?.focus();
-  }, [loading, activeTab, wizardOpenerRef]);
+    // `manualTab` too: leaving Scratch for the tab already active is a click that changes no tab.
+  }, [loading, activeTab, manualTab, wizardOpenerRef]);
 
   const normalizePath = (p: string) => p.replace(/\/+$/, "") || "/";
 

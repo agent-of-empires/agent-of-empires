@@ -133,6 +133,15 @@ describe("initial focus", () => {
 });
 
 describe("scratch", () => {
+  it("clicking Recent with Scratch picked focuses the search field", async () => {
+    savedProjects("/repo/one");
+    renderStep({ scratch: true });
+    const recent = await screen.findByRole("button", { name: "Recent" });
+    recent.focus();
+    fireEvent.click(recent);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("Search projects")));
+  });
+
   it("picks a scratch folder in one click", async () => {
     const { onChange, onPicked } = renderStep();
     fireEvent.click(await screen.findByRole("button", { name: "Scratch" }));
