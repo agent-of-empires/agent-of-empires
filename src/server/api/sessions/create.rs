@@ -681,6 +681,32 @@ pub async fn cancel_creation(
     }
 }
 
+/// `GET /api/sessions/{id}/creation`: `409 create_outcome_unknown` when the
+/// row is still `Creating` with no create behind it, as a Daemon restart
+/// leaves it; `204` otherwise. Unlike create progress it needs no
+/// `idempotency_key`, which plugin and MCP creates may not send.
+pub async fn creation_outcome(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if let Some(response) = cityhall_block_non_structured(&state, &id).await {
+        return response;
+    }
+    // The row first: a create registers before it adds its row and keeps that
+    // registration until the row leaves Creating.
+    let creating = match state.instances.read().await.iter().find(|row| row.id == id) {
+        Some(row) => row.status == Status::Creating,
+        None => return crate::server::api::session_not_found(),
+    };
+    if creating && !state.session_service.has_active_creation(&id) {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+            "This session's creation did not finish, so whether it was created is unknown.",
+        );
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn read_creation_trust(
     project_path: &std::path::Path,
     scratch: bool,

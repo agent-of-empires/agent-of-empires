@@ -11513,6 +11513,75 @@ async fn creation_progress_reports_an_orphaned_creating_row_as_an_unknown_outcom
 
 #[tokio::test]
 #[serial_test::serial]
+async fn a_keyless_creating_row_left_by_a_restart_reports_an_unknown_outcome_and_deletes(
+) -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    let project = tempfile::tempdir()?;
+    // A plugin create sends no idempotency key; the restart ended it under its Launch reservation.
+    let mut orphan = Instance::new("orphan", project.path().to_str().unwrap());
+    orphan.source_profile = "receipt".into();
+    orphan.status = Status::Creating;
+    orphan.try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Launch,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now(),
+    )?;
+    let mut done = Instance::new("done", project.path().to_str().unwrap());
+    done.source_profile = "receipt".into();
+    let mut running = orphan.clone();
+    running.id = "still-creating".into();
+    let id = orphan.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![
+        orphan.clone(),
+        done.clone(),
+        running.clone(),
+    ]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.extend([orphan.clone(), done.clone(), running.clone()]);
+        Ok(())
+    })?;
+    let _live = state
+        .session_service
+        .register_creation(&running.id, "running", "receipt", None)?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    for (session, status, code) in [
+        (
+            id.as_str(),
+            StatusCode::CONFLICT,
+            Some("create_outcome_unknown"),
+        ),
+        (done.id.as_str(), StatusCode::NO_CONTENT, None),
+        (running.id.as_str(), StatusCode::NO_CONTENT, None),
+        ("no-such-session", StatusCode::NOT_FOUND, None),
+    ] {
+        let response = super::create::creation_outcome(State(state.clone()), Path(session.into()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), status, "{session}");
+        if let Some(code) = code {
+            assert_eq!(response.headers()[crate::daemon::ERROR_CODE_HEADER], code);
+        }
+    }
+    // A create still running keeps its reservation, so its delete is refused.
+    let response = delete_session(State(state.clone()), Path(running.id.clone()), None)
+        .await
+        .into_response();
+    assert_ne!(response.status(), StatusCode::OK);
+    assert!(storage.load()?.iter().any(|row| row.id == running.id));
+    let response = delete_session(State(state), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!storage.load()?.iter().any(|row| row.id == id));
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn creation_progress_http_preserves_web_access_and_hides_unix_owner_entries(
 ) -> anyhow::Result<()> {
     use crate::server::create_progress::CreateProgressVisibility;

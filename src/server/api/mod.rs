@@ -79,7 +79,7 @@ pub use sandbox_login::{
 };
 pub use sessions::{
     abandon_purge, attach_session_project, cancel_creation, create_session,
-    create_session_progress, delete_session, delete_workspace, empty_trash,
+    create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
     read_output, reclaim_session_ownership, recreate_container, rename_session, restart_session,
