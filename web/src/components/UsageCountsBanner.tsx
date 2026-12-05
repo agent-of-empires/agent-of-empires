@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BarChart3 } from "lucide-react";
 import { fetchTelemetryStatus, setTelemetryConsent } from "../lib/api";
 import { BUTTON_INLINE } from "../lib/surfaces";
@@ -12,12 +12,14 @@ export function UsageCountsBanner({ hidden = false }: { hidden?: boolean }) {
   const [ask, setAsk] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  // Set as the answer lands, so a status read already in flight can't ask again.
+  const answeredRef = useRef(false);
 
   useEffect(() => {
     if (hidden || ask !== null) return;
     let live = true;
     void fetchTelemetryStatus().then((s) => {
-      if (live && s) setAsk(!s.responded && !s.do_not_track);
+      if (live && s && !answeredRef.current) setAsk(!s.responded && !s.do_not_track);
     });
     return () => {
       live = false;
@@ -25,7 +27,14 @@ export function UsageCountsBanner({ hidden = false }: { hidden?: boolean }) {
   }, [hidden, ask]);
 
   // An answer saved in Settings > Telemetry, or by another banner, ends the question.
-  useEffect(() => onTelemetryConsent(() => setAsk(false)), []);
+  useEffect(
+    () =>
+      onTelemetryConsent(() => {
+        answeredRef.current = true;
+        setAsk(false);
+      }),
+    [],
+  );
 
   if (hidden || !ask) return null;
 

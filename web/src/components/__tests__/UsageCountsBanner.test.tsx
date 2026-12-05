@@ -11,6 +11,7 @@ vi.mock("../../lib/api", () => ({
 }));
 
 import { USAGE_COUNTS_DECLINE_LABEL, UsageCountsBanner } from "../UsageCountsBanner";
+import { notifyTelemetryConsent } from "../../lib/telemetryConsentEvents";
 
 const status = (over: Partial<TelemetryStatus> = {}): TelemetryStatus => ({
   enabled: false,
@@ -68,4 +69,19 @@ it("an unreadable status is read again once the banner shows, as after a reconne
   rerender(<UsageCountsBanner />);
   expect(await screen.findByRole("region", { name: "Usage counts" })).toBeTruthy();
   expect(fetchTelemetryStatus).toHaveBeenCalledTimes(2);
+});
+
+it("an answer saved elsewhere while the first read is pending keeps the banner closed", async () => {
+  let reply!: (s: TelemetryStatus) => void;
+  const read = new Promise<TelemetryStatus>((r) => (reply = r));
+  fetchTelemetryStatus.mockReturnValue(read);
+  const { container } = render(<UsageCountsBanner />);
+  expect(fetchTelemetryStatus).toHaveBeenCalledOnce();
+  // The read's answer is queued before React renders the consent update.
+  await act(async () => {
+    notifyTelemetryConsent(status({ responded: true }));
+    reply(status());
+    await read;
+  });
+  expect(container.innerHTML).toBe("");
 });

@@ -1792,15 +1792,18 @@ export function fetchTelemetryStatus(): Promise<TelemetryStatus | null> {
 /// browser never posts to the telemetry backend itself. Returns the updated
 /// status, or null on failure.
 export async function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
+  const save = ++telemetryConsentSaves;
   let status: TelemetryStatus | null;
   try {
     status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
   } catch {
     return null;
   }
-  if (status) notifyTelemetryConsent(status);
+  // Only the newest save is announced, so a slow earlier answer can't overwrite a later one.
+  if (status && save === telemetryConsentSaves) notifyTelemetryConsent(status);
   return status;
 }
+let telemetryConsentSaves = 0;
 
 /// Allowlisted usage-signal names the daemon accepts on `/api/telemetry/seen`.
 /// Mirrors `USAGE_SIGNALS` in `src/telemetry/usage_signals.rs`; an off-list

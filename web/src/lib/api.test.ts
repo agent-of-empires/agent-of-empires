@@ -5,6 +5,7 @@ import * as api from "./api";
 import type { ServerAbout } from "./api";
 import { reportError } from "./logger";
 import { onSettingsChanged } from "./settingsEvents";
+import { onTelemetryConsent } from "./telemetryConsentEvents";
 import type { CreateSessionRequest, SettingsFieldDescriptor } from "./types";
 
 vi.mock("./logger", async (importOriginal) => ({
@@ -983,6 +984,31 @@ describe("approveAgentHooks", () => {
   ])("reports %s", async (_name, response, error) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.approveAgentHooks()).toBe(error);
+  });
+});
+
+describe("setTelemetryConsent", () => {
+  it("announces only the newest save, so a slower earlier answer can't overwrite it", async () => {
+    const replies: ((enabled: boolean) => void)[] = [];
+    fetchSpy.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) =>
+          replies.push((enabled) => resolve(json({ enabled, responded: true, do_not_track: false }))),
+        ),
+    );
+    const announced: boolean[] = [];
+    const unsubscribe = onTelemetryConsent((s) => announced.push(s.enabled));
+    try {
+      const earlier = api.setTelemetryConsent(false);
+      const later = api.setTelemetryConsent(true);
+      replies[1]!(true);
+      expect((await later)?.enabled).toBe(true);
+      replies[0]!(false);
+      expect((await earlier)?.enabled).toBe(false);
+      expect(announced).toEqual([true]);
+    } finally {
+      unsubscribe();
+    }
   });
 });
 
