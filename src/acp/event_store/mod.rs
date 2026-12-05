@@ -1007,9 +1007,18 @@ mod tests {
             },
             "AcpSessionAssigned" => Event::AcpSessionAssigned {
                 acp_session_id: "acp-xyz".into(),
+                connection_ready: false,
+                native_subject: None,
+            },
+            "AcpConnectionUnavailable" => Event::AcpConnectionUnavailable {
+                source: crate::acp::state::AcpConnectionSource::Control,
+                cause: crate::acp::state::AcpConnectionCause::ReadFailed,
+                phase: crate::acp::state::AcpConnectionPhase::Established,
+                native_subject: None,
             },
             "SessionContextReset" => Event::SessionContextReset {
                 reason: "lost".into(),
+                fork_rejection: None,
             },
             "SessionCleared" => Event::SessionCleared,
             "PromptCapabilities" => Event::PromptCapabilities {
