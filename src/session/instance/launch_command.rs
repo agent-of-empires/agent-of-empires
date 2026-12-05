@@ -1348,18 +1348,26 @@ impl Instance {
         )
     }
 
-    /// Whether this launch follows OMP's argv contract. The effective definition is resolved
-    /// the way managed validation resolves it (a declaration answers for its tool), and the
-    /// grammar is `follows_omp_argv_contract`, so validation and filtering cannot disagree.
-    fn launches_omp_argv(&self) -> bool {
+    /// The effective agent definition: a declaration answers for its tool, otherwise the
+    /// native definition, then the legacy selector one. Managed validation resolves the same
+    /// way, so launch filtering and validation read one agent.
+    fn effective_agent<R>(
+        &self,
+        use_agent: impl FnOnce(&crate::agents::AgentDef<'_>) -> R,
+    ) -> Option<R> {
         if let Some(declared) = self.declared_agent() {
-            return declared
-                .with_definition(super::execution::follows_omp_argv_contract)
-                .unwrap_or(false);
+            return declared.with_definition(use_agent);
         }
         self.resolved_agent()
             .or_else(|| self.legacy_default_selector_agent())
-            .is_some_and(super::execution::follows_omp_argv_contract)
+            .map(use_agent)
+    }
+
+    /// Whether this launch follows OMP's argv contract, by the predicate
+    /// `managed_argument_policy` is keyed on.
+    fn launches_omp_argv(&self) -> bool {
+        self.effective_agent(super::execution::follows_omp_argv_contract)
+            .unwrap_or(false)
     }
 
     /// The stored command with a positional startup prompt removed, for a relaunch that
@@ -1367,10 +1375,15 @@ impl Instance {
     /// the prompt in its own argv (`omp --model haiku 'review this patch'`), not only in
     /// `extra_args`, and the frozen command would otherwise send that turn again.
     fn launch_base_command(&self, supplied: String) -> String {
-        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
+        if !self.conversation_state().replays_startup_prompt() {
             return supplied;
         }
-        crate::session::capture::strip_startup_prompt(&supplied).unwrap_or(supplied)
+        let stripped = self.effective_agent(|agent| {
+            super::execution::follows_omp_argv_contract(agent)
+                .then(|| crate::session::capture::strip_startup_prompt(&supplied, agent.binary))
+                .flatten()
+        });
+        stripped.flatten().unwrap_or(supplied)
     }
 
     /// Launch arguments for this launch. `omp` sends a bare word as a turn, so a

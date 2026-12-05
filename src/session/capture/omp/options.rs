@@ -138,32 +138,49 @@ pub(crate) fn strip_startup_messages(command: &[String], extra_args: &str) -> Op
     Some(kept.join(" "))
 }
 
-/// `command` with a trailing positional message removed, keeping the program word, every
-/// option and every option value with its original quoting.
+/// `command` with the positional messages `program` reads as turns removed, keeping the
+/// assignment prefix, the program word, every option and every option value with its
+/// original quoting.
 ///
 /// A stored command can carry the prompt itself (`omp --model haiku 'review this'`), which
 /// `strip_startup_messages` never sees because it only rewrites the appended arguments.
-/// Only the trailing run of positional words is dropped: a wrapper or assignment in front of
-/// the program (`env FOO=1 omp --yolo`) is not a message.
+/// Positional words are dropped wherever they sit after the program, so
+/// `omp 'hello' --thinking high` keeps its flag and loses the turn.
 ///
-/// `None` means the argv could not be read, so the caller keeps it verbatim.
-pub(crate) fn strip_startup_prompt(command: &str) -> Option<String> {
+/// `None` means the argv could not be read, or the program word is not `program`: a wrapper
+/// (`env FOO=1 omp 'hi'`) hides the agent's own argv, so the caller keeps it verbatim rather
+/// than guess which of the wrapper's words are messages.
+pub(crate) fn strip_startup_prompt(command: &str, program: &str) -> Option<String> {
     let words = inspect_shell_syntax(command).ok()?;
     let argv = shell_words::split(command).ok()?;
     if words.len() != argv.len() || argv.is_empty() {
         return None;
     }
-    // (keep, index): an option value and the first word are kept wherever they sit.
-    let mut kept: Vec<(&str, bool)> = Vec::new();
+    let raw = |index: usize| &command[words[index].start..words[index].end];
+    let mut program_word = 0;
+    while argv
+        .get(program_word)
+        .is_some_and(|word| is_assignment(word))
+    {
+        program_word += 1;
+    }
+    let word = argv.get(program_word)?;
+    if std::path::Path::new(word)
+        .file_name()
+        .and_then(|name| name.to_str())
+        != Some(program)
+    {
+        return None;
+    }
+    let mut kept: Vec<&str> = (0..=program_word).map(raw).collect();
     let mut pending: Option<&str> = None;
-    let mut index = 0;
+    let mut index = program_word + 1;
     while index < argv.len() {
         let word = argv[index].as_str();
-        let raw = &command[words[index].start..words[index].end];
         if let Some(flag) = pending {
             pending = None;
             if omp_flag_takes_value(flag, Some(word)) {
-                kept.push((raw, true));
+                kept.push(raw(index));
                 index += 1;
                 continue;
             }
@@ -171,25 +188,25 @@ pub(crate) fn strip_startup_prompt(command: &str) -> Option<String> {
         if word == "--" {
             break;
         }
-        if index == 0 || (word.starts_with('-') && word != "-") {
-            kept.push((raw, true));
-            if index > 0 {
-                pending = Some(word);
-            }
-        } else {
-            kept.push((raw, false));
+        // Positional words are turns this relaunch must not send again; only the
+        // option that owns them keeps them.
+        if word.starts_with('-') && word != "-" {
+            kept.push(raw(index));
+            pending = Some(word);
         }
         index += 1;
     }
-    while kept.last().is_some_and(|(_, keep)| !keep) {
-        kept.pop();
-    }
-    Some(
-        kept.iter()
-            .map(|(raw, _)| *raw)
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    Some(kept.join(" "))
+}
+
+/// A leading `NAME=value` the launch shell applies without becoming the program word.
+fn is_assignment(word: &str) -> bool {
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The word at `index` of the launch command followed by the extra arguments,
@@ -241,6 +258,10 @@ pub(crate) fn reject_omp_secret_args(extra_args: &str) -> Result<()> {
 /// Deliberately fail-open: store flags are matched before this runs and all
 /// start with `-`, which an unknown flag never swallows. New store-affecting
 /// flags belong in `OmpCliCaptureOptions::parse`, not here.
+///
+/// The tables follow the managed OMP argument policy, including the `--model`/
+/// `-m` pair and `--verbose`, so a launch that policy accepts is rewritten by
+/// the same grammar that accepted it.
 pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
     let Some(next) = next else {
         return false;
@@ -272,6 +293,7 @@ const STRING_FLAGS: &[&str] = &[
     "--fork",
     "--provider",
     "--model",
+    "-m",
     "--smol",
     "--slow",
     "--prewalk-into",
@@ -325,6 +347,7 @@ const VALUELESS_FLAGS: &[&str] = &[
     "--no-title",
     "--auto-approve",
     "--yolo",
+    "--verbose",
     "--no-ui",
     "--wait-async",
     "--external-thinking",
@@ -495,6 +518,9 @@ mod tests {
             // `--restore` resumes like `--resume`, so a following flag survives.
             ("--restore --cwd /work 'reply ok'", "--restore --cwd /work"),
             ("--warn-cost 5 'reply ok'", "--warn-cost 5"),
+            // The managed policy's short model flag and its valueless switch.
+            ("-m haiku 'reply ok'", "-m haiku"),
+            ("--verbose 'reply ok'", "--verbose"),
             // Store flags take the next word even when it looks like a flag.
             ("--session-dir --model 'reply ok'", "--session-dir --model"),
             ("--cwd --model 'reply ok'", "--cwd --model"),
@@ -512,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_command_drops_its_trailing_message_and_keeps_its_options() {
+    fn a_stored_command_drops_its_turns_and_keeps_its_program_options_and_assignments() {
         for (command, expected) in [
             ("omp", "omp"),
             ("omp 'review this patch'", "omp"),
@@ -523,18 +549,33 @@ mod tests {
                 "omp \"--model\" 'haiku value'",
             ),
             ("omp --yolo", "omp --yolo"),
-            // A wrapper in front of the program is not a message, a turn after it is.
-            ("env FOO=1 omp --yolo 'hi'", "env FOO=1 omp --yolo"),
+            // A turn keeps its position relative to the flags around it.
+            ("omp 'hello' --thinking high", "omp --thinking high"),
+            // An assignment prefix and the program word are the launch, not turns.
+            ("TOKEN=local omp", "TOKEN=local omp"),
+            ("TOKEN=local omp 'hi'", "TOKEN=local omp"),
+            ("TOKEN=local omp --yolo 'hi'", "TOKEN=local omp --yolo"),
             ("omp -- 'hi'", "omp"),
         ] {
             assert_eq!(
-                strip_startup_prompt(command).as_deref(),
+                strip_startup_prompt(command, "omp").as_deref(),
                 Some(expected),
                 "{command}"
             );
         }
-        // Opaque argv is left verbatim rather than guessed at.
-        assert_eq!(strip_startup_prompt("omp --model $MODEL 'hi'"), None);
+        for unchanged in [
+            // Opaque argv is left verbatim rather than guessed at.
+            "omp --model $MODEL 'hi'",
+            // A wrapper hides the agent's own argv, so nothing is rewritten: the
+            // executable must never be mistaken for a message.
+            "env FOO=1 omp",
+            "env FOO=1 omp 'hi'",
+            "env FOO=1 omp --yolo 'hi'",
+            // Another program is not this agent's argv either.
+            "wrapper --yolo 'hi'",
+        ] {
+            assert_eq!(strip_startup_prompt(unchanged, "omp"), None, "{unchanged}");
+        }
     }
 
     #[test]
