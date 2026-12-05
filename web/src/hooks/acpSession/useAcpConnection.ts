@@ -14,7 +14,7 @@ import { getToken } from "../../lib/token";
 import { listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
-import { fetchOlderPage, fetchReplay } from "./replay";
+import { fetchOlderPage, fetchReplay, recoverFromLostCursor } from "./replay";
 import { cacheGet } from "./stateCache";
 
 export type ConnectionStatus = "connecting" | "open" | "closed" | "error";
@@ -39,6 +39,7 @@ export const ACP_DIAL_TIMEOUT_MS = 10000;
 type ServerMessage =
   | AcpFrame
   | { kind: "lagged"; skipped?: number }
+  | { kind: "cursor_outside_retained_history" }
   | { kind: "heartbeat" }
   | {
       kind: "reduced_state";
@@ -47,7 +48,7 @@ type ServerMessage =
       seq?: number;
     }
   | { kind: "transcript_snapshot"; rows?: TranscriptRow[] }
-  | { kind: "transcript_delta"; delta?: TranscriptDelta };
+  | { kind: "transcript_delta"; seq?: number; delta?: TranscriptDelta };
 
 function closeQuietly(ws: WebSocket): void {
   try {
@@ -93,6 +94,7 @@ export function useAcpConnection(
   const oldestSeqRef = useLatestRef(state.oldestSeq);
   const hasMoreOlderRef = useLatestRef(hasMoreOlder);
   const loadingOlderRef = useRef(false);
+  const olderAbortRef = useRef<AbortController | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -111,6 +113,7 @@ export function useAcpConnection(
     setRetryCount,
     setHasEverOpened,
     setReplayedWhileDown,
+    setLoadingOlder,
   });
 
   const clearRetryTimers = useCallback(() => {
@@ -184,14 +187,19 @@ export function useAcpConnection(
     if (!sid || before <= 0 || loadingOlderRef.current || !hasMoreOlderRef.current) return;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
+    const controller = new AbortController();
+    olderAbortRef.current = controller;
     try {
-      const more = await fetchOlderPage(sid, before, dispatch);
-      if (more !== null) setHasMoreOlder(more);
+      const more = await fetchOlderPage(sid, before, dispatch, controller.signal);
+      if (more !== null && !controller.signal.aborted) setHasMoreOlder(more);
     } catch {
       // Keep hasMoreOlder; the next scroll-up retries.
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
+      // A reset aborts this load and already cleared the loading state for the new history.
+      if (!controller.signal.aborted) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
     }
   }, [dispatch, sessionIdRef, oldestSeqRef, hasMoreOlderRef]);
 
@@ -210,13 +218,15 @@ export function useAcpConnection(
   useEffect(() => {
     const cached = sessionId ? cacheGet(sessionId) : undefined;
     loadingOlderRef.current = false;
+    olderAbortRef.current?.abort();
     lastSeqRef.current = cached?.lastSeq ?? 0;
     oldestSeqRef.current = cached?.oldestSeq ?? 0;
     if (!sessionId) return;
     dispatch({ kind: "hydrate", state: cached ?? emptyAcpState() });
     retryCountRef.current = 0;
     let cancelled = false;
-    const { setStatus, setReconnecting, setRetryCount, setHasEverOpened, setReplayedWhileDown } = settersRef.current;
+    const { setStatus, setReconnecting, setLoadingOlder, setRetryCount, setHasEverOpened, setReplayedWhileDown } =
+      settersRef.current;
 
     const scheduleReconnect = () => {
       if (cancelled) return;
@@ -230,6 +240,16 @@ export function useAcpConnection(
       setRetryCount(attempt);
       clearRetryTimers();
       retryTimerRef.current = setTimeout(() => connectRef.current?.(), acpRetryDelayMs(attempt));
+    };
+
+    // A reset starts a new history: an older page read from the old one must not land on it.
+    const resetAware: Dispatch<Action> = (action) => {
+      if (action.kind === "reset") {
+        olderAbortRef.current?.abort();
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+      dispatch(action);
     };
 
     const startReplay = (): {
@@ -246,13 +266,35 @@ export function useAcpConnection(
       let delivered = false;
       const track: Dispatch<Action> = (action) => {
         if (action.kind === "frames" && action.frames.some((frame) => frame.seq > startSeq)) delivered = true;
-        dispatch(action);
+        resetAware(action);
       };
       return {
         done: fetchReplay(sessionId, lastSeqRef, oldestSeqRef.current, track, setHasMoreOlder, controller.signal),
         abort: () => controller.abort(),
         delivered: () => delivered,
       };
+    };
+
+    // While a lost-cursor tail reload is in flight it is the ordered baseline: the socket snapshot is held as a
+    // fallback and live actions wait, so neither lands before or reorders the tail.
+    let recovering = false;
+    let awaitingSnapshot = false;
+    let tailApplied = false;
+    let fallback: Action | null = null;
+    let held: { action: Action; seq?: number }[] = [];
+    let recoveryGen = 0;
+    let tailTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearRecovery = () => {
+      clearTimeout(tailTimer);
+      recoveryGen += 1;
+      recovering = false;
+      awaitingSnapshot = false;
+      fallback = null;
+      held = [];
+    };
+    const gated = (action: Action, seq?: number) => {
+      if (recovering) held.push({ action, seq });
+      else dispatch(action);
     };
 
     const handleMessage = (data: ServerMessage) => {
@@ -267,6 +309,49 @@ export function useAcpConnection(
           });
           void startReplay();
           return;
+        case "cursor_outside_retained_history": {
+          replayAbortRef.current?.abort();
+          const controller = new AbortController();
+          replayAbortRef.current = controller;
+          clearRecovery();
+          tailApplied = false;
+          const gen = recoveryGen;
+          recovering = true;
+          awaitingSnapshot = true;
+          let committed = false;
+          // Held live actions replay in order once recovery ends, with the tail or else the snapshot fallback first.
+          const finish = () => {
+            if (cancelled || gen !== recoveryGen) return;
+            clearTimeout(tailTimer);
+            recovering = false;
+            if (!committed && fallback) dispatch(fallback);
+            fallback = null;
+            const queued = held;
+            held = [];
+            // The committed tail already holds every row up to its head, so replaying an older delta would reorder it.
+            queued.forEach(({ action, seq }) => {
+              if (committed && seq !== undefined && seq <= lastSeqRef.current) return;
+              dispatch(action);
+            });
+          };
+          // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
+          tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
+          const onCommitted = () => {
+            if (cancelled || gen !== recoveryGen) return;
+            committed = true;
+            tailApplied = true;
+            finish();
+          };
+          void recoverFromLostCursor(
+            sessionId,
+            lastSeqRef,
+            resetAware,
+            setHasMoreOlder,
+            controller.signal,
+            onCommitted,
+          ).then(finish);
+          return;
+        }
         case "reduced_state": {
           const {
             state: reduced,
@@ -290,21 +375,28 @@ export function useAcpConnection(
         case "transcript_snapshot": {
           const rows = toActivityRows((data as { rows?: TranscriptRow[] }).rows ?? [], sessionId);
           lastActivityRef.current = Date.now();
-          dispatch({ kind: "transcript_snapshot", rows });
+          const snapshot: Action = { kind: "transcript_snapshot", rows };
+          if (awaitingSnapshot) {
+            awaitingSnapshot = false;
+            if (recovering) fallback = snapshot;
+            else if (!tailApplied) dispatch(snapshot);
+            return;
+          }
+          dispatch(snapshot);
           return;
         }
         case "transcript_delta": {
-          const delta = (data as { delta?: TranscriptDelta }).delta;
+          const { delta, seq } = data as { delta?: TranscriptDelta; seq?: number };
           const act = delta ? transcriptDeltaAction(delta, sessionId) : null;
           if (!act) return;
           lastActivityRef.current = Date.now();
-          dispatch(act);
+          gated(act, seq);
           return;
         }
       }
       if (typeof data === "object" && data !== null && "session_id" in data && "event" in data) {
         lastActivityRef.current = Date.now();
-        dispatch({ kind: "frame", frame: data as AcpFrame });
+        gated({ kind: "frame", frame: data as AcpFrame });
       }
     };
 
@@ -312,6 +404,7 @@ export function useAcpConnection(
       if (cancelled) return;
       clearRetryTimers();
       dialGenRef.current += 1;
+      clearRecovery();
       if (wsRef.current) {
         closeQuietly(wsRef.current);
         wsRef.current = null;
@@ -388,6 +481,7 @@ export function useAcpConnection(
 
     return () => {
       cancelled = true;
+      clearTimeout(tailTimer);
       dialGenRef.current += 1;
       replayAbortRef.current?.abort();
       replayAbortRef.current = null;

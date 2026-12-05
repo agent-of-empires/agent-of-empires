@@ -75,6 +75,10 @@ pub enum WsMessage {
     /// Consumer should drop local reducer state and call
     /// `HttpClient::replay(since=last_seq)` to rehydrate.
     Lagged,
+    /// The reconnect cursor lies outside the retained history. The snapshots
+    /// that follow rebuild the view from the retained rows, so the consumer
+    /// must reset its cursor and rows before applying them.
+    CursorOutsideRetainedHistory,
     /// Connect (and reconnect) snapshot of the server-folded transcript
     /// rows. The consumer reconciles these into its row buffer by id, so an
     /// overlap with an initial `?view=rows` replay is idempotent.
@@ -358,6 +362,9 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
         let kind = kind.unwrap_or(serde_json::Value::Null);
         match kind.as_str() {
             Some("lagged") => return Ok(Some(WsMessage::Lagged)),
+            Some("cursor_outside_retained_history") => {
+                return Ok(Some(WsMessage::CursorOutsideRetainedHistory))
+            }
             // App-level keepalive (#2287).
             Some("heartbeat") => return Ok(None),
             // Server-folded transcript rows (Tier 4). The connect snapshot
@@ -466,6 +473,7 @@ mod tests {
     #[derive(Debug)]
     enum Expect {
         Lagged,
+        CursorLost,
         Ignored,
         ParseError,
     }
@@ -475,6 +483,15 @@ mod tests {
         let cases = [
             // Ring buffer evicted events; consumer must rehydrate.
             (r#"{"kind":"lagged"}"#, Expect::Lagged),
+            // Reconnect cursor outside the retained history; both shapes.
+            (
+                r#"{"kind":"cursor_outside_retained_history","since":20,"lowest_seq":5,"highest_seq":8}"#,
+                Expect::CursorLost,
+            ),
+            (
+                r#"{"kind":"cursor_outside_retained_history","since":20,"lowest_seq":null,"highest_seq":8}"#,
+                Expect::CursorLost,
+            ),
             // Keepalive: no consumer-visible state, must not wake the
             // consumer and must not read as a dropped socket.
             (r#"{"kind":"heartbeat"}"#, Expect::Ignored),
@@ -499,6 +516,10 @@ mod tests {
                 Expect::Lagged => assert!(
                     matches!(got, Ok(Some(WsMessage::Lagged))),
                     "{raw}: expected Lagged, got {got:?}"
+                ),
+                Expect::CursorLost => assert!(
+                    matches!(got, Ok(Some(WsMessage::CursorOutsideRetainedHistory))),
+                    "{raw}: expected CursorOutsideRetainedHistory, got {got:?}"
                 ),
                 Expect::Ignored => assert!(
                     matches!(got, Ok(None)),
