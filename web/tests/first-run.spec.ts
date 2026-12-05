@@ -70,6 +70,13 @@ async function installFirstRunMocks(
 
 const newSessionButton = (page: Page) => page.getByRole("button", { name: /New session/ }).first();
 
+/** Before asserting nothing opened: first run opens in a frame after the shell's commit, and any save it
+ *  sends is dispatched before this later request reaches the mocks. */
+async function settleFirstRun(page: Page) {
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.evaluate(() => fetch("/api/setup").then((r) => r.text()));
+}
+
 test("a fresh install opens the New Session form in the TUI's folder, once", async ({ page }) => {
   const handle = await installFirstRunMocks(page);
   await page.goto("/");
@@ -79,8 +86,8 @@ test("a fresh install opens the New Session form in the TUI's folder, once", asy
   await expect.poll(() => handle.patches).toEqual([{ finished: true }]);
 
   await page.reload();
-  // The shell renders only once setup status has answered, so the form's absence is decided by then.
   await expect(newSessionButton(page)).toBeVisible();
+  await settleFirstRun(page);
   await expect(form).toHaveCount(0);
   expect(handle.patches).toEqual([{ finished: true }]);
 });
@@ -103,6 +110,7 @@ for (const [label, opts] of [
     const handle = await installFirstRunMocks(page, opts);
     await page.goto("/");
     await expect(newSessionButton(page)).toBeVisible();
+    await settleFirstRun(page);
     await expect(page.getByTestId("session-wizard")).toHaveCount(0);
     expect(handle.patches).toEqual([]);
   });
@@ -112,6 +120,7 @@ test("a read-only viewer gets neither the form nor the usage-counts question", a
   await installFirstRunMocks(page, { readOnly: true });
   await page.goto("/");
   await expect(page.getByText("This dashboard is in read-only mode.")).toBeVisible();
+  await settleFirstRun(page);
   await expect(page.getByTestId("session-wizard")).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Usage counts" })).toHaveCount(0);
 });
