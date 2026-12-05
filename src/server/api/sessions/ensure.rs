@@ -275,9 +275,17 @@ pub(super) async fn agent_target_response(
     id: &str,
     outcome: Option<crate::session::StartOutcome>,
 ) -> axum::response::Response {
-    if let Some(crate::session::StartOutcome::Indeterminate { cause }) = outcome {
-        return indeterminate_launch_response(cause);
-    }
+    use crate::session::StartOutcome;
+    let (resume_outcome, prior_session_id) = match outcome {
+        None => (None, None),
+        Some(StartOutcome::Resumed) => (Some("resumed"), None),
+        Some(StartOutcome::Fresh) => (Some("fresh"), None),
+        Some(StartOutcome::ResumeFailed { .. }) => (Some("resume_failed"), None),
+        Some(StartOutcome::FreshAfterFailedResume { sid }) => {
+            (Some("fresh_after_failed_resume"), Some(sid))
+        }
+        Some(StartOutcome::Indeterminate { cause }) => return indeterminate_launch_response(cause),
+    };
     let Some(mut instance) = state
         .instances
         .read()
@@ -291,7 +299,7 @@ pub(super) async fn agent_target_response(
     if instance.is_structured() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if outcome.is_some() {
+    if resume_outcome.is_some() {
         instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             instance.wait_for_pane_ready()?;
             Ok(instance)
@@ -381,21 +389,17 @@ pub(super) async fn agent_target_response(
         "lifecycle_generation": instance.lifecycle_generation,
         "profile": instance.source_profile,
         "tmux_session": name,
-        "status": if outcome.is_some() { "restarted" } else { "alive" },
+        "status": if resume_outcome.is_some() { "restarted" } else { "alive" },
     });
-    if let Some(outcome) = outcome {
-        body["resume_outcome"] = match outcome {
-            crate::session::StartOutcome::Resumed => "resumed",
-            crate::session::StartOutcome::Fresh => "fresh",
-            crate::session::StartOutcome::ResumeFailed { .. } => "resume_failed",
-            crate::session::StartOutcome::Indeterminate { cause } => return indeterminate_launch_response(cause),
-            crate::session::StartOutcome::FreshAfterFailedResume { sid } => {
-                body["message"] = format!("Started fresh; the prior conversation {sid} remains available in the agent's history.").into();
-                body["prior_session_id"] = sid.into();
-                "fresh_after_failed_resume"
-            }
-        }
+    if let Some(resume_outcome) = resume_outcome {
+        body["resume_outcome"] = resume_outcome.into();
+    }
+    if let Some(sid) = prior_session_id {
+        body["message"] = format!(
+            "Started fresh; the prior conversation {sid} remains available in the agent's history."
+        )
         .into();
+        body["prior_session_id"] = sid.into();
     }
     crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(body))
 }
