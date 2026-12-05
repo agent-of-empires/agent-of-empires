@@ -1,0 +1,186 @@
+default_profile = ""
+
+[acp]
+allow_agent_install = false
+allowed_agents = []
+auto_stop_idle_secs = 3600
+compaction_reminder = false
+compaction_reminder_percent = 75
+default_agent = "claude-code"
+max_concurrent_workers = 100
+node_path = ""
+notice_display = "persistent"
+notice_timeout_secs = 10
+rate_limit_auto_resume = false
+rate_limit_failover = false
+rate_limit_failover_accounts = []
+replay_events = 0
+restrict_agents = false
+show_tool_durations = true
+silent_orphan_grace_secs = 120
+structured_view = "auto"
+wrap_tool_output = false
+
+[auth]
+persist_sessions = true
+
+[diff]
+context_lines = 3
+split_view = false
+
+[hooks]
+
+[host_hooks]
+
+[logging]
+default_level = "info"
+file_path = "debug.log"
+keep_count = 5
+max_size_mib = 50
+output = "file"
+rotation = "size"
+show_spans = false
+
+[logging.targets]
+
+[sandbox]
+allow_image_pull = true
+auto_cleanup = true
+container_runtime = "docker"
+default_terminal_mode = "host"
+enabled_by_default = false
+environment = [
+    "TERM",
+    "COLORTERM",
+    "FORCE_COLOR",
+    "NO_COLOR",
+]
+extra_volumes = []
+mount_ssh = false
+privileged = false
+selinux_relabel = false
+shared_credential = "host_seed"
+volume_ignores = []
+volume_ignores_strategy = "anonymous"
+
+[serve]
+funnel_port = "443"
+port = 8081
+
+[session]
+agent_status_hooks = true
+auto_resume_on_restart = true
+auto_stop_idle_secs = 0
+click_action = "live_send"
+confirm_before_quit = false
+confirm_delete = true
+conversation_summary = false
+default_attach_mode = "tmux"
+default_tool = "codex"
+delete_to_trash = true
+favorites_first = true
+host_tab_title = true
+inherit_host_environment = false
+live_send_exit_chord = "C-q"
+live_send_leader = "C-b"
+live_send_on_view_switch = false
+merge_hooks_into_selected_agent = true
+mouse_capture = true
+name_agent_session = false
+narrow_breakpoint = 80
+narrow_layout = "stacked"
+new_session_mode = "match_default"
+opencode_preassign_session_id = false
+plugin_staging_sandbox = false
+pre_trust_agent_folders = false
+prevent_sleep_idle_grace_minutes = 15
+prevent_sleep_when_active = false
+preview_link_prefixes = []
+restart_wake_message = "wake up"
+row_tag = "branch"
+scratch_smart_rename = "inherit"
+session_id_poller_max_threads = 50
+show_activity_age = true
+show_diagnostics_pane = false
+show_shortcut_bar = true
+show_structured_badge = true
+show_tips = true
+sidebar_position = "left"
+smart_rename = true
+smart_rename_agent = ""
+snooze_duration_minutes = 30
+split_terminal_height_percent = 50
+split_terminal_min_height = 30
+split_terminal_min_width = 100
+startup_recovery_wake = false
+strict_hotkeys = false
+tie_workdir_to_name = true
+trash_retention_minutes = 43200
+unread_indicator = true
+yolo_mode_default = false
+
+[skills]
+auto_propagate = false
+
+[sound]
+browser_approval_enabled = true
+browser_enabled = true
+browser_error_enabled = true
+browser_idle_enabled = true
+browser_waiting_enabled = true
+enabled = true
+on_start = "ping.wav"
+server_enabled = true
+server_error_enabled = true
+server_idle_enabled = true
+server_running_enabled = true
+server_start_enabled = true
+server_waiting_enabled = true
+
+[status_hooks]
+enabled = false
+
+[systemd]
+enabled = true
+slice = "background-aoe-{profile}-{session}.slice"
+survive_daemon_restart = true
+tasks_max = 0
+
+[telemetry]
+enabled = false
+
+[theme]
+color_mode = "truecolor"
+idle_decay_minutes = 0
+name = "dracula"
+
+[tmux]
+clipboard = "auto"
+mouse = "auto"
+status_bar = "auto"
+vt_live = true
+
+[updates]
+auto_update_plugins = false
+update_check_mode = "notify"
+
+[web]
+auto_open_diff_pane = false
+auto_open_plugin_panes = false
+auto_open_terminal_pane = false
+mcp_enabled = false
+notifications_enabled = true
+notify_on_error = true
+notify_on_idle = false
+notify_on_waiting = true
+notify_on_wake_fire = true
+
+[worktree]
+auto_cleanup = true
+bare_repo_path_template = "./{branch}"
+delete_branch_on_cleanup = false
+enabled = false
+init_submodules = true
+path_template = "../{repo-name}-worktrees/{branch}"
+workspace_by_default = false
+workspace_path_template = "../{branch}-workspace-{session-id}"

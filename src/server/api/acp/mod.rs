@@ -21,6 +21,7 @@ mod config;
 mod history;
 mod install;
 mod prompt;
+mod quickstart;
 mod view;
 mod worker;
 
@@ -37,6 +38,7 @@ pub use prompt::{
     acp_prompt_diff_comments, resolve_approval, resolve_elicitation,
 };
 pub(crate) use prompt::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
+pub use quickstart::apply_quickstart;
 pub use view::{acp_disable, acp_enable, acp_terminal_check};
 pub(crate) use view::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,

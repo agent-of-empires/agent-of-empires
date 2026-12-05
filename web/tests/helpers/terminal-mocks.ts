@@ -151,6 +151,7 @@ export async function mockTerminalApis(
     });
   }
   await page.route("**/api/sessions/*/terminal*", (r) => r.fulfill({ status: 200, body: "" }));
+  await page.route("**/api/sessions/*/acp/files", (r) => r.fulfill({ json: { files: [] } }));
   await page.route("**/api/sessions/*/container-terminal*", (r) => r.fulfill({ status: 200, body: "" }));
   await page.route("**/api/sessions/*/diff/files", (r) =>
     r.fulfill({ json: { files: [], per_repo_bases: [], warning: null } }),

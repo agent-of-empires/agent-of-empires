@@ -333,7 +333,7 @@ fn runner_requeues_large_frame_after_stalled_writer() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for large-frame agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for large-frame agent");
         return;
     };
 
@@ -478,7 +478,7 @@ fn agent_request_during_session_new_does_not_deadlock_the_runner() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for fake ACP agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
 
@@ -659,7 +659,7 @@ async fn cancelled_attach_reaps_runner_before_replacement_load_fallback() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for fake ACP agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
 
@@ -893,7 +893,7 @@ fn runner_owns_handshake_and_caches_across_attaches() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for fake ACP agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
 
@@ -1226,7 +1226,7 @@ fn runner_forwards_session_error_data_in_handshake_failed() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for fake ACP agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
 
@@ -1337,6 +1337,7 @@ async fn resumed_client_uses_reset_committed_after_reattach() {
     use agent_of_empires::acp::state::Event;
 
     let Some(python3) = find_python3() else {
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
     let mut env = agent_of_empires::server::test_support::RuntimeEnvGuard::read_lock();
@@ -1510,6 +1511,7 @@ async fn streaming_during_reattach_does_not_overflow_pending_replay() {
     use agent_of_empires::acp::state::Event;
 
     let Some(python3) = find_python3() else {
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
     let mut env = agent_of_empires::server::test_support::RuntimeEnvGuard::read_lock();
@@ -1678,6 +1680,7 @@ async fn resumed_prompt_completes_only_for_its_own_runner_request() {
     use agent_of_empires::acp::state::Event;
 
     let Some(python3) = find_python3() else {
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
     let mut env = agent_of_empires::server::test_support::RuntimeEnvGuard::read_lock();
@@ -1825,7 +1828,9 @@ for line in sys.stdin:
 #[test]
 fn runner_native_identity_is_announced_before_callbacks_and_never_reassigned() {
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for native identity protocol agent");
+        agent_of_empires::test_require::skip_or_fail(
+            "python3 not found for native identity protocol agent",
+        );
         return;
     };
     let scratch = Scratch::new("nativeidentity");

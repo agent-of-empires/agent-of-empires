@@ -7205,6 +7205,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_stops_at_once_on_a_claude_dialog() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7257,6 +7258,7 @@ mod tests {
     #[serial_test::serial]
     fn the_automatic_input_check_reads_its_draft_from_its_one_capture() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7288,6 +7290,7 @@ mod tests {
     #[serial_test::serial]
     fn the_final_send_rechecks_the_visible_pane() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7377,6 +7380,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_terminal_send_checks_and_types_into_the_pinned_pane() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7473,6 +7477,7 @@ mod tests {
     #[serial_test::serial]
     fn a_seen_draft_blocks_until_a_clear_read_within_the_budget() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7604,6 +7609,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_terminal_send_waits_out_a_draft_and_refuses_one_that_stays() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7664,6 +7670,7 @@ mod tests {
     #[serial_test::serial]
     async fn an_initial_prompt_that_meets_a_draft_fails_busy() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7710,6 +7717,7 @@ mod tests {
     #[serial_test::serial]
     fn the_final_send_never_retargets_another_pane() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7863,6 +7871,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_typed_into_claude_once_its_input_box_is_up() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7893,6 +7902,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_typed_once_when_the_agent_is_ready() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7935,6 +7945,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_not_typed_into_a_shell_or_dead_pane() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8015,6 +8026,7 @@ mod tests {
     #[serial_test::serial(hook_base)]
     async fn terminal_initial_turn_is_not_typed_into_a_shell_with_a_stale_hook_status() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8047,6 +8059,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_revalidates_the_row_after_the_readiness_wait() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8149,6 +8162,7 @@ mod tests {
     async fn a_consumed_turn_is_not_retyped_after_a_failed_clear_write_and_reload() {
         use std::os::unix::fs::PermissionsExt;
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8188,6 +8202,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_typed_for_an_agent_without_a_ready_marker() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8217,6 +8232,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_markerless_turn_holds_its_startup_grace_before_typing() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8268,6 +8284,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_refused_at_a_markerless_agents_dialog() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8300,6 +8317,7 @@ mod tests {
     #[serial_test::serial]
     fn a_plugin_launch_in_a_shell_pane_is_not_an_agent() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -8486,6 +8504,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn a_terminal_send_supersedes_the_pending_initial_turn() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8529,6 +8548,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     fn a_terminal_send_clears_the_pending_turn_with_one_blocking_slot() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -8580,6 +8600,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn a_cancelled_terminal_send_keeps_the_profile_namespace_until_it_finishes() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8647,6 +8668,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn the_terminal_drain_holds_the_profile_namespace_through_delivery() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8724,6 +8746,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn terminal_initial_turn_honors_a_disk_only_archive() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8773,6 +8796,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn terminal_initial_turn_waits_out_trash_and_is_delivered_after_restore() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -8824,6 +8848,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn terminal_initial_turn_is_not_typed_after_a_disk_only_relaunch() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();

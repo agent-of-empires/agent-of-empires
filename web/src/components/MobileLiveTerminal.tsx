@@ -102,6 +102,9 @@ export interface MobileLiveTerminalProps {
   chatStyle: boolean;
   /** The soft keyboard occludes the viewport; defers the row latch so keyboard-shrunk rows never reach tmux. */
   keyboardOpen: boolean;
+  /** Height a key row that comes and goes with the keyboard takes from the pane while shown; the grid adds it back,
+   *  so showing or hiding the row never changes what tmux gets. */
+  transientRowHeight?: number;
   /** What the pane received from the keyboard, for the typing bar. */
   onTyped?: (event: TypedLineEvent) => void;
   /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
@@ -160,6 +163,7 @@ export function MobileLiveTerminal({
   onInputFocusChange,
   chatStyle,
   keyboardOpen,
+  transientRowHeight = 0,
   onTyped,
   onProxyFocusChange,
   inputDescription,
@@ -619,8 +623,8 @@ export function MobileLiveTerminal({
     let timer: ReturnType<typeof setTimeout> | null = null;
     const compute = () => {
       const width = el.clientWidth;
-      const height = el.clientHeight;
-      if (width <= 0 || height <= 0) return;
+      if (width <= 0 || el.clientHeight <= 0) return;
+      const height = el.clientHeight + transientRowHeight;
       const cols = Math.floor(width / charW);
       const latch = latchRef.current;
       const widthChanged = Math.abs(width - latch.width) > 1;
@@ -653,7 +657,18 @@ export function MobileLiveTerminal({
       ro.disconnect();
       if (timer) clearTimeout(timer);
     };
-  }, [active, charW, lineH, latchRef, sendResize, setWindow, pinIfWasAtBottom, keyboardOpen, pinchGeneration]);
+  }, [
+    active,
+    charW,
+    lineH,
+    latchRef,
+    sendResize,
+    setWindow,
+    pinIfWasAtBottom,
+    keyboardOpen,
+    pinchGeneration,
+    transientRowHeight,
+  ]);
 
   // Opening the keyboard means typing: return to the live prompt before the viewport shrinks.
   useEffect(() => {

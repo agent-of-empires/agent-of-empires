@@ -7,6 +7,11 @@ test.describe("Top bar", () => {
   test("renders sidebar toggle, brand, palette pill and overflow, and says once that the Daemon is down", async ({
     page,
   }) => {
+    // No Daemon: the session poll fails.
+    await page.route(
+      (url) => url.pathname === "/api/sessions",
+      (r) => r.fulfill({ status: 503 }),
+    );
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
     await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();

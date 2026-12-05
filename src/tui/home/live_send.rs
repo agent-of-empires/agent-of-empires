@@ -3957,7 +3957,7 @@ mod tests {
     #[serial_test::serial]
     fn worker_flags_lock_loss_and_drops_resize_after_external_steal() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app = crate::session::test_support::isolate_app_dir();
@@ -4002,7 +4002,7 @@ mod tests {
     #[serial_test::serial]
     fn worker_resizes_while_it_owns_the_lock() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app = crate::session::test_support::isolate_app_dir();
@@ -4151,6 +4151,14 @@ mod tests {
             };
             let capture = fixture.wait_for_ack(expected);
             assert!(!capture.contains("STALE-PASTE"));
+        }
+    }
+    #[test]
+    #[serial_test::serial]
+    fn worker_claims_vacant_lock_when_session_appears_late() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
         }
     }
 
