@@ -255,6 +255,8 @@ impl McpServer {
                     &profile,
                     std::path::Path::new(&params.path),
                     &params.tool,
+                    params.agent_name.as_deref(),
+                    "",
                     params.sandbox,
                 )
                 .await,

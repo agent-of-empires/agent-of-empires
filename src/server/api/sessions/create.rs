@@ -420,22 +420,29 @@ pub(crate) async fn default_view_for(
     profile: &str,
     project_path: &std::path::Path,
     tool: &str,
+    agent_name: Option<&str>,
+    command_override: &str,
     sandboxed: bool,
 ) -> crate::session::View {
     let profile = profile.to_string();
     let project_path = project_path.to_path_buf();
     let tool = tool.to_string();
+    let agent_name = agent_name.map(str::to_string);
+    let command_override = command_override.to_string();
     let structured = tokio::task::spawn_blocking(move || {
         use crate::session::builder::structured::{validate_structured_choice, StructuredChoice};
         let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &profile,
             &project_path,
         );
+        // The Agent the create runs, which an explicit ACP `agent_name` can change, as the
+        // capability check below judges it.
+        let agent = agent_name.as_deref().unwrap_or(&tool);
         // A caller that names no view is the command line or an agent's MCP call, so
         // `auto` reads as terminal view here.
         if !config
             .acp
-            .starts_structured_for(&tool, crate::session::config::AutoView::Terminal)
+            .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
         {
             return false;
         }
@@ -443,8 +450,8 @@ pub(crate) async fn default_view_for(
         // directory does not, gives the choice the benefit of the doubt.
         let choice = StructuredChoice {
             tool: &tool,
-            agent_name: None,
-            command_override: "",
+            agent_name: agent_name.as_deref(),
+            command_override: &command_override,
             sandboxed,
             project_path: Some(&project_path),
             preparation_hooks: &|| false,
@@ -1671,6 +1678,26 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
+
+    // A create that names no view opens in the Agent's configured default view, read
+    // from the config the Daemon serves so every client resolves it the same way. An
+    // Agent that cannot start Structured view opens terminal: the default is a
+    // preference, not a request. Resolved before the tool-identity check, which reads the
+    // same context, because the fork, policy and adapter checks below depend on the view.
+    if body.view.is_none() {
+        body.view = Some(
+            default_view_for(
+                validation_profile,
+                std::path::Path::new(&body.path),
+                &body.tool,
+                body.agent_name.as_deref(),
+                &body.command_override,
+                body.sandbox,
+            )
+            .await,
+        );
+    }
+
     if !validate_session_tool_identity(
         &body.tool,
         validation_profile,
@@ -1680,22 +1707,6 @@ pub(crate) async fn create_session_with(
             StatusCode::BAD_REQUEST,
             "validation_failed",
             format!("Unknown agent '{}'", body.tool),
-        );
-    }
-
-    // A create that names no view opens in the Agent's configured default view, read
-    // from the config the Daemon serves so every client resolves it the same way. An
-    // Agent that cannot start Structured view opens terminal: the default is a
-    // preference, not a request.
-    if body.view.is_none() {
-        body.view = Some(
-            default_view_for(
-                validation_profile,
-                std::path::Path::new(&body.path),
-                &body.tool,
-                body.sandbox,
-            )
-            .await,
         );
     }
 

@@ -6328,29 +6328,34 @@ async fn a_create_that_names_no_view_takes_the_agents_configured_view() -> anyho
     let profile = crate::session::config::effective_profile("");
     let path = project.path();
     assert_eq!(
-        default_view_for(&profile, path, "ready", false).await,
+        default_view_for(&profile, path, "ready", None, "", false).await,
         crate::session::View::Structured,
         "the Agent's own opt-in, with its adapter installed"
     );
     assert_eq!(
-        default_view_for(&profile, path, "claude", false).await,
+        default_view_for(&profile, path, "claude", None, "", false).await,
         crate::session::View::Terminal,
         "an Agent left to the profile setting"
     );
     assert_eq!(
-        default_view_for(&profile, path, "not-an-agent", false).await,
+        default_view_for(&profile, path, "not-an-agent", None, "", false).await,
         crate::session::View::Terminal,
         "an Agent that cannot run Structured view"
     );
     assert_eq!(
-        default_view_for(&profile, path, "no-adapter", false).await,
+        default_view_for(&profile, path, "no-adapter", None, "", false).await,
         crate::session::View::Terminal,
         "an Agent whose adapter is missing"
     );
     assert_eq!(
-        default_view_for(&profile, path, "no-adapter", true).await,
+        default_view_for(&profile, path, "no-adapter", None, "", true).await,
         crate::session::View::Structured,
         "a sandboxed Session runs the adapter from its image"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "claude", Some("ready"), "", false).await,
+        crate::session::View::Structured,
+        "an explicit ACP Agent the Session runs instead, not the tool"
     );
     Ok(())
 }
