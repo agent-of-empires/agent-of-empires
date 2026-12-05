@@ -3928,11 +3928,18 @@ export const runSuggestionFix = (providerId: string) =>
 /** Asks every provider to re-run its setup checks; results arrive on the next snapshot. */
 export const runSuggestionChecks = () => suggestionRequest("/api/suggestions/checks/run", "POST");
 
-export const dismissSuggestion = (providerId: string, id: string, dismissed: boolean) =>
-  suggestionMutation(`/api/suggestions/${dismissed ? "dismiss" : "undismiss"}`, "POST", {
+/** `scope` is `trigger` to hide only the published occurrence, `item` to hide it for good.
+ * `item` is left off, which older daemons read as their default. */
+export const dismissSuggestion = (providerId: string, id: string, scope: "item" | "trigger") =>
+  suggestionMutation("/api/suggestions/dismiss", "POST", {
     provider_id: providerId,
     id,
+    ...(scope === "trigger" ? { scope } : {}),
   });
+
+/** Restores an item hidden by either scope. */
+export const restoreSuggestion = (providerId: string, id: string) =>
+  suggestionMutation("/api/suggestions/undismiss", "POST", { provider_id: providerId, id });
 
 export const updateSuggestionSource = (providerId: string, criterion: string, enabled: boolean) =>
   suggestionMutation("/api/suggestions/sources", "PATCH", { provider_id: providerId, criterion, enabled });

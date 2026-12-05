@@ -375,6 +375,7 @@ async fn dismiss_and_undismiss() {
     assert_eq!((status, body), (StatusCode::OK, json!({ "ok": true })));
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert_eq!(snapshot["items"][0]["dismissed"], true);
+    assert_eq!(snapshot["items"][0]["dismissal"], "item", "the default");
 
     let (status, _, _) = f
         .call(
@@ -386,6 +387,27 @@ async fn dismiss_and_undismiss() {
     assert_eq!(status, StatusCode::OK);
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert_eq!(snapshot["items"][0]["dismissed"], false);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    assert_eq!(snapshot["items"][0]["dismissal"], "trigger");
+    assert_eq!(snapshot["items"][0]["dismissed"], true);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "bogus" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "unknown scope");
 
     for uri in ["/api/suggestions/dismiss", "/api/suggestions/undismiss"] {
         let (status, code, _) = f.call(Method::POST, uri, item(PROVIDER, "gone")).await;

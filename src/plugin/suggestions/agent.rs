@@ -92,6 +92,7 @@ pub(crate) fn push(conn: &Connection, profile: &str, input: Push) -> Result<Valu
         params![profile, PROVIDER_ID, id, json, spec_hash(&provider.spec)],
     )
     .map_err(db_error)?;
+    prune_trigger_dismissals(&tx, profile, PROVIDER_ID, &[&item]).map_err(db_error)?;
     record_status(&tx, profile, PROVIDER_ID, None).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
     Ok(json!({ "ok": true, "id": id }))

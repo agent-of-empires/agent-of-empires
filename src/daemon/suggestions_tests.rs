@@ -83,11 +83,28 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
     let app = Router::new()
         .route("/api/suggestions/refresh", record(sent.clone()))
         .route("/api/suggestions/dismiss", record(sent.clone()))
+        .route("/api/suggestions/undismiss", record(sent.clone()))
         .route("/api/suggestions/prepare", record(sent));
     let (client, server) = serve(app).await;
     client.refresh_suggestions(Some("work")).await.unwrap();
     client
-        .set_suggestion_dismissed(Some("work"), "gh", "1", true)
+        .set_suggestion_dismissed(
+            Some("work"),
+            "gh",
+            "1",
+            true,
+            aoe_daemon_client::suggestions::DismissScope::Trigger,
+        )
+        .await
+        .unwrap();
+    client
+        .set_suggestion_dismissed(
+            Some("work"),
+            "gh",
+            "1",
+            false,
+            aoe_daemon_client::suggestions::DismissScope::Item,
+        )
         .await
         .unwrap();
     client
@@ -95,9 +112,18 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
         .await
         .unwrap();
     server.abort();
-    for _ in 0..3 {
-        assert_eq!(received.recv().await.unwrap()["expected_profile"], "work");
+    let mut bodies = Vec::new();
+    for _ in 0..4 {
+        bodies.push(received.recv().await.unwrap());
     }
+    for body in &bodies {
+        assert_eq!(body["expected_profile"], "work");
+    }
+    assert_eq!(bodies[1]["scope"], "trigger", "{bodies:?}");
+    assert!(
+        bodies[2].get("scope").is_none(),
+        "undismiss restores whatever the scope"
+    );
 }
 
 #[tokio::test]

@@ -752,6 +752,8 @@ export interface SuggestionItem {
   variables?: Record<string, string>;
   draft: { title: string; prompt: string };
   dismissed: boolean;
+  /** How the item was hidden: `trigger` until its content changes, `item` for good. */
+  dismissal?: "item" | "trigger";
   started_session?: StartedSession;
   /** What Start would run for this item, resolved for its Project. */
   start?: {

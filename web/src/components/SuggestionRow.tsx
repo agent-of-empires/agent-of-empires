@@ -160,6 +160,10 @@ interface ActionsProps {
   busy: boolean;
   onStart: () => void;
   onToggleDismiss: () => void;
+  /** On a dismissed row: make the dismissal permanent, so a new trigger does not return it. */
+  onDismissForever?: () => void;
+  /** The dismissal is already permanent, so no trigger can bring the item back. */
+  permanent?: boolean;
   /** A started item: Open replaces Start, and the others move into a menu. */
   started?: { onOpen: () => void; onStartAnother: () => void; providerName: string; sourceUrl: string };
   /** The source closed or changed: Start is removed. */
@@ -270,6 +274,8 @@ export function SuggestionActions({
   busy,
   onStart,
   onToggleDismiss,
+  onDismissForever,
+  permanent = false,
   started,
   stale = false,
   failed = false,
@@ -338,11 +344,23 @@ export function SuggestionActions({
       {showStart && menu && !failed && !starting && !startIn && (
         <StartMenu {...menu} disabled={disabled} locked={readOnly ? unavailable : undefined} />
       )}
+      {!readOnly && dismissed && !permanent && onDismissForever && (
+        <button
+          type="button"
+          aria-label="Dismiss forever"
+          title="Dismiss forever, even when its trigger changes"
+          onClick={onDismissForever}
+          disabled={disabled}
+          className={`${TAP} inline-flex h-8 items-center justify-center rounded-md px-3 text-xs text-text-secondary hover:bg-surface-700/50 disabled:opacity-50`}
+        >
+          Forever
+        </button>
+      )}
       {!readOnly && (
         <button
           type="button"
           aria-label={label}
-          title={label}
+          title={dismissed ? label : "Dismiss until this trigger changes"}
           onClick={onToggleDismiss}
           disabled={disabled}
           className={`${TAP} inline-flex h-8 items-center justify-center rounded-md text-text-secondary hover:bg-surface-700/50 disabled:opacity-50 ${
@@ -422,6 +440,8 @@ export function UndoBar({
   title,
   disabled,
   onUndo,
+  onDismissForever,
+  permanent = false,
   onStop,
   onResume,
   stopLabel,
@@ -429,6 +449,10 @@ export function UndoBar({
   title: string;
   disabled: boolean;
   onUndo: () => void;
+  /** Makes the dismissal permanent instead of only hiding this trigger. */
+  onDismissForever?: () => void;
+  /** The dismissal is already permanent. */
+  permanent?: boolean;
   /** Resolves true once the kind is off. */
   onStop?: () => Promise<boolean>;
   /** Undoes Stop; resolves true once the kind is back on. */
@@ -462,6 +486,21 @@ export function UndoBar({
           <button type="button" onClick={onUndo} disabled={disabled} className={`${BUTTON_INLINE} flex-none`}>
             Undo
           </button>
+          {onDismissForever && !permanent && (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                aria-label="Dismiss forever, even when its trigger changes"
+                onClick={onDismissForever}
+                disabled={disabled}
+                className={`${BUTTON_INLINE} flex-none`}
+                title="Dismiss forever, even when its trigger changes"
+              >
+                Dismiss forever
+              </button>
+            </>
+          )}
           {onStop && stopLabel && (
             <>
               <span aria-hidden="true">·</span>

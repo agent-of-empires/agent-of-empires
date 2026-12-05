@@ -75,7 +75,7 @@ If a start fails, the row shows "Couldn't start: <reason>" and what to do, such 
 
 ### Dismiss and restore
 
-**Dismiss** (✕) hides an item. A bar offers **Undo** for 10 seconds; on the homepage it also offers "Stop suggesting <kind>", which turns that kind off. Dismissed items stay under the **Dismissed** chip, where ↶ **Restore** brings them back. A dismissal is remembered by provider and item, so it survives the plugin publishing the same item again.
+**Dismiss** (✕) hides the item until its trigger changes: the plugin publishing it again unchanged keeps it hidden, while a new trigger, such as a new comment or a changed reason, brings it back. A bar offers **Undo** for 10 seconds, **Dismiss forever**, which hides the item through later triggers too, and on the homepage "Stop suggesting <kind>", which turns that kind off. Dismissed items stay under the **Dismissed** chip, where ↶ **Restore** brings them back and **Forever** makes the dismissal permanent.
 
 ### Stale and hidden items
 
@@ -137,7 +137,8 @@ Strict mode moves the letters by Home's rule: a bare letter takes Shift, and a S
 | `N` | `Ctrl+N` | Another session for the item that does not take its link, so a started item can have more than one |
 | Space | Space | Mark or unmark the item. Enter then starts every marked item one after another; a failure does not stop the rest, and one needing a hooks review stays on its row |
 | `a` | `A` | Turn auto start on or off for the item's kind. Turning it on asks first |
-| `z` | `Z` | Dismiss or restore |
+| `z` | `Z` | Dismiss until its trigger changes, or restore |
+| `X` | `Ctrl+X` | Dismiss forever, through later triggers. Press it twice: the first asks, the second confirms |
 | `d` | `D` | Show or hide dismissed items |
 | `t` | `T` | Turn on pre-trust, on a Session blocked on folder trust |
 | `h` | `H` | Show or hide the Suggested row on Home (the **Show in the sidebar** setting). The pane stays open until Esc |
