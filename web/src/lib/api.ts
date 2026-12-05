@@ -2419,10 +2419,12 @@ export async function signOutAllDevices(): Promise<boolean> {
  */
 export async function approveAgentHooks(): Promise<string | null> {
   try {
-    const { ok, status, payload } = await send("/api/hooks/approve", { method: "POST" });
-    if (ok) return null;
-    if (stringField(payload, "error") === "elevation_required") return "Confirm your passphrase, then allow again.";
-    return rawMessage(payload) || `Couldn't allow agent hooks (server returned ${status}).`;
+    const res = await fetch("/api/hooks/approve", { method: "POST" });
+    if (res.ok) return null;
+    if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required")
+      return "Confirm your passphrase, then allow again.";
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    return rawMessage(payload) || `Couldn't allow agent hooks (server returned ${res.status}).`;
   } catch {
     return "Couldn't reach the server.";
   }
