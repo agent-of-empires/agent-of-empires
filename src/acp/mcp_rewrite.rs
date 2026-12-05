@@ -1207,6 +1207,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: Some(container_workdir.into()),
             provider: None,
+            workspace_root_identity: None,
         }
     }
 

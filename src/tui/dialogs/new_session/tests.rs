@@ -2432,6 +2432,7 @@ fn source_session(tool: &str, sandboxed: bool, yolo: bool) -> Instance {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
     }
     inst

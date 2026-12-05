@@ -852,7 +852,7 @@ done
             .send(ClientCmd::ForceStop)
             .await
             .unwrap();
-        client.cancel_prompt().await.unwrap();
+        client.cancel_prompt(None).await.unwrap();
         // ForceStop reserves terminal ownership for the supervisor's user_forced
         // publication. A later Cancel must still reach native transport, but
         // cannot invent a second private terminal. Flush commands, not events.
