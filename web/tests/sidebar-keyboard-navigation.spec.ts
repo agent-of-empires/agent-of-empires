@@ -1,6 +1,11 @@
 import { test, expect } from "./helpers/mockedTest";
 import type { Locator, Page } from "@playwright/test";
-import { installSidebarMocks, threeSessionsInOneRepo, type MockSessionInput } from "./helpers/sidebarMocks";
+import {
+  installSidebarMocks,
+  threeSessionsInOneRepo,
+  type MockSessionInput,
+  type SidebarView,
+} from "./helpers/sidebarMocks";
 
 test("arrow keys move focus through the session list and Enter opens the focused session", async ({ page }) => {
   await installSidebarMocks(page, {
@@ -300,9 +305,9 @@ test("the Snoozed & archived toggle is a header for the arrow keys", async ({ pa
 test.describe("Archive all that empties a Group", () => {
   // `fields` is merged into each list response, so an archive shows up on the next refresh.
   // `hold` keeps an archive reply back until released.
-  async function setup(page: Page, sessions: MockSessionInput[], hold?: Promise<void>) {
+  async function setup(page: Page, sessions: MockSessionInput[], hold?: Promise<void>, view?: SidebarView) {
     // Repository headers in the order given, rather than newest first.
-    await installSidebarMocks(page, { sessions, repositoryOrder: sessions.map((s) => s.project_path) });
+    await installSidebarMocks(page, { sessions, repositoryOrder: sessions.map((s) => s.project_path), view });
     await page.route("**/api/sessions/*/archive", async (r) => {
       const id = new URL(r.request().url()).pathname.split("/")[3];
       await hold;
@@ -359,6 +364,18 @@ test.describe("Archive all that empties a Group", () => {
     // repo-x's header goes with its only subgroup; focus lands on the nearest Group header above.
     await expect(parentX).toHaveCount(0);
     await expect(childW).toBeFocused();
+  });
+
+  test("moves focus to the remaining session row once the last named Group goes", async ({ page }) => {
+    await setup(page, [one("s-u", "repo-u"), { ...one("s-g", "repo-g"), group: "g-only" }], undefined, {
+      group_by: "group",
+      sort: "custom",
+    });
+    const named = page.locator('[data-testid="sidebar-group-header"][data-group-id="g-only"] button[aria-expanded]');
+    await archiveAll(page, named.first(), "s-g");
+    // The lone Ungrouped left is headerless, so no Group header remains to take focus.
+    await expect(page.getByTestId("sidebar-group-header")).toHaveCount(0);
+    await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "repo-u-only" })).toBeFocused();
   });
 
   test("leaves focus alone when it moved before the Group emptied", async ({ page }) => {
