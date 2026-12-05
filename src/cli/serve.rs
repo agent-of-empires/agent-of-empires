@@ -685,6 +685,8 @@ fn lock_serve_state_for_recovery() -> Result<std::fs::File> {
 pub struct ServeStartup {
     lock: ServeLock,
     transaction: crate::daemon::lifecycle::Transaction,
+    /// Accepted at the hooks prompt, written once migrations have run.
+    approve_hooks: bool,
 }
 
 impl ServeStartup {
@@ -697,7 +699,11 @@ impl ServeStartup {
             false,
             &self.transaction,
             &self.lock,
-        )
+        )?;
+        if self.approve_hooks {
+            crate::session::update_app_state(|state| state.has_acknowledged_agent_hooks = true)?;
+        }
+        Ok(())
     }
 }
 
@@ -713,6 +719,7 @@ pub async fn lock_for_startup(
     }
     // Asked before the lifecycle lock, which other launches wait on. Never while the TUI
     // owns the terminal: its raw mode and input reader would swallow the answer.
+    let mut approve_hooks = false;
     if announce && !args.daemon_child {
         let core_only = args.core_only;
         let starts = tokio::task::spawn_blocking(move || {
@@ -727,7 +734,7 @@ pub async fn lock_for_startup(
         })
         .await?;
         if starts {
-            crate::cli::hooks::offer_approval(profile)?;
+            approve_hooks = crate::cli::hooks::offer_approval(profile)?;
         }
     }
     let mut transaction = if args.daemon_child {
@@ -773,7 +780,11 @@ pub async fn lock_for_startup(
     let lock = try_lock_serve()?.context(
         "another aoe serve or `aoe migrate` is starting or running; retry once it finishes",
     )?;
-    Ok(Some(ServeStartup { lock, transaction }))
+    Ok(Some(ServeStartup {
+        lock,
+        transaction,
+        approve_hooks,
+    }))
 }
 
 /// Whether this launch would start a Daemon rather than stop at the one already running,
@@ -1823,6 +1834,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let ServeStartup {
         lock: serve_lock,
         transaction,
+        ..
     } = startup;
 
     let auth_mode = validate_launch_args(profile, &args).await?;
@@ -2225,7 +2237,9 @@ pub(crate) async fn start_dashboard_for_tui(
                 Ok::<_, anyhow::Error>(startup)
             })
             .await??;
-            let ServeStartup { lock, transaction } = startup;
+            let ServeStartup {
+                lock, transaction, ..
+            } = startup;
             validate_launch_args(profile, &args).await?;
             drop(lock);
             start_daemon(profile, &args, &transaction, false).await?;
@@ -5659,6 +5673,29 @@ mod tests {
             record.as_object_mut().unwrap().remove("has_passphrase");
         }
         record
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_accepted_hooks_prompt_is_recorded_after_legacy_app_state_moves() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        std::fs::write(app.join(".schema_version"), "20")?;
+        std::fs::write(
+            app.join("config.toml"),
+            "[app_state]\nhas_seen_welcome = true\n",
+        )?;
+        let startup = ServeStartup {
+            transaction: crate::daemon::lifecycle::Transaction::acquire().await?,
+            lock: try_lock_serve()?.context("serve lock")?,
+            approve_hooks: true,
+        };
+        tokio::task::spawn_blocking(move || startup.run_migrations(None)).await??;
+        let state = crate::session::config::AppStateConfig::load()?;
+        assert!(state.has_seen_welcome, "v021 moved the legacy table first");
+        assert!(state.has_acknowledged_agent_hooks);
+        Ok(())
     }
 
     #[tokio::test]

@@ -90,12 +90,14 @@ fn installs_hooks(profile: &str) -> bool {
 }
 
 /// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
-/// unapproved hooks. Enter accepts; end of input declines, and the web can still approve later.
-/// An unreadable config skips the question rather than stopping `aoe serve`.
-pub fn offer_approval(profile: &str) -> Result<()> {
+/// unapproved hooks, and returns whether the user accepted. Enter accepts; end of input
+/// declines, and the web can still approve later. An unreadable config skips the question
+/// rather than stopping `aoe serve`. The caller records an approval after startup
+/// migrations, which may still have to move legacy app state.
+pub fn offer_approval(profile: &str) -> Result<bool> {
     use std::io::{BufRead, IsTerminal, Write};
     if !std::io::stdin().is_terminal() || approved().unwrap_or(true) || !installs_hooks(profile) {
-        return Ok(());
+        return Ok(false);
     }
     print!(
         "Let aoe add agent hooks to your agents' settings so it can tell when a session \
@@ -105,15 +107,12 @@ pub fn offer_approval(profile: &str) -> Result<()> {
     let mut answer = String::new();
     if std::io::stdin().lock().read_line(&mut answer)? == 0 {
         println!();
-        return Ok(());
+        return Ok(false);
     }
-    if matches!(
+    Ok(matches!(
         answer.trim().to_ascii_lowercase().as_str(),
         "" | "y" | "yes"
-    ) {
-        update_app_state(|state| state.has_acknowledged_agent_hooks = true)?;
-    }
-    Ok(())
+    ))
 }
 
 /// The disclosure of every tool that installs hooks or declares a trust file, and
