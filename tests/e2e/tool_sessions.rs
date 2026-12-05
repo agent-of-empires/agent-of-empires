@@ -1131,6 +1131,7 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
 fn native_agent_attach_survives_daemon_stop() {
     use crate::harness::wait_until;
     use agent_of_empires::tmux::Session;
+    use fs2::FileExt;
 
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("native_attach_daemon_stop");
@@ -1161,38 +1162,66 @@ done
     h.wait_for_runtime_ready();
 
     let target = format!("={}", Session::generate_name(&id, title));
-    let client_pid = || {
+    let native_client = || {
         let output = h
             .tmux()
-            .args(["list-clients", "-t", &target, "-F", "#{client_pid}"])
+            .args([
+                "list-clients",
+                "-t",
+                &target,
+                "-F",
+                "#{client_pid} #{client_name}",
+            ])
             .output()
             .expect("list clients on the harness socket");
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned());
         }
         let clients = String::from_utf8_lossy(&output.stdout);
-        clients
+        let (pid, name) = clients
             .trim()
-            .parse::<u32>()
-            .map_err(|_| format!("expected one native client on {target}, got {clients:?}"))
+            .split_once(' ')
+            .filter(|(_, name)| !name.is_empty() && !name.contains('\n'))
+            .ok_or_else(|| format!("expected one native client on {target}, got {clients:?}"))?;
+        let pid = pid.parse::<u32>().map_err(|error| error.to_string())?;
+        Ok((pid, name.to_owned()))
     };
     let resume = h.terminal_resume_sequence();
     h.send_keys_unfenced("Enter");
     let attached = wait_until(
         Duration::from_secs(10),
         Duration::from_millis(20),
-        client_pid,
+        native_client,
     );
     h.wait_for("HANDOFF_CHILD_READY");
 
+    let app = app_dir_in(h.home_path());
+    let daemon_pid: u32 = fs::read_to_string(app.join("serve.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let lifetime = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(app.join("daemon/lifetime.lock"))
+        .unwrap();
+    assert_eq!(
+        lifetime.try_lock_exclusive().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     let stopped = h.run_cli_ok(&["serve", "--stop"]);
     assert!(
-        stopped.contains("Stopped aoe serve daemon (PID "),
+        stopped.contains(&format!("Stopped aoe serve daemon (PID {daemon_pid})")),
         "{stopped}"
     );
+    lifetime
+        .try_lock_exclusive()
+        .expect("stopped Daemon still owns the harness namespace");
+    drop(lifetime);
     assert_eq!(
-        client_pid(),
-        Ok(attached),
+        native_client().as_ref(),
+        Ok(&attached),
         "native client changed after stop"
     );
     let input = "native-input-after-daemon-stop";
@@ -1200,10 +1229,28 @@ done
     h.send_keys_unfenced("Enter");
     wait_for_file_contents(&receipt, Duration::from_secs(10));
 
-    h.send_keys_unfenced("C-b");
-    h.send_keys_unfenced("d");
+    assert_eq!(
+        native_client().as_ref(),
+        Ok(&attached),
+        "native client changed before detach"
+    );
+    let detached = h
+        .tmux()
+        .args(["detach-client", "-t", &attached.1])
+        .output()
+        .expect("detach native client");
+    assert!(
+        detached.status.success(),
+        "detach native client {attached:?}: {}",
+        String::from_utf8_lossy(&detached.stderr)
+    );
     h.wait_for_terminal_resume(resume);
     h.wait_for("[ r Reconnect ]");
+    assert_eq!(
+        h.terminal_resume_sequence(),
+        resume + 1,
+        "unexpected terminal handoff before returning to Home"
+    );
     let screen = h.capture_screen();
     assert!(
         screen.contains("[ r Reconnect ]") && !screen.contains(title),
