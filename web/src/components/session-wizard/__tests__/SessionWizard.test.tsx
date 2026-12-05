@@ -986,6 +986,23 @@ describe("SessionWizard create progress", () => {
     vi.mocked(fetchCreateProgress).mockResolvedValue(null);
   });
 
+  it("a naming answer that lands after the create settled opens nothing", async () => {
+    const created = deferred();
+    const named = deferred();
+    createSession.mockReturnValueOnce(created.promise);
+    vi.mocked(fetchCreateProgress).mockReturnValueOnce(named.promise as never);
+    const { onCreated } = renderWizard();
+    await launch();
+    await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalled());
+    await act(async () => {
+      created.resolve({ ok: true, session: { id: "s1" } });
+      named.resolve({ stage: "preparing", hook: null, output: [], session_id: "s1" });
+    });
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith({ id: "s1" }));
+    expect(onOpenCreating).not.toHaveBeenCalled();
+    expect(creatingSession("s1")).toBeUndefined();
+  });
+
   it("retries a dropped request with the same idempotency key", async () => {
     createSession
       .mockResolvedValueOnce({ ok: false, error: "Network error", network: true })
@@ -1044,6 +1061,19 @@ describe("SessionWizard unknown create outcome", () => {
     } finally {
       Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => true });
     }
+  });
+
+  it("giving up on an opened Session's create lets that Session's view ask the Daemon", async () => {
+    createSession.mockResolvedValue(LOST);
+    renderWizard();
+    await launch();
+    await sessionOpens();
+    expect(creatingSession("s1")).toBeDefined();
+
+    vi.setSystemTime(Date.now() + DAY_MS + 1_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(expect.stringMatching(/Gave up waiting/)));
+    expect(creatingSession("s1")).toBeUndefined();
   });
 
   it("does not resend an unknown outcome from Launch once its replay window has passed", async () => {

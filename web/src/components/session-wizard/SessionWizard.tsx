@@ -554,8 +554,9 @@ export function SessionWizard({
     },
     [plain],
   );
+  // Runs once: after that the stored draft may be a newer form's.
   const dropDraft = () => {
-    if (!plain) return;
+    if (!plain || draftDoneRef.current) return;
     draftDoneRef.current = true;
     clearDraft();
   };
@@ -798,7 +799,8 @@ export function SessionWizard({
   // The Session the running create opened, which the wizard no longer waits on.
   const openedIdRef = useRef<string | null>(null);
   const openCreating = (id: string, key: string) => {
-    if (!onOpenCreating || backgroundRef.current || unmountedRef.current) return;
+    // A naming answer that lands after the create settled would register an entry nothing removes.
+    if (!onOpenCreating || backgroundRef.current || unmountedRef.current || progressKeyRef.current !== key) return;
     backgroundRef.current = true;
     openedIdRef.current = id;
     noteCreatingSession(id, { key, waitingForUpdate: waitingForUpdateRef.current, progress: lastProgressRef.current });
@@ -959,9 +961,14 @@ export function SessionWizard({
       // Checked before every send, the first included, since a resumed request can be old
       // and the waits below are unbounded: past the replay window, stop without sending.
       const expired = () => !!key && isPendingCreateExpired(since);
+      // The opened Session's view then asks the Daemon instead of waiting on this create.
+      const settle = () => {
+        setProgressKey(null);
+        if (openedIdRef.current) forgetCreatingSession(openedIdRef.current);
+      };
       const giveUp = () => {
         if (key) resolvePendingCreate(key);
-        setProgressKey(null);
+        settle();
         if (backgroundRef.current) {
           toastBus.handler?.error(PENDING_CREATE_EXPIRED_MESSAGE);
         } else {
@@ -990,8 +997,7 @@ export function SessionWizard({
         if (expired()) return giveUp();
         result = await send(true);
       }
-      setProgressKey(null);
-      if (openedIdRef.current) forgetCreatingSession(openedIdRef.current);
+      settle();
       const background = backgroundRef.current;
       // No answer is not a refusal: the detached server create may still finish, so
       // keep the key and reconcile under it rather than report a failure.
