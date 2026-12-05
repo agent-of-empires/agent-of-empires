@@ -64,6 +64,8 @@ tar -xzf "$TARBALL" -C "$TMP/pkg"
 [ -f "$TMP/pkg/$NAME" ] || fail "binary $NAME missing from tarball"
 [ -x "$BIN" ] || fail "$NAME is not executable in the tarball"
 [ -f "$TMP/pkg/LICENSE" ] || fail "LICENSE missing from tarball"
+[ -f "$TMP/pkg/THIRD_PARTY_NOTICES.md" ] || fail "THIRD_PARTY_NOTICES.md missing from tarball"
+[ -n "$(ls -A "$TMP/pkg/licenses" 2>/dev/null)" ] || fail "licenses/ missing or empty in the tarball"
 
 echo "== --version"
 OUT="$(aoe --version)"
