@@ -256,6 +256,9 @@ pub struct FieldDescriptor {
     /// One user-facing line for the row; the doc-comment `description` stays for developers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Web dashboard tab id overriding the section's tab; unknown ids fall back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_tab: Option<String>,
     pub widget: WidgetKind,
     pub web_write: WebWritePolicy,
     #[serde(skip)]
@@ -276,7 +279,7 @@ pub struct FieldDescriptor {
     /// restarts; both surfaces tag it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
-    /// Manifest default for plugin fields; core fields always have a value in `Config`.
+    /// Plugin fields: the manifest default. Core fields: the section's `Default` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,
     /// Plugin field that can also be set per registered project.

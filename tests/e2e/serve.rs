@@ -662,7 +662,7 @@ async fn native_creation_hooks_preserve_borrowed_scratch_resources() {
         .output()
         .is_err()
     {
-        eprintln!("Skipping test: curl unavailable");
+        agent_of_empires::test_require::skip_or_fail("curl unavailable");
         return;
     }
     let real_git = which::which("git").expect("git is available");
@@ -1350,7 +1350,7 @@ async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
         .output()
         .is_err()
     {
-        eprintln!("Skipping test: curl unavailable");
+        agent_of_empires::test_require::skip_or_fail("curl unavailable");
         return;
     }
     for operation in ["ensure", "start"] {

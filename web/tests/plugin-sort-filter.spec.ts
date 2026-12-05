@@ -125,9 +125,10 @@ test.describe("Plugin sort-key and filter-facet slots (#2401)", () => {
     // A plugin filter-facet filters rows by filter_values.
     await expect(page.locator("[data-testid='sidebar-session-row']")).toHaveCount(3, { timeout: 8000 });
 
-    // Open the facet panel and select "running".
+    // Facets are sections of the filter bar's Filter menu; select "running".
     await page.locator(TOGGLE).click();
-    await page.locator("[data-testid='sidebar-facet-toggle']").click();
+    await page.locator("[data-testid='sidebar-filter-toggle']").click();
+    await page.locator("[data-testid='sidebar-filter-menu']").click();
     await page.locator("[data-testid='sidebar-facet-option-by-status-running']").click();
 
     // Only the two running sessions remain (high, mid); idle low-ws drops.
@@ -143,6 +144,6 @@ test.describe("Plugin sort-key and filter-facet slots (#2401)", () => {
     // A facet no row matches says so without pointing at Needs you.
     await page.locator("[data-testid='sidebar-facet-option-by-status-failed']").click();
     await expect(page.getByText("No Sessions match")).toBeVisible();
-    await expect(page.getByText("Nothing passes the plugin filters.")).toBeVisible();
+    await expect(page.getByText("Nothing passes the filters.")).toBeVisible();
   });
 });

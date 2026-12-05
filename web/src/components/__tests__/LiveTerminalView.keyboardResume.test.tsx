@@ -2,13 +2,14 @@
 
 import type { ComponentProps, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
 import type { TypedLineEvent } from "../../lib/typedLine";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
+import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
 const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown }));
@@ -595,6 +596,91 @@ describe("LiveTerminalView typing bar without a key row", () => {
       await screen.findByRole("button", { name: "Message row title" });
       expect(document.querySelector("[data-terminal-toolbar]")).toBeNull();
       expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(true);
+    } finally {
+      localStorage.removeItem("aoe-web-settings");
+    }
+  });
+});
+
+describe("LiveTerminalView key bar setting", () => {
+  it("shows the key row always, or only while the keyboard is up, and the typing bar keeps the row's gap without it", async () => {
+    type Step = "focus" | "keyboard up" | "keyboard down" | "proxy focus" | "proxy blur";
+    // (case, Key bar, steps, key row shown)
+    const cases: [string, MobileKeyBar, Step[], boolean][] = [
+      ["always, keyboard down", "always", [], true],
+      ["only with keyboard, keyboard down", "keyboard", [], false],
+      ["only with keyboard, tapped before the keyboard reports", "keyboard", ["focus"], true],
+      ["only with keyboard, keyboard up", "keyboard", ["focus", "keyboard up"], true],
+      // A hardware keyboard never opens the soft one; on iOS it types through App's proxy.
+      ["only with keyboard, a hardware keyboard typing through App's proxy", "keyboard", ["proxy focus"], true],
+      ["only with keyboard, App's proxy loses focus", "keyboard", ["proxy focus", "proxy blur"], false],
+      [
+        "only with keyboard, closed by Android's back gesture with focus kept",
+        "keyboard",
+        ["focus", "keyboard up", "keyboard down"],
+        false,
+      ],
+      [
+        "always, closed by Android's back gesture with focus kept",
+        "always",
+        ["focus", "keyboard up", "keyboard down"],
+        true,
+      ],
+    ];
+    for (const [name, mode, steps, shown] of cases) {
+      const vv = stubViewport();
+      render(
+        <MobileKeyBarContext.Provider value={mode}>
+          <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
+        </MobileKeyBarContext.Provider>,
+      );
+      await screen.findByRole("button", { name: "Message row title" });
+      const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"] });
+      for (const step of steps) {
+        act(() => {
+          if (step === "focus") input.focus();
+          else if (step === "proxy focus" || step === "proxy blur") terminal.onProxyFocusChange(step === "proxy focus");
+          else {
+            vv.height = step === "keyboard up" ? KEYBOARD_UP_HEIGHT : FULL_HEIGHT;
+            vv.dispatchEvent(new Event("resize"));
+            vi.advanceTimersByTime(1000);
+          }
+        });
+      }
+      expect(document.querySelector("[data-terminal-toolbar]") !== null, name).toBe(shown);
+      const bar = document.querySelector("[data-terminal-typing-bar]");
+      expect(bar, name).not.toBeNull();
+      expect(bar!.hasAttribute("data-bottom-edge"), `${name}: the bar holds the bottom gap`).toBe(!shown);
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps Compose in the typing bar while a row with Compose is hidden, and leaves it to the row when shown", async () => {
+    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["esc", "compose"] }));
+    try {
+      // (case, Key bar, key row shown)
+      const cases: [string, MobileKeyBar, boolean][] = [
+        ["only with keyboard, keyboard closed", "keyboard", false],
+        ["always", "always", true],
+      ];
+      for (const [name, mode, rowShown] of cases) {
+        render(
+          <MobileKeyBarContext.Provider value={mode}>
+            <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
+          </MobileKeyBarContext.Provider>,
+        );
+        await screen.findByRole("button", { name: "Message row title" });
+        const row = document.querySelector("[data-terminal-toolbar]");
+        expect(row !== null, name).toBe(rowShown);
+        const bar = document.querySelector<HTMLElement>("[data-terminal-typing-bar]")!;
+        expect(within(bar).queryByRole("button", { name: "Compose" }) !== null, `${name}: the bar's Compose`).toBe(
+          !rowShown,
+        );
+        expect(screen.getAllByRole("button", { name: "Compose" }), `${name}: one Compose control`).toHaveLength(1);
+        cleanup();
+      }
     } finally {
       localStorage.removeItem("aoe-web-settings");
     }

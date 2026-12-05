@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MobileKeysSettings } from "../MobileKeysSettings";
-import { DEFAULT_TOOLBAR_KEYS, MAX_TOOLBAR_KEYS } from "../../../lib/terminalToolbarKeys";
+import { DEFAULT_TOOLBAR_KEYS, MAX_TOOLBAR_KEYS, TOOLBAR_KEYS_REVISION } from "../../../lib/terminalToolbarKeys";
 
 const KEY = "aoe-web-settings";
 
@@ -22,16 +22,42 @@ beforeEach(() => {
 describe("MobileKeysSettings", () => {
   it("edits the row: remove, reorder, add, and reset", () => {
     render(<MobileKeysSettings />);
-    expect(rowLabels()).toEqual(["EscEscape", "TabTab", "CtrlCtrl", "PastePaste from clipboard", "ComposeCompose"]);
+    expect(rowLabels()).toEqual(["EscEscape", "TabTab", "CtrlCtrl", "PastePaste from clipboard"]);
     expect(screen.getByLabelText("Move Escape up")).toHaveProperty("disabled", true);
 
     fireEvent.click(screen.getByLabelText("Remove Paste from clipboard"));
+    fireEvent.click(screen.getByLabelText("Add Compose"));
     fireEvent.click(screen.getByLabelText("Move Compose up"));
     fireEvent.click(screen.getByLabelText("Add Enter"));
     expect(stored().mobileToolbarKeys).toEqual(["esc", "tab", "compose", "ctrl", "enter"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
     expect(stored().mobileToolbarKeys).toEqual(DEFAULT_TOOLBAR_KEYS);
+  });
+
+  it.each([
+    {
+      case: "a past default saved before revisions",
+      stored: { revision: undefined, keys: ["esc", "tab", "ctrl", "paste", "compose"] },
+      shown: DEFAULT_TOOLBAR_KEYS,
+    },
+    {
+      case: "the same row saved at the current revision",
+      stored: { revision: TOOLBAR_KEYS_REVISION, keys: ["esc", "tab", "ctrl", "paste", "compose"] },
+      shown: ["esc", "tab", "ctrl", "paste", "compose"],
+    },
+    {
+      case: "a customised row saved before revisions",
+      stored: { revision: undefined, keys: ["esc", "compose"] },
+      shown: ["esc", "compose"],
+    },
+  ])("upgrades $case only if it equals a past default, and stores the revision", ({ stored: row, shown }) => {
+    seed({ mobileToolbarKeys: row.keys, mobileToolbarKeysRevision: row.revision, showArrowJoystick: true });
+    render(<MobileKeysSettings />);
+    expect(rowLabels()).toHaveLength(shown.length);
+    fireEvent.click(screen.getByRole("checkbox", { name: /joystick/i }));
+    expect(stored().mobileToolbarKeys).toEqual(shown);
+    expect(stored().mobileToolbarKeysRevision).toBe(TOOLBAR_KEYS_REVISION);
   });
 
   it("caps the row, and drops unknown or repeated stored ids", () => {

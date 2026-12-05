@@ -52,6 +52,7 @@ async function setup(page: Page, includeSibling = false) {
   // The daemon owns the send / queue decision (Tier 3): the first prompt opens
   // the turn and every follow-up parks behind it. Registered after the shared
   // acp/** route so it wins Playwright's reverse-registration-order matching.
+  await page.route(/\/api\/sessions\/[^/]+\/queue\/[^/]+$/, (r) => r.fulfill({ status: 204 }));
   let promptPosts = 0;
   await page.route(/\/acp\/prompt(\?|$)/, (r) => {
     promptPosts += 1;

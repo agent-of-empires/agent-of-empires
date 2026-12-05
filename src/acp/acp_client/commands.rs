@@ -16,12 +16,16 @@ use super::reset::ResetSessionOutcome;
 pub(super) struct PromptInput {
     pub(super) blocks: Vec<ContentBlock>,
     pub(super) attachments: Vec<PromptAttachmentRef>,
+    /// What the user typed when `blocks` carry more (default instructions).
+    pub(super) original: Option<String>,
 }
 
 impl PromptInput {
     /// The text the retry pill shows and resends.
     pub(super) fn text(&self) -> String {
-        super::steer::first_text_block(&self.blocks)
+        self.original
+            .clone()
+            .unwrap_or_else(|| super::steer::first_text_block(&self.blocks))
     }
 }
 
@@ -31,6 +35,7 @@ impl From<Vec<ContentBlock>> for PromptInput {
         Self {
             blocks,
             attachments: Vec::new(),
+            original: None,
         }
     }
 }

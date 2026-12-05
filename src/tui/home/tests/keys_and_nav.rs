@@ -1095,6 +1095,7 @@ fn test_n_opens_new_dialog() {
 #[serial]
 async fn test_b_opens_project_add_flow_when_no_projects() {
     if which::which("tmux").is_err() {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let mut env = create_test_env_empty();

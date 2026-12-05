@@ -143,6 +143,18 @@ pub(crate) fn fake_sandbox_pin(
     (pin, calls)
 }
 
+/// A sandbox launch record, as a launch AoE prepared without a native
+/// execution leaves it.
+pub(crate) fn sandbox_launch_record(
+    root: &Path,
+    launch_id: &str,
+) -> super::instance::SandboxLaunch {
+    super::instance::SandboxLaunch {
+        launch_id: launch_id.to_owned(),
+        container: crate::containers::launch_stop::fake_container(root, "docker", ""),
+    }
+}
+
 /// Writes an executable stub named `name` into `dir`, for a structured create to find
 /// on hosts without the real ACP adapter (CI runners). It speaks no ACP.
 pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {
@@ -188,6 +200,22 @@ pub(crate) fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     fake_container_runtime(
         root,
         "case \"$*\" in --version|info|'system status') exit 0;; esac\n",
+    )
+}
+
+/// As [`probing_container_runtime`], except every session container already exists, built for
+/// `agent_tool` and `running` or stopped; any other call is logged and fails.
+#[cfg(unix)]
+pub(crate) fn existing_container_runtime(
+    root: &Path,
+    agent_tool: &str,
+    running: bool,
+) -> (EnvGuard, PathBuf) {
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; esac\n"
+        ),
     )
 }
 

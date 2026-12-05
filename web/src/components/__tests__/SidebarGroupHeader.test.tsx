@@ -10,7 +10,7 @@ import { MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { PluginUiProvider } from "../../lib/pluginUiContext";
 import type { PluginUiEntry } from "../../lib/api";
 import type { SessionStatus, Workspace } from "../../lib/types";
-import { makeSession, makeWorkspace } from "./fixtures";
+import { appEscape, makeSession, makeWorkspace } from "./fixtures";
 
 const { entriesRef } = vi.hoisted(() => ({ entriesRef: { current: [] as PluginUiEntry[] } }));
 vi.mock("../../hooks/usePluginUiState", () => ({
@@ -103,49 +103,73 @@ describe("SidebarGroupHeader", () => {
     expect(text("sidebar-group-session-count")).toBe(count);
   });
 
+  // (case, workspaces, red badge, its tooltip, amber waiting count): Waiting has its own pill.
   it.each([
     [
       "Waiting and Error sessions",
       views(workspace("a", ["Waiting", "Running"]), workspace("b", ["Error"])),
-      "2",
-      "2 Sessions need attention · 1 has an error",
+      "1",
+      "1 Session has an error",
+      "1",
     ],
     [
       "mixed, with two errors",
       views(workspace("a", ["Waiting", "Error"]), workspace("b", ["Error"])),
-      "3",
-      "3 Sessions need attention · 2 have errors",
+      "2",
+      "2 Sessions have errors",
+      "1",
     ],
-    ["one Error session", views(workspace("b", ["Error"])), "1", "1 Session has an error"],
+    ["one Error session", views(workspace("b", ["Error"])), "1", "1 Session has an error", undefined],
     [
       "only Error sessions",
       views(workspace("a", ["Error", "Idle"]), workspace("b", ["Error"])),
       "2",
       "2 Sessions have errors",
+      undefined,
     ],
-    ["only Waiting sessions", views(workspace("a", ["Waiting", "Waiting"])), "2", "2 Sessions need attention"],
+    ["only Waiting sessions", views(workspace("a", ["Waiting", "Waiting"])), undefined, undefined, "2"],
     // An archived Error session counts toward neither.
     [
       "Waiting plus an archived Error",
       views(workspace("a", ["Waiting"]), workspace("arch", ["Error"], "archived")),
+      undefined,
+      undefined,
       "1",
-      "1 Session needs attention",
     ],
-    ["nothing needing attention", views(workspace("w1", idle(3))), undefined, undefined],
+    ["nothing needing attention", views(workspace("w1", idle(3))), undefined, undefined, undefined],
     // Sunk wins over Waiting.
     [
       "waiting but archived sessions",
       views(workspace("arch", ["Waiting", "Waiting"], "archived")),
       undefined,
       undefined,
+      undefined,
     ],
-  ])("attention badge for %s is %s", (_n, workspaces, badge, tooltip) => {
+  ])("attention badges for %s", (_n, workspaces, badge, tooltip, waiting) => {
     renderHeader({ group: group({ workspaces }) });
     expect(text("sidebar-group-attention-badge")).toBe(badge);
+    const pill = screen.queryByTestId("sidebar-group-waiting-badge");
+    expect(pill?.querySelector(".sr-only")?.textContent).toBe(waiting && `${waiting} waiting for you`);
+    // Inside the header's button, so a collapsed group still shows it and names it.
+    if (waiting) {
+      const button = pill!.closest("button");
+      expect(button).not.toBeNull();
+      expect(button!.getAttribute("aria-expanded")).not.toBeNull();
+      fireEvent.mouseEnter(pill!.parentElement!);
+      expect(screen.getByRole("tooltip").textContent).toBe(`${waiting} waiting for you`);
+      fireEvent.mouseLeave(pill!.parentElement!);
+    }
     if (tooltip) {
       fireEvent.mouseEnter(screen.getByTestId("sidebar-group-attention-badge").parentElement!);
       expect(screen.getByRole("tooltip").textContent).toBe(tooltip);
     }
+  });
+
+  it("a filter hides a waiting Session from both pills", () => {
+    const workspaces = views(workspace("a", ["Waiting"]), workspace("b", ["Error"]));
+    renderHeader({ group: group({ workspaces }), rows: workspaces.slice(1) });
+    expect(text("sidebar-group-attention-badge"), "a filter hides a waiting Session from both pills").toBe("1");
+    expect(screen.queryByTestId("sidebar-group-waiting-badge")).toBeNull();
   });
 
   it.each([
@@ -271,6 +295,15 @@ describe("SidebarGroupHeader", () => {
     expect(screen.getByTestId("sidebar-group-header").getAttribute("data-draggable")).toBe("true");
     rerender({});
     expect(screen.getByTestId("sidebar-group-header").getAttribute("data-draggable")).toBeNull();
+  });
+
+  it("keeps Escape in its open menu to the menu", () => {
+    const onEscape = appEscape();
+    renderHeader({ onPin: vi.fn() });
+    fireEvent.contextMenu(screen.getByTestId("sidebar-group-header"));
+    fireEvent.keyDown(screen.getByTestId("sidebar-group-context-menu-pin"), { key: "Escape" });
+    expect(screen.queryByTestId("sidebar-group-context-menu")).toBeNull();
+    expect(onEscape).not.toHaveBeenCalled();
   });
 
   it("offers 'Edit settings' for the synthetic Scratch group despite capabilities.create being 'generic'", () => {

@@ -39,6 +39,8 @@ const SWEEP_BUDGET_MS = 8 * 60 * 1000;
 // last change on the default branch is outdated.
 const GUARD_INPUTS = ['.github/scripts/self-merge-guard.cjs', '.github/CODEOWNERS'];
 const DECISIONS = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
+// Every failure only an approval can clear contains this, and no other does.
+const NEEDS_APPROVAL = 'needs a code-owner approval';
 
 function latestBy(reviews, keep) {
   const latest = new Map();
@@ -107,9 +109,9 @@ function evaluate({ author, title, labels, headSha, reviews, comments, writers, 
     writers.has(r.user.login));
   if (approved) return failures;
   failures.push(...gated.map(p =>
-    `${p} changes CI or the guard, which always needs a code-owner approval, with or without the \`${LANE_LABEL}\` label`));
-  if (truncated) failures.push(`only ${listedFiles} of ${changedFiles} changed files could be listed`);
-  if (!lane) return [...failures, `needs a code-owner approval from a writer on head ${headSha}`];
+    `${p} changes CI or the guard, which always ${NEEDS_APPROVAL}, with or without the \`${LANE_LABEL}\` label`));
+  if (truncated) failures.push(`only ${listedFiles} of ${changedFiles} changed files could be listed, so the PR ${NEEDS_APPROVAL}`);
+  if (!lane) return [...failures, `${NEEDS_APPROVAL} from a writer on head ${headSha}`];
 
   if (!LANE_TITLE.test(title)) failures.push('only a fix, test or docs title without `!` may self-merge');
   const [latest] = latestBy(reviews, r => r.user?.login === CODERABBIT && r.commit_id === headSha);
@@ -122,7 +124,7 @@ function evaluate({ author, title, labels, headSha, reviews, comments, writers, 
     const team = SUPPLY_CHAIN_FILES.includes(path)
       ? 'the supply chain'
       : ownersOf(codeowners, path).find(o => LANE_EXCLUDED_TEAMS.includes(o));
-    if (team) failures.push(`${path} belongs to ${team} and needs approval`);
+    if (team) failures.push(`${path} belongs to ${team} and ${NEEDS_APPROVAL}`);
   }
   return failures;
 }
@@ -236,7 +238,10 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
   if (!lane && !failures.length) {
     core.info(`PR #${number} is not in the self-merge lane; ordinary review rules apply.`);
   } else if (failures.length) {
-    core.setFailed(`${CHECK_NAME} not satisfied:\n- ${failures.join('\n- ')}`);
+    const waiting = failures.every(f => f.includes(NEEDS_APPROVAL));
+    if (waiting) core.setOutput('approval_only', 'true');
+    const headline = waiting ? 'Waiting for code-owner approval' : `${CHECK_NAME} not satisfied`;
+    core.setFailed(`${headline}:\n- ${failures.join('\n- ')}`);
   } else {
     core.info(`${CHECK_NAME} satisfied.`);
   }
@@ -265,16 +270,10 @@ const PR_FIELDS = `
   number isDraft headRefOid author { login } labels(first: 100) { nodes { name } }
   latestReviews(first: 100) { nodes { submittedAt } }
   comments(first: 100) { nodes { ${COMMENT_TIMES} } pageInfo { hasNextPage endCursor } }
-  timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }
-  commits(last: 1) { nodes { commit { oid
-    checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
-      workflowRun { event file { path } }
-      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
-    } }
-  } } }`;
+  timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }`;
 
-function guardFacts(node) {
-  const commit = node.commits.nodes[0]?.commit;
+// Facts of PR `node`, whose head carries the Actions check suites `suites`.
+function guardFacts(node, suites = []) {
   return {
     number: node.number,
     isDraft: node.isDraft,
@@ -283,20 +282,36 @@ function guardFacts(node) {
     latestReviewAt: [...node.latestReviews.nodes.map(n => n.submittedAt), node.timelineItems.nodes[0]?.createdAt,
       ...node.comments.nodes.filter(c => actor(c.author) === CODERABBIT).map(c => c.lastEditedAt ?? c.createdAt)]
       .filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
-    guardRuns: (commit?.checkSuites.nodes ?? []).flatMap(s => s.checkRuns.nodes.map(r => ({
-      ...r, headSha: commit.oid, event: s.workflowRun?.event, path: s.workflowRun?.file?.path,
+    guardRuns: suites.flatMap(s => s.checkRuns.nodes.map(r => ({
+      ...r, headSha: node.headRefOid, event: s.workflowRun?.event, path: s.workflowRun?.file?.path,
     }))),
   };
 }
 
+// Read per head: nested in a page of PRs, these suites exceed GraphQL's resource limits.
+async function headSuites(github, context, sha) {
+  const { repository } = await github.graphql(`
+    query($owner: String!, $repo: String!, $sha: GitObjectID!) {
+      repository(owner: $owner, name: $repo) { object(oid: $sha) { ... on Commit {
+        checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
+          workflowRun { event file { path } }
+          checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
+        } }
+      } } }
+    }`, { ...context.repo, sha });
+  return repository.object?.checkSuites.nodes ?? [];
+}
+
 // guardFacts of `node` once its comments past the first page are read, so a
-// CodeRabbit summary on any page counts, as it does in issueComments.
+// CodeRabbit summary on any page counts, as it does in issueComments. A draft
+// needs no guard result, so its suites are not read.
 async function pagedGuardFacts(github, context, node) {
   const { nodes, pageInfo } = node.comments;
   const rest = pageInfo.hasNextPage
     ? await pageComments(github, context, node.number, COMMENT_TIMES, pageInfo.endCursor)
     : [];
-  return guardFacts({ ...node, comments: { nodes: [...nodes, ...rest] } });
+  const suites = node.isDraft ? [] : await headSuites(github, context, node.headRefOid);
+  return guardFacts({ ...node, comments: { nodes: [...nodes, ...rest] } }, suites);
 }
 
 async function openPrFacts(github, context) {

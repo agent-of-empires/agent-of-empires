@@ -18,6 +18,11 @@ chrome = [
   '(?i)^[\x{2714}\x{2713}](?:.*update.*(?:restart|installed)|.*(?:restart|installed).*update)',
 ]
 
+# The mode footer under the input box: `⏵⏵ auto mode on (shift+tab to cycle) · ← for agents`. The label
+# ends at " on"; a footer with no label (`⏸ shift+tab to cycle`) reads as no mode.
+[mode]
+line = '^(?:\x{23F5}\x{23F5}|\x{23F8})\s+(?P<label>[^(\x{00B7}]*?\son)(?:\s|$)'
+
 # The terminal title Claude publishes over OSC: a braille or half-circle spinner
 # frame while a turn runs, a static glyph when it is over.
 [[rules]]
