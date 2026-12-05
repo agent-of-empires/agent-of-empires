@@ -86,7 +86,7 @@ Once a session exists, while no plugin that provides suggestions is installed an
 
 The **List options** button (sliders icon) beside the **Sessions** label holds the sidebar's view in one menu: **Group by**, **Sort by** and **Show filter bar**, with a ✓ on each current choice. Its tooltip says the current view, for example "List options: grouped, sorted by name". The label reads **Sessions** whatever the grouping. The grouping and sort are shared: the TUI and every browser on this server show the same pick, and a change made in one shows up in the others without a reload. When a change made in the TUI moves the rows on screen, a notice says so, for example "Sort changed in the TUI".
 
-Each project header shows the project icon next to its name and, while collapsed, a count of the sessions it holds. Group headers and the sidebar's own sections count the same way, only while folded. Hovering the header swaps the icon for a fold chevron and shows its **+** (always shown on touch screens); clicking the header collapses or expands the project's sessions.
+Each project header shows the project icon next to its name and, while collapsed, a count of the sessions it holds. Group headers and the Snoozed & archived section count their sessions the same way, only while folded; the folded Projects section counts the Projects it lists. Hovering the header swaps the icon for a fold chevron and shows its **+** (always shown on touch screens); clicking the header collapses or expands the project's sessions.
 
 ![The sidebar view menu](../../assets/web/sidebar-grouping.png)
 
@@ -149,7 +149,7 @@ With more than one row selected, open any selected row's actions (its **⋯**, a
 
 ## Projects
 
-A Projects section near the bottom of the sidebar (above "Snoozed & archived") lists your registered Projects. It is the same registry the new-session wizard's "Projects" list reads, and it shows under both groupings while it has a Project to list (register one with `aoe project add`, or **Add project** in a session row's menu). The section is expanded by default; its collapsed state persists per-browser.
+A Projects section near the bottom of the sidebar (above "Snoozed & archived") lists your registered Projects. It is the same registry the new-session wizard's "Projects" list reads, and it shows under both groupings while it has a Project to list (register one with `aoe project add`). The section is expanded by default; its collapsed state persists per-browser.
 
 What it lists depends on whether the grouping draws repository headers:
 
