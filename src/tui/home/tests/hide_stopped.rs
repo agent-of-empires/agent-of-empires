@@ -492,8 +492,7 @@ fn a_session_menu_closes_when_its_session_is_hidden() {
     let mut env = env_with_stopped(true);
     press_y(&mut env);
     let id = select_session(&mut env, "util-live");
-    env.view.list_inner_area = ratatui::layout::Rect::new(1, 1, 28, 20);
-    env.view.list_area = ratatui::layout::Rect::new(0, 0, 30, 22);
+    render_geometry(&mut env.view);
     assert!(env
         .view
         .handle_right_click(5, env.view.list_inner_area.y + env.view.cursor as u16));
@@ -749,8 +748,7 @@ fn a_right_click_that_drops_the_kept_row_opens_on_the_row_clicked() {
         session_titles(&env.view),
         ["util-stopped-b", "util-stopped-a"]
     );
-    env.view.list_inner_area = ratatui::layout::Rect::new(1, 1, 28, 20);
-    env.view.list_area = ratatui::layout::Rect::new(0, 0, 30, 22);
+    render_geometry(&mut env.view);
     let clicked = env.view.session_row(&b).unwrap();
     assert_eq!(clicked + 1, env.view.flat_items.len(), "the last row");
 
@@ -789,8 +787,7 @@ fn a_right_click_on_a_header_that_drops_opens_no_menu() {
                 && matches!(&pair[1], Item::Session { id, .. } if *id == kept)
         })
         .expect("the kept row's header");
-    env.view.list_inner_area = ratatui::layout::Rect::new(1, 1, 28, 20);
-    env.view.list_area = ratatui::layout::Rect::new(0, 0, 30, 22);
+    render_geometry(&mut env.view);
 
     assert!(env
         .view
