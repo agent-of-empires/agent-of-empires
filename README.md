@@ -36,6 +36,8 @@ Requires [tmux](https://github.com/tmux/tmux/wiki) on Linux or macOS.
 curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | bash
 ```
 
+Or with Homebrew:
+
 ```bash
 brew install aoe
 ```
