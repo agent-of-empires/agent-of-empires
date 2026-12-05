@@ -1365,7 +1365,7 @@
         "web/src/components/SuggestionsSetupSheet.tsx",
         "web/src/components/SuggestionsAgentGuide.tsx"
       ],
-      "notes": "With only the built-in Agent provider, /suggestions explains that any session can suggest work and offers a prompt to paste; the Home section stays hidden until a first suggestion exists (DashboardSuggestions.test.tsx)."
+      "notes": "With only the built-in Agent provider, /suggestions explains that any session can suggest work and offers a prompt to paste; the Home section stays hidden until a first suggestion exists, and once shown stays when the list empties so focus on View all is kept (DashboardSuggestions.test.tsx)."
     },
     {
       "id": "suggestions.live-persistence",

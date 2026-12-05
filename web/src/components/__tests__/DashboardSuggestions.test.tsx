@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { reportFeatureUse } from "../../lib/featureUse";
 import { DashboardSuggestions } from "../DashboardSuggestions";
 import { setServerDown } from "../../lib/connectionState";
+import { notifySuggestionsChanged } from "../../lib/suggestionEvents";
 import type { SuggestionItem, SuggestionsSnapshot } from "../../lib/types";
 
 const {
@@ -399,6 +400,17 @@ describe("DashboardSuggestions", () => {
     await waitFor(() => expect(fetchSuggestions).toHaveBeenCalled());
     await act(async () => {});
     expect(container.innerHTML).toBe("");
+  });
+
+  it("stays shown, keeping focus on View all, when the last suggestion goes", async () => {
+    fetchSuggestions.mockResolvedValue(snap([mk(1)]));
+    renderIt();
+    const viewAll = await screen.findByRole("link", { name: "View all (1)" });
+    viewAll.focus();
+    fetchSuggestions.mockResolvedValue(snap([]));
+    act(() => notifySuggestionsChanged());
+    await waitFor(() => expect(screen.queryByText("Item 1")).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole("link", { name: "View all" }));
   });
 
   it("shows the first-results note while a provider is pending and a refresh note when empty", async () => {

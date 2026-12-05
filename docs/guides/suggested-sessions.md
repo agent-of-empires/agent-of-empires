@@ -24,7 +24,7 @@ Suggestions stay off until you set them up. A **New: suggested sessions** tip sh
 
 ### Homepage and `/suggestions`
 
-The homepage shows up to 3 suggestions (2 on a narrow screen) under "Suggested sessions", with **View all (N)** linking to `/suggestions`. The section stays hidden until a first suggestion exists. Turn the section off in Settings › Suggestions.
+The homepage shows up to 3 suggestions (2 on a narrow screen) under "Suggested sessions", with **View all (N)** linking to `/suggestions`. The section stays hidden until a first suggestion exists, unless a provider reports an error or suggestions setup just finished. Once shown, it stays while the dashboard is open. Turn the section off in Settings › Suggestions.
 
 The full view lists every suggestion, one line per row, grouped by repo:
 
