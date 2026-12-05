@@ -136,7 +136,7 @@ export function failureView(
     case "agent_hooks_not_approved":
       return {
         ...base,
-        title: "Allow status hooks to launch",
+        title: "Allow agent hooks to launch",
         step: "aoe adds hooks to your agent's settings so it can tell when a session needs you.",
         detail: null,
         primary: "allow_hooks",

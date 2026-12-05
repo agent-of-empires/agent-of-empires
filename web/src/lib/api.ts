@@ -2442,7 +2442,7 @@ export async function approveAgentHooks(): Promise<string | null> {
     const { ok, status, payload } = await send("/api/hooks/approve", { method: "POST" });
     if (ok) return null;
     if (stringField(payload, "error") === "elevation_required") return "Confirm your passphrase, then allow again.";
-    return rawMessage(payload) || `Couldn't allow status hooks (server returned ${status}).`;
+    return rawMessage(payload) || `Couldn't allow agent hooks (server returned ${status}).`;
   } catch {
     return "Couldn't reach the server.";
   }

@@ -32,7 +32,7 @@ describe("failureView", () => {
       "unapproved hooks",
       failure("agent_hooks_not_approved", "starting"),
       {},
-      { title: "Allow status hooks to launch", primary: "allow_hooks", secondary: null, detail: null },
+      { title: "Allow agent hooks to launch", primary: "allow_hooks", secondary: null, detail: null },
     ],
     [
       "image pull",

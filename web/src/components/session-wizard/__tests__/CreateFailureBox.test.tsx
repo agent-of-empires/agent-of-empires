@@ -55,7 +55,7 @@ it("shows a failed hook's last output lines, both ways forward, and no reference
   expect(onAction).toHaveBeenCalledWith("create_without_setup");
 });
 
-it("asks to allow status hooks as a calm question, with no error styling or reference", () => {
+it("asks to allow agent hooks as a calm question, with no error styling or reference", () => {
   const failure: CreateFailure = {
     code: "agent_hooks_not_approved",
     stage: "starting",
@@ -66,7 +66,7 @@ it("asks to allow status hooks as a calm question, with no error styling or refe
   const view = failureView(failure, { sandboxEnabled: false, runtimeDown: false });
   render(<CreateFailureBox failure={failure} view={view} output={output} onAction={onAction} />);
   expect(screen.queryByRole("alert")).toBeNull();
-  const box = screen.getByRole("group", { name: "Allow status hooks to launch" });
+  const box = screen.getByRole("group", { name: "Allow agent hooks to launch" });
   expect(document.activeElement).toBe(box);
   expect(box.className).not.toContain("status-error");
   expect(box.textContent).not.toMatch(/failed|debug\.log/);
