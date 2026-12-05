@@ -113,10 +113,10 @@ Force stop restarts the worker and kills the whole command tree. The agent resum
 
 Two kinds of runs fold into collapsible cards:
 
-- **Silent tool work**: three or more consecutive tool calls with no agent text between them collapse into an "actions" card of at most ten; a longer run splits into several cards.
-- **Consecutive TodoWrite updates**: three or more back-to-back todo updates fold into one card titled "updated N times", showing the latest list while collapsed.
+- **Silent tool work**: consecutive tool calls and thinking with no agent text between them collapse into one "actions" card, however long the stretch. It needs at least two calls and three items counting thoughts. The Thinking blocks stay inside the expanded card, in the order they happened.
+- **Consecutive TodoWrite updates**: three or more back-to-back todo updates fold into one card titled "updated N times", showing the latest list while collapsed. A thought between updates ends the fold, so it stays where it happened.
 
-Folding only fires on an unbroken run of the same shape, and the threshold is three, so a status update between two real actions stays inline as its own card.
+A todo update among real actions, or a sub-agent card, stays its own card and splits the stretch; the actions on each side fold on their own.
 
 In the dashboard, **Jump to latest** immediately moves to the newest output and keeps following through folds and streaming updates. Scroll away to read earlier content without being pulled back by streaming text; reopening the page keeps that reading position. Folding preserves an opened tool card's position; focus the transcript to scroll with the keyboard.
 
