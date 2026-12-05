@@ -717,10 +717,9 @@ pub async fn lock_for_startup(
     if args.stop || args.status || args.restart || args.rollback {
         return Ok(None);
     }
-    // Asked before the lifecycle lock, which other launches wait on. Never while the TUI
-    // owns the terminal: its raw mode and input reader would swallow the answer.
+    // Asked before the lifecycle lock, which other launches wait on.
     let mut approve_hooks = false;
-    if announce && !args.daemon_child {
+    if may_ask_about_hooks(args, announce) {
         let core_only = args.core_only;
         let starts = tokio::task::spawn_blocking(move || {
             launch_starts_daemon(
@@ -785,6 +784,13 @@ pub async fn lock_for_startup(
         transaction,
         approve_hooks,
     }))
+}
+
+/// Never while the TUI owns the terminal, whose raw mode and input reader would swallow the
+/// answer, nor for `--foreground`, which a supervisor or a backgrounded shell job runs where a
+/// read can block forever.
+fn may_ask_about_hooks(args: &ServeArgs, announce: bool) -> bool {
+    announce && !args.daemon_child && !args.foreground
 }
 
 /// Whether this launch would start a Daemon rather than stop at the one already running,
@@ -3312,6 +3318,34 @@ pub fn cached_serve_mode_label() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hooks_are_never_asked_from_the_tui_a_daemon_child_or_foreground() {
+        use clap::Parser;
+        let parse = |argv: &[&str]| {
+            let mut full = vec!["aoe", "serve"];
+            full.extend_from_slice(argv);
+            match crate::cli::Cli::try_parse_from(full)
+                .expect("argv parses")
+                .command
+            {
+                Some(crate::cli::Commands::Serve(args)) => args,
+                _ => panic!("expected a serve invocation"),
+            }
+        };
+        for (argv, announce, expected) in [
+            (&[][..], true, true),
+            (&[][..], false, false),
+            (&["--foreground"][..], true, false),
+            (&["--daemon-child"][..], true, false),
+        ] {
+            assert_eq!(
+                super::may_ask_about_hooks(&parse(argv), announce),
+                expected,
+                "{argv:?} announce={announce}"
+            );
+        }
+    }
+
     #[test]
     fn hooks_are_asked_only_when_the_launch_starts_a_daemon() {
         use super::{launch_starts_daemon, DaemonStatus};
