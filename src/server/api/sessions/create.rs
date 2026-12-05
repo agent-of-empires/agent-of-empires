@@ -451,7 +451,7 @@ pub(crate) async fn default_view_for(
 
 /// Whether a create names a fork source, which picks its own view rather than the Agent's
 /// configured default.
-fn names_a_fork_source(body: &CreateSessionBody) -> bool {
+pub(super) fn names_a_fork_source(body: &CreateSessionBody) -> bool {
     body.fork_from
         .as_deref()
         .is_some_and(|id| !id.trim().is_empty())

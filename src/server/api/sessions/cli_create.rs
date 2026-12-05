@@ -456,15 +456,17 @@ fn resolve_host_creation(
     // the view the Session will open in rather than the one the caller left unset.
     let starts_structured = match body.view {
         Some(view) => view == crate::session::View::Structured,
+        // A fork keeps the terminal view an omitted view has always meant.
         None => {
             let agent = body
                 .agent_name
                 .as_deref()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or(&body.tool);
-            config
-                .acp
-                .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
+            !super::names_a_fork_source(&body)
+                && config
+                    .acp
+                    .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
                 && crate::session::builder::structured::tool_acp_capable(agent, &config)
         }
     };
