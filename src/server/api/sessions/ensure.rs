@@ -682,7 +682,9 @@ pub async fn kill_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+    use crate::tmux::test_helpers::{
+        only_pane_id, wait_for_pane_command, wait_for_pane_shell, TmuxTestSession,
+    };
 
     #[test]
     #[serial_test::serial(hook_base)]
@@ -710,7 +712,7 @@ mod tests {
         crate::tmux::test_helpers::settle_server();
         assert!(crate::tmux::tmux_command().args(args).status()?.success());
         let pane_id = only_pane_id(pane.name());
-        wait_for_pane_command(&pane_id, "sh");
+        wait_for_pane_shell(&pane_id);
 
         assert!(ready_agent_session(&instance)?.is_none());
         let status_file = crate::hooks::ensure_instance_dir_path(&instance.id)?.join("status");
