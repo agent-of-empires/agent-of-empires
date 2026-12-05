@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
 import { fetchCreateProgress } from "../../../lib/api";
 
 /** Launch is gated until the wizard's profile defaults have settled, the
@@ -98,6 +98,24 @@ describe("SessionWizard last-project memory", () => {
     await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
     await act(async () => {});
     expect(screen.getByRole("button", { name: row })).toBe(getByTestId("wizard-project-row"));
+  });
+
+  it("drops the only project of a profile switched away from while it was looked up", async () => {
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
+    fetchProfiles.mockResolvedValue([
+      { name: "default", is_default: true },
+      { name: "work", is_default: false },
+    ]);
+    let answer!: (projects: unknown) => void;
+    fetchProjects.mockImplementation(({ profile }: { profile: string }) =>
+      profile === "default" ? new Promise((r) => (answer = r)) : Promise.resolve([]),
+    );
+    const { getByTestId } = renderWizard();
+    fireEvent.click(await screen.findByText("Profile"));
+    fireEvent.click(screen.getByRole("radio", { name: /work/ }));
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("work"));
+    await act(async () => answer([project("/src/app")]));
+    expect(screen.getByRole("button", { name: "Project: Choose a project" })).toBe(getByTestId("wizard-project-row"));
   });
 
   it.each<[string, Record<string, unknown>, boolean]>([
@@ -239,6 +257,20 @@ describe("SessionWizard last-project memory", () => {
       expect(document.activeElement).toBe(target());
     });
 
+    it("moves focus to the Agent row when a late project agent removes the focused First message", async () => {
+      remember();
+      fetchProfileAgents.mockResolvedValue([
+        ...structured,
+        { name: "shell", display_name: "shell", installed: true, acp_capable: false },
+      ]);
+      let answer!: (projects: unknown) => void;
+      fetchProjects.mockReturnValue(new Promise((r) => (answer = r)));
+      renderWizard();
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("First message")));
+      await act(async () => answer([{ ...project("/tmp/remembered"), overrides: { default_tool: "shell" } }]));
+      expect(screen.queryByLabelText("First message")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByTestId("wizard-agent-row"));
+    });
   });
 
   it("shows no terminal-view guess while a structured agent's list loads", async () => {
@@ -329,6 +361,22 @@ describe("SessionWizard last-project memory", () => {
       cleanup();
       await act(async () => finish({ ok: true, session: { id: "s1" } }));
       expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "newer"]]);
+    });
+
+    it("keeps a drafted sandbox image over the profile's", async () => {
+      localStorage.setItem(
+        DRAFT_KEY,
+        JSON.stringify([
+          ["sandboxEnabled", true],
+          ["sandboxImage", "custom:1"],
+        ]),
+      );
+      fetchSettings.mockResolvedValue({ sandbox: { default_image: "profile:img" } });
+      const { getByText } = renderWizard();
+      await ready();
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ sandbox_image: "custom:1" });
     });
 
     it("a refused launch keeps it", async () => {
