@@ -18384,6 +18384,7 @@ async fn project_current(state: &Arc<AppState>) -> Vec<SessionResponse> {
 async fn a_created_structured_session_lists_its_worker_as_a_first_start() {
     use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     crate::session::config::update_app_state(|state| state.has_acknowledged_agent_hooks = true)
         .unwrap();
     support::seed_instances_on_disk_for_test("test", Vec::new());
