@@ -99,6 +99,9 @@ pub(crate) fn app_state() -> Value {
         "archived_section_collapsed": true,
         "project_group_collapsed": ["p"],
         "tips_seen": ["t"],
+        "new_session_more_options": true,
+        "new_session_last_tool": "t",
+        "new_session_last_path": "/tmp/p",
         "setup_project_path": "/p",
         "web_ui_state": {"k": "v"},
     }))
