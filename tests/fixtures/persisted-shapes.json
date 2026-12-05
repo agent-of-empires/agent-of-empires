@@ -19,6 +19,9 @@
       "home_split_terminal": "boolean",
       "last_browse_dir": "string",
       "last_seen_version": "string",
+      "new_session_last_path": "string",
+      "new_session_last_tool": "string",
+      "new_session_more_options": "boolean",
       "new_session_with_selection_count": "number",
       "project_group_collapsed": [
         "string"
