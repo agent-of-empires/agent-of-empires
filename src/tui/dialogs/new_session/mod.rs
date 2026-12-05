@@ -608,11 +608,8 @@ impl NewSessionDialog {
         profile: &str,
         available_profiles: Vec<String>,
     ) -> Self {
-        let app_state = load_config()
-            .ok()
-            .flatten()
-            .map(|c| c.app_state)
-            .unwrap_or_default();
+        // state.toml alone, so a broken config.toml does not drop the remembered choices.
+        let app_state = crate::session::config::AppStateConfig::load().unwrap_or_default();
         let cwd = std::env::current_dir().unwrap_or_default();
         let last_path = app_state
             .new_session_last_path
