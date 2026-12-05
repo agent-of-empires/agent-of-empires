@@ -192,7 +192,10 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
       structuredViewDirty: true,
     }),
     ...(prefill.useWorktree !== undefined && !scratch && { useWorktree: prefill.useWorktree, worktreeDirty: true }),
-    ...(prefill.useSandbox !== undefined && { sandboxEnabled: prefill.useSandbox, sandboxDirty: true }),
+    ...(prefill.useSandbox !== undefined && {
+      sandboxEnabled: prefill.useSandbox,
+      sandboxDirty: true,
+    }),
   };
 }
 
@@ -247,8 +250,16 @@ function waitUntilVisible(): Promise<void> {
 /** Below these summary widths the lead (cue and status) leaves the image no room, so it takes its own line.
  *  The longest lead is 159px without a cue and 260px with one, plus about 64px for the image. */
 const STACK_UNDER = {
-  status: { row: "@max-[14rem]:flex-col", lead: "@max-[14rem]:whitespace-normal", sep: "@max-[14rem]:hidden" },
-  cue: { row: "@max-[21rem]:flex-col", lead: "@max-[21rem]:whitespace-normal", sep: "@max-[21rem]:hidden" },
+  status: {
+    row: "@max-[14rem]:flex-col",
+    lead: "@max-[14rem]:whitespace-normal",
+    sep: "@max-[14rem]:hidden",
+  },
+  cue: {
+    row: "@max-[21rem]:flex-col",
+    lead: "@max-[21rem]:whitespace-normal",
+    sep: "@max-[21rem]:hidden",
+  },
 };
 
 /** The failure cue and status stay whole and only the image truncates, so a narrow row still says what
@@ -821,7 +832,11 @@ export function SessionWizard({
     if (!onOpenCreating || backgroundRef.current || unmountedRef.current || progressKeyRef.current !== key) return;
     backgroundRef.current = true;
     openedIdRef.current = id;
-    noteCreatingSession(id, { key, waitingForUpdate: waitingForUpdateRef.current, progress: lastProgressRef.current });
+    noteCreatingSession(id, {
+      key,
+      waitingForUpdate: waitingForUpdateRef.current,
+      progress: lastProgressRef.current,
+    });
     dropDraft();
     onOpenCreating(id);
   };
@@ -1061,7 +1076,10 @@ export function SessionWizard({
             suggestion: body.suggestion,
             issueText,
           };
-          const { title } = failureView(failure, { sandboxEnabled: restored.data.sandboxEnabled, runtimeDown: false });
+          const { title } = failureView(failure, {
+            sandboxEnabled: restored.data.sandboxEnabled,
+            runtimeDown: false,
+          });
           const reference = failure.reference ? ` Reference ${failure.reference.slice(0, 8)}… · in debug.log` : "";
           toastBus.handler?.action(`Session was not created: ${title}.${reference}`, "Reopen", () =>
             onReopenFailure(restored),
@@ -1116,12 +1134,18 @@ export function SessionWizard({
     const blocked = runtimeUp ? (isHostOnly ? hostOnlyReason : null) : sandboxBlocked;
     if (d.sandboxEnabled && blocked) {
       setMoreOpen(true);
-      dispatch({ type: "SUBMIT_ERROR", error: `Sandbox unavailable: ${blocked}. Turn it off to launch.` });
+      dispatch({
+        type: "SUBMIT_ERROR",
+        error: `Sandbox unavailable: ${blocked}. Turn it off to launch.`,
+      });
       return;
     }
     if (d.useWorktree && worktreeBlocked) {
       setMoreOpen(true);
-      dispatch({ type: "SUBMIT_ERROR", error: `Worktree unavailable: ${worktreeBlocked}. Turn it off to launch.` });
+      dispatch({
+        type: "SUBMIT_ERROR",
+        error: `Worktree unavailable: ${worktreeBlocked}. Turn it off to launch.`,
+      });
       return;
     }
     const agent = agents.find((a) => a.name === d.tool);
@@ -1223,7 +1247,11 @@ export function SessionWizard({
         if (unmountedRef.current) return;
         setRechecking(false);
         if (seq !== dockerSeq.current) return;
-        dispatch({ type: "SET_DOCKER", available: status.available, runtimeName: status.runtime_name ?? null });
+        dispatch({
+          type: "SET_DOCKER",
+          available: status.available,
+          runtimeName: status.runtime_name ?? null,
+        });
         setRuntimeDown(!status.available);
         if (!status.available) return;
         // Launch may be blocked now, or an edit made this closure's form stale; Retry stays offered.
@@ -1300,7 +1328,11 @@ export function SessionWizard({
   const d = state.data;
   const failed =
     state.failure &&
-    failureView(state.failure, { sandboxEnabled: d.sandboxEnabled, runtimeDown, canSkipSetup: !nameOnly });
+    failureView(state.failure, {
+      sandboxEnabled: d.sandboxEnabled,
+      runtimeDown,
+      canSkipSetup: !nameOnly,
+    });
   // A scratch session has no project whose overrides could be unknown.
   const projectUnresolved = registryUnresolved && !d.scratch && !d.importAcpSessionId;
   // Only the Yolo row needs the agent list, and a name-only form has none.

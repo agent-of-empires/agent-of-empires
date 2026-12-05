@@ -52,7 +52,14 @@ afterEach(() => {
 });
 
 const RECENTS = {
-  projects: [{ path: "/tmp/proj", display_name: "proj", tool: "claude", last_used_at: "2026-01-01T00:00:00Z" }],
+  projects: [
+    {
+      path: "/tmp/proj",
+      display_name: "proj",
+      tool: "claude",
+      last_used_at: "2026-01-01T00:00:00Z",
+    },
+  ],
 };
 
 function renderWizard(prefill?: WizardPrefill, nameOnly = false) {
@@ -85,7 +92,12 @@ describe("SessionWizard last-project memory", () => {
     fetchProfileAgents.mockResolvedValue([]);
   });
 
-  const project = (path: string) => ({ name: path.split("/").pop(), path, scope: "global", pinned: false });
+  const project = (path: string) => ({
+    name: path.split("/").pop(),
+    path,
+    scope: "global",
+    pinned: false,
+  });
   it.each<[string, string | null, string[], string]>([
     ["picks the only registered project when nothing is remembered", null, ["/src/app"], "Project: app"],
     ["leaves the choice open with two projects", null, ["/src/app", "/src/api"], "Project: Choose a project"],
@@ -125,21 +137,26 @@ describe("SessionWizard last-project memory", () => {
     fetchProfileAgents.mockResolvedValue([
       { name: "shell", display_name: "shell", installed: true, acp_capable: false, ...agent },
     ]);
-    const { findByTestId, queryByTestId } = renderWizard({
+    const { findByTestId, queryByTestId, getByText } = renderWizard({
       path: "/tmp/other",
       tool: "shell",
       initialPrompt: "fix the test",
     });
     if (warns) expect((await findByTestId("wizard-prompt-undeliverable")).textContent).toMatch(/custom agent/);
     else {
-      await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
+      // Launch waits for the agent list, so once it is enabled the list has been applied.
+      await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
       expect(queryByTestId("wizard-prompt-undeliverable")).toBeNull();
     }
   });
 
   const prefillCases: Array<{ name: string; stored: string | null; expectedPath: string }> = [
     { name: "a launch writes the path it used", stored: null, expectedPath: "/tmp/other" },
-    { name: "a prefill path wins over the memory", stored: "/tmp/remembered", expectedPath: "/tmp/other" },
+    {
+      name: "a prefill path wins over the memory",
+      stored: "/tmp/remembered",
+      expectedPath: "/tmp/other",
+    },
   ];
   for (const c of prefillCases) {
     it(c.name, async () => {
@@ -161,7 +178,10 @@ describe("SessionWizard last-project memory", () => {
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/tmp/remembered", group: "alpha" });
+    expect(createSession.mock.calls[0][0]).toMatchObject({
+      path: "/tmp/remembered",
+      group: "alpha",
+    });
   });
 
   it("remembers a scratch launch, and a plain or group-only open preselects Scratch", async () => {
@@ -327,7 +347,10 @@ describe("SessionWizard last-project memory", () => {
       expect(yolo().getAttribute("aria-checked")).toBe("true");
       await clickLaunch(getByText);
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-      expect(createSession.mock.calls[0][0]).toMatchObject({ initial_prompt: "fix the flaky test", yolo_mode: true });
+      expect(createSession.mock.calls[0][0]).toMatchObject({
+        initial_prompt: "fix the flaky test",
+        yolo_mode: true,
+      });
       await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
     });
 
@@ -478,7 +501,10 @@ describe("SessionWizard last-project memory", () => {
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/tmp/remembered", sandbox: true });
+    expect(createSession.mock.calls[0][0]).toMatchObject({
+      path: "/tmp/remembered",
+      sandbox: true,
+    });
   });
 
   it("does not stay disabled when the settings fetch fails", async () => {

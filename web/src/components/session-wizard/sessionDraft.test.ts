@@ -8,7 +8,12 @@ import { initialData } from "./wizardReducer";
 afterEach(() => localStorage.clear());
 
 it("keeps environment values out of storage, saved or left by an older draft", () => {
-  const data = { ...initialData, initialPrompt: "hi", extraEnv: ["API_KEY=secret"], hookEnv: ["TOKEN=x"] };
+  const data = {
+    ...initialData,
+    initialPrompt: "hi",
+    extraEnv: ["API_KEY=secret"],
+    hookEnv: ["TOKEN=x"],
+  };
   saveDraft(data, ["initialPrompt", "extraEnv", "hookEnv"], null);
   expect(localStorage.getItem(SESSION_DRAFT_KEY)).not.toContain("secret");
 
