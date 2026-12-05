@@ -23,17 +23,18 @@ export function CreatingSessionView({ sessionId, idempotencyKey, onDelete }: Pro
   useEffect(() => {
     if (!probeKey) return;
     let alive = true;
-    const poll = () =>
-      void fetchCreateProgress(probeKey).then((answer) => {
-        if (!alive || !answer) return;
-        setProbed({ key: probeKey, answer });
-        if (answer === CREATE_OUTCOME_UNKNOWN) clearInterval(timer);
-      });
-    const timer = setInterval(poll, POLL_MS);
-    poll();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // One request at a time, so a stalled Daemon never piles them up.
+    const poll = async () => {
+      const answer = await fetchCreateProgress(probeKey);
+      if (!alive) return;
+      if (answer) setProbed({ key: probeKey, answer });
+      if (answer !== CREATE_OUTCOME_UNKNOWN) timer = setTimeout(() => void poll(), POLL_MS);
+    };
+    void poll();
     return () => {
       alive = false;
-      clearInterval(timer);
+      clearTimeout(timer);
     };
   }, [probeKey]);
   const answer = probed?.key === probeKey ? probed?.answer : undefined;
