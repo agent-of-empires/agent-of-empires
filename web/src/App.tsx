@@ -2971,7 +2971,10 @@ function AppContent({
     !showAbout &&
     !showPalette &&
     !projectForm &&
-    !scratchSettingsOpen;
+    !scratchSettingsOpen &&
+    deletingSessions.length === 0 &&
+    !stoppingSessionId &&
+    !snoozeTargetId;
   // The symbol legend opens from the app's ⋯, beside whichever ⋯ opened it.
   const [legend, setLegend] = useState<{ anchor: { x: number; y: number }; opener: HTMLElement | null } | null>(null);
   const openLegend = useCallback(() => {
