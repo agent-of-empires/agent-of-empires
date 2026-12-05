@@ -1798,3 +1798,22 @@ fn a_bundle_only_form_opens_structured() {
     assert!(dialog.structured_value());
 }
 
+/// A narrow Home shortens the question so both answers stay visible and clickable.
+#[test]
+#[serial]
+fn telemetry_ask_keeps_both_answers_on_a_narrow_row() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.ask_telemetry();
+    let shown = render_home_to_string(&mut env.view, 40, 24);
+    assert!(shown.contains("Usage counts?"));
+    let answers: Vec<bool> = env
+        .view
+        .telemetry_ask_targets
+        .iter()
+        .map(|&(opt_in, rect)| {
+            assert!(rect.right() <= 40);
+            opt_in
+        })
+        .collect();
+    assert_eq!(answers, [true, false]);
+}

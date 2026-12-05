@@ -5012,13 +5012,19 @@ impl HomeView {
     fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let key = Style::default().fg(theme.accent).bold();
         let hint = Style::default().fg(theme.hint);
-        let question = Span::styled(
-            " Share anonymous usage counts? ",
-            Style::default().fg(theme.text),
-        );
         let share = [Span::styled("+", key), Span::styled(" share", hint)];
         let separator = Span::styled(" · ", hint);
         let decline = [Span::styled("-", key), Span::styled(" no", hint)];
+        let answers =
+            share.iter().chain(&decline).map(Span::width).sum::<usize>() + separator.width();
+        // A narrow row keeps both answers visible over the full question.
+        let full = " Share anonymous usage counts? ";
+        let text = if full.len() + answers <= area.width as usize {
+            full
+        } else {
+            " Usage counts? "
+        };
+        let question = Span::styled(text, Style::default().fg(theme.text));
 
         let mut x = area.x.saturating_add(question.width() as u16);
         for (opt_in, spans) in [(true, &share[..]), (false, &decline[..])] {
