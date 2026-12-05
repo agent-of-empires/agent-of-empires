@@ -35,6 +35,9 @@ export interface SidebarGroup {
   pinned: boolean;
   /** Pinned with no live workspace. */
   pinnedEmpty: boolean;
+  /** A Repository subgroup whose rows render straight under the repo header: Ungrouped, or a Group named after
+   *  its repository. Never collapsed, since it has no header to expand it. */
+  headerless?: boolean;
 }
 
 function isSyntheticRepoGroup(id: string): boolean {
@@ -105,6 +108,31 @@ export function newestPathComparator(workspaces: readonly Workspace[]): (a: stri
   };
 }
 
+// A rebuilt slice keeps the previous object while nothing in it changed, so memoized rows skip unrelated updates.
+const groupSlices = new WeakMap<SessionResponse, Workspace>();
+function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWindowMs: number): Workspace {
+  const next: Workspace = {
+    ...ws,
+    sessions,
+    status: sessions.some((s) => isSessionActive(s, idleDecayWindowMs)) ? "active" : "idle",
+  };
+  const prev = groupSlices.get(sessions[0]!);
+  const keys = Object.keys(next) as (keyof Workspace)[];
+  const same =
+    prev !== undefined &&
+    keys.length === Object.keys(prev).length &&
+    keys.every((k) =>
+      k === "sessions"
+        ? prev.sessions.length === sessions.length && prev.sessions.every((row, i) => row === sessions[i])
+        : k === "agents"
+          ? prev.agents.length === next.agents.length && prev.agents.every((a, i) => a === next.agents[i])
+          : prev[k] === next[k],
+    );
+  const out = same ? prev : next;
+  groupSlices.set(sessions[0]!, out);
+  return out;
+}
+
 // Split workspaces by per-session `group_path`; a workspace spanning groups appears once per group.
 export function buildSessionGroups(
   workspaces: Workspace[],
@@ -134,11 +162,7 @@ export function buildSessionGroups(
     }
 
     for (const [gp, sessions] of sessionsByGroup) {
-      const sliced: Workspace = {
-        ...ws,
-        sessions,
-        status: sessions.some((s) => isSessionActive(s, opts.idleDecayWindowMs)) ? "active" : "idle",
-      };
+      const sliced = sliceWorkspace(ws, sessions, opts.idleDecayWindowMs);
       const view: SidebarWorkspaceView = {
         key: `${gp}::${ws.id}`,
         workspace: sliced,
@@ -204,8 +228,8 @@ export function archivableWorkspaces(group: SidebarGroup): Workspace[] {
     });
 }
 
-// A Repository header with its workspaces split into the user's Groups. Ungrouped rows render straight under the
-// header, as in the TUI, which also keeps Scratch sessions out of Groups.
+// A Repository header with its workspaces split into the user's Groups. Ungrouped rows, and a Group named after its
+// repository, render straight under the header, as in the TUI, which also keeps Scratch sessions out of Groups.
 export interface NestedSidebarGroup {
   repo: SidebarGroup;
   subgroups: SidebarGroup[];
@@ -228,8 +252,14 @@ export function buildNestedSidebarGroups(
       compareWorkspace: opts.compareWorkspace,
       comparePaths: opts.comparePaths,
       isCollapsed: (_groupId, groupPath) => opts.isSubgroupCollapsed(repo.id, groupPath),
-    });
-    return { repo, subgroups };
+    }).map((sg) =>
+      sg.id === UNGROUPED_GROUP_ID || sg.groupPath === repo.displayName
+        ? { ...sg, headerless: true, collapsed: false }
+        : sg,
+    );
+    // Headerless rows lead, matching the render order that selection ranges and keyboard navigation follow.
+    const headerless = subgroups.filter((sg) => sg.headerless);
+    return { repo, subgroups: [...headerless, ...subgroups.filter((sg) => !sg.headerless)] };
   });
 }
 

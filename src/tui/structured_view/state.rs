@@ -398,8 +398,33 @@ impl StructuredViewState {
                 .or_insert(now);
             !self
                 .notice_policy
-                .hides(&n.severity, now.saturating_duration_since(first_seen))
+                .hides_at(&n.severity, first_seen)
+                .is_some_and(|at| now >= at)
         })
+    }
+
+    /// The next instant the policy will hide a notice now on screen, if any.
+    /// Errors, dismissed notices and policies that never hide later give none.
+    pub fn next_notice_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let first_seen = self.notice_first_seen.borrow();
+        self.transcript
+            .session_notices
+            .iter()
+            .filter(|n| !self.dismissed_notices.contains(&n.id))
+            .filter_map(|n| {
+                let seen = *first_seen.get(&n.id)?;
+                self.notice_policy.hides_at(&n.severity, seen)
+            })
+            .filter(|deadline| *deadline > now)
+            .min()
+    }
+
+    /// The next instant the wakeup badge changes: the displayed minute rolling
+    /// over, or the wakeup firing. None without a future wakeup.
+    pub fn next_wakeup_deadline(&self) -> Option<Instant> {
+        let at = self.transcript.pending_wakeup.as_ref()?.at;
+        wakeup_repaint_delay(at, crate::time::Timestamp::now()).map(|d| Instant::now() + d)
     }
 
     /// Drops dismissal and first-seen ids the daemon no longer reports, so the
@@ -517,6 +542,15 @@ impl StructuredViewState {
     /// (#4001).
     pub fn is_busy(&self) -> bool {
         self.transcript.turn_active || self.in_flight || self.ws.is_none()
+    }
+
+    /// Whether the status line shows the working banner: a turn in progress, or
+    /// a background sub-agent still running after the turn ended (#4001). A
+    /// dropped socket keeps those transcript flags, so it reports nothing live:
+    /// Disconnected wins the status line and the banner stops animating.
+    pub fn is_working(&self) -> bool {
+        self.ws.is_some()
+            && (self.transcript.turn_active || self.transcript.background_agent_active)
     }
 
     /// Drain the composer's current text and clear it so the user can
@@ -761,10 +795,32 @@ impl StructuredViewState {
     }
 }
 
+/// Time until the wakeup badge text changes. It shows `ceil(whole secs / 60)`
+/// minutes, so the count drops once under `60 * (mins - 1) + 1` seconds remain;
+/// a 1 ms margin keeps the wake after that edge.
+fn wakeup_repaint_delay(
+    at: crate::time::Timestamp,
+    now: crate::time::Timestamp,
+) -> Option<std::time::Duration> {
+    let remaining = at - now;
+    let remaining_ms = u64::try_from(remaining.whole_milliseconds())
+        .ok()
+        .filter(|ms| *ms > 0)?;
+    let mins = (remaining.whole_seconds() + 59) / 60;
+    let fire = std::time::Duration::from_millis(remaining_ms);
+    if mins < 1 {
+        return Some(fire);
+    }
+    let edge_ms = 60_000 * (mins as u64 - 1) + 1_000;
+    let to_edge = std::time::Duration::from_millis(remaining_ms.saturating_sub(edge_ms) + 1);
+    Some(to_edge.min(fire))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::Source;
+    use crate::session::config::NoticeDisplay;
 
     fn test_state(ws: Option<WsHandle>) -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
@@ -780,6 +836,71 @@ mod tests {
         assert!(!state.transcript.turn_active);
         assert!(!state.in_flight);
         assert!(state.is_busy());
+    }
+
+    #[test]
+    fn wakeup_repaint_delay_tracks_the_badge_minute_and_the_fire_time() {
+        use crate::time::{Duration as Span, Timestamp};
+        use std::time::Duration;
+
+        let now = Timestamp::now();
+        let delay = |ahead: Span| wakeup_repaint_delay(now + ahead, now);
+        let ms = Duration::from_millis;
+
+        // "wakeup in 10m" holds until 541 s remain.
+        assert_eq!(delay(Span::minutes(10)), Some(ms(59_000 + 1)));
+        assert_eq!(delay(Span::seconds(150)), Some(ms(29_000 + 1)));
+        // Last minute: the badge reads 1m until 1 s remains, then 0m until it fires.
+        assert_eq!(delay(Span::seconds(30)), Some(ms(29_000 + 1)));
+        assert_eq!(delay(Span::milliseconds(500)), Some(ms(500)));
+        assert_eq!(delay(Span::ZERO), None, "due now");
+        assert_eq!(delay(Span::minutes(-1)), None, "already past");
+    }
+
+    #[test]
+    fn next_notice_deadline_follows_the_policy() {
+        use crate::acp::state::SessionNotice;
+        use std::time::Duration;
+
+        let notice = |id: &str, severity: &str| SessionNotice {
+            id: id.into(),
+            severity: severity.into(),
+            title: id.into(),
+            description: None,
+        };
+        let mut state = test_state(None);
+        assert_eq!(
+            state.next_notice_deadline(),
+            None,
+            "a clean view never wakes"
+        );
+
+        state.transcript.session_notices = vec![notice("warn", "warning"), notice("err", "error")];
+        let first_seen = Instant::now();
+        {
+            let mut seen = state.notice_first_seen.borrow_mut();
+            seen.insert("warn".into(), first_seen);
+            seen.insert("err".into(), first_seen);
+        }
+        let policy = |display| NoticePolicy {
+            display,
+            timeout_secs: 600,
+        };
+
+        state.notice_policy = policy(NoticeDisplay::Persistent);
+        assert_eq!(state.next_notice_deadline(), None);
+        state.notice_policy = policy(NoticeDisplay::Hidden);
+        assert_eq!(state.next_notice_deadline(), None);
+
+        state.notice_policy = policy(NoticeDisplay::Timeout);
+        assert_eq!(
+            state.next_notice_deadline(),
+            Some(first_seen + Duration::from_secs(600)),
+            "only the warning times out; the error never does"
+        );
+
+        state.dismissed_notices.insert("warn".into());
+        assert_eq!(state.next_notice_deadline(), None, "dismissed is skipped");
     }
 
     fn composer_text(state: &StructuredViewState) -> String {

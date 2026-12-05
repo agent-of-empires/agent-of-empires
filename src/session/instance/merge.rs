@@ -13,6 +13,11 @@ impl Instance {
         self.ever_confirmed_present = prior.ever_confirmed_present;
         self.unknown_since = prior.unknown_since;
         self.detection = prior.detection;
+        self.settle_mode(prior.agent_mode.take(), ModeEvidence::Kept { pane: None });
+        // The evidence describes the prior status; a skipped capture would keep this row's.
+        if self.status != prior.status {
+            self.detection.captured_at = None;
+        }
         self.pane_dead_observed = prior.pane_dead_observed;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
@@ -39,6 +44,7 @@ impl Instance {
         self.capture_poller = prior.capture_poller;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;
@@ -161,6 +167,10 @@ impl Instance {
         self.ever_confirmed_present = previous.ever_confirmed_present;
         self.unknown_since = previous.unknown_since;
         self.detection = previous.detection;
+        self.settle_mode(
+            previous.agent_mode.clone(),
+            ModeEvidence::Kept { pane: None },
+        );
         self.last_error = previous.last_error.clone();
         self.last_error_check = previous.last_error_check;
         self.last_start_time = previous.last_start_time;
@@ -232,6 +242,30 @@ impl Instance {
         self.active_execution = None;
         self.sandbox_launch = None;
         self.terminal_rebind_pending = false;
+    }
+
+    /// Rebind a row with a pending agent switch to its destination Terminal tool and launch
+    /// configuration, as retirement does.
+    pub(crate) fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
+        let tool = self
+            .agent_name
+            .as_deref()
+            .and_then(crate::agents::terminal_tool_for_acp_agent)
+            .ok_or(LifecycleReservationError::Superseded)?;
+        self.rebind_terminal_tool_fresh(tool);
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &self.source_profile,
+            self.repo_config_path(),
+        );
+        let yolo = self.yolo_mode;
+        crate::session::builder::apply_agent_launch_config(
+            self,
+            &config.session,
+            "",
+            "",
+            Some(yolo),
+        );
+        Ok(())
     }
 
     /// Switch tools, parking completed conversations per tool.
@@ -1048,6 +1082,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let launch_2_poller = running_poller(&before.id, "claude", Some(launch_2.clone()));
         let mut relaunched = restarted.clone();
@@ -1108,6 +1143,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         });
         let mut live = before.clone();
         live.agent_session_id = Some("peer-sid".to_string());
@@ -1734,6 +1770,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut poller = SessionPoller::new(
             format!("test-tmux-{}", inst.id),
@@ -1808,6 +1845,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut before = Instance::new("swapped-tool", "/tmp/swapped-tool");
         before.tool = "claude".to_string();
@@ -1839,5 +1877,19 @@ mod tests {
             !live.runs(&relaunched.tool, relaunched.active_execution.as_ref()),
             "and the row does not end up on the runtime the relaunch described"
         );
+    }
+
+    /// A reload that moves the status away from what the capture described must not skip the next one.
+    #[test]
+    fn reload_keeps_capture_evidence_only_for_the_same_status() {
+        for (fresh, want) in [(Status::Idle, Some(7)), (Status::Running, None)] {
+            let mut prior = inst();
+            prior.status = Status::Idle;
+            prior.detection.captured_at = Some(7);
+            let mut reloaded = inst();
+            reloaded.status = fresh;
+            reloaded.inherit_runtime(prior, false);
+            assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
+        }
     }
 }

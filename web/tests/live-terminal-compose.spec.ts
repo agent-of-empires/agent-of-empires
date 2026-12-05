@@ -43,6 +43,15 @@ test.describe("Live terminal mobile controls", () => {
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
+  test("with the keyboard up, the bar's Compose moves typing into the sheet", async ({ page }) => {
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
+    await expect(page.getByLabel("Live terminal input")).toBeFocused();
+
+    await page.getByRole("button", { name: "Compose" }).tap();
+    await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
+  });
+
   for (const chord of ["Control+Enter", "Meta+Enter"]) {
     test(`${chord} pastes once and hands focus to the terminal`, async ({ page }) => {
       const handle = await openLiveTerminal(page, { mobile: true });
@@ -82,8 +91,11 @@ test.describe("Live terminal mobile controls", () => {
 
   test("the default key row fits one line, and an eight-key row still does not scroll", async ({ page }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
-    const row = ["Escape", "Tab", "Ctrl", "Paste from clipboard", "Compose"];
+    const row = ["Escape", "Tab", "Ctrl", "Paste from clipboard"];
     for (const name of [...row, "Enter"]) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
+    // Compose sits in the typing bar, not the row.
+    await expect(page.locator("[data-terminal-toolbar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
+    await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toBeVisible();
     await page.getByRole("button", { name: "Tab", exact: true }).tap();
     await expect.poll(() => handle.liveInput.map((b) => b.toString())).toContain("\t");
 
@@ -95,6 +107,9 @@ test.describe("Live terminal mobile controls", () => {
     await clickSidebarSession(page, "pinch-test");
     const enter = page.getByRole("button", { name: "Enter", exact: true });
     await expect(enter).toBeVisible();
+    // A row with its own Compose key leaves the bar without one.
+    await expect(page.getByRole("button", { name: "Compose", exact: true })).toHaveCount(1);
+    await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
     expect((await enter.boundingBox())!.width).toBeGreaterThanOrEqual(40);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   });
@@ -125,6 +140,58 @@ test.describe("Live terminal mobile controls", () => {
     await page.getByLabel("Live terminal input").focus();
     await expect.poll(async () => (await layout()).keyGap).toBe(40);
     expect(await layout()).toMatchObject({ barGap: 0, left: 8, height: 40 });
+  });
+
+  test("a long-press moves the joystick to the left edge, clear of the bars below, and it stays there", async ({
+    page,
+  }) => {
+    await openLiveTerminal(page, { mobile: true });
+    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
+    const start = (await pad.boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type: string, x: number, y: number) =>
+      cdp.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: type === "touchEnd" ? [] : [{ x, y }],
+      } as never);
+    const cx = start.x + start.width / 2;
+    const cy = start.y + start.height / 2;
+    await touch("touchStart", cx, cy);
+    await expect(pad).toHaveAttribute("data-moving", "true");
+    // Dropped low on the left, past the bottom of the terminal area, so the clamp has to hold it above the bars.
+    for (const step of [20, 60, 120, 200, 260]) await touch("touchMove", cx - step, cy + step);
+    await touch("touchEnd", cx - 260, cy + 260);
+    await expect(pad).not.toHaveAttribute("data-moving");
+
+    const placed = async () => {
+      const r = await pad.evaluate((el) => {
+        const own = el.getBoundingClientRect();
+        const area = el.parentElement!.getBoundingClientRect();
+        const below = [...document.querySelectorAll("[data-terminal-toolbar], [data-live-control-strip]")].map(
+          (bar) => bar.getBoundingClientRect().top,
+        );
+        return {
+          leftGap: own.left - area.left,
+          top: own.top,
+          bottom: own.bottom,
+          areaTop: area.top,
+          areaBottom: area.bottom,
+          below,
+        };
+      });
+      return { ...r, clearOfBars: r.below.every((top) => r.bottom <= top) };
+    };
+    await expect.poll(async () => (await placed()).leftGap).toBe(8);
+    const dropped = await placed();
+    // Dropped below the area, it rests on the left side's floor: an 8px gap above the area's bottom.
+    expect(dropped.areaBottom - dropped.bottom).toBe(8);
+    expect(dropped.top).toBeGreaterThanOrEqual(dropped.areaTop);
+    expect(dropped.below.length).toBeGreaterThan(0);
+    expect(dropped.clearOfBars).toBe(true);
+
+    await openLiveTerminal(page, { mobile: true });
+    await expect.poll(async () => (await placed()).leftGap).toBe(8);
+    expect((await placed()).bottom).toBe(dropped.bottom);
   });
 
   test("dragging the joystick sends arrows and never opens the sidebar", async ({ page }) => {

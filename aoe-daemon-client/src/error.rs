@@ -25,6 +25,8 @@ pub enum ApiErrorCode {
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
+    /// A turn-conditioned cancel or stop named a turn that is no longer the live one.
+    StaleTarget,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
@@ -63,7 +65,13 @@ pub enum ApiErrorCode {
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
     DiffBaseSuperseded,
+    SetBaseRepoRefused,
+    SetBaseSelectionRefused,
     AccountSwapUnavailable,
+    /// A sandboxed Session cannot switch to an agent that only runs on the host.
+    HostOnlyAgentInSandbox,
+    /// The same refusal, found after the Session's structured worker was already stopped.
+    HostOnlyAgentWorkerStopped,
     ModelPinned,
     UnknownAgent,
     ProviderPluginInactive,
@@ -77,6 +85,10 @@ pub enum ApiErrorCode {
     ProviderMethodNotFound,
     ProviderRejected,
     ProviderQueueFull,
+    /// Restore could not recreate the session's worktree.
+    WorktreeRestoreFailed,
+    /// The profile's default snooze duration is out of range.
+    InvalidSnoozeDuration,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -97,6 +109,7 @@ impl ApiErrorCode {
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
+            Self::StaleTarget => "stale_target",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
             Self::StartFailed => "start_failed",
@@ -129,7 +142,11 @@ impl ApiErrorCode {
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
+            Self::SetBaseRepoRefused => "set_base_repo_refused",
+            Self::SetBaseSelectionRefused => "set_base_selection_refused",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
+            Self::HostOnlyAgentInSandbox => "host_only_agent_in_sandbox",
+            Self::HostOnlyAgentWorkerStopped => "host_only_agent_worker_stopped",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
             Self::ProviderPluginInactive => "provider_plugin_inactive",
@@ -143,6 +160,8 @@ impl ApiErrorCode {
             Self::ProviderMethodNotFound => "provider_method_not_found",
             Self::ProviderRejected => "provider_rejected",
             Self::ProviderQueueFull => "provider_queue_full",
+            Self::WorktreeRestoreFailed => "worktree_restore_failed",
+            Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -157,6 +176,7 @@ impl ApiErrorCode {
             Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
+            | Self::StaleTarget
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
@@ -179,7 +199,10 @@ impl ApiErrorCode {
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
-            | Self::ModelPinned => StatusCode::CONFLICT,
+            | Self::HostOnlyAgentInSandbox
+            | Self::HostOnlyAgentWorkerStopped
+            | Self::ModelPinned
+            | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -194,8 +217,10 @@ impl ApiErrorCode {
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
-            | Self::UnknownAgent => StatusCode::BAD_REQUEST,
+            | Self::UnknownAgent
+            | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
@@ -204,7 +229,9 @@ impl ApiErrorCode {
             | Self::PluginTreeHashMismatch => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::PinSelectionRefused => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::OutcomeUnconfirmed => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
@@ -255,6 +282,7 @@ impl ApiErrorCode {
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
+            b"stale_target" => Self::StaleTarget,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"tls_required" => Self::TlsRequired,
@@ -287,7 +315,11 @@ impl ApiErrorCode {
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
+            b"set_base_repo_refused" => Self::SetBaseRepoRefused,
+            b"set_base_selection_refused" => Self::SetBaseSelectionRefused,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
+            b"host_only_agent_in_sandbox" => Self::HostOnlyAgentInSandbox,
+            b"host_only_agent_worker_stopped" => Self::HostOnlyAgentWorkerStopped,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
             b"provider_plugin_inactive" => Self::ProviderPluginInactive,
@@ -301,6 +333,8 @@ impl ApiErrorCode {
             b"provider_method_not_found" => Self::ProviderMethodNotFound,
             b"provider_rejected" => Self::ProviderRejected,
             b"provider_queue_full" => Self::ProviderQueueFull,
+            b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
+            b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -456,6 +490,8 @@ pub enum TerminalSwitchReason {
     ContextUnconfirmed,
     /// Refusal only: the Session changed during the switch.
     SessionChanged,
+    /// Refusal only: the switch would no longer do what the request expected.
+    PlanChanged,
     /// Check only: the Session isn't in Structured view.
     NotStructured,
     /// With `command_decides`: the launch command carries a native session selector.
@@ -463,10 +499,15 @@ pub enum TerminalSwitchReason {
     /// With `blocked`: the command's native session selector and AoE's own conversation
     /// would both reach the launch, which refuses them together.
     CommandSelectorConflict,
+    /// Refusal only: a sandboxed Session's container did not start, so the switch never began.
+    SandboxStartFailed,
+    /// With `starts_fresh`: the Session stores a conversation that Terminal view would resume,
+    /// but its launch cannot attest it, so only a `fresh` switch replaces it.
+    ResumeUnverifiable,
 }
 
 impl TerminalSwitchReason {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::AgentNotResumable,
         Self::NoConversationYet,
         Self::EarlierConversation,
@@ -476,9 +517,12 @@ impl TerminalSwitchReason {
         Self::NoTerminalTool,
         Self::ContextUnconfirmed,
         Self::SessionChanged,
+        Self::PlanChanged,
         Self::NotStructured,
         Self::CommandSelectsConversation,
         Self::CommandSelectorConflict,
+        Self::SandboxStartFailed,
+        Self::ResumeUnverifiable,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -492,9 +536,12 @@ impl TerminalSwitchReason {
             Self::NoTerminalTool => "no_terminal_tool",
             Self::ContextUnconfirmed => "context_unconfirmed",
             Self::SessionChanged => "session_changed",
+            Self::PlanChanged => "plan_changed",
             Self::NotStructured => "not_structured",
             Self::CommandSelectsConversation => "command_selects_conversation",
             Self::CommandSelectorConflict => "command_selector_conflict",
+            Self::SandboxStartFailed => "sandbox_start_failed",
+            Self::ResumeUnverifiable => "resume_unverifiable",
         }
     }
 }
@@ -565,6 +612,12 @@ mod tests {
                 "lifecycle_superseded",
                 false,
                 Some(ApiErrorCode::LifecycleSuperseded),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "stale_target",
+                false,
+                Some(ApiErrorCode::StaleTarget),
             ),
             (
                 StatusCode::CONFLICT,
@@ -678,6 +731,24 @@ mod tests {
             ),
             (
                 StatusCode::CONFLICT,
+                "worktree_restore_failed",
+                false,
+                Some(ApiErrorCode::WorktreeRestoreFailed),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "host_only_agent_in_sandbox",
+                false,
+                Some(ApiErrorCode::HostOnlyAgentInSandbox),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "host_only_agent_worker_stopped",
+                false,
+                Some(ApiErrorCode::HostOnlyAgentWorkerStopped),
+            ),
+            (
+                StatusCode::CONFLICT,
                 "model_pinned",
                 false,
                 Some(ApiErrorCode::ModelPinned),
@@ -690,6 +761,13 @@ mod tests {
                 Some(ApiErrorCode::UnknownAgent),
             ),
             (StatusCode::CONFLICT, "unknown_agent", false, None),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_snooze_duration",
+                false,
+                Some(ApiErrorCode::InvalidSnoozeDuration),
+            ),
+            (StatusCode::CONFLICT, "invalid_snooze_duration", false, None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(value));
@@ -730,11 +808,14 @@ mod tests {
                 NoTerminalTool => ("no_terminal_tool", StatusCode::CONFLICT),
                 ContextUnconfirmed => ("context_unconfirmed", StatusCode::SERVICE_UNAVAILABLE),
                 SessionChanged => ("session_changed", StatusCode::CONFLICT),
+                PlanChanged => ("plan_changed", StatusCode::CONFLICT),
                 NotStructured => ("not_structured", StatusCode::CONFLICT),
                 CommandSelectsConversation => {
                     ("command_selects_conversation", StatusCode::CONFLICT)
                 }
                 CommandSelectorConflict => ("command_selector_conflict", StatusCode::CONFLICT),
+                SandboxStartFailed => ("sandbox_start_failed", StatusCode::CONFLICT),
+                ResumeUnverifiable => ("resume_unverifiable", StatusCode::CONFLICT),
             };
             assert_eq!(reason.as_str(), wire);
             let code = ApiErrorCode::TerminalSwitchRefused(reason);
@@ -831,5 +912,122 @@ mod tests {
                 ExecutionContextUnattested
             )),
         );
+    }
+
+    /// Every code; the count is checked against the enum declaration.
+    fn all_codes() -> Vec<ApiErrorCode> {
+        use ApiErrorCode::*;
+        let mut all = vec![
+            ReadOnly,
+            ElevationRequired,
+            AccessPolicyDenied,
+            CityhallMode,
+            LocalPluginSourceRequired,
+            PluginPreviewFailed,
+            PluginJobActive,
+            PluginAlreadyInstalled,
+            LifecycleLocked,
+            TrashIncomplete,
+            LifecycleSuperseded,
+            StaleTarget,
+            ProfileMismatch,
+            PendingTargetGone,
+            StartFailed,
+            SandboxMigrationDeferred,
+            SandboxMigrationFailed,
+            PurgeFailed,
+            TlsRequired,
+            RuntimeEpochMismatch,
+            ResumeFailed,
+            ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
+            NoRevive,
+            CreationTrustChanged,
+            CreationCancelled,
+            CreationNotPending,
+            CreateHookFailed,
+            CreateOutcomeUnknown,
+            PinSelectionRefused,
+            PinNamespaceBusy,
+            OutcomeUnconfirmed,
+            WorkingDirMissing,
+            BranchNotFound,
+            AgentHooksNotApproved,
+            SmartRenameSkipped,
+            SmartRenameFailed,
+            SmartRenameTimeout,
+            GroupNotEmpty,
+            GroupSessionsRequired,
+            SessionNotRunning,
+            InputLineBusy,
+            SessionArchived,
+            SessionTrashed,
+            DiffBaseSuperseded,
+            SetBaseRepoRefused,
+            SetBaseSelectionRefused,
+            AccountSwapUnavailable,
+            ModelPinned,
+            UnknownAgent,
+            ProviderPluginInactive,
+            ProviderCallUndeclared,
+            ProviderRequestTooLarge,
+            ProviderResponseTooLarge,
+            ProviderNoWorker,
+            ProviderWorkerGone,
+            ProviderTimeout,
+            ProviderSuperseded,
+            ProviderMethodNotFound,
+            ProviderRejected,
+            ProviderQueueFull,
+            WorktreeRestoreFailed,
+            HostOnlyAgentInSandbox,
+            HostOnlyAgentWorkerStopped,
+            InvalidSnoozeDuration,
+        ];
+        all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
+        let source = include_str!("error.rs");
+        let body = &source[source.find("pub enum ApiErrorCode {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let declared = body
+            .lines()
+            .filter(|line| {
+                let Some(rest) = line.strip_prefix("    ") else {
+                    return false;
+                };
+                let name = rest.trim_start_matches(char::is_alphanumeric);
+                rest.starts_with(char::is_uppercase)
+                    && matches!(name.chars().next(), Some(',' | '(' | ' '))
+            })
+            .count();
+        // TerminalSwitchRefused is one declared variant carrying every reason.
+        assert_eq!(all.len() - TerminalSwitchReason::ALL.len() + 1, declared);
+        all
+    }
+
+    #[test]
+    fn every_error_code_round_trips_through_its_header_and_status() {
+        let all = all_codes();
+        let mut seen = std::collections::HashSet::new();
+        for code in all {
+            assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
+            let mut headers = HeaderMap::new();
+            headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(code.as_str()));
+            assert_eq!(
+                ApiErrorCode::from_headers(code.status(), &headers, true),
+                Some(code),
+                "{}",
+                code.as_str()
+            );
+            let wrong = if code.status() == StatusCode::IM_A_TEAPOT {
+                StatusCode::OK
+            } else {
+                StatusCode::IM_A_TEAPOT
+            };
+            assert_eq!(
+                ApiErrorCode::from_headers(wrong, &headers, true),
+                None,
+                "{}",
+                code.as_str()
+            );
+        }
     }
 }

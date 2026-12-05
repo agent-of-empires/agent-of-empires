@@ -299,7 +299,14 @@ export function useSessions() {
             const held = prev.observedById[s.id];
             if (held) observedById[s.id] = held;
           }
-          return { sessions: [...rows, ...carried], observedById, epoch: cursor.epoch };
+          const next = [...rows, ...carried].map((row) => {
+            const held = previous.get(row.id);
+            // A fresh-idle row's look depends on the clock, so it re-renders each poll.
+            const timed = row.status === "Idle" && row.idle_entered_at;
+            return !timed && held && JSON.stringify(held) === JSON.stringify(row) ? held : row;
+          });
+          const unchanged = next.length === prev.sessions.length && next.every((row, i) => row === prev.sessions[i]);
+          return { sessions: unchanged ? prev.sessions : next, observedById, epoch: cursor.epoch };
         });
         const read: SharedRead = { cursor };
         if (pollMayReplace(orderHold.current, cursor)) {
@@ -414,51 +421,60 @@ export function useSessions() {
     void syncTrash();
   }, [syncTrash]);
 
-  // Published after the commit so no row sees the new ordinal beside the previous snapshot.
+  const refreshList = useRef<(() => void) | null>(null);
   useEffect(() => {
-    let cancelled = false;
-    let generation = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
+    let refreshQueued = false;
     const scheduleNext = () => {
-      if (!cancelled) timer = setTimeout(() => void tick(), POLL_INTERVAL);
+      controller = undefined;
+      if (refreshQueued) {
+        refreshQueued = false;
+        void readList(false);
+      } else {
+        timer = setTimeout(() => void readList(true), POLL_INTERVAL);
+      }
     };
-    const tick = async () => {
-      const mine = ++generation;
+    const readList = async (poll: boolean) => {
       const request = new AbortController();
       controller = request;
-      const requestDeadline = setTimeout(() => {
-        if (cancelled || mine !== generation) return;
-        generation++;
+      deadline = setTimeout(() => {
         request.abort();
         applyResult(null);
         scheduleNext();
       }, POLL_DEADLINE_MS);
-      deadline = requestDeadline;
       const data = await fetchSessions(request.signal);
-      clearTimeout(requestDeadline);
-      if (cancelled || mine !== generation) return;
-      controller = undefined;
+      if (controller !== request) return;
+      clearTimeout(deadline);
       applyResult(data);
-      void syncTrash();
+      if (poll) void syncTrash();
       scheduleNext();
     };
-    void tick();
+    refreshList.current = () => {
+      if (controller) {
+        refreshQueued = true;
+      } else {
+        clearTimeout(timer);
+        void readList(false);
+      }
+    };
+    void readList(true);
     return () => {
-      cancelled = true;
-      generation++;
+      refreshList.current = null;
       clearTimeout(timer);
       clearTimeout(deadline);
-      controller?.abort();
+      const active = controller;
+      controller = undefined;
+      active?.abort();
     };
   }, [applyResult, syncTrash]);
 
   // Refetches the authoritative list after the stream (re)connected or lost events.
   const refresh = useCallback(() => {
-    void fetchSessions().then(applyResult);
+    refreshList.current?.();
     void syncTrash();
-  }, [applyResult, syncTrash]);
+  }, [syncTrash]);
 
   // The server sends a move only after publishing a snapshot that includes it, and stamps it with that cursor.
   const applyPushedStatus = useCallback((id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {

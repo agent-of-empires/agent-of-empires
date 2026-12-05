@@ -46,6 +46,8 @@ mod storage;
 pub(crate) mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
 pub mod trash;
 pub mod worktree_edit;
 pub mod worktree_reconcile;
@@ -80,14 +82,15 @@ pub(crate) use instance::before_start_slot_waiters;
 pub(crate) use instance::generate_id;
 #[cfg(test)]
 pub(crate) use instance::install_aliases;
-pub(crate) use instance::lifecycle_busy_reason;
 pub(crate) use instance::resume_profile_config;
 #[cfg(test)]
-pub(crate) use instance::test_helpers::publish_host_pi_transcript;
+pub(crate) use instance::test_helpers::{
+    install_running_codex_sandbox, publish_host_pi_transcript,
+};
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
+pub(crate) use instance::DestinationContainerDeferred;
 pub use instance::LastError;
-pub(crate) use instance::CAPTURE_FAILED_RULE;
 pub use instance::{
     compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, ConversationBinding,
     ConversationProvenance, DetectionState, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding,
@@ -116,6 +119,7 @@ pub(crate) use instance::{
     ResumeLaunchOptions, ResumeProfileConfig, TerminalContextResume,
 };
 pub(crate) use instance::{Handoff, Held, SandboxPin, Unserved};
+pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
 pub(crate) use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,
     TerminalHandoffStage, TerminalHandoffUnbornFence,
@@ -126,10 +130,10 @@ pub(crate) use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
 pub(crate) use move_journal::{
     record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION,
 };
-pub(crate) use storage::acquire_session_identity_lock;
 #[cfg(test)]
 pub(crate) use storage::observe_lock_contention_for_test;
 pub(crate) use storage::SessionsFileCache;
+pub(crate) use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
 pub(crate) use storage::{
     duplicate_reports, reconcile_profile_duplicates, DuplicateIdReport, ProfileMovePlan,
 };

@@ -35,7 +35,7 @@ jobs:
       actions: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
@@ -91,7 +91,7 @@ jobs:
       cancel-in-progress: false
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0

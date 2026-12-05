@@ -3,7 +3,7 @@
 
 const PREFIXES = [
   'src/process/', 'src/git/', 'src/migrations/', 'src/containers/',
-  'aoe-daemon-client/',
+  'src/tmux/', 'src/acp/', 'src/daemon/',
   'src/session/config/container_config/',
   '.github/actions/rust-toolchain/',
 ];
@@ -12,9 +12,13 @@ const LINUX_ONLY = ['src/process/linux.rs'];
 // Existing macOS-only bodies can change without touching their cfg.
 const EXACT = [
   'src/hooks/dir_guard.rs',
+  'src/cli/serve.rs', 'src/server/peer.rs', 'src/server/startup.rs',
+  'src/status_hooks.rs',
+  'src/session/storage.rs', 'src/session/deletion.rs', 'src/session/trash.rs',
+  'src/session/purge_owners.rs', 'src/session/projects.rs',
   'src/server/api/sessions/file_edit.rs', 'src/session/anchored_fs.rs',
   'src/session/mod.rs', 'src/sound/playback.rs',
-  'src/tui/clipboard.rs', 'src/tui/open_url.rs',
+  'src/tui/clipboard.rs', 'src/util/open_url.rs',
   'src/session/config/container_config.rs',
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
@@ -24,11 +28,18 @@ const EXACT = [
 const QUEUE_ONLY = ['Cargo.lock'];
 // The compare API lists at most 300 files.
 const FILE_LIMIT = 300;
+// Verified free of Unix-only code. Every other file of the client crate,
+// including new ones, runs macOS.
+const CLIENT_PORTABLE = ['wire', 'error', 'values', 'time', 'suggestions', 'scope', 'runtime']
+  .map(m => `aoe-daemon-client/src/${m}.rs`);
+// A changed line like these means a portable module is no longer portable.
+const NOT_PORTABLE = /\bcfg(?:_attr)?\s*!?\s*\((?!\s*test\s*\))|\bstd\s*::\s*os\b|\bstd\s*::\s*\{[^;]*\bos\b|\bstd\s*::\s*(?:\*|\{[^;]*(?<![\w:])\*)|\blibc\b/;
 const CFG = /target_os\s*=\s*"macos"/;
 const MACOS_CHECK = 'Cargo Test (macos)';
 
 function sensitivePath(path, queue) {
   if (!path || LINUX_ONLY.includes(path)) return false;
+  if (path.startsWith('aoe-daemon-client/')) return !CLIENT_PORTABLE.includes(path);
   return EXACT.includes(path) || (queue && QUEUE_ONLY.includes(path)) ||
     PREFIXES.some(p => path.startsWith(p));
 }
@@ -38,9 +49,23 @@ function sensitiveFile(files, queue) {
   return files.find(f =>
     sensitivePath(f.filename, queue) || sensitivePath(f.previous_filename, queue) ||
     // Only Rust and TOML hold the cfg; binaries have no patch.
-    (!f.patch && /\.(rs|toml)$/.test(f.filename)) ||
+    (!f.patch && [f.filename, f.previous_filename].some(n => /\.(rs|toml)$/.test(n))) ||
     f.patch?.split('\n').some(line =>
-      /^[+-](?![+-]{2} )/.test(line) && CFG.test(line)));
+      /^[+-](?![+-]{2} )/.test(line) &&
+      (CFG.test(line) || (CLIENT_PORTABLE.includes(f.filename) && NOT_PORTABLE.test(line)))));
+}
+
+// The first touched exempt module whose content at `ref` is no longer
+// portable. Fails closed when the file cannot be read.
+async function stalePortable(github, context, files, ref) {
+  for (const f of files.filter(f => CLIENT_PORTABLE.includes(f.filename))) {
+    try {
+      const { data } = await github.rest.repos.getContent({ ...context.repo, path: f.filename, ref });
+      if (NOT_PORTABLE.test(Buffer.from(data.content, 'base64').toString('utf8'))) return f;
+    } catch {
+      return f;
+    }
+  }
 }
 
 // Whether the entry sits directly on its target branch. Each entry's base_sha
@@ -91,6 +116,8 @@ module.exports = async function macosGate({ github, context, core, queueRef }) {
   if (diff.files.length >= FILE_LIMIT) return run('diff too large to inspect');
   const hit = sensitiveFile(diff.files, !pr);
   if (hit) return run(`${hit.filename} is macOS-sensitive`);
+  const stale = await stalePortable(github, context, diff.files, pr ? pr.head.sha : queue.head_sha);
+  if (stale) return run(`${stale.filename} is no longer portable`);
   core.notice('macOS skipped: runs post-merge on main. Add ci-macos and re-run this job to run it here.');
   core.setOutput('run', 'false');
 };

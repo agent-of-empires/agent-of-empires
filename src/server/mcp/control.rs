@@ -9,7 +9,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{caller_session_id, read_only_refusal, tool_error, McpServer};
+use super::scope::in_tree;
+use super::{caller_session_id, read_only_refusal, scoped_caller_id, tool_error, McpServer};
 use crate::acp::dispatch::PromptDispatch;
 use crate::daemon::{CreateSessionBody, SessionResponse};
 use crate::server::api::sessions::{
@@ -275,6 +276,18 @@ impl McpServer {
         )
         .await;
         let (session, fresh) = success_body(response).await.map_err(|e| *e)?;
+        // A retried key answers with the session it created, which for a confined caller must
+        // still be in its tree; the check before the create cannot see a concurrent create.
+        if !fresh {
+            if let Some(caller) = scoped_caller_id(&context) {
+                if !in_tree(&self.state.instances.read().await, &caller, &session.id) {
+                    return Err(tool_error(
+                        "out_of_scope",
+                        "`idempotency_key` belongs to a session outside this tree.",
+                    ));
+                }
+            }
+        }
         // Ignore outranks the readiness wait: a person who ignores the new row while its pane
         // comes up did not ask for this prompt to land there.
         let ignored =
@@ -1183,6 +1196,7 @@ mod tests {
     async fn a_create_prompt_refused_for_a_draft_names_its_code() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
@@ -1270,6 +1284,7 @@ mod tests {
     fn readiness_without_a_looked_up_pane_is_unreadable() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
@@ -1316,6 +1331,7 @@ mod tests {
     fn readiness_reads_status_and_draft_from_one_capture() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();

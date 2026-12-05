@@ -7,7 +7,7 @@ mod dialogs;
 #[cfg(test)]
 mod file_watch_tests;
 pub(crate) use icons::get_indent;
-mod icons;
+pub(in crate::tui) mod icons;
 mod input;
 pub(crate) mod keybinds;
 mod last_prompt;
@@ -199,6 +199,15 @@ pub(super) enum CreationConfirmation {
     Canonical(crate::daemon::SessionResponse),
 }
 
+/// One wizard save the Daemon has not answered yet, and the agent the first
+/// session is seeded with once it does.
+pub(super) struct IntroAcpSave {
+    pub(super) agent: String,
+    /// The task's result, filled in when it finishes so the tick loop can read it
+    /// without awaiting.
+    pub(super) outcome: std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>,
+}
+
 /// What the wizard submitted, kept so a creation refused by its `on_create` hook can be sent
 /// again without re-filling the form.
 #[derive(Clone)]
@@ -387,6 +396,13 @@ pub struct HomeView {
     pub(super) pending_volume_ignores_glob_data: Option<NewSessionData>,
     pub(super) intro_dialog: Option<IntroDialog>,
     pub(super) pending_intro_theme: Option<String>,
+    /// Agent the first-run wizard chose for the first Structured session. No
+    /// terminal tool maps to the bundled agent, so the wizard's choice has to
+    /// reach the session explicitly; the next creation consumes it.
+    pub(super) first_session_agent: Option<String>,
+    /// The wizard's ACP default while the Daemon write is still unanswered. It
+    /// seeds `first_session_agent` only once that write landed.
+    pub(super) intro_acp_save: Option<IntroAcpSave>,
     pub(super) no_agents_dialog: Option<NoAgentsDialog>,
     pub(super) changelog_dialog: Option<ChangelogDialog>,
     pub(super) info_dialog: Option<InfoDialog>,
@@ -474,7 +490,10 @@ pub struct HomeView {
     pub(super) pending_attach_after_warning: Option<String>,
     /// A send refused at delivery, reopened with its text once its refusal is dismissed:
     /// the session, target, title and message.
-    pub(super) refused_send: Option<(String, live_send::LiveSendTarget, String, String)>,
+    pub(super) refused_send: Option<(String, live_send::LiveSendTarget, String, String, String)>,
+    /// Text of a send the person's own action superseded, by session and target, until the
+    /// next send for it is submitted or the row is gone or trashed.
+    pub(super) send_drafts: HashMap<(String, live_send::LiveSendTarget), String>,
     pub(super) pending_stop_session: Option<String>,
     /// Target captured when the auxiliary stop confirmation opens.
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,
@@ -504,6 +523,12 @@ pub struct HomeView {
     pub(super) search_match_index: usize,
 
     pub(super) available_tools: AvailableTools,
+    /// The bundled adapter could start a turn here, as the detection worker last
+    /// found it. Cached because the check spawns a node process.
+    pub(super) bundled_ready: bool,
+    /// What the detection worker found, for the first-run wizard. Cached for the
+    /// same reason as `bundled_ready`.
+    pub(super) detection: crate::acp::quickstart::Detection,
 
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
     pub(super) show_diagnostics: bool,

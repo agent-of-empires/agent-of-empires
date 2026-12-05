@@ -55,6 +55,9 @@ pub fn env_allowlist_for(binary: &str) -> &'static [&'static str] {
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
             "GOOGLE_GENERATIVE_AI_API_KEY",
+            // An OpenAI-compatible gateway (`AOE_AGENT_MODEL=openai-compatible:...`).
+            "OTARI_API_KEY",
+            "OTARI_BASE_URL",
         ],
         // Verified from codex-acp 1.3.0 (dist, `readApiKeyFromEnv`): it takes
         // CODEX_API_KEY first, then OPENAI_API_KEY.
@@ -159,6 +162,31 @@ mod tests {
                 install_hint_for(binary).is_some(),
                 "missing install hint for {binary}"
             );
+        }
+    }
+
+    #[test]
+    fn env_allowlist_keeps_required_keys_per_binary() {
+        let required: [(&str, &[&str]); 4] = [
+            (
+                "claude-agent-acp",
+                &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+            ),
+            (
+                "codex-acp",
+                &["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+            ),
+            ("opencode", &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]),
+            (
+                AOE_AGENT_BINARY,
+                &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+            ),
+        ];
+        for (binary, keys) in required {
+            let allowed = env_allowlist_for(binary);
+            for key in keys {
+                assert!(allowed.contains(key), "{binary} must forward {key}");
+            }
         }
     }
 }

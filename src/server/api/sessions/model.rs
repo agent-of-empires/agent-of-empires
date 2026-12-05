@@ -8,6 +8,10 @@ use crate::time::Timestamp;
 
 /// Convert session facts without runtime snapshots.
 pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse {
+    let profile_config = std::cell::OnceCell::new();
+    let load = || {
+        profile_config.get_or_init(|| crate::session::resume_profile_config(&inst.source_profile))
+    };
     let mut response = session_response_from_instance_with_plan(
         inst,
         &crate::json_probe::Memo::default(),
@@ -17,8 +21,27 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
         None,
         None,
     );
-    response.context_resume = Some(context_resume_for(inst));
+    response.context_resume = Some(context_resume_with(inst, load));
+    // Only a plugin profile can be shadowed by a custom agent, so only then read the config.
+    let key = agent_key(inst);
+    if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
+        response.agent_profile = crate::acp::agent_profiles::wire_for(
+            crate::plugin::registry(),
+            key,
+            crate::acp::agent_profiles::custom_agent_names(load().session()),
+            &crate::json_probe::Memo::default(),
+        );
+        response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
+    }
     response
+}
+
+/// The agent a row resolves its profile for: `agent_name`, else `tool`.
+fn agent_key(inst: &Instance) -> &str {
+    inst.agent_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(inst.tool.as_str())
 }
 
 /// Convert backend session facts with the request's plan and runtime snapshots.
@@ -38,15 +61,14 @@ pub(super) fn session_response_from_instance_with_plan(
         None => (false, None),
     };
     let row = SessionProjection::new(inst, &inst.source_profile);
-    // Same agent resolution as `acp_agent`.
-    let agent_profile = crate::acp::agent_profiles::resolve(
-        inst.agent_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(inst.tool.as_str()),
+    // Same agent resolution as `acp_agent`; callers that hold the session config apply its
+    // custom agents afterwards.
+    let agent_profile_wire = crate::acp::agent_profiles::wire_for(
+        crate::plugin::registry(),
+        agent_key(inst),
+        std::iter::empty(),
+        probes,
     );
-    let agent_profile_wire =
-        crate::acp::agent_profiles::to_wire(agent_profile, agent_profile.probe_fullscreen(probes));
     let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());
     let status = if inst
         .lifecycle_reservation
@@ -73,6 +95,7 @@ pub(super) fn session_response_from_instance_with_plan(
         sort_index: inst.sort_index,
         tool: row.tool.to_string(),
         detect_as: inst.detect_as.clone(),
+        agent_mode: inst.agent_mode.clone(),
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
@@ -124,6 +147,7 @@ pub(super) fn session_response_from_instance_with_plan(
         unread: inst.unread,
         has_managed_worktree: row.has_managed_worktree(),
         has_cleanable_worktree: inst.has_managed_worktree_or_workspace(),
+        has_worktree: inst.worktree_info.is_some() || inst.workspace_info.is_some(),
         // Overlaid per-profile in list_sessions; see the field doc.
         tie_workdir_to_name: false,
         // Overlaid in list_sessions; single-session responses stay inactive.
@@ -183,10 +207,11 @@ pub(super) fn session_response_from_instance_with_plan(
         // The create-time guard calls the same classifiers, so the web
         // "Fork" affordance and server-side acceptance cannot drift. Custom
         // agents are overlaid in list_sessions, like `acp_capable`.
-        acp_can_fork: crate::session::fork::structured_fork_capable(
-            &inst.tool,
-            inst.agent_name.as_deref(),
-        ),
+        acp_can_fork: inst.is_structured()
+            && crate::session::fork::structured_fork_capable(
+                &inst.tool,
+                inst.agent_name.as_deref(),
+            ),
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.
@@ -289,6 +314,7 @@ pub(super) fn truncate_title(s: &str, max: usize) -> String {
     out
 }
 
+#[cfg(test)]
 pub(super) fn context_resume_for(inst: &Instance) -> ContextResumeAvailability {
     let mut resolved = None;
     context_resume_with(inst, || {
@@ -388,6 +414,15 @@ fn fingerprint<'a>(
         .or_insert_with(|| crate::session::config::read_file(path))
 }
 
+/// [`fingerprint`] for the `.git` entry, which is compared by its bytes alone.
+fn git_fingerprint<'a>(
+    seen: &'a mut HashMap<std::path::PathBuf, Fingerprint>,
+    path: &std::path::Path,
+) -> &'a Fingerprint {
+    seen.entry(path.to_path_buf())
+        .or_insert_with(|| crate::session::config::read_file_bytes(path))
+}
+
 /// `(profile, repo config source)` config resolutions kept across requests. Each
 /// request revalidates them against the bytes of their input files, so an edit
 /// shows on the next publish. See #5665.
@@ -453,7 +488,7 @@ impl<'a> SessionCfgCache<'a> {
             return std::path::PathBuf::new();
         }
         let project = std::path::Path::new(project_path);
-        let git = fingerprint(&mut self.seen, &project.join(".git")).clone();
+        let git = git_fingerprint(&mut self.seen, &project.join(".git")).clone();
         // Resolve from the `.git` bytes just read, with its gitdir looked up afresh, so a
         // rewrite or a retargeted link is never missed. A linked worktree needs nothing more.
         let gitdir = git
@@ -580,11 +615,20 @@ impl<'a> SessionCfgCache<'a> {
     }
 }
 
-/// Per-request cache of each profile's merged project registry, keyed by canonical path, so a
-/// per-project override lookup (e.g. `smart_rename`) reads and canonicalizes the registry once per
-/// profile per request rather than once per session row.
+/// A profile's merged project registry. Canonical keys are built only when a session path
+/// matches no entry verbatim; `load_merged` keeps entries unique by canonical key, so a
+/// verbatim match is the entry the canonical match would pick.
+struct ProfileRegistry {
+    projects: Vec<crate::session::Project>,
+    keys: Option<Vec<String>>,
+    targets: HashMap<String, String>,
+}
+
+/// Per-request cache of each profile's merged project registry, so a per-project override
+/// lookup (e.g. `smart_rename`) reads the registry once per profile per request rather than
+/// once per session row.
 pub(super) struct ProjectRegistryCache {
-    by_profile: HashMap<String, Vec<(String, crate::session::Project)>>,
+    by_profile: HashMap<String, ProfileRegistry>,
 }
 
 impl ProjectRegistryCache {
@@ -596,21 +640,31 @@ impl ProjectRegistryCache {
 
     fn find(&mut self, profile: &str, project_path: &str) -> Option<&crate::session::Project> {
         use crate::session::projects::{canonical_key, load_merged};
-        let projects = self
+        let registry = self
             .by_profile
             .entry(profile.to_string())
-            .or_insert_with(|| {
-                load_merged(profile)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| (canonical_key(&p.path), p))
-                    .collect()
+            .or_insert_with(|| ProfileRegistry {
+                projects: load_merged(profile).unwrap_or_default(),
+                keys: None,
+                targets: HashMap::new(),
             });
-        let target = canonical_key(project_path);
-        projects
+        if let Some(at) = registry
+            .projects
             .iter()
-            .find(|(key, _)| *key == target)
-            .map(|(_, p)| p)
+            .position(|p| p.path == project_path)
+        {
+            return registry.projects.get(at);
+        }
+        let projects = &registry.projects;
+        let keys = registry
+            .keys
+            .get_or_insert_with(|| projects.iter().map(|p| canonical_key(&p.path)).collect());
+        let target = registry
+            .targets
+            .entry(project_path.to_string())
+            .or_insert_with(|| canonical_key(project_path));
+        let at = keys.iter().position(|key| key == target)?;
+        projects.get(at)
     }
 
     /// Scratch sessions have no stable path to key a registry entry on, so their override lives

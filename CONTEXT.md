@@ -183,6 +183,9 @@ A persistent tmux session running a user-configured dev tool such as lazygit in 
 **Turn**:
 One prompt and response cycle of an Agent in Structured view. Can be in flight, steerable, or agent-initiated.
 
+**Turn token**:
+The seq of a Turn's `TurnStarted` event, shown as `turn_seq`. A Client passes it as `if_turn_seq` so a cancel or stop applies only if that Turn is still live. A steered Prompt joins the Turn and keeps its token.
+
 **Prompt**:
 User text sent to a Session.
 _Avoid_: message (the composer label), one-shot prompt (a CLI flag)

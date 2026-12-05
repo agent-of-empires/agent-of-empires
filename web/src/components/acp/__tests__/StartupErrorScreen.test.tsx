@@ -12,6 +12,7 @@ import { StartupErrorScreen } from "../StartupErrorScreen";
 const fetchAgentInstallInfo = vi.fn();
 const installAcpAgent = vi.fn();
 const recreateSessionContainer = vi.fn();
+const fetchUpdateStatus = vi.fn();
 const writeClipboard = vi.fn().mockResolvedValue(true);
 vi.mock("../../../lib/clipboard", () => ({
   writeClipboard: (text: string) => writeClipboard(text),
@@ -21,6 +22,7 @@ vi.mock("../../../lib/api", async (importOriginal) => ({
   fetchAgentInstallInfo: (...args: unknown[]) => fetchAgentInstallInfo(...args),
   installAcpAgent: (...args: unknown[]) => installAcpAgent(...args),
   recreateSessionContainer: (...args: unknown[]) => recreateSessionContainer(...args),
+  fetchUpdateStatus: (...args: unknown[]) => fetchUpdateStatus(...args),
 }));
 
 const CLAUDE_NPM = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
@@ -28,6 +30,15 @@ const IN_CONTAINER = "podman exec aoe-sandbox-s1 npm install -g @agentclientprot
 // The catalogue hint, with the note that isn't part of the command.
 const OPENCODE = "curl -fsSL https://opencode.ai/install | bash  (then `opencode acp`)";
 const OPENCODE_COMMAND = "curl -fsSL https://opencode.ai/install | bash";
+
+// The Daemon sends protocol versions in Rust's Debug form today; a bare number once it formats them for display.
+const protocol = (expected: string, received: string): IncompatibleAgentDetail => ({
+  kind: "unsupported_protocol_version",
+  expected,
+  received,
+});
+const ADAPTER_NEWER = protocol("ProtocolVersion(1)", "ProtocolVersion(2)");
+const ADAPTER_OLDER = protocol("ProtocolVersion(2)", "ProtocolVersion(1)");
 
 const incompatible = (auto_install = true, install_command = CLAUDE_NPM): IncompatibleAgentDetail => ({
   kind: "incompatible_agent_version",
@@ -82,7 +93,7 @@ function expectValidatedText(screen: HTMLElement) {
 async function renderScreen(
   detail: IncompatibleAgentDetail,
   answer: AgentInstallInfo | null = info(),
-  props: { isSandboxed?: boolean; recreateContainer?: RecreateContainer } = {},
+  props: { isSandboxed?: boolean; recreateContainer?: RecreateContainer; onSwitchToTerminal?: () => void } = {},
 ) {
   fetchAgentInstallInfo.mockResolvedValue(answer);
   const view = render(<StartupErrorScreen detail={detail} sessionId="s1" {...props} />);
@@ -115,6 +126,7 @@ beforeEach(() => {
   fetchAgentInstallInfo.mockReset();
   installAcpAgent.mockReset();
   recreateSessionContainer.mockReset();
+  fetchUpdateStatus.mockReset().mockResolvedValue(null);
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, text: () => Promise.resolve("") }));
 });
 
@@ -181,11 +193,32 @@ describe("StartupErrorScreen", () => {
       'pkg "not-semver" · needs 0.82.0 or newer',
     ],
     [
-      "protocol",
-      { kind: "unsupported_protocol_version", expected: "V1", received: "V2" },
+      "protocol, adapter newer",
+      ADAPTER_NEWER,
       info(),
-      "Claude uses a protocol this AoE doesn't support",
-      "protocol V2 · needs V1",
+      "Claude's adapter is newer than this version of AoE",
+      "protocol 2 · this AoE speaks 1",
+    ],
+    [
+      "protocol, adapter newer, bare numbers",
+      protocol("1", "2"),
+      info(),
+      "Claude's adapter is newer than this version of AoE",
+      "protocol 2 · this AoE speaks 1",
+    ],
+    [
+      "protocol, adapter older",
+      ADAPTER_OLDER,
+      info(),
+      "Claude's adapter is too old for this version of AoE",
+      "protocol 1 · this AoE speaks 2",
+    ],
+    [
+      "protocol, adapter older, bare numbers",
+      protocol("2", "1"),
+      info(),
+      "Claude's adapter is too old for this version of AoE",
+      "protocol 1 · this AoE speaks 2",
     ],
     [
       "proxy hello",
@@ -330,13 +363,25 @@ describe("StartupErrorScreen", () => {
       text: "A CityHall dashboard can't restart the agent.",
     },
     {
-      label: "unsupported protocol",
-      detail: { kind: "unsupported_protocol_version", expected: "V1", received: "V2" },
+      label: "protocol, adapter older",
+      detail: ADAPTER_OLDER,
       answer: info(allowed),
       eyebrow: "Adapter not supported",
-      steps: ["Install an adapter that speaks ACP protocol V1", "Click Check again"],
+      steps: ["Update the adapter on the Daemon's machine", "Click Check again"],
       buttons: ["Check again"],
       command: null,
+      text: "Install a version that speaks ACP protocol 2; this one speaks 1.",
+    },
+    {
+      // Check again would restart it against the same AoE.
+      label: "protocol, adapter newer",
+      detail: ADAPTER_NEWER,
+      answer: info(allowed),
+      eyebrow: "Adapter not supported",
+      steps: ["Update AoE on the Daemon's machine", "Then restart the Daemon"],
+      buttons: [],
+      command: null,
+      text: "This AoE speaks ACP protocol 1, and the adapter speaks 2.",
     },
   ])("$label: the steps and buttons follow the state", async (c) => {
     const { getByTestId, queryByTestId, getByText } = await renderScreen(c.detail, c.answer);
@@ -648,7 +693,7 @@ describe("StartupErrorScreen", () => {
     },
   );
 
-  it("a stopped container: Check again starts it before a manual step, and protocol steps stay", async () => {
+  it("a stopped container: Check again starts it before a manual step or an older adapter's update", async () => {
     const stopped = { ...sandbox, install_allowed: false, install_blocked: "container_not_running" } as const;
     const cases: [string, IncompatibleAgentDetail, AgentInstallInfo, string[]][] = [
       [
@@ -659,10 +704,10 @@ describe("StartupErrorScreen", () => {
         ["Click Check again to start the container", "Run this inside this Session's container"],
       ],
       [
-        "protocol",
-        { kind: "unsupported_protocol_version", expected: "V1", received: "V2" },
+        "older adapter",
+        ADAPTER_OLDER,
         info(stopped),
-        ["Install an adapter that speaks ACP protocol V1", "Click Check again"],
+        ["Click Check again to start the container", "Update the adapter inside this Session's container"],
       ],
     ];
     for (const [label, detail, answer, steps] of cases) {
@@ -675,6 +720,9 @@ describe("StartupErrorScreen", () => {
       expectStepsNameRenderedButtons(screen, titles);
       if (label === "manual-only") {
         expect(getByTestId("startup-error-install-command").textContent).toContain(OPENCODE_COMMAND);
+      } else {
+        expect(getByTestId("startup-error-step-2").textContent).toContain("Once it's running, install a version");
+        expect(getByTestId("startup-error-step-3").textContent).toContain("Click Check again");
       }
       cleanup();
     }
@@ -683,7 +731,6 @@ describe("StartupErrorScreen", () => {
   it("offers Recreate container in every state of a sandboxed Session the dashboard may recreate", async () => {
     const title = { recreateContainer: { block: null, title: "api-server" } };
     const stopped = { ...sandbox, install_allowed: false, install_blocked: "container_not_running" } as const;
-    const protocol: IncompatibleAgentDetail = { kind: "unsupported_protocol_version", expected: "V1", received: "V2" };
     const proxy: IncompatibleAgentDetail = { kind: "invalid_proxy_hello", reason: "bad hello" };
     const cases: [string, IncompatibleAgentDetail, AgentInstallInfo | null, typeof title | object, string[]][] = [
       [
@@ -702,28 +749,28 @@ describe("StartupErrorScreen", () => {
         title,
         ["Check again", "Recreate container"],
       ],
-      ["protocol", protocol, info(sandbox), title, ["Check again", "Recreate container"]],
+      ["protocol", ADAPTER_OLDER, info(sandbox), title, ["Check again", "Recreate container"]],
       ["proxy hello", proxy, info(sandbox), title, ["Check again", "Recreate container"]],
       // install-info outranks the Session list's flag.
       [
         "install-info says sandboxed",
-        protocol,
+        ADAPTER_OLDER,
         info(sandbox),
         { ...title, isSandboxed: false },
         ["Check again", "Recreate container"],
       ],
-      ["install-info says host", protocol, info(), { ...title, isSandboxed: true }, ["Check again"]],
-      ["not eligible", protocol, info(sandbox), {}, ["Check again"]],
+      ["install-info says host", ADAPTER_OLDER, info(), { ...title, isSandboxed: true }, ["Check again"]],
+      ["not eligible", ADAPTER_OLDER, info(sandbox), {}, ["Check again"]],
       [
         "blocked",
-        protocol,
+        ADAPTER_OLDER,
         info(sandbox),
         { recreateContainer: { block: "trashed", title: "api-server" } },
         ["Check again"],
       ],
-      ["before install-info answers", protocol, null, { ...title, isSandboxed: true }, ["Check again"]],
-      ["read-only", protocol, info({ ...sandbox, install_blocked: "read_only" }), title, []],
-      ["CityHall", protocol, info({ ...sandbox, install_blocked: "cityhall" }), title, []],
+      ["before install-info answers", ADAPTER_OLDER, null, { ...title, isSandboxed: true }, ["Check again"]],
+      ["read-only", ADAPTER_OLDER, info({ ...sandbox, install_blocked: "read_only" }), title, []],
+      ["CityHall", ADAPTER_OLDER, info({ ...sandbox, install_blocked: "cityhall" }), title, []],
     ];
     for (const [label, detail, answer, props, expected] of cases) {
       const { getByTestId } = await renderScreen(detail, answer, props);
@@ -778,6 +825,18 @@ describe("StartupErrorScreen", () => {
     expect(view.getByTestId("startup-error-install-command").textContent).toBe(IN_CONTAINER);
   });
 
+  it("fails again as a newer adapter: the banner sends the update to AoE", async () => {
+    installAcpAgent.mockResolvedValue(installOk());
+    const view = await renderScreen(incompatible(), info({ ...sandbox, ...allowed }));
+    fireEvent.click(view.getByTestId("startup-error-update-restart"));
+    await waitFor(spawnCall);
+    view.rerender(<StartupErrorScreen detail={ADAPTER_NEWER} sessionId="s1" />);
+    const banner = view.getByTestId("startup-error-fails-again").textContent;
+    expect(banner).toContain("newer than this AoE, so AoE needs updating");
+    expect(banner).not.toContain("Check again");
+    expect(stepTitles(view.getByTestId)[0]).toBe("Update AoE on the Daemon's machine");
+  });
+
   it.each([
     [false, "Host, where the Daemon runs"],
     [true, "This Session's container"],
@@ -809,7 +868,8 @@ describe("StartupErrorScreen", () => {
     ["installs allowed", incompatible(), info(allowed)],
     ["sandboxed", incompatible(), info({ ...sandbox, ...allowed })],
     ["not npm-installable", { ...incompatible(false, OPENCODE), package_name: "opencode-acp" }, opencode],
-    ["protocol", { kind: "unsupported_protocol_version", expected: "V1", received: "V2" }, info()],
+    ["protocol, adapter older", ADAPTER_OLDER, info()],
+    ["protocol, adapter newer", ADAPTER_NEWER, info()],
     ["proxy hello", { kind: "invalid_proxy_hello", reason: "bad version" }, info()],
   ])("keeps every line on a validated text colour: %s", async (_label, detail, answer) => {
     const { getByTestId } = await renderScreen(detail, answer);
@@ -817,5 +877,178 @@ describe("StartupErrorScreen", () => {
     const screen = getByTestId("startup-error-screen");
     expectValidatedText(screen);
     expect(screen.querySelectorAll(".text-text-subtle").length).toBeGreaterThan(0);
+  });
+});
+
+describe("which side a protocol mismatch updates", () => {
+  it.each<[string, unknown, string]>([
+    ["the Daemon's command for its install", { update_command: "brew upgrade aoe" }, "brew upgrade aoe"],
+    ["aoe update when it names none", {}, "aoe update"],
+    ["aoe update when the Daemon doesn't answer", null, "aoe update"],
+  ])("a newer adapter shows how to update AoE: %s", async (_label, status, command) => {
+    fetchUpdateStatus.mockResolvedValue(status);
+    const { findByTestId, getByTestId } = await renderScreen(ADAPTER_NEWER);
+    expect((await findByTestId("startup-error-aoe-update-command")).textContent).toBe(command);
+    expect(getByTestId("startup-error-restart-command").textContent).toBe("aoe serve --restart");
+    expect(buttons(getByTestId("startup-error-screen"))).not.toContain("Check again");
+  });
+
+  // The Daemon's whole answer while update checks are off: no detected install, and `aoe update`, which then
+  // finds nothing to do.
+  const checksOff = (current_version: string) => ({
+    update_check_mode: "off",
+    current_version,
+    latest_version: null,
+    update_available: false,
+    release_url: null,
+    error: null,
+    dismissed_version: null,
+    install_method: "unknown",
+    update_command: "aoe update",
+  });
+  it.each<[string, string, string]>([
+    ["checks off, stable", "1.26.0", "aoe update --channel stable"],
+    ["checks off, nightly", "1.27.0-nightly.20261201", "aoe update --channel nightly"],
+  ])("a newer adapter lists each install's own update: %s", async (label, version, script) => {
+    fetchUpdateStatus.mockResolvedValue(checksOff(version));
+    const { findByTestId, getByTestId, queryByTestId } = await renderScreen(ADAPTER_NEWER);
+    const manual = await findByTestId("startup-error-aoe-update-manual");
+    expect(
+      ["release", "homebrew", "cargo", "nix"].map((m) => getByTestId(`startup-error-aoe-update-${m}`).textContent),
+      label,
+    ).toEqual([
+      script,
+      "brew upgrade aoe",
+      "cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe",
+      "nix profile upgrade agent-of-empires",
+    ]);
+    expect(queryByTestId("startup-error-aoe-update-command"), label).toBeNull();
+    expect(manual.textContent, label).toContain("Update checks are off");
+    expect(getByTestId("startup-error-restart-command").textContent, label).toBe("aoe serve --restart");
+  });
+
+  it.each<[string, IncompatibleAgentDetail, string, string]>([
+    ["a newer adapter's needs the Daemon restarted", ADAPTER_NEWER, "Daemon restarts", "doesn't need a restart"],
+    ["an older adapter's needs none", ADAPTER_OLDER, "doesn't need a restart", "Daemon restarts"],
+  ])("Details agree with the steps: %s", async (_label, detail, says, never) => {
+    const { getByTestId } = await renderScreen(detail);
+    fireEvent.click(getByTestId("startup-error-details"));
+    const recheck = getByTestId("startup-error-recheck").textContent;
+    expect(recheck).toContain(says);
+    expect(recheck).not.toContain(never);
+  });
+
+  it("an older adapter asks for no AoE update", async () => {
+    const { queryByTestId } = await renderScreen(ADAPTER_OLDER);
+    expect(fetchUpdateStatus).not.toHaveBeenCalled();
+    expect(queryByTestId("startup-error-aoe-update-command")).toBeNull();
+    expect(queryByTestId("startup-error-restart-command")).toBeNull();
+  });
+});
+
+describe("Use Terminal view", () => {
+  const mismatched: IncompatibleAgentDetail = {
+    kind: "mismatched_agent_name",
+    expected: "@agentclientprotocol/claude-agent-acp",
+    received: "claude-wrapper",
+    install_command: CLAUDE_NPM,
+    auto_install: true,
+  };
+  it.each<[string, IncompatibleAgentDetail, AgentInstallInfo, string[]]>([
+    ["a newer adapter: the only way on", ADAPTER_NEWER, info(), ["Use Terminal view"]],
+    ["an older adapter", ADAPTER_OLDER, info(), ["Check again", "Use Terminal view"]],
+    ["the wrong package", mismatched, info(allowed), ["Update & restart", "Check again", "Use Terminal view"]],
+    ["an adapter AoE can't install", incompatible(false, OPENCODE), opencode, ["Check again", "Use Terminal view"]],
+    // A sandboxed Session gets it too, as the startup error banner does (#5673 is the switch's own bug).
+    ["sandboxed", ADAPTER_OLDER, info(sandbox), ["Check again", "Use Terminal view"]],
+    ["an npm update", incompatible(), info(allowed), ["Update & restart", "Check again"]],
+    ["a read-only dashboard", ADAPTER_OLDER, info({ install_blocked: "read_only" }), []],
+  ])("%s", async (_label, detail, answer, expected) => {
+    const onSwitchToTerminal = vi.fn();
+    const { getByTestId, queryByTestId } = await renderScreen(detail, answer, { onSwitchToTerminal });
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual(expected);
+    const terminal = queryByTestId("startup-error-terminal");
+    if (terminal) {
+      fireEvent.click(terminal);
+      expect(onSwitchToTerminal).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("isn't offered where the dashboard can't switch", async () => {
+    const { getByTestId } = await renderScreen(ADAPTER_NEWER);
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual([]);
+  });
+});
+
+describe("an adapter AoE can't install", () => {
+  it.each<[string, IncompatibleAgentDetail, AgentInstallInfo, string | null]>([
+    [
+      "says why there's no Update button",
+      incompatible(false, OPENCODE),
+      opencode,
+      "AoE can't update this adapter for you. Run this on the Daemon's machine, then Check again.",
+    ],
+    [
+      "inside a container",
+      incompatible(false, OPENCODE),
+      { ...opencode, ...sandbox, container_install_command: null },
+      "AoE can't update this adapter for you. Run this inside this Session's container, then Check again.",
+    ],
+    ["not for an adapter AoE can install", incompatible(), info(allowed), null],
+    ["not for an observer", incompatible(false, OPENCODE), { ...opencode, install_blocked: "read_only" }, null],
+  ])("%s", async (_label, detail, answer, line) => {
+    const { queryByTestId } = await renderScreen(detail, answer);
+    expect(queryByTestId("startup-error-manual-why")?.textContent ?? null).toBe(line);
+  });
+});
+
+describe("a protocol mismatch's install command", () => {
+  const older = (install_command?: string): IncompatibleAgentDetail => ({
+    kind: "unsupported_protocol_version",
+    expected: "2",
+    received: "1",
+    ...(install_command === undefined ? {} : { install_command }),
+  });
+  it.each<[string, IncompatibleAgentDetail, AgentInstallInfo, string | null]>([
+    ["the Daemon's, for an older adapter", older(CLAUDE_NPM), info(), CLAUDE_NPM],
+    ["the container's, in a sandbox", older(CLAUDE_NPM), info(sandbox), IN_CONTAINER],
+    ["none from a Daemon that sends none", older(), info(sandbox), null],
+  ])("%s", async (_label, detail, answer, command) => {
+    const { queryByTestId } = await renderScreen(detail, answer);
+    expect(queryByTestId("startup-error-install-command")?.textContent ?? null).toBe(command);
+  });
+  const HOST = "Run this where the Daemon runs:";
+  const CONTAINER = "Run this inside this Session's container:";
+  const bare = { sandboxed: true, container_install_command: null } as const;
+  // `answer` "loading" never resolves: the screen renders before install-info answers.
+  it.each<[string, AgentInstallInfo | null | "loading", boolean, string, string]>([
+    ["on the host", info(), false, HOST, CLAUDE_NPM],
+    ["the container's exec command, run by the Daemon", info(sandbox), true, HOST, IN_CONTAINER],
+    ["sandboxed without a container command", info(bare), true, CONTAINER, CLAUDE_NPM],
+    ["sandboxed while install-info is loading", "loading", true, CONTAINER, CLAUDE_NPM],
+    ["sandboxed when install-info doesn't answer", null, true, CONTAINER, CLAUDE_NPM],
+  ])("says where it runs: %s", async (_label, answer, isSandboxed, where, command) => {
+    const loading = async () => {
+      fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
+      const rendered = render(
+        <StartupErrorScreen detail={older(CLAUDE_NPM)} sessionId="s1" isSandboxed={isSandboxed} />,
+      );
+      await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
+      return rendered;
+    };
+    const view =
+      answer === "loading" ? await loading() : await renderScreen(older(CLAUDE_NPM), answer, { isSandboxed });
+    expect(view.getByTestId("startup-error-install-where").textContent).toBe(where);
+    expect(view.getByTestId("startup-error-install-command").textContent).toBe(command);
+  });
+
+  it("starts a stopped container before its command", async () => {
+    const stopped = info({ ...sandbox, install_allowed: false, install_blocked: "container_not_running" });
+    const { getByTestId } = await renderScreen(older(CLAUDE_NPM), stopped);
+    expect(stepTitles(getByTestId)[0]).toBe("Click Check again to start the container");
+    expect(getByTestId("startup-error-install-where").textContent).toBe(
+      "Once it's running, run this where the Daemon runs:",
+    );
+    expect(getByTestId("startup-error-step-3").textContent).toContain("Click Check again");
   });
 });

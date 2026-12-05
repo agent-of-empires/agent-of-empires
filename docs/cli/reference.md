@@ -8,6 +8,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe add`↴](#aoe-add)
 * [`aoe agents`↴](#aoe-agents)
 * [`aoe init`↴](#aoe-init)
+* [`aoe setup`↴](#aoe-setup)
 * [`aoe list`↴](#aoe-list)
 * [`aoe ps`↴](#aoe-ps)
 * [`aoe logs`↴](#aoe-logs)
@@ -159,6 +160,7 @@ Run without arguments to launch the TUI dashboard.
 * `add` — Add a new session
 * `agents` — List supported agents and their install status
 * `init` — Initialize .agent-of-empires/config.toml in a repository
+* `setup` — Configure the default Structured view in one run: the bundled aoe-agent adapter, structured view as the new-session default, and the Otari steps when no provider key is present. Never overwrites a value you set
 * `list` — List all sessions
 * `ps` — Show a substrate-agnostic runtime view of in-flight sessions (tmux agent panes and ACP structured-view workers), one row each
 * `logs` — View the configured AoE log file with a pretty viewer
@@ -179,7 +181,7 @@ Run without arguments to launch the TUI dashboard.
 * `sounds` — Test the built-in sound effects
 * `theme` — Manage color themes (list, export, customize)
 * `settings` — Inspect resolved settings and their provenance
-* `cityhall` — Export and apply the CityHall config bundle (settings + projects)
+* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers)
 * `telemetry` — Manage anonymous opt-in usage telemetry
 * `mcp` — Inspect the effective MCP server set (provenance, conflicts, drift)
 * `skill` — Query and manage agent skills
@@ -244,7 +246,7 @@ Add a new session
 * `--extra-args <EXTRA_ARGS>` — Extra arguments to append after the agent binary
 * `--cmd-override <CMD_OVERRIDE>` — Override the agent binary command
 * `--structured-view` — Render this session in the structured view (ACP-based native rendering) instead of the default terminal view. `aoe add` defaults to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this (or `--agent`) to opt into the structured rendering. Ignored for tools with no ACP adapter
-* `--prompt <PROMPT>` — First turn sent to the agent once it is ready. A structured session gets it when `aoe serve` starts the worker. A terminal session keeps it until the agent starts (`--launch`, or later from the dashboard or TUI) and types it only into an agent with a ready marker, so a shell, a `--cmd-override` command and an agent without one are refused here, with nothing created. A terminal session whose agent times out or shows a dialog carries `initial_prompt_error`
+* `--prompt <PROMPT>` — First turn sent to the agent once it is ready. A structured session gets it when `aoe serve` starts the worker. A terminal session keeps it until the agent starts (`--launch`, or later from the dashboard or TUI) and types it into a known agent: one with a ready marker, or one without, which gets 5 seconds to start. A shell and a `--cmd-override` command are refused here, with nothing created. A terminal session whose agent times out or shows a dialog carries `initial_prompt_error`
 * `--prompt-file <PATH>` — Read the first turn from a file. Same rules as `--prompt`
 * `--agent <AGENT>` — Pick a specific ACP agent for the structured view (e.g., claude-code, codex)
 * `--model <MODEL>` — Override the model used by the ACP agent (e.g., claude-opus-4-7, gpt-5, gemini-2.5-pro). Forwarded to the agent at session start
@@ -259,7 +261,6 @@ List supported agents and their install status
 
 **Usage:** `aoe agents`
 
-###### **Subcommands:**
 
 
 
@@ -275,6 +276,20 @@ Initialize .agent-of-empires/config.toml in a repository
 * `<PATH>` — Directory to initialize (defaults to current directory)
 
   Default value: `.`
+
+
+
+## `aoe setup`
+
+Configure the default Structured view in one run: the bundled aoe-agent adapter, structured view as the new-session default, and the Otari steps when no provider key is present. Never overwrites a value you set
+
+**Usage:** `aoe setup [OPTIONS]`
+
+###### **Options:**
+
+* `--quick` — Never prompt. The bundled adapter is installed only with `--install-adapter` or an `acp.allow_agent_install` already set; otherwise the command that installs it is printed
+* `--install-adapter` — Consent to installing the bundled `aoe-agent` adapter into the data dir (no global npm install, no sudo)
+* `--agent <AGENT>` — Default to this agent, which must already be on the machine, instead of the bundled one. Reuses the CLI you already have and its login. A rerun without this flag keeps the default it finds; passing it changes that default
 
 
 
@@ -732,7 +747,7 @@ Snooze a session for a duration (temporary archive, auto wakes)
 
 ###### **Options:**
 
-* `--minutes <MINUTES>` — Snooze duration in minutes; if omitted, uses `session.snooze_duration_minutes` from the active config (default 30)
+* `--minutes <MINUTES>` — Snooze duration in minutes; if omitted, the Daemon uses `session.snooze_duration_minutes` from the session's profile config (default 30)
 
 
 
@@ -1491,14 +1506,14 @@ Explain where a setting's effective value comes from. KEY is a core `section.fie
 
 ## `aoe cityhall`
 
-Export and apply the CityHall config bundle (settings + projects)
+Export and apply the CityHall config bundle (settings, projects, MCP servers)
 
 **Usage:** `aoe cityhall <COMMAND>`
 
 ###### **Subcommands:**
 
 * `export` — Write a bundle describing this install's settings and projects
-* `apply` — Apply a bundle to this install (merge settings, clone and register projects, install the git identity)
+* `apply` — Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
 
 
 
@@ -1516,7 +1531,7 @@ Write a bundle describing this install's settings and projects
 
 ## `aoe cityhall apply`
 
-Apply a bundle to this install (merge settings, clone and register projects, install the git identity)
+Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
 
 **Usage:** `aoe cityhall apply <FILE>`
 
@@ -1862,9 +1877,10 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 * `--stop` — Stop a running daemon
 * `--status` — Print the local daemon's PID, mode, URLs, and log path. With `AOE_DAEMON_URL` set, report the remote daemon's reachability and token state instead. Exits non-zero when no daemon is running. Useful for shell scripts that want to know whether a daemon is up without parsing `ps`.
 
-   `--status` is read-only and incompatible with every flag that would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or the bind config of a fresh daemon (`--no-auth`, `--auth`, `--behind-proxy`, `--read-only`, `--passphrase`, `--port`, `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--open`, `--allowed-host`, `--allowed-origin`). Clap reports the misuse instead of silently ignoring the extras.
+   `--status` is read-only and incompatible with every flag that would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or the bind config of a fresh daemon (`--no-auth`, `--auth`, `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`, `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`, `--allowed-host`, `--allowed-origin`). Clap reports the misuse instead of silently ignoring the extras.
 * `--passphrase <PASSPHRASE>` — Require a passphrase for login (second-factor auth). Can also be set via AOE_SERVE_PASSPHRASE environment variable
-* `--open` — Open the dashboard URL in the default browser once the server is ready. Ignored in a build with no dashboard bundle, under --daemon or --remote, and whenever no browser the user could see is reachable (see `tui::open_url`): over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides the check on platforms whose launcher reads it, which excludes macOS
+* `--passphrase-stdin` — Read the passphrase from one line of piped stdin; a terminal is refused. Recommended over --passphrase, which is visible in shell history and process listings
+* `--no-open` — Do not open the dashboard in the default browser at startup. It never opens in a build with no dashboard bundle, under --daemon or --remote, or when no browser the user could see is reachable: over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides that check on platforms whose launcher reads it, which excludes macOS
 * `--restart` — Restart the running managed daemon with its recorded policy. Missing credentials are rejected before stopping it
 * `--rollback` — Restore the retained managed launch, including a core replaced by the dashboard
 
@@ -2173,11 +2189,15 @@ Resolve a pending approval (default: allow). Use --always for a session-scoped a
 
 Cancel the in-flight prompt for an agent session
 
-**Usage:** `aoe acp cancel <SESSION>`
+**Usage:** `aoe acp cancel [OPTIONS] <SESSION>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Acp session id
+
+###### **Options:**
+
+* `--if-turn-seq <SEQ>` — Cancel only if the turn that began at this event seq is still running (the `turn_seq` of the session state); otherwise exit nonzero and change nothing. The Daemon checks the turn before it forwards the cancel, so a turn that ends and is replaced during that write can still receive it
 
 
 
@@ -2283,6 +2303,11 @@ Update aoe to the latest release
 * `-y`, `--yes` — Skip confirmation prompt
 * `--check` — Print update status and exit (no install)
 * `--dry-run` — Detect install method and print what would happen, no download
+* `--channel <CHANNEL>` — Switch to the newest release of a channel (tarball installs only)
+
+  Possible values: `stable`, `nightly`
+
+* `--version <TAG>` — Install one exact release, e.g. v1.25.0 or nightly-20261125 (tarball installs only)
 
 
 

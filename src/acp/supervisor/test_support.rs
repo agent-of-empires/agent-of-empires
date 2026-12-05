@@ -9,7 +9,7 @@ use super::{
     lock_recover, BroadcastSink, ChannelSink, Launcher, ResumeKind, ResumeReservation,
     ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, SpawnConfig};
+use crate::acp::acp_client::{AcpClient, SpawnConfig, TurnTracker};
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::EventStore;
@@ -25,6 +25,15 @@ pub(crate) struct AgentKeyGate {
 impl<S: BroadcastSink> Supervisor<S> {
     pub(crate) fn test_gate_prompt_publish(&self, gate: Arc<tokio::sync::Barrier>) {
         *self.prompt_publish_gate.lock().unwrap() = Some(gate);
+    }
+
+    /// Parks a prompt publish, journaled or not, on the gate's two waits.
+    pub(super) async fn pass_prompt_publish_gate(&self) {
+        let gate = self.prompt_publish_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
     }
 
     pub(crate) fn test_gate_agent_key(&self, gate: AgentKeyGate) {
@@ -126,6 +135,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             .epoch()
     }
 
+    /// The turn tracker of an installed fake worker.
+    pub(crate) async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
+        let client = self
+            .client_for_session(session_id)
+            .await
+            .expect("worker installed");
+        Arc::clone(client.turns())
+    }
+
     /// Admit a prompt without storing it, as `publish_user_prompt` does first.
     pub(crate) fn test_note_admission(
         &self,
@@ -199,6 +217,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         client.test_park_approval(Nonce(nonce.to_string())).await
     }
 
+    /// A fake worker whose runner write fails for every named cancel.
+    pub(crate) async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
+        let (client, _tx) =
+            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{session_id}")));
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+    }
+
     /// A fake worker whose command loop records every command it receives.
     pub(crate) async fn test_insert_worker_cmd_recording(
         &self,
@@ -209,6 +235,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await;
         cmds
+    }
+
+    /// A fake worker that records the text of every prompt it receives.
+    pub(crate) async fn test_insert_worker_prompt_recording(
+        &self,
+        session_id: &str,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let prompts = Arc::default();
+        let (client, _tx, _cmds) = AcpClient::fake_for_test_cmd_recording_with_prompts(
+            AcpSessionId(format!("acp-{session_id}")),
+            Arc::clone(&prompts),
+        );
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+        prompts
     }
 
     /// The event a fresh worker publishes once attached; it clears a startup error.

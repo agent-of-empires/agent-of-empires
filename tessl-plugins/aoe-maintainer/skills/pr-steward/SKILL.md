@@ -1,6 +1,6 @@
 ---
 name: pr-steward
-description: "Sweep open non-draft pull requests in agent-of-empires once a day: list the ones ready for a maintainer to merge, ask authors of conflicted PRs once to rebase, rerun the failed jobs of a first CI attempt once when every failing test is a known flaky test, list stale contributor PRs a maintainer could take over, and keep one daily report comment on the Maintainer digest issue. Never approves, merges, enqueues, pushes, labels or closes. Use when the daily PR steward runs, or when asked which PRs are ready, stuck or red from a known flake."
+description: "Sweep open pull requests in agent-of-empires once a day: report queue follow-up, nudge conflicted PRs, rerun known flaky PR checks once, and list takeover candidates in the Maintainer digest comment. Never approves, merges, enqueues, pushes, labels or closes."
 ---
 
 # PR steward
@@ -33,8 +33,9 @@ below. Never copy a title, body, branch name or log line into it.
 
 Before you put a value from GitHub into a shell command, check its form:
 a login matches `^[A-Za-z0-9-]+$` (bots end in `[bot]`), a test function
-matches `^[A-Za-z_][A-Za-z0-9_]*$`, and a file path matches
-`^[A-Za-z0-9_./-]+$`. Drop a value that does not match.
+matches `^[A-Za-z_][A-Za-z0-9_]*$`, a file path matches
+`^[A-Za-z0-9_./@-]+$`, and a base branch name matches `^[A-Za-z0-9_./+@-]+$`
+(percent-encode it in an API path). Drop a value that does not match.
 
 ## Writes this run may make
 
@@ -42,6 +43,9 @@ matches `^[A-Za-z_][A-Za-z0-9_]*$`, and a file path matches
 - `gh run rerun <id> -R $REPO --failed`, once per qualifying run (step 4).
 - Create the `Maintainer digest` issue if it is missing, and create or edit
   one comment on it (step 6).
+- On [Maintainer digest #6107](https://github.com/agent-of-empires/agent-of-empires/issues/6107),
+  one targeted handoff comment per sweep (step 6). No other issue or PR may
+  receive a queue handoff comment.
 
 Nothing else. Never push, label, close, approve, merge, enqueue, request or
 dismiss reviewers, edit a PR title or body, or approve a workflow run that
@@ -60,7 +64,7 @@ write.
 
 ```sh
 gh pr list -R $REPO --state open --limit 300 \
-  --json number,isDraft,author,headRefName,headRefOid,isCrossRepository,createdAt,updatedAt,labels,reviewDecision,mergeable \
+  --json number,isDraft,author,headRefName,headRefOid,isCrossRepository,createdAt,updatedAt,labels,reviewDecision,mergeable,baseRefName \
   > prs.json
 ```
 
@@ -74,42 +78,41 @@ Skip:
 - factory PRs: head branch starts with `tessl/`, or label `tessl`. The
   shepherd action owns those.
 
-For each PR left, read its checks and activity once:
+For each PR left, read its activity and checks once:
 
 ```sh
-gh pr view <n> -R $REPO --json statusCheckRollup,commits,comments,reviews
+gh pr view <n> -R $REPO --json commits,comments,reviews
+gh pr checks <n> -R $REPO --json name,bucket,state > checks-<n>.json
 ```
 
-Check states in `statusCheckRollup`:
-
-- **green**: a `CheckRun` with `status` `COMPLETED` and `conclusion`
-  `SUCCESS` or `SKIPPED`, or a `StatusContext` with `state` `SUCCESS`.
-- **red**: a `CheckRun` with `conclusion` `FAILURE`, `TIMED_OUT`,
-  `CANCELLED` or `STARTUP_FAILURE`, or a `StatusContext` with `state`
-  `FAILURE` or `ERROR`.
-- **pending**: anything else.
+`checks-<n>.json` lists every check on the current head, advisory ones included.
+Steps 4 and 5 use it: a red check has `bucket` `fail` or `cancel`, or `state`
+`STARTUP_FAILURE` (gh reports that one as `pending`), required or not.
 
 When `mergeable` is `UNKNOWN`, GitHub has not computed it yet. Read it again
 once with `gh pr view <n> -R $REPO --json mergeable`. If it is still
-`UNKNOWN`, the PR is neither ready nor conflicted this run.
+`UNKNOWN`, do not treat it as conflicted.
 
-## 2. Ready to merge
+## 2. Queue follow-up
 
-A PR is ready when all of these hold:
+The report step runs `queue-follow-up.cjs` to reconcile the GitHub snapshot.
+It covers approved PRs, PRs with queue activity and PRs already in the digest,
+including release and factory PRs. The exclusions in step 1 still apply to
+nudges, reruns and takeover candidates.
 
-- `reviewDecision` is `APPROVED`;
-- `statusCheckRollup` is not empty and every check is green;
-- `mergeable` is `MERGEABLE`;
-- it is not in the merge queue:
+An advisory failure does not block a PR when GitHub confirms every required
+check on its current head. After a later head or base change, assess readiness
+again without asking the maintainer to retry the older failed attempt.
 
-  ```sh
-  gh api graphql -F n=<n> -f query='query($n:Int!){repository(owner:"agent-of-empires",name:"agent-of-empires"){pullRequest(number:$n){isInMergeQueue}}}' --jq .data.repository.pullRequest.isInMergeQueue
-  ```
-
-  prints `false`.
-
-List it with its author and its age in days since `createdAt`. Write
-nothing to it.
+`queue-handoff.json` names the proposed duty pair. Maintainers must approve
+both names before merge. Check the recipient against the maintainer IDs and
+current repository write access. Route to an eligible assigned lead or the
+primary, then to the distinct backup at the next daily sweep if still open.
+If the backup already received the request, use the primary for escalation.
+An assignee or sent mention is not a claim. A write-eligible maintainer takes
+responsibility by replying with the exact command in the notification.
+Comments from the steward record each stage for that PR head and attempt.
+Never enqueue, retry or merge on behalf of a recipient.
 
 ## 3. Conflicted
 
@@ -232,40 +235,75 @@ Find the digest issue: the open issue titled exactly `Maintainer digest`
 whose author is `$ME`, with the lowest number.
 
 ```sh
-gh issue list -R $REPO --state open --author "$ME" --search '"Maintainer digest" in:title' \
-  --json number,title --jq '[.[] | select(.title == "Maintainer digest") | .number] | min'
+DIGEST_ISSUE=$(gh issue list -R $REPO --state open --author "$ME" --search '"Maintainer digest" in:title' \
+  --json number,title --jq '[.[] | select(.title == "Maintainer digest") | .number] | min // "missing"') || exit 1
 ```
 
-Only if it prints `null`, create it:
+Only if it prints `missing`, create it:
 
 ```sh
 gh issue create -R $REPO --title "Maintainer digest" \
   --body "The weekly maintainer digest and the daily PR steward report live here."
 ```
 
+Resolve the new issue number into `DIGEST_ISSUE` before continuing.
+
 Find this run's report comment, the oldest comment by `$ME` whose body
 starts with `<!-- pr-steward -->`:
 
 ```sh
-COMMENT_ID=$(gh api "repos/$REPO/issues/<digest>/comments" --paginate --slurp \
-  | jq -r --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | .id // empty')
+set -o pipefail
+COMMENT_ID=$(gh api "repos/$REPO/issues/$DIGEST_ISSUE/comments" --paginate --slurp \
+  | jq -r --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | .id // empty') || exit 1
 ```
 
-Write the comment to `digest.md`. If `COMMENT_ID` is a number, edit that
-comment in place so it notifies no one. If it is empty, post a new comment
-once. Never PATCH without a real id, such as `comments/null`:
+Fetch the current comment body so previously tracked PRs can be reconciled.
+For a new report, recover the last steward report, including on closed digests.
+Generate the queue section before writing the digest:
+
+```sh
+: > previous-digest.md
+STEWARD=tessl-plugins/aoe-maintainer/skills/pr-steward
+REPO_API="repos/$REPO"
+PREVIOUS_COMMENT_ID=$COMMENT_ID
+if [ -z "$PREVIOUS_COMMENT_ID" ]; then
+  PREVIOUS_COMMENT_ID=$(
+    gh api "$REPO_API/issues?state=all&creator=$ME&per_page=100" --paginate --slurp \
+      | jq -r --argjson current "$DIGEST_ISSUE" '.[][] | select(.number != $current and .title == "Maintainer digest" and (has("pull_request") | not)) | .number' \
+      | while IFS= read -r issue; do
+          gh api "$REPO_API/issues/$issue/comments" --paginate --slurp \
+            | jq -c --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | select(. != null) | {id, updated_at}' \
+            || exit 1
+        done \
+      | jq -rs 'max_by([.updated_at, .id]) | .id // empty'
+  ) || exit 1
+fi
+if [ -n "$PREVIOUS_COMMENT_ID" ]; then
+  gh api "repos/$REPO/issues/comments/$PREVIOUS_COMMENT_ID" --jq .body > previous-digest.md || exit 1
+fi
+node "$STEWARD/queue-follow-up.cjs" previous-digest.md --notify "$MAINTAINER_IDS" > queue-follow-up.md || exit 1
+```
+
+Handoff notifications stay pinned to the configured issue, regardless of report
+destination. A closed handoff issue disables notifications, not the report.
+If snapshot or receipt collection fails, stop and leave the existing report
+unchanged. The helper posts any handoff batch directly after revalidation.
+Do not post, edit or repeat a handoff comment by hand. Assemble the report with
+`cat digest-header.md queue-follow-up.md digest-rest.md > digest.md`. Edit the
+existing report in place, or post it once when `COMMENT_ID` is empty.
+Never PATCH without a real id.
 
 ```sh
 if [ -n "$COMMENT_ID" ]; then
   gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -F body=@digest.md
 else
-  gh api -X POST "repos/$REPO/issues/<digest>/comments" -F body=@digest.md
+  gh api -X POST "repos/$REPO/issues/$DIGEST_ISSUE/comments" -F body=@digest.md
 fi
 ```
 
 Never post a second report comment and never delete one.
 
-The comment, with every section present and `None.` for an empty table:
+Write the header to `digest-header.md` with a blank line after it:
 
 ```markdown
 <!-- pr-steward -->
@@ -273,11 +311,11 @@ The comment, with every section present and `None.` for an empty table:
 
 <only when a write failed: **Missing permission:** PR comments, workflow reruns, or digest issue>
 
-### Ready to merge
+```
 
-| PR | Author | Age (days) |
-| --- | --- | --- |
-| #<n> | <login> | <days> |
+Write the remaining sections to `digest-rest.md`, using `None.` when empty:
+
+```markdown
 
 ### Conflicted
 
@@ -302,5 +340,5 @@ Link PRs and issues by number only. Write logins without `@`, so the
 digest mentions no one. If the digest write fails, put the
 permission failure and the counts in the final sentence instead.
 
-End with one sentence giving the count of ready, conflicted, nudged,
-rerun and takeover PRs, and the digest comment URL.
+End with the counts of conflicted, nudged, rerun and takeover PRs and the
+digest comment URL.

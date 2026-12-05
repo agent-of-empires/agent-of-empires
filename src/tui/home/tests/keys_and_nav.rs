@@ -1095,6 +1095,7 @@ fn test_n_opens_new_dialog() {
 #[serial]
 async fn test_b_opens_project_add_flow_when_no_projects() {
     if which::which("tmux").is_err() {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let mut env = create_test_env_empty();
@@ -1559,7 +1560,7 @@ fn start_for_test(path: &str) -> crate::tui::suggestions::Start {
         extra_paths: Vec::new(),
         title: "Review PR 7".to_string(),
         initial_prompt: "Inspect the diff".to_string(),
-        tool: "claude".to_string(),
+        tool: Some("claude".to_string()),
         preset: Default::default(),
         suggestion: None,
     }

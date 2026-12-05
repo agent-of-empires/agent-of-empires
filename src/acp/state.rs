@@ -367,6 +367,9 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// A cause a newer daemon wrote that this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Event {
@@ -416,11 +419,12 @@ pub enum StartupErrorDetail {
     UnsupportedProtocolVersion {
         expected: String,
         received: String,
+        /// Set only for an adapter older than aoe's protocol, the one side updating the adapter fixes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        install_command: Option<String>,
     },
     /// The adapter's proxy sent a `_meta.aoe.proxy` hello core cannot accept.
-    InvalidProxyHello {
-        reason: String,
-    },
+    InvalidProxyHello { reason: String },
 }
 
 /// Why a proxied session's integration was lost mid-session.
@@ -701,6 +705,13 @@ pub enum SidebarPhase {
     Error,
 }
 
+/// One turn of one worker: the worker's lifecycle epoch and a per-turn ordinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnIdentity {
+    pub generation: u64,
+    pub ordinal: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcpState {
     pub session_id: AcpSessionId,
@@ -781,6 +792,13 @@ pub struct AcpState {
     /// A cancel was requested and its terminal `Stopped` has not arrived.
     #[serde(default)]
     pub cancelling: bool,
+    /// Seq of the running turn's `TurnStarted`: the token a conditional cancel
+    /// names. A steered prompt does not change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seq: Option<u64>,
+    /// What `turn_seq` resolves to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_identity: Option<TurnIdentity>,
     /// A `/compact` is running; the adapter goes silent for minutes.
     #[serde(default)]
     pub compacting: bool,
@@ -1188,6 +1206,12 @@ pub enum Event {
     WorkflowRunFinished {
         run_id: String,
     },
+    /// A turn began, whoever started it. Its seq is the token for cancelling
+    /// exactly that turn.
+    TurnStarted {
+        generation: u64,
+        ordinal: u64,
+    },
 }
 
 impl AcpState {
@@ -1434,6 +1458,7 @@ impl AcpState {
             }
             Event::AgentStartupError { .. } => {
                 self.turn_active = false;
+                self.clear_turn_token();
                 self.cancelling = false;
                 self.sidebar_phase = SidebarPhase::Error;
             }
@@ -1446,6 +1471,7 @@ impl AcpState {
             Event::IntegrationLost { reason } => {
                 self.integration_lost = Some(reason);
                 self.turn_active = false;
+                self.clear_turn_token();
                 self.cancelling = false;
                 self.sidebar_phase = SidebarPhase::Error;
             }
@@ -1659,6 +1685,16 @@ impl AcpState {
             | Event::RawAgentUpdate { .. }
             | Event::ConversationSummary { .. }
             | Event::ConversationCompactionSummary { .. } => {}
+            Event::TurnStarted {
+                generation,
+                ordinal,
+            } => {
+                self.turn_seq = Some(seq);
+                self.turn_identity = Some(TurnIdentity {
+                    generation,
+                    ordinal,
+                });
+            }
         }
         self.last_seq = seq;
         self.updated_at = Timestamp::now();
@@ -1703,6 +1739,11 @@ impl AcpState {
         self.session_notices.retain(|n| n.id == degraded);
     }
 
+    fn clear_turn_token(&mut self) {
+        self.turn_seq = None;
+        self.turn_identity = None;
+    }
+
     /// A fresh worker attached: a startup error no longer holds the row.
     fn heal_sidebar_phase(&mut self) {
         if self.sidebar_phase == SidebarPhase::Error {
@@ -1716,6 +1757,7 @@ impl AcpState {
         if self.armed_monitor.as_ref().is_some_and(|m| m.worked) {
             self.armed_monitor = None;
         }
+        self.clear_turn_token();
         // A lost integration is an error until a new connection restores it.
         if self.integration_lost.is_none() {
             self.sidebar_phase = SidebarPhase::Idle;
@@ -1804,6 +1846,73 @@ impl AcpState {
     }
 }
 
+/// Whether `apply_event` can change a field a client reads from the control snapshot.
+pub fn projects_control_state(event: &Event) -> bool {
+    match event {
+        Event::AgentMessageChunk { .. }
+        | Event::SessionTitleSuggested { .. }
+        | Event::ToolCallContent { .. }
+        | Event::ModeSwitchFailed { .. }
+        | Event::RawAgentUpdate { .. }
+        | Event::ConversationSummary { .. }
+        | Event::ConversationCompactionSummary { .. } => false,
+        Event::PlanUpdated { .. }
+        | Event::PlanRemoved { .. }
+        | Event::TodoListUpdated { .. }
+        | Event::ToolCallStarted { .. }
+        | Event::ToolCallCompleted { .. }
+        | Event::ToolCallUpdated { .. }
+        | Event::ApprovalRequested { .. }
+        | Event::ApprovalResolved { .. }
+        | Event::ElicitationRequested { .. }
+        | Event::ElicitationResolved { .. }
+        | Event::DiffEmitted { .. }
+        | Event::ThinkingStarted
+        | Event::ThinkingEnded
+        | Event::RateLimit { .. }
+        | Event::SessionNotice { .. }
+        | Event::RateLimitAutoResumed { .. }
+        | Event::UsageUpdated { .. }
+        | Event::ModeChanged { .. }
+        | Event::ModesAvailable { .. }
+        | Event::CurrentModeChanged { .. }
+        | Event::AvailableCommandsUpdated { .. }
+        | Event::ConfigOptionsUpdated { .. }
+        | Event::ConfigOptionSwitchFailed { .. }
+        | Event::AuthStatusUpdated { .. }
+        | Event::BackgroundAgentLaunched { .. }
+        | Event::BackgroundAgentProgress { .. }
+        | Event::BackgroundAgentCompleted { .. }
+        | Event::SubagentUpdated { .. }
+        | Event::BackgroundTaskStarted { .. }
+        | Event::BackgroundTaskFinished { .. }
+        | Event::WorkflowRunStarted { .. }
+        | Event::WorkflowRunProgress { .. }
+        | Event::WorkflowRunFinished { .. }
+        | Event::WakeupScheduled { .. }
+        | Event::MonitorArmed { .. }
+        | Event::PromptRuntimeError { .. }
+        | Event::AgentThoughtChunk { .. }
+        | Event::CancelRequested { .. }
+        | Event::Stopped { .. }
+        | Event::AgentStartupError { .. }
+        | Event::IncompatibleAgent { .. }
+        | Event::IntegrationLost { .. }
+        | Event::UserPromptSent { .. }
+        | Event::PromptCapabilities { .. }
+        | Event::UserDiffCommentsPrompt { .. }
+        | Event::PromptRejected { .. }
+        | Event::AcpSessionAssigned { .. }
+        | Event::SessionContextReset { .. }
+        | Event::SessionCleared
+        | Event::ConversationCompactionStarted
+        | Event::ConversationCompacted
+        | Event::ConversationCompactionFailed
+        | Event::AgentSwitched { .. }
+        | Event::TurnStarted { .. } => true,
+    }
+}
+
 impl BackgroundAgentRecord {
     /// Folds a child's RFD snapshot in; `at` stamps a newly ended agent.
     fn reconcile(&mut self, child: &SubagentRecord, at: Timestamp) {
@@ -1862,7 +1971,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{prompt, stopped};
+    use super::test_support::{chunk, prompt, stopped};
     use super::*;
 
     fn fresh_state() -> AcpState {
@@ -1879,6 +1988,136 @@ mod tests {
             s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
         }
         s
+    }
+
+    fn turn_started(ordinal: u64) -> Event {
+        Event::TurnStarted {
+            generation: 3,
+            ordinal,
+        }
+    }
+
+    #[test]
+    fn turn_token_follows_the_turn_it_names() {
+        let identity = |ordinal| TurnIdentity {
+            generation: 3,
+            ordinal,
+        };
+
+        let s = applied([prompt("hi"), turn_started(1)]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
+
+        // A steered prompt joins the running turn, so the token stays.
+        let s = applied([caps(true), turn_started(1), prompt("steered")]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
+
+        let s = applied([turn_started(1), prompt("hi"), turn_started(2)]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(3), Some(identity(2))));
+
+        for end in [
+            stopped("end_turn"),
+            Event::startup_error("boom"),
+            Event::IntegrationLost {
+                reason: IntegrationLostReason::HoldOverflow,
+            },
+        ] {
+            let s = applied([turn_started(1), end.clone()]);
+            assert_eq!((s.turn_seq, s.turn_identity), (None, None), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn projects_control_state_matches_what_apply_event_changes() {
+        let snapshot = |s: &AcpState| {
+            let mut v = serde_json::to_value(s).unwrap();
+            let obj = v.as_object_mut().unwrap();
+            obj.remove("last_seq");
+            obj.remove("updated_at");
+            v
+        };
+        let cases = [
+            (chunk("hi"), false),
+            (Event::SessionTitleSuggested { title: "t".into() }, false),
+            (
+                Event::ToolCallContent {
+                    tool_call_id: "t-1".into(),
+                    content: "c".into(),
+                },
+                false,
+            ),
+            (
+                Event::ModeSwitchFailed {
+                    mode_id: "plan".into(),
+                    reason: "no".into(),
+                },
+                false,
+            ),
+            (
+                Event::RawAgentUpdate {
+                    payload: serde_json::json!({"a": 1}),
+                },
+                false,
+            ),
+            (
+                Event::ConversationSummary {
+                    text: "s".into(),
+                    summarized_until_seq: 1,
+                },
+                false,
+            ),
+            (
+                Event::ConversationCompactionSummary {
+                    compaction_id: "c-1".into(),
+                    text: "s".into(),
+                },
+                false,
+            ),
+            (
+                Event::WakeupScheduled {
+                    at: Timestamp::now(),
+                    reason: None,
+                },
+                true,
+            ),
+            (Event::MonitorArmed { description: None }, true),
+            (Event::ThinkingStarted, true),
+            (
+                Event::WorkflowRunProgress {
+                    run_id: "r-1".into(),
+                    progress: WorkflowProgress {
+                        label: None,
+                        completed: Some(1),
+                        total: Some(3),
+                    },
+                },
+                true,
+            ),
+            (
+                Event::AgentThoughtChunk {
+                    text: "hm".into(),
+                    message_id: None,
+                },
+                true,
+            ),
+            (prompt("go"), true),
+            (stopped("done"), true),
+            (
+                Event::TurnStarted {
+                    generation: 1,
+                    ordinal: 1,
+                },
+                true,
+            ),
+        ];
+        for (event, projects) in cases {
+            assert_eq!(projects_control_state(&event), projects, "{event:?}");
+            let mut s = fresh_state();
+            let before = snapshot(&s);
+            s.apply_event(1, event.clone()).unwrap();
+            if !projects {
+                assert_eq!(snapshot(&s), before, "{event:?} changed the snapshot");
+            }
+        }
     }
 
     #[test]
@@ -2417,6 +2656,17 @@ mod tests {
         assert!(matches!(
             legacy,
             Event::AgentStartupError { cause: None, .. }
+        ));
+        let future: Event = serde_json::from_value(serde_json::json!({
+            "AgentStartupError": { "message": "x", "cause": { "kind": "future_cause", "extra": 1 } }
+        }))
+        .unwrap();
+        assert!(matches!(
+            future,
+            Event::AgentStartupError {
+                cause: Some(StartupCause::Unknown),
+                ..
+            }
         ));
         for (event, wire) in [
             (

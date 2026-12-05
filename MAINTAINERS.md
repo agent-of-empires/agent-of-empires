@@ -18,12 +18,47 @@ teams; each auto-assigns one reviewer. Paths no area claims, such as
 
 A PR merges with green CI and a code-owner approval: one approval, from someone
 other than its author, from each team [CODEOWNERS](.github/CODEOWNERS) assigns
-to a path the PR changes. The `main` ruleset enforces this by requiring
+to a path the PR changes. The `main: review` ruleset enforces this by requiring
 code-owner review. The author or the approver squash-merges it. No PR needs
 @njbrake by default.
 
+@Seluj78 may self-merge a PR without approval by labeling it `self-merge`
+once the `Self-merge guard` check passes: the title is `fix:`, `test:` or
+`docs:` (optionally scoped, never with `!`), CodeRabbit has reviewed the head,
+no review thread is open, no human has requested changes, and no changed path
+belongs to the `protected` or `release` team, is the root `Cargo.toml`,
+`Cargo.lock` or `flake.lock`, or configures CI, the guard or a review bot. For a
+labeled PR the check lists what is missing. CodeRabbit posts no review when an
+incremental review finds nothing, so its own summary comment naming the head
+counts as its review; past its follow-up commit cap, comment
+`@coderabbitai review`. Tessl is advisory: only its open threads block.
+
+For every other PR the check passes and says nothing about review: the
+code-owner rule above applies, whoever merges it. Two exceptions fail the check
+at PR level until a code owner approves: a PR whose changed-file list is
+truncated, and a PR that changes workflows or the guard. The merge queue runs
+the workflow files of the merge-group commit, PR edits included, so only the
+PR-level check, which runs the default branch's workflow, cannot be rewritten
+by the PR it checks. An unlabeled PR that @Seluj78 enqueues passes at PR level,
+and the merge queue rejects it without that approval.
+When missing approval is the only blocker, the required check stays red
+without failing the Actions run.
+
+Resolving a thread fires no event, so after resolving the last one, run the
+`Self-merge guard rerun` workflow by hand on `main` (other branches skip it):
+it re-checks every open labeled PR. Editing the PR or submitting a review also
+refreshes the check. A refresh re-runs the head's guard job; if the head has
+none, or GitHub will no longer re-run it, edit the PR or push to start one.
+
+The rulesets are versioned in [`.github/rulesets/`](.github/rulesets/).
+Required checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
+`main-review.json`, so checks there would be bypassed too.
+
 Protected and release paths are owned by the `protected` and `release` teams, so
-changes there need those teams' approval.
+changes there need those teams' approval. Dependency manifests and lockfiles
+(`web/`, `acp-worker/` and `website/` npm files, the root `Cargo.toml` and
+`Cargo.lock`, and `flake.lock`) belong to `maintainers`, so any maintainer can
+approve a Dependabot bump. Workspace member `Cargo.toml` files stay `protected`.
 
 ## Reviewing
 

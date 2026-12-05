@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct AgentIntegrationContribution {
     pub tool: String,
+    /// Requires API 33: how the TUI tool cycler, push titles, the dashboard's
+    /// agent names and `/api/agents` name the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Requires API 33: a lucide icon name, reported by `/api/agents`. No host
+    /// surface renders it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Alternative semver requirements for provider-native status reporting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_versions: Vec<String>,
@@ -33,6 +41,9 @@ pub struct AgentIntegrationContribution {
     /// Requires API 28: the folder-trust record the host writes before launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<AgentTrustDeclaration>,
+    /// Requires API 35: how clients render and drive the agent's structured view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<AgentProfileDeclaration>,
 }
 
 /// Hook events the host knows how to install into a JSON settings file.
@@ -55,6 +66,51 @@ pub const AGENT_HOOK_EVENTS_MAX: usize = 32;
 pub const AGENT_HOOK_PATH_MAX: usize = 256;
 pub const AGENT_HOOK_STRING_MAX: usize = 256;
 pub const AGENT_TRUST_POINTER_SEGMENTS_MAX: usize = 8;
+pub const AGENT_DISPLAY_NAME_MAX: usize = 40;
+pub const AGENT_PROFILE_LIST_MAX: usize = 32;
+pub const AGENT_PROFILE_STRING_MAX: usize = 128;
+pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
+
+/// Structured-view behavior of an agent; field names mirror the host's agent profile.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentProfileDeclaration {
+    pub parent_meta_namespaces: Vec<String>,
+    pub supports_exit_plan_mode: bool,
+    pub supports_wakeup_tools: bool,
+    pub emits_heartbeat_keepalives: bool,
+    pub supports_subagents: bool,
+    pub todos: bool,
+    pub skills: bool,
+    pub subagent_tool_names: Vec<String>,
+    pub mcp_prefixes: Vec<String>,
+    pub card_aliases: AgentCardAliasesDeclaration,
+    pub special_titles: AgentSpecialTitlesDeclaration,
+    /// Matched in the browser, so it must also avoid nested quantifiers.
+    pub memory_path_regex: Option<String>,
+    pub mobile_monitor_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentCardAliasesDeclaration {
+    pub execute: Vec<String>,
+    pub read: Vec<String>,
+    pub edit: Vec<String>,
+    pub delete: Vec<String>,
+    pub search: Vec<String>,
+    pub fetch: Vec<String>,
+    pub think: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSpecialTitlesDeclaration {
+    pub skill_names: Vec<String>,
+    pub schedule_names: Vec<String>,
+    pub harness_names: Vec<String>,
+    pub workflow_names: Vec<String>,
+}
 
 /// Status hooks installed into the agent's JSON settings file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -311,12 +367,23 @@ pub enum AgentCaptureBackend {
     Claude,
     OpenCode,
     Codex,
+    /// The plugin's agent-side extension writes the conversation id into the
+    /// session's hook sidecar, so the host parses no provider format.
+    ExtensionSidecar,
     Gemini,
     Hermes,
     Kimi,
     Pi,
     PrimeAgent,
     Omp,
+}
+
+impl AgentCaptureBackend {
+    /// Whether this backend captures one pane's conversation, which a resume
+    /// needs published in a pane-scoped context.
+    pub fn captures_pane(self) -> bool {
+        matches!(self, Self::Omp | Self::ExtensionSidecar)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +470,10 @@ pub struct AgentIntegrationSnapshot {
     pub provider_version: String,
     pub provider_session_id: String,
     pub writer_pid: u32,
+    /// The launch that wrote a sandboxed report, copied from `AOE_SESSION_SOURCE`.
+    /// The host ignores a sandboxed report whose value is not the active launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
     pub revision: u64,
     pub status: AgentIntegrationStatus,
     /// Function-key names sent only to wake the provider extension after a user reply.

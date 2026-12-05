@@ -37,18 +37,19 @@ with `403 read_only`. Read endpoints work normally.
 
 ## MCP server
 
-Set `[web] mcp_enabled = true` in global `config.toml`, then restart the
+Set `[mcp] enabled = true` in global `config.toml`, then restart the
 Daemon to enable Streamable HTTP at `/mcp`. The route is absent by default.
 It shares the existing API router and does not expose TCP or web assets when
 running core-only. With token authentication, `/mcp` requires a valid token,
 sent as an `Authorization: Bearer` header (the form `aoe mcp config`
 generates), an `aoe_token` cookie, or a `?token=` query parameter, and returns
 `401` when it is missing or invalid. With passphrase authentication, a request
-needs a valid `aoe_session` login cookie, accepts no bearer token, and gets
-`401 login_required` without one. The login wall covers loopback callers as
+needs a valid `aoe_session` login cookie, accepts no daemon bearer token, and
+gets `401 login_required` without one. The login wall covers loopback callers as
 well as remote ones. A token-authenticated daemon that also has a passphrase,
 such as `--remote`, still requires that login session on `/mcp`, so a bearer
-token alone is not enough. A daemon running `--auth none` needs no credential.
+token alone is not enough. The one exception is a session's scoped credential,
+below. A daemon running `--auth none` needs no credential.
 The private `daemon/api.sock` accepts the authenticated same-UID owner peer
 without a token. To connect an agent, see
 [Controlling AoE over MCP](guides/mcp-control.md).
@@ -76,10 +77,48 @@ daemon-wide bearer keeps working unchanged. A session credential has the same
 authority as the daemon-wide bearer on `/mcp`: `list_sessions` is not scoped to the
 caller, so one session can list every session.
 
+With `[mcp] enabled`, every Session AoE launches under an agent that expands
+`${VAR}` in MCP entries (Claude Code, `claude` and `claude-code`) gets an `aoe`
+entry pointing at `/mcp`, unless a server already holds that key. It carries a
+second credential, derived from the same secret but distinct from the one above:
+`hex(HMAC-SHA256(secret, "aoe-scoped-mcp-v1" ‖ len(session_id) ‖ session_id))`,
+sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`),
+so the value lives in the agent's environment and not on its command line. Like
+the one above it works only while the session is neither archived nor trashed.
+Unlike it, this one passes the passphrase login, from any source, on exactly
+`/mcp`, so a Session works under `--auth=passphrase` and `--behind-proxy`. Anyone
+holding the value can use it that way, including through a tunnel, which is why
+the tools confine it to its own tree:
+
+- It lists `whoami`, `list_sessions`, `create_session`, `send`, `send_to_parent`,
+  `read_output`, `wait_for`, `list_approvals` and `approve`. `suggest_session` is
+  refused with `out_of_scope`.
+- `send`, `read_output`, `wait_for`, `list_approvals` and `approve` accept only a
+  `session_id` that is the caller or a Session it started, directly or through
+  others; any other id, whether or not it exists, is `out_of_scope`.
+- `send_to_parent` is the one tool that reaches outside the caller's own tree: it
+  puts a prompt into the caller's parent session, so a leaked scoped credential can
+  prompt that parent.
+- `list_sessions` defaults `children_of` to the caller and refuses a value
+  outside its tree (`out_of_scope`).
+- `create_session` always creates a child: an omitted `parent_session_id` becomes
+  the caller, and one outside its tree is `out_of_scope`. A child can still run
+  code on the host, so the credential is as strong as the Sessions in its tree.
+  A caller that is itself a sub-session cannot create sessions, since sessions nest
+  one level deep: it gets `parent_is_sub_session`, with the parent omitted or named.
+  A sandboxed caller cannot create sessions at all (`out_of_scope`), since the new
+  session could run outside the sandbox.
+
+It reaches `/mcp` only: the REST API, the plugin endpoints, and a trashed or
+archived session's `/mcp` all answer `401`. A sandboxed session gets the `aoe` entry
+only over the sandbox HTTP address (a wildcard bind, `host.containers.internal` in the
+allowed hosts and plaintext remote access enabled), even where the plugin socket is
+reachable, because that forwarder serves plugin endpoints only.
+
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_is_sub_session` or
+`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_is_sub_session`, `out_of_scope` (a scoped credential reached outside its tree) or
 `hooks_need_trust`, and a `message`.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
@@ -331,7 +370,7 @@ Explicit and environment-selected endpoints never fall back to local storage or 
 
 Covered reads still run the monolithic CLI's local startup preflight, including schema migrations, before contacting the Daemon. A local schema or migration failure can therefore block a read even with an explicit or environment-selected remote URL. Selecting an endpoint does not bypass this preflight.
 
-CLI commands that still write storage directly, such as `session archive`, `session snooze` and `rm`, can finish before the Daemon adopts their changes. Covered reads are eventually consistent with those writes, including when the Daemon was already running: a successful write does not guarantee immediate visibility in the next `list`, `session show` or `session list-trash`. Automation must wait for the expected state rather than assume read-after-write consistency; no fixed adoption deadline is guaranteed. The remaining writer cutover is tracked by [#4467](https://github.com/agent-of-empires/agent-of-empires/issues/4467), following [ADR 0004](adr/0004-cli-writes-through-the-daemon.md).
+CLI commands that still write storage directly can finish before the Daemon adopts their changes. Covered reads are eventually consistent with those writes, including when the Daemon was already running: a successful write does not guarantee immediate visibility in the next `list`, `session show` or `session list-trash`. Automation must wait for the expected state rather than assume read-after-write consistency; no fixed adoption deadline is guaranteed. The remaining writer cutover is tracked by [#4467](https://github.com/agent-of-empires/agent-of-empires/issues/4467), following [ADR 0004](adr/0004-cli-writes-through-the-daemon.md).
 
 After upgrading the CLI, a `protocol_mismatch` means the target daemon uses a different protocol version. On that daemon's host, run `aoe serve --restart` for a detached daemon; otherwise restart the foreground daemon or its service through the service manager. Update that host's installation if needed. A missing runtime-read route can also indicate an older daemon, but first check the selected URL and proxy routing.
 
@@ -580,7 +619,13 @@ removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
-detection manifest from `tool`, then from `detect_as`.
+detection manifest from `tool`, then from `detect_as`. Rows may also carry `agent_mode`, the
+agent's mode as its detection manifest reads it from the mode line under the input box (for
+example `"auto mode on"`); it is omitted when the agent has no mode line, none is on screen, or the
+screen is not read for the session: a plugin reports its status, it is stopped, archived or
+structured, its container isn't running, or the agent has exited to a shell or its pane has died. A
+poll that skips an unchanged screen keeps the previous mode, unless the pane has died or is back at
+a shell. A command-override session keeps its mode at a shell while its pane lives.
 
 **Example**
 
@@ -823,16 +868,21 @@ remain sanitized rather than exposing their internal causes.
 agent is ready. Structured sessions deliver it once the worker is live and
 retry until it lands. A terminal session running an agent with a ready marker
 waits up to 60 seconds for that marker, then types it. A terminal session that has not been launched (`aoe add` without
-`--launch`, status `stopped`) keeps its prompt until the agent starts. A shell, a
-command-override session or an agent without a ready marker is refused
+`--launch`, status `stopped`) keeps its prompt until the agent starts. An agent
+without a ready marker has none to wait for: it gets a full 5 seconds to start,
+then is typed into. Its status rules are still read before typing, so a dialog
+they report holds the prompt back, and a markerless agent with no status rules
+gets no dialog check. A shell or a command-override session is refused
 immediately and surfaces `initial_prompt_error`. On timeout nothing is typed;
 a send error can leave partial input in the pane. Either way the session row
 carries `initial_prompt_error`. Claude Code's first-run folder-trust dialog and
 its one-time Bypass Permissions screen stop the wait within about a second;
 nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
-(turn on `session.pre_trust_agent_folders`, or trust the folder once) or
-`agent_bypass_not_accepted` (open the session once and accept it). Text a
+(turn on `session.pre_trust_agent_folders`, or trust the folder once),
+`agent_bypass_not_accepted` (open the session once and accept it), or
+`agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
+session). Text a
 person typed into Claude Code's input box and has not sent keeps the wait
 going; if it is still there at the end, nothing is typed and the code is
 `input_line_busy`. The code is
@@ -1332,6 +1382,36 @@ Set or clear the diff base override of a session or one of its workspace repos. 
 
 Read the override and its generation as `base_branch_override` and `diff_base_generation` in the session response, and in each `workspace_repos` entry. `aoe session show --json` returns the same fields. The generation belongs to the target: the top-level value for a session without workspace repos, the repo's value for a workspace session. It starts at 0 and increases on every accepted write, including a clear and a repeat of the current value, so a client holding a token cannot overwrite a change that was made and reverted. `aoe session set-base --expected-generation <n>` applies the same rule, and both paths bump the same counter. A session in trash refuses the write with `409 session_trashed`.
 
+`GET /api/runtime/set-base-selection` resolves the original `identifier` within
+`profile` (the Daemon default if omitted) and selects the optional `repo`. The
+request requires the runtime epoch. The response's epoch and revision headers
+identify the snapshot used; its body contains only `profile`, `session_id`, `repo`,
+and `generation`. An unresolved session or profile returns `422 set_base_selection_refused`.
+
+`aoe session set-base` uses `POST /api/sessions/{id}/diff-base`. This route requires the
+runtime epoch, the selected `profile`, the original session `identifier`, and explicit
+`selected_repo` and `base_branch` fields. The identifier must still resolve to `{id}`.
+Set `selected_repo` to the resolved repo name, or `null` for the session-level
+override. A non-null `base_branch` must resolve on the Daemon's target checkout.
+Explicit `null` clears without consulting Git.
+In a multi-repo workspace, `repo` selects the member and `selected_repo` confirms
+the member selected in the snapshot. For example:
+
+```json
+{"profile":"main","identifier":"My session","repo":"api","selected_repo":"api","base_branch":"upstream/main","expected_generation":3}
+```
+
+Omit `repo` for implicit selection of a single member or a session without a workspace.
+
+The Daemon advertises support as `cli_set_base_selection` in its runtime info. The successful
+response carries an epoch and revision plus the committed session ID, title, repo,
+override and target generation. Repo selection refusals return `400 set_base_repo_refused`;
+an identity mismatch, a selected session that moved to another profile, an implicit
+selection that became ambiguous, or a stale generation returns `409 diff_base_superseded`.
+Both codes include a typed `reason`. The PATCH route does not validate Git refs.
+The POST rejects unknown fields. Its receipt must advance the selected target's
+generation, even when `expected_generation` is omitted.
+
 ## Explicit structured worker stop
 
 `DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement is proven. Generic `POST /api/sessions/:id/stop` uses the same structured-worker stop boundary.
@@ -1341,6 +1421,14 @@ Admitted stop work survives HTTP cancellation; its committed native fence surviv
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
+
+## Turn-conditioned cancel and stop
+
+`POST /api/sessions/{id}/acp/cancel` and `POST /api/sessions/{id}/stop` take an optional JSON body `{"if_turn_seq": n}`; `POST /api/sessions/{id}/acp/cancel/{n}` is the same conditional cancel as its own route, which the CLI uses so a daemon that predates it answers `404` instead of cancelling unconditionally. Only that route fails closed: a daemon that predates this change ignores the body on the other two routes and the query on `DELETE`, and acts unconditionally, so send a condition there only to a daemon that has this change. `DELETE /api/sessions/{id}/acp` takes it as `?if_turn_seq=n`. `n` is the seq of the `TurnStarted` event of the turn the caller saw. The action runs only while that turn is still the live one. Otherwise the answer is `409` with header `aoe-error-code: stale_target` and `{"error":"stale_target","turn_seq":null,"highest_seq":42,"message":"That turn is no longer running; nothing was changed"}` (`turn_seq` is the live turn's seq or `null`), and nothing was sent or stopped. A 409 can also mean the daemon has not yet folded an event the client already saw from the stream; retry the same target once if the turn still shows as running. Without the body the action is unconditional, as before.
+
+A cancel answers `202` with `{"disposition": "requested"}`. A conditional cancel answers `{"disposition": "cancelling"}` instead when the turn was already being cancelled or stopped and nothing more was sent; an unconditional cancel always sends.
+
+A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`. A conditional cancel is checked in the Daemon before its control write reaches the runner; a turn that ends and is replaced during that write can receive the cancel ([#6293](https://github.com/agent-of-empires/agent-of-empires/issues/6293)).
 
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 

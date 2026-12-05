@@ -41,10 +41,21 @@ impl Instance {
         // crosses over: a poller for the launch the row gives up keeps reading
         // files this row no longer owns, and a window armed for it paces an
         // attempt this row never made.
+        let preflight = self.terminal_destination_preflight;
         let prior = std::mem::replace(self, disk);
         let handoff = Handoff::decide(&prior.capture_poller, prior.held(), self.held());
         self.inherit_runtime(prior, preserve_errors);
         handoff.settle(&mut self.capture_poller);
+        // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
+        self.terminal_destination_preflight = preflight;
+        if preflight {
+            // The store holds the Structured source; the pre-flight decides as the Terminal
+            // launch will.
+            self.view = View::Terminal;
+            if self.terminal_rebind_pending {
+                self.rebind_for_terminal_launch()?;
+            }
+        }
         Ok(())
     }
 
@@ -59,19 +70,21 @@ impl Instance {
         }
         // Any capture that reads the hook sidecar publishes into it; the backend
         // list that used to gate this is only part of that answer.
-        if !self.capture_reads_hook_sidecar()
-            || !matches!(self.resume_intent, ResumeIntent::Default)
-        {
+        if !self.capture_reads_hook_sidecar() {
             return Ok(());
         }
         let Some(observation) = super::execution::hook_session_observation(
             &self.id,
             self.active_execution.as_ref(),
+            self.sandbox_launch.as_ref(),
             None,
         ) else {
             return Ok(());
         };
         let fresh = &observation.sid;
+        if !self.recovers_launch_child(Some(fresh)) {
+            return Ok(());
+        }
         let binding = self.observed_binding(&observation);
         if Some(fresh) == self.agent_session_id.as_ref() && self.agent_session_binding == binding {
             return Ok(());
@@ -89,6 +102,7 @@ impl Instance {
         match commit.outcome {
             SidWrite::Applied => {
                 self.apply_conversation_observation(&observation);
+                self.settle_recovered_fork();
                 self.resume_probe_failed_sid = commit.failed_sid;
             }
             // Nothing was written in any of these arms: a peer wrote between
@@ -130,6 +144,50 @@ mod tests {
             .into_iter()
             .find(|row| row.id == id)
             .unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn a_terminal_destination_pre_flight_keeps_its_view_and_rebind_across_a_reload() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let profile = "reconcile-preflight";
+        let mut stored = Instance::new("destination", "/tmp/x");
+        stored.source_profile = profile.to_string();
+        stored.view = View::Structured;
+        stored.agent_name = Some("codex".into());
+        stored.terminal_rebind_pending = true;
+        let storage = seeded(profile, &stored);
+
+        let mut preflight = disk_row(&storage, &stored.id);
+        preflight.terminal_destination_preflight = true;
+        preflight.reconcile_from_store(&storage).unwrap();
+        assert_eq!(preflight.view, View::Terminal);
+        assert_eq!(preflight.tool, "codex");
+        assert!(!preflight.terminal_rebind_pending);
+
+        let mut ordinary = disk_row(&storage, &stored.id);
+        ordinary.reconcile_from_store(&storage).unwrap();
+        assert_eq!(ordinary.view, View::Structured);
+        assert!(ordinary.terminal_rebind_pending);
+    }
+
+    #[test]
+    #[serial]
+    fn a_terminal_destination_pre_flight_without_a_rebind_keeps_its_view_across_a_reload() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let profile = "reconcile-preflight-plain";
+        let mut stored = Instance::new("plain destination", "/tmp/x");
+        stored.source_profile = profile.to_string();
+        stored.view = View::Structured;
+        let storage = seeded(profile, &stored);
+
+        let mut preflight = disk_row(&storage, &stored.id);
+        preflight.terminal_destination_preflight = true;
+        preflight.reconcile_from_store(&storage).unwrap();
+        assert_eq!(preflight.view, View::Terminal);
+        assert_eq!(preflight.tool, stored.tool);
     }
 
     #[test]
@@ -363,4 +421,37 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[serial]
+    fn reconcile_sidecar_recovers_a_pending_fork_child_but_not_its_parent() {
+        for (published, child) in [(SIDECAR_TEST_FRESH_UUID, true), (FORK_PARENT, false)] {
+            let temp = tempdir().unwrap();
+            let _home_guard = crate::session::test_support::isolate_home(temp.path());
+            let profile = "sidecar-fork";
+            let mut inst = Instance::new("fork", "/tmp/x");
+            inst.source_profile = profile.to_string();
+            inst.tool = "claude".to_string();
+            inst.resume_intent = ResumeIntent::Fork {
+                from: FORK_PARENT.to_string(),
+            };
+            let storage = seeded(profile, &inst);
+            let dir = write_sidecar(&inst.id, published);
+
+            inst.reconcile_sidecar_into_disk().unwrap();
+
+            std::fs::remove_dir_all(&dir).ok();
+            let disk = disk_row(&storage, &inst.id);
+            for row in [&inst, &disk] {
+                assert_eq!(row.resume_intent.is_default(), child, "{published}");
+                assert_eq!(
+                    row.agent_session_id.as_deref(),
+                    child.then_some(published),
+                    "{published}"
+                );
+            }
+        }
+    }
+
+    const FORK_PARENT: &str = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
 }

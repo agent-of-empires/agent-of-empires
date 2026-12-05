@@ -57,7 +57,7 @@ test.describe("Mobile keyboard detection and layout", () => {
   async function setupAndOpen(page: Page) {
     const handle = await mockTerminalApis(page);
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
-    // Disable auto-open-on-select so the keyboard starts closed; this suite covers detection, layout, and the FAB.
+    // Disable auto-open-on-select so the keyboard starts closed; this suite covers detection, layout, and the typing bar.
     await openSession(page, handle, { mobileFontSize: 10, autoOpenKeyboard: false });
   }
 
@@ -86,6 +86,8 @@ test.describe("Mobile keyboard detection and layout", () => {
     page.on("pageerror", (err) => errors.push(err.message));
     await setupAndOpen(page);
 
+    // A soft keyboard only rises for a focused editable.
+    await page.locator('textarea[aria-label="Live terminal input"]').focus();
     await simulateKeyboardOpen(page, 300);
     await expect
       .poll(async () => parseInt((await getKeyboardState(page)).rootPaddingBottom))
@@ -108,7 +110,8 @@ test.describe("Mobile keyboard detection and layout", () => {
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     // Claude's alternate-screen startup drops the first iOS input, so the selection stays a monitoring view until the keyboard opens.
     await openSession(page, handle, { mobileFontSize: 10, autoOpenKeyboard: true });
-    await expect(page.getByRole("button", { name: "Open keyboard" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Message pinch-test" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Close keyboard" })).toHaveCount(0);
   });
 
   test("an unknown-version profile does not keep the keyboard closed", async ({ page }) => {
@@ -132,19 +135,20 @@ test.describe("Mobile keyboard detection and layout", () => {
     await expect.poll(proxyFocused).toBe(true);
   });
 
-  test("keyboard FAB tracks input focus, not viewport heuristics", async ({ page }) => {
+  test("the typing bar's close button tracks input focus, not viewport heuristics", async ({ page }) => {
     await setupAndOpen(page);
 
-    // The FAB follows input focus directly.
-    await expect(page.getByRole("button", { name: "Open keyboard" })).toBeVisible();
+    const close = page.getByRole("button", { name: "Close keyboard" });
+    await expect(page.getByRole("button", { name: "Message pinch-test" })).toBeVisible();
+    await expect(close).toHaveCount(0);
     await page.evaluate(() => {
       document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Live terminal input"]')?.focus();
     });
-    await expect(page.getByRole("button", { name: "Close keyboard" })).toBeVisible();
+    await expect(close).toBeVisible();
     await page.evaluate(() => {
       document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Live terminal input"]')?.blur();
     });
-    await expect(page.getByRole("button", { name: "Open keyboard" })).toBeVisible();
+    await expect(close).toHaveCount(0);
   });
 
   test("orientation change resets fullHeight baseline", async ({ page }) => {
@@ -155,6 +159,7 @@ test.describe("Mobile keyboard detection and layout", () => {
       .poll(() => page.locator("[data-live-terminal]").evaluate((el) => el.getBoundingClientRect().height))
       .toBeLessThan(390);
 
+    await page.locator('textarea[aria-label="Live terminal input"]').focus();
     await simulateKeyboardOpen(page, 200);
     await expect.poll(async () => parseInt((await getKeyboardState(page)).rootPaddingBottom)).toBeGreaterThan(150);
 

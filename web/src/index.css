@@ -215,6 +215,14 @@
   --width-content-max: 600px;
 }
 
+/* The typing bar's padding above the screen edge with no key row under it. Registered as a length so script reads
+   it in pixels: the live terminal subtracts it from a key row that comes and goes, to size tmux without the row. */
+@property --typing-bar-edge-gap {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+
 html {
   --app-height: 100dvh;
   height: var(--app-height);
@@ -230,6 +238,7 @@ html {
      making the document taller than the viewport (which lets iOS scroll
      the page when the keyboard opens, breaking keyboard-height math). */
   --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --typing-bar-edge-gap: calc(env(safe-area-inset-bottom, 0px) + 0.375rem);
   /* Live sidebar width, published by WorkspaceSidebar so the TopBar's left
      zone can match the column and extend the divider up through the header.
      Default mirrors WorkspaceSidebar's DEFAULT_WIDTH. */
@@ -738,12 +747,12 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
-/* Terminal layers clear the home indicator, except around the mobile key row, which runs to the screen edge and
-   holds its own smaller clearance. */
+/* Terminal layers clear the home indicator, except around the mobile key row or, with no row, the typing bar: either
+   runs to the screen edge and holds its own clearance. */
 .home-indicator-clearance {
   padding-bottom: env(safe-area-inset-bottom);
 }
-.home-indicator-clearance:has([data-terminal-toolbar]) {
+.home-indicator-clearance:has([data-terminal-toolbar], [data-terminal-typing-bar][data-bottom-edge]) {
   padding-bottom: 0;
 }
 

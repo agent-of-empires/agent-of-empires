@@ -15,6 +15,7 @@ import { isSyntheticGroup } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
 import { SessionRow } from "./SessionRow";
 import { SidebarGroupHeader } from "./SidebarGroupHeader";
+import type { SessionTest } from "./filterGroups";
 import { ROWS, rowsId } from "./keyboardNav";
 import { SortableGroupBlock, SortableSessionRow } from "./Sortable";
 import type { DragHandleProps } from "./types";
@@ -34,6 +35,8 @@ export interface ListContext {
   onEditProjectSettings?: (group: SidebarGroup) => void;
   onArchiveGroup: (group: SidebarGroup) => void;
   rowProps: (v: SidebarWorkspaceView) => RowProps;
+  /** Which Sessions a header counts, the same test as the filter's result line; every Session when unset. */
+  countSession?: SessionTest;
 }
 
 const liveViews = (group: SidebarGroup) => group.workspaces.filter((v) => !workspaceIsSunk(v.workspace));
@@ -78,6 +81,8 @@ function GroupHeader({
   return (
     <SidebarGroupHeader
       group={{ ...full, collapsed: !expanded }}
+      rows={visible}
+      countSession={ctx.countSession}
       hasActiveChild={!expanded && containsActive(visible, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
       onClick={() => !ctx.hasFilter && onToggle()}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}
@@ -257,7 +262,7 @@ export function NestedGroupList({
     const repoRows = rowsId(`repo:${encodeURIComponent(repo.id)}`);
     const fullSubgroups = fullGroups.find((n) => n.repo.id === repo.id)?.subgroups ?? [];
     const shown = subgroups.filter(sidebarGroupHasLiveWorkspace);
-    const named = shown.filter((sg) => sg.id !== UNGROUPED_GROUP_ID);
+    const named = shown.filter((sg) => !sg.headerless);
     // Every id part is encoded, top level included, so `::` is only ever the separator.
     const subgroupId = (sg: SidebarGroup) =>
       `repo:${encodeURIComponent(repo.id)}::${encodeURIComponent(sg.groupPath ?? "")}`;
@@ -277,9 +282,9 @@ export function NestedGroupList({
           {(ctx.hasFilter || !repo.collapsed) && (
             <>
               {shown
-                .filter((sg) => sg.id === UNGROUPED_GROUP_ID)
+                .filter((sg) => sg.headerless)
                 .map((sg) => (
-                  <SortableRows key={`${repo.id}::`} ctx={ctx} group={sg} drag={drag} />
+                  <SortableRows key={subgroupId(sg)} ctx={ctx} group={sg} drag={drag} />
                 ))}
               <SortableContext items={named.map(subgroupId)} strategy={verticalListSortingStrategy}>
                 {named.map((sg) => {

@@ -59,7 +59,7 @@ pub enum WsMessage {
     /// projections below instead (control state and transcript rows).
     Frame(Arc<AcpBroadcastFrame>),
     /// The server-folded CONTROL state (turn flags, approvals, elicitations,
-    /// usage, modes, commands, plan), sent on connect and after every event.
+    /// usage, modes, commands, plan), sent on connect and after events that change it.
     /// Boxed because `AcpState` dwarfs the other variants. Tier 1.3.
     ///
     /// `unchanged` names the cold fields the server omitted because this
@@ -82,7 +82,10 @@ pub enum WsMessage {
     /// One incremental row change the server folded from a live event.
     /// Boxed: a `Patch` carries a full `TranscriptRow`, which would otherwise
     /// bloat every `WsMessage` (and the `EmbeddedEvent` that wraps it).
-    TranscriptDelta(Box<TranscriptDelta>),
+    TranscriptDelta {
+        seq: u64,
+        delta: Box<TranscriptDelta>,
+    },
 }
 
 /// Handle to a running WebSocket reader task. Drop or call
@@ -113,6 +116,21 @@ pub struct WsHandle {
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
+    /// A handle that never yields a frame, for views that only need a live
+    /// connection to exist.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let (_frame_tx, frame_rx) = mpsc::channel(1);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let _drop_guard = shutdown.clone().drop_guard();
+        Self {
+            rx: frame_rx,
+            task: tokio::spawn(std::future::pending()),
+            shutdown,
+            _drop_guard,
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<Result<WsMessage, WsError>> {
         self.rx.recv().await
     }
@@ -326,6 +344,7 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
     }
     #[derive(serde::Deserialize)]
     struct TranscriptDeltaFrame {
+        seq: u64,
         delta: TranscriptDelta,
     }
     #[derive(serde::Deserialize)]
@@ -351,10 +370,13 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
             Some("transcript_delta") => {
                 let frame: TranscriptDeltaFrame =
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
-                return Ok(Some(WsMessage::TranscriptDelta(Box::new(frame.delta))));
+                return Ok(Some(WsMessage::TranscriptDelta {
+                    seq: frame.seq,
+                    delta: Box::new(frame.delta),
+                }));
             }
             // Server-folded control state (Tier 1.3), sent on connect and
-            // after every event.
+            // after events that change it.
             Some("reduced_state") => {
                 let frame: ReducedStateFrame =
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
@@ -365,7 +387,7 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
                 }));
             }
             // A sentinel a newer daemon grew. Dropping it is safe: every
-            // projection above is re-sent on connect and on each event (#3560).
+            // projection above is re-sent on connect and when it changes (#3560).
             _ => {
                 debug!(
                     target: "acp.client.ws",
@@ -524,6 +546,19 @@ mod tests {
                 assert!(state.recent_diffs.is_empty(), "absent field defaults");
             }
             other => panic!("expected reduced state, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_text_carries_the_seq_of_a_transcript_delta() {
+        let raw =
+            r#"{"kind":"transcript_delta","session_id":"s-1","seq":12,"delta":{"Remove":"r-1"}}"#;
+        match parse_text(raw) {
+            Ok(Some(WsMessage::TranscriptDelta { seq, delta })) => {
+                assert_eq!(seq, 12);
+                assert!(matches!(*delta, TranscriptDelta::Remove(id) if id == "r-1"));
+            }
+            other => panic!("expected transcript delta, got {other:?}"),
         }
     }
 
