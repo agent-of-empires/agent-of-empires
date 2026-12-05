@@ -1,6 +1,7 @@
 name: Build Binaries
 
-# Platform binaries for release.yml and nightly.yml.
+# Platform binaries for release.yml and nightly.yml. Each packaged tarball is
+# smoke-run before upload, so a binary that cannot start never reaches a release.
 
 on:
   workflow_call:
@@ -85,7 +86,7 @@ jobs:
           # of them. FindBin and other standard Perl modules are in the
           # base `perl` package on AlmaLinux 8, no separate install.
           dnf install -y --setopt=install_weak_deps=False \
-            git curl tar gzip xz \
+            git curl tar gzip xz tmux \
             perl-IPC-Cmd perl-Time-Piece perl-Digest-SHA
           # Node 22 via NodeSource. Node 22 requires glibc 2.28+, which is
           # exactly what manylinux_2_28 ships, so this resolves cleanly.
@@ -98,6 +99,14 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Install tmux (macOS)
+        if: matrix.container == ''
+        run: command -v tmux >/dev/null || brew install tmux
+
+      - name: Install Rosetta
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+
       - name: Stamp version
         if: inputs.version != ''
         shell: bash
@@ -109,7 +118,7 @@ jobs:
 
       - name: Install web frontend dependencies
         working-directory: web
-        run: npm install
+        run: npm ci
       - name: Build web frontend
         working-directory: web
         run: npm run build
@@ -203,6 +212,27 @@ jobs:
           # all four matrix entries; sha256sum would work on Linux but is
           # not installed on macOS by default.
           shasum -a 256 ${{ matrix.name }}.tar.gz > ${{ matrix.name }}.tar.gz.sha256
+
+      - name: Smoke test packaged binary
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          # Intel binary on the arm64 macOS runner runs under Rosetta.
+          RUN_PREFIX: ${{ matrix.target == 'x86_64-apple-darwin' && 'arch -x86_64' || '' }}
+          # manylinux has no python3 on PATH.
+          PYTHON_BIN: ${{ matrix.container != '' && '/opt/python/cp312-cp312/bin' || '' }}
+        run: |
+          set -euo pipefail
+          # Tags built before the script existed are rebuilt from their own tree.
+          if [ ! -f .github/scripts/smoke-release-binary.sh ]; then
+            echo "::notice::No smoke script in this ref; skipping the smoke test"
+            exit 0
+          fi
+          VERSION="${VERSION:-$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]*)"/\1/')}"
+          if [ -n "$PYTHON_BIN" ]; then export PATH="$PYTHON_BIN:$PATH"; fi
+          # shellcheck disable=SC2086
+          bash .github/scripts/smoke-release-binary.sh \
+            "dist/${{ matrix.name }}.tar.gz" "${{ matrix.name }}" "$VERSION" $RUN_PREFIX
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7.0.2

@@ -4,8 +4,9 @@ description: >
   `artifacts/`; same-repo PRs read it and write `artifacts-pr/`. Only
   self-hosted runners (RunsOn, EC2 us-east-1 today) use the remote:
   GitHub-hosted runners read from outside AWS and pay S3 egress, so they
-  build without one, as do fork PRs and every job while the
-  RUNS_ON_DISABLED killswitch is on. A calling self-hosted job needs
+  build without one, as do fork PRs, workflow_dispatch runs (the PR role's
+  trust policy refuses them) and every job while the RUNS_ON_DISABLED
+  killswitch is on. A calling self-hosted job needs
   `id-token: write`.
 
 inputs:
@@ -26,6 +27,8 @@ runs:
         if [ "${RUNS_ON_DISABLED:-}" = true ] || [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
           echo "role=" >> "$GITHUB_OUTPUT"
         elif [ -n "$HEAD_REPO" ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+          echo "role=" >> "$GITHUB_OUTPUT"
+        elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
           echo "role=" >> "$GITHUB_OUTPUT"
         elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
           echo "role=aoe-kache-ci-main" >> "$GITHUB_OUTPUT"
