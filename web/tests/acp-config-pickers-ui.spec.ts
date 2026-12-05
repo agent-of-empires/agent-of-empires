@@ -6,6 +6,13 @@
 import { test, expect, publishedRequests } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession, configOptionsUpdated } from "./helpers/acpMock";
 
+test.beforeEach(async ({ page }) => {
+  await page.route(
+    (url) => url.pathname === "/api/sessions/sess-1/acp-default-model",
+    (route) => route.fulfill({ json: { profile: "default", agent_key: "claude", model: null, pinned: false } }),
+  );
+});
+
 function modelOption(current: string) {
   return {
     id: "model",
@@ -121,8 +128,13 @@ test("model search focuses on open, handles keyboard selection, and resets after
   await expect(page.getByRole("menuitem")).toHaveCount(2);
   const opus = page.getByTestId("config-option-model-value-claude-opus-4-7");
   await search.press("ArrowUp");
+  const defaultItem = page.getByRole("menuitemcheckbox");
+  await expect(defaultItem).toBeFocused();
+  await defaultItem.press("ArrowUp");
   await expect(sonnet).toBeFocused();
   await sonnet.press("ArrowDown");
+  await expect(defaultItem).toBeFocused();
+  await defaultItem.press("ArrowDown");
   await expect(opus).toBeFocused();
   await opus.press("ArrowDown");
   await expect(sonnet).toBeFocused();

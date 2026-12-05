@@ -366,6 +366,11 @@ async fn state_with_live_turn(id: &str) -> Arc<AppState> {
 
 async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppState> {
     let state = structured_state(id, false).await;
+    seed_turn(&state, id, generation, ordinal);
+    state
+}
+
+fn seed_turn(state: &AppState, id: &str, generation: u64, ordinal: u64) {
     let at = crate::time::Timestamp::now().as_millis();
     for (seq, event) in [
         (
@@ -394,7 +399,6 @@ async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppStat
             .record_at(id, seq, &event, at)
             .expect("seed the live turn");
     }
-    state
 }
 
 async fn json_body(response: Response) -> serde_json::Value {
@@ -738,24 +742,20 @@ async fn a_named_cancel_whose_runner_write_fails_is_a_503_not_a_stale_target() {
         .acp_supervisor
         .test_insert_worker_cancel_write_fails(&id)
         .await;
-    let live = state.acp_supervisor.test_turns(&id).await.begin_for_test();
+    let lease = state
+        .acp_supervisor
+        .running_lease(&id)
+        .expect("fixture installed");
     state
-        .acp_event_store
-        .record_at(
-            &id,
-            1,
-            &Event::TurnStarted {
-                generation: live.generation,
-                ordinal: live.ordinal,
-            },
-            crate::time::Timestamp::now().as_millis(),
-        )
-        .unwrap();
+        .acp_supervisor
+        .test_bind_native_scope(&lease, &state.instances.read().await[0]);
+    let live = state.acp_supervisor.test_turns(&id).await.begin_for_test();
+    seed_turn(&state, &id, live.generation, live.ordinal);
     let responses = [
-        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(2))
             .await
             .into_response(),
-        acp_cancel_turn(State(state.clone()), Path((id.clone(), 1)))
+        acp_cancel_turn(State(state.clone()), Path((id.clone(), 2)))
             .await
             .into_response(),
     ];
@@ -2036,7 +2036,7 @@ async fn diff_comments_take_the_default_instructions_once() {
     let state = structured_state(&id, true).await;
     let prompts = state
         .acp_supervisor
-        .test_insert_worker_prompt_recording(&id)
+        .test_insert_worker_prompt_recording(&state.instances.read().await[0])
         .await;
 
     let response = acp_prompt_diff_comments(
@@ -2097,7 +2097,7 @@ async fn diff_comments_unjournaled_consume_the_default_instructions_on_delivery(
         let state = structured_state(&id, true).await;
         let prompts = state
             .acp_supervisor
-            .test_insert_worker_prompt_recording(&id)
+            .test_insert_worker_prompt_recording(&state.instances.read().await[0])
             .await;
         state
             .acp_event_store
@@ -2167,15 +2167,9 @@ async fn diff_comments_dropped_after_publish_still_claim_the_default_instruction
     let id = "sess-diff-dropped".to_string();
     let state = structured_state(&id, true).await;
     let storage = crate::session::Storage::new_unwatched("default").unwrap();
-    storage
-        .update(|instances, _| {
-            instances.push(structured_instance(&id, true));
-            Ok(())
-        })
-        .unwrap();
     let prompts = state
         .acp_supervisor
-        .test_insert_worker_prompt_recording(&id)
+        .test_insert_worker_prompt_recording(&state.instances.read().await[0])
         .await;
     let published_gate = Arc::new(tokio::sync::Barrier::new(2));
     state
@@ -2252,7 +2246,7 @@ async fn a_dropped_prompt_keeps_admission_order_through_its_claim() {
             .unwrap();
         let prompts = state
             .acp_supervisor
-            .test_insert_worker_prompt_recording(&id)
+            .test_insert_worker_prompt_recording(&state.instances.read().await[0])
             .await;
         let published_gate = Arc::new(tokio::sync::Barrier::new(2));
         state

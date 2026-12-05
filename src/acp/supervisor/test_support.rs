@@ -285,15 +285,26 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// A fake worker that records the text of every prompt it receives.
     pub(crate) async fn test_insert_worker_prompt_recording(
         &self,
-        session_id: &str,
+        row: &crate::session::Instance,
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
         let prompts = Arc::default();
         let (client, _tx, _cmds) = AcpClient::fake_for_test_cmd_recording_with_prompts(
-            AcpSessionId(format!("acp-{session_id}")),
+            AcpSessionId(format!("acp-{}", row.id)),
             Arc::clone(&prompts),
         );
-        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+        client.test_observe_native_ready();
+        let lease = self
+            .test_install_handle(&row.id, client, WorkerKind::Stdio, None)
             .await;
+        let storage =
+            Arc::new(crate::session::Storage::open_reference(&row.source_profile).unwrap());
+        let scope = crate::acp::state::NativeObservationScope::capture(row, &storage).unwrap();
+        lease.set_admission(Some(super::LaunchAdmission {
+            store: storage,
+            generation: row.lifecycle_generation,
+            namespace: None,
+            native_scope: Some(scope),
+        }));
         prompts
     }
 

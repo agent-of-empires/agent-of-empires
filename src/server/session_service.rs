@@ -4661,7 +4661,7 @@ mod tests {
         let service = state.session_service.clone();
         let prompts = service
             .acp_supervisor
-            .test_insert_worker_prompt_recording(id)
+            .test_insert_worker_prompt_recording(&state.instances.read().await[0])
             .await;
         service.acp_supervisor.test_observe_native_ready(id).await;
         let live = save_agent_record(id, "claude", true);
@@ -4681,28 +4681,6 @@ mod tests {
             prompts,
             state,
         }
-    }
-
-    /// Makes `sessions.json` a directory so store writes fail; dropping it
-    /// restores the file.
-    struct FailingStore {
-        path: std::path::PathBuf,
-        aside: std::path::PathBuf,
-    }
-
-    impl Drop for FailingStore {
-        fn drop(&mut self) {
-            std::fs::remove_dir(&self.path).unwrap();
-            std::fs::rename(&self.aside, &self.path).unwrap();
-        }
-    }
-
-    fn fail_store_writes(storage: &crate::session::Storage) -> FailingStore {
-        let path = storage.sessions_path().to_path_buf();
-        let aside = path.with_extension("json.aside");
-        std::fs::rename(&path, &aside).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        FailingStore { path, aside }
     }
 
     /// Delivers `text`; the prompt's journal seq, `None` when the append failed.
@@ -4906,11 +4884,7 @@ mod tests {
         let prompts = fx
             .service
             .acp_supervisor
-            .test_insert_worker_prompt_recording(id)
-            .await;
-        fx.service
-            .acp_supervisor
-            .test_observe_native_ready(id)
+            .test_insert_worker_prompt_recording(&fx.state.instances.read().await[0])
             .await;
         send_text(&fx.service, id, "one").await;
         fx.service
@@ -4928,7 +4902,7 @@ mod tests {
     async fn default_instructions_claim_persists_after_a_failed_write() {
         let id = "claim-retry";
         let fx = instructions_fixture(id, false).await;
-        let failing = fail_store_writes(&fx.storage);
+        let failing = fx.storage.fail_writes_for_test();
         send_text(&fx.service, id, "one").await;
         drop(failing);
         assert!(!fx.storage.load().unwrap()[0].default_instructions_sent);
@@ -4953,7 +4927,7 @@ mod tests {
     async fn default_instructions_stay_consumed_across_a_reload_after_a_failed_write() {
         let id = "claim-reload";
         let fx = instructions_fixture(id, false).await;
-        let failing = fail_store_writes(&fx.storage);
+        let failing = fx.storage.fail_writes_for_test();
         send_text(&fx.service, id, "one").await;
         drop(failing);
 
@@ -4977,14 +4951,24 @@ mod tests {
     async fn default_instructions_stay_consumed_when_the_send_drops_mid_claim() {
         let id = "claim-cancel";
         let fx = instructions_fixture(id, false).await;
-        let failing = fail_store_writes(&fx.storage);
-        // Holding the storage transition lock parks the claim write before it starts.
-        let app_dir = crate::session::get_app_dir().unwrap();
-        let writes_parked = crate::session::StorageTransition::acquire_exclusive(&app_dir).unwrap();
+        let failing = fx.storage.fail_writes_for_test();
+        let published = Arc::new(tokio::sync::Barrier::new(2));
+        fx.service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published));
         let send = tokio::spawn({
             let service = Arc::clone(&fx.service);
             async move { send_text(&service, id, "one").await }
         });
+        let timeout = std::time::Duration::from_secs(10);
+        tokio::time::timeout(timeout, published.wait())
+            .await
+            .unwrap();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let writes_parked = crate::session::StorageTransition::acquire_exclusive(&app_dir).unwrap();
+        tokio::time::timeout(timeout, published.wait())
+            .await
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !fx.service.instances.read().await[0].default_instructions_sent {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -5908,7 +5892,6 @@ mod tests {
                 Some(cut_with),
             )
             .await
-            .ok()
             .expect("the turn is delivered");
         service.acp_supervisor.test_flush_worker_commands(id).await;
         assert_eq!(*recorded.lock().unwrap(), ["prompt"]);
