@@ -428,7 +428,12 @@ impl Instance {
         storage: &dyn crate::session::SessionStore,
         generation: u64,
     ) -> Result<()> {
-        if let Err(error) = self.discard_stale_sandbox_container() {
+        let planned = if self.is_structured() && self.sandbox_info.is_some() {
+            self.ensure_workspace_mount_is_project(storage, true)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = planned.and_then(|()| self.discard_stale_sandbox_container()) {
             self.fail_reserved_launch(storage, generation, &error, false);
             return Err(error);
         }
@@ -1345,6 +1350,7 @@ mod tests {
                     before_start_env: Vec::new(),
                     before_start_hook_env: Vec::new(),
                     container_workdir: None,
+                    workspace_root_identity: None,
                 });
             }
             let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);

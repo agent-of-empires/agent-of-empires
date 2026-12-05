@@ -8823,6 +8823,7 @@ async fn container_terminal_refuses_archived_trashed_and_purged_sessions() {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let stored = match shelve {
             Some(shelve) => {
@@ -8952,6 +8953,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let id = inst.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
@@ -10671,6 +10673,7 @@ fn a_create_cancelled_during_its_container_setup_pull_reads_as_cancelled() {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         instance.source_profile = "default".into();
         storage
@@ -14308,6 +14311,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
         }
         if busy {
@@ -15968,6 +15972,7 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -16047,6 +16052,7 @@ async fn restart_of_a_shelved_sandbox_session_runs_no_before_start_hook() -> any
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     row.archive();
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -16121,6 +16127,7 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -16247,6 +16254,7 @@ async fn restart_admission_decides_an_account_swap_on_the_incoming_account() -> 
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -18239,6 +18247,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18364,6 +18373,7 @@ async fn a_shelved_row_restarted_onto_a_host_only_agent_gets_the_shelved_refusal
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
         } else {
             row.worktree_info = Some(crate::session::WorktreeInfo {
@@ -18455,6 +18465,7 @@ host_only = true
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18570,6 +18581,7 @@ host_only = true
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18691,6 +18703,7 @@ host_only = true
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18804,6 +18817,7 @@ host_only = true
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18960,6 +18974,7 @@ host_only = true
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -19092,6 +19107,7 @@ host_only = true
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);

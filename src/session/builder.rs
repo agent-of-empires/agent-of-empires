@@ -1147,6 +1147,7 @@ pub(crate) fn plan_instance(
             before_start_hook_env: params.before_start_hook_env.clone(),
             provider: None,
             container_workdir: None,
+            workspace_root_identity: None,
         });
     }
 

@@ -242,6 +242,14 @@ impl DockerContainer {
         self.runtime.carries_shared_credential_label(&self.name)
     }
 
+    /// Read from `id`, the immutable ID, so it describes the container that ID names.
+    pub fn workspace_root_identity(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::session::DirectoryIdentity>> {
+        self.runtime.workspace_root_identity(id)
+    }
+
     pub fn agent_tool_matches(&self, identity: &str) -> Result<Option<bool>> {
         self.runtime.agent_tool_matches(&self.name, identity)
     }

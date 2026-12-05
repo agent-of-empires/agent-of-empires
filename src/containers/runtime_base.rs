@@ -540,7 +540,7 @@ impl RuntimeBase {
         };
         if self.supports_labels {
             use crate::containers::container_interface::{
-                AGENT_TOOL_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL,
+                AGENT_TOOL_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL, WORKSPACE_ROOT_LABEL,
             };
             push(
                 "--label",
@@ -566,6 +566,12 @@ impl RuntimeBase {
                 push(
                     "--label",
                     format!("{AGENT_TOOL_LABEL}={}", config.agent_tool),
+                );
+            }
+            if let Some(root) = config.workspace_root_identity {
+                push(
+                    "--label",
+                    format!("{WORKSPACE_ROOT_LABEL}={}:{}", root.dev, root.ino),
                 );
             }
         }
@@ -1876,6 +1882,16 @@ mod tests {
             });
             assert_eq!(selected, expected, "{case}");
         }
+    }
+
+    #[test]
+    fn workspace_root_label_carries_the_recorded_identity() {
+        let config = ContainerConfig {
+            workspace_root_identity: Some(crate::session::DirectoryIdentity { dev: 7, ino: 42 }),
+            ..Default::default()
+        };
+        let args = create_args(&DOCKER, config);
+        assert!(values_of(&args, "--label").contains(&"com.agent-of-empires.workspace-root=7:42"));
     }
 
     #[test]

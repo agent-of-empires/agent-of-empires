@@ -343,6 +343,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: container_workdir.map(str::to_string),
+            workspace_root_identity: None,
         }
     }
 

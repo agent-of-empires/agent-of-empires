@@ -2779,6 +2779,7 @@ mod tests {
             container_workdir: None,
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         legacy_row.sandbox_store_generation = 0;
         fs::write(
@@ -2868,6 +2869,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             provider: None,
+            workspace_root_identity: None,
         });
         let legacy_bytes = serde_json::to_vec(&vec![legacy]).unwrap();
         fs::write(app.join("sessions.json"), &legacy_bytes).unwrap();

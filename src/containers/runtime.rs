@@ -31,6 +31,19 @@ fn is_runtime_timeout(error: &DockerError) -> bool {
     )
 }
 
+/// A present label that is not `dev:ino` is an error, not an absent one.
+fn parse_workspace_root_label(value: &str) -> Result<crate::session::DirectoryIdentity> {
+    let parsed = value.split_once(':').and_then(|(dev, ino)| {
+        Some(crate::session::DirectoryIdentity {
+            dev: dev.parse().ok()?,
+            ino: ino.parse().ok()?,
+        })
+    });
+    parsed.ok_or_else(|| {
+        DockerError::InspectFailed(format!("invalid workspace root label {value:?}"))
+    })
+}
+
 impl ContainerRuntime {
     pub fn docker() -> Self {
         Self {
@@ -414,6 +427,35 @@ impl ContainerRuntime {
         }
     }
 
+    /// Like `inspect_container_label`, but a present empty label stays `Some("")`,
+    /// so only a missing key reads as absent.
+    fn inspect_container_label_presence(&self, name: &str, key: &str) -> Result<Option<String>> {
+        if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
+            return self.inspect_container_label(name, key);
+        }
+        let mut cmd = self.base.command();
+        cmd.args([
+            "container",
+            "inspect",
+            "-f",
+            "{{json .Config.Labels}}",
+            name,
+        ]);
+        let output = self
+            .base
+            .probe_output(&mut cmd)
+            .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(DockerError::InspectFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        let labels: Option<std::collections::HashMap<String, String>> =
+            serde_json::from_slice(&output.stdout)
+                .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        Ok(labels.and_then(|mut labels| labels.remove(key)))
+    }
+
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
         let mut command = self.base.command();
@@ -711,6 +753,22 @@ impl ContainerRuntime {
             "com.agent-of-empires.sandbox-store-generation",
             |value| value == Some("2"),
         )
+    }
+
+    /// `None` when the container has no label: built before it existed or on a
+    /// runtime without labels. A label that does not parse is an error.
+    pub fn workspace_root_identity(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::session::DirectoryIdentity>> {
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        let value = self.inspect_container_label_presence(
+            name,
+            crate::containers::container_interface::WORKSPACE_ROOT_LABEL,
+        )?;
+        value.as_deref().map(parse_workspace_root_label).transpose()
     }
 
     pub fn agent_tool_matches(&self, name: &str, identity: &str) -> Result<Option<bool>> {
@@ -1116,6 +1174,18 @@ mod tests {
         for (kind, expected) in cases {
             let error = DockerError::IoError(std::io::Error::from(kind));
             assert_eq!(is_runtime_timeout(&error), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_root_label_parses_strictly() {
+        use crate::session::DirectoryIdentity;
+        assert_eq!(
+            parse_workspace_root_label("7:42").unwrap(),
+            DirectoryIdentity { dev: 7, ino: 42 }
+        );
+        for invalid in ["", " ", "junk", "7:", ":1", "7:x", "7:42:1"] {
+            assert!(parse_workspace_root_label(invalid).is_err(), "{invalid:?}");
         }
     }
 
