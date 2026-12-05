@@ -738,6 +738,52 @@ async fn outdated_reports_a_partial_version_release_that_moved() {
     std::env::remove_var("AOE_UPDATE_API_BASE");
 }
 
+/// A branch-tracked plugin reports the commit it tracks on both sides, so an
+/// update reads as commit to commit even when the two commits share a manifest
+/// version.
+#[tokio::test]
+#[serial]
+async fn outdated_reports_commits_for_an_explicit_ref() {
+    let _home = isolate();
+    let base = tempfile::tempdir().unwrap();
+    make_bare_repo(
+        base.path(),
+        "acme",
+        "branch",
+        &[("aoe-plugin.toml", PLAIN_MANIFEST)],
+    );
+    install::install("gh:acme/branch@main", true, false)
+        .await
+        .unwrap();
+    let installed = Lockfile::load()
+        .unwrap()
+        .get("acme.upd")
+        .and_then(|l| l.resolved_commit.clone())
+        .expect("resolved commit recorded");
+    let status = status_of("acme.upd").await;
+    assert!(!status.needs_update && status.error.is_none(), "{status:?}");
+    assert_eq!(status.current, installed[..8], "{status:?}");
+
+    // The new commit leaves the manifest version alone.
+    push_new_commit(base.path(), "acme", "branch", &[("extra.txt", "new")]);
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(base.path().join("work"))
+        .output()
+        .expect("rev-parse");
+    let head = String::from_utf8(head.stdout).unwrap();
+    let status = status_of("acme.upd").await;
+    assert!(status.needs_update, "{status:?}");
+    assert_eq!(status.current, installed[..8], "{status:?}");
+    assert_eq!(
+        status.available.as_deref(),
+        Some(&head.trim()[..8]),
+        "{status:?}"
+    );
+
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+}
+
 #[tokio::test]
 #[serial]
 async fn featured_reserved_namespace_loads_after_tree_mutating_build() {

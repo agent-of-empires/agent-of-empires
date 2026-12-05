@@ -59,7 +59,19 @@ async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> 
         );
     };
 
-    let available = match PluginSource::parse(&target.source) {
+    let source = PluginSource::parse(&target.source);
+    // A branch-tracked plugin reports commits on both sides; every other source
+    // reports its manifest version.
+    let current = match &source {
+        Ok(PluginSource::Github {
+            reference: Some(_), ..
+        }) => locked
+            .resolved_commit
+            .as_deref()
+            .map_or_else(|| locked.version.clone(), short),
+        _ => locked.version.clone(),
+    };
+    let available = match source {
         Ok(source @ PluginSource::Github { .. }) => github_available(target, &source, locked).await,
         Ok(PluginSource::Local(path)) => local_available(&path, locked).await,
         Err(e) => Err(format!("unparseable source {:?}: {e:#}", target.source)),
@@ -68,7 +80,7 @@ async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> 
         Ok(available) => UpdateStatus {
             id: target.id.clone(),
             source: target.source.clone(),
-            current: locked.version.clone(),
+            current,
             needs_update: available.is_some(),
             available,
             error: None,
@@ -161,12 +173,33 @@ async fn github_available(
 }
 
 /// Whether the fetched release is an update of the locked one. A manifest may
-/// declare a version semver cannot order (`1.0`, `1.1`), which installs and
-/// updates fine, so a release that moved to a new commit counts there instead of
-/// being hidden behind a comparison that cannot say which is newer.
+/// declare a partial version semver cannot order (`1.0`, `1.1`), which installs
+/// and updates fine, so those compare numerically. A side with no numeric
+/// reading falls back to the commit, which must have moved to be an update.
 fn release_is_newer(version: &str, locked_version: &str, commit_moved: bool) -> bool {
-    is_newer_version(version, locked_version)
-        || (commit_moved && !crate::update::versions_are_orderable(version, locked_version))
+    if crate::update::versions_are_orderable(version, locked_version) {
+        return is_newer_version(version, locked_version);
+    }
+    match (numeric_version(version), numeric_version(locked_version)) {
+        (Some(new), Some(locked)) => new > locked,
+        _ => commit_moved,
+    }
+}
+
+/// Dotted numeric components of a partial version (`1.0`, `1`), or `None` when
+/// any component is not a number. Trailing zeros are dropped so `1.0` and
+/// `1.0.0` compare equal.
+fn numeric_version(version: &str) -> Option<Vec<u64>> {
+    let mut parts: Vec<u64> = version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some(parts)
 }
 
 /// The fetched candidate's version, or `None` when the update path would refuse
@@ -211,19 +244,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_moved_release_survives_an_unorderable_version() {
+    fn a_partial_version_is_compared_numerically() {
         assert!(
             release_is_newer("1.1", "1.0", true),
-            "a release that moved is an update however its version reads"
+            "a newer partial version is an update"
+        );
+        assert!(release_is_newer("1.1", "1.0", false));
+        assert!(
+            !release_is_newer("1.0", "1.0", true),
+            "an equal partial version stays current however the commit moved"
         );
         assert!(
-            !release_is_newer("1.1", "1.0", false),
-            "an unorderable version that did not move is not an update"
+            !release_is_newer("1.0", "1.1", true),
+            "an older partial version is never an update"
+        );
+        assert!(
+            !release_is_newer("1.0.0", "1.0", true),
+            "a padded equal version stays current"
         );
         assert!(release_is_newer("1.1.0", "1.0.0", false));
         assert!(
             !release_is_newer("1.0.0", "1.0.0", true),
             "an ordered pair the comparator rejects stays current"
+        );
+        assert!(
+            release_is_newer("nightly", "nightly", true),
+            "versions with no numeric reading fall back to the moved commit"
         );
     }
 
