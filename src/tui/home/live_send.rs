@@ -499,6 +499,17 @@ struct PinnedAgentPane {
     lost: std::sync::atomic::AtomicBool,
 }
 
+impl PinnedAgentPane {
+    /// Retry a missed heartbeat once before notifying the UI. This does not authorize input.
+    fn confirm_loss(&self, mut probe: impl FnMut(&str) -> bool) -> bool {
+        if probe(&self.id) || probe(&self.id) {
+            return false;
+        }
+        self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
 /// Coalesced one-shot tmux dispatcher. The grant lease is checked before
 /// acquiring size ownership and before each fork, including queued work.
 pub(in crate::tui) struct LiveSendWorker {
@@ -676,11 +687,10 @@ impl LiveSendWorker {
                 // pane ID. Detect it even when nobody types; never probe on the UI thread.
                 if let Some(pane) = &input_pane {
                     if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
-                        if !session.confirms_live_agent_in(
-                            &pane.id,
-                            &crate::tmux::TmuxCommandDeadline::new(),
-                        ) {
-                            pane.lost.store(true, Ordering::Relaxed);
+                        if pane.confirm_loss(|id| {
+                            let deadline = crate::tmux::TmuxCommandDeadline::new();
+                            session.confirms_live_agent_in(id, &deadline)
+                        }) {
                             break;
                         }
                         last_pin_check = std::time::Instant::now();
@@ -3836,6 +3846,21 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn pinned_heartbeat_tolerates_one_missed_probe_without_signalling_loss() {
+        let pane = PinnedAgentPane {
+            id: "%42".to_owned(),
+            lost: false.into(),
+        };
+        let mut results = [false, true].into_iter();
+        assert!(!pane.confirm_loss(|id| {
+            assert_eq!(id, "%42");
+            results.next().expect("at most two probes")
+        }));
+        assert!(results.next().is_none(), "must recheck the first miss");
+        assert!(!pane.lost.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
