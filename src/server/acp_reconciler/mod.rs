@@ -1191,6 +1191,7 @@ mod tests {
                         let response = crate::server::api::sessions::stop_session(
                             axum::extract::State(state.clone()),
                             axum::extract::Path(id.to_owned()),
+                            axum::body::Bytes::new(),
                         )
                         .await;
                         let response = axum::response::IntoResponse::into_response(response);
