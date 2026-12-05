@@ -2392,6 +2392,47 @@ async fn wait_for_returns_on_a_status_broadcast_or_times_out() {
     }
 }
 
+/// `wait_for` matches the status HTTP reports: a live session whose agent cannot report
+/// status is Running, on the first read and on a broadcast of its stored Unknown.
+#[tokio::test]
+#[serial_test::serial]
+async fn wait_for_sees_a_session_without_detection_as_running() {
+    use crate::session::Status;
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let id = "mcp-wait-shell";
+    let mut session = structured_session(id);
+    session.view = crate::session::View::Terminal;
+    session.tool = "my-shell".into();
+    session.status = Status::Unknown;
+    let (app, state) = seeded_app(vec![session], false).await;
+    let args = json!({"session_id": id, "states": ["Running"], "timeout_s": 0});
+    let first = call(&app, "wait_for", args).await;
+    assert_eq!(first["status"], "Running", "{first}");
+    assert_eq!(first["timed_out"], false);
+
+    move_status(&state, id, Status::Idle).await;
+    let subscribers = state.status_tx.receiver_count();
+    let waiter = tokio::spawn({
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "wait_for",
+                json!({"session_id": id, "states": ["Running"], "timeout_s": 300}),
+            )
+            .await
+        }
+    });
+    await_subscriber(&state, subscribers).await;
+    move_status(&state, id, Status::Unknown).await;
+    let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+        .await
+        .expect("wait_for returned on the broadcast")
+        .unwrap();
+    assert_eq!(woke["status"], "Running", "{woke}");
+    assert_eq!(woke["timed_out"], false);
+}
+
 /// With `after_seq`, an `Idle` read before that turn ended is the previous turn's, so the
 /// wait goes on; once the turn ends the result carries the transcript after the prompt.
 #[tokio::test]

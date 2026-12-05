@@ -178,8 +178,11 @@ impl McpServer {
                 break false;
             }
             current = match self.next_change(&id, &mut changes, deadline).await {
-                Woke::Changed(status) => status,
-                Woke::Lagged => self.status_of(&id).await.ok_or_else(|| not_found(&id))?,
+                // Only Unknown can read differently to Clients; see `Instance::shown_status`.
+                Woke::Changed(status) if status != Status::Unknown => status,
+                Woke::Changed(_) | Woke::Lagged => {
+                    self.status_of(&id).await.ok_or_else(|| not_found(&id))?
+                }
                 Woke::Deadline => break true,
                 Woke::Shutdown => {
                     return Err(tool_error("busy", "The daemon is shutting down"));
@@ -305,7 +308,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| (i.status, i.view))
+            .map(|i| (i.shown_status(), i.view))
     }
 
     /// The next status change for `id`. Other sessions' changes are skipped here, so they cost
@@ -338,7 +341,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| i.status)
+            .map(|i| i.shown_status())
     }
 
     /// Whether `status` ends a wait for `states`. Status lags the event log, so with `after_seq`
