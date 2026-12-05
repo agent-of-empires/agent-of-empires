@@ -4340,11 +4340,10 @@ async fn prepare_agent_session_inner(
                 tokio::runtime::Handle::current().block_on(
                     durable_stop_tests::pause_before_adoption(&started.id),
                 );
-                let pending_release = outcome
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.is::<crate::session::LaunchFinalizationPending>())
-                    .then(|| started.id.clone());
+                let pending_release = outcome.as_ref().err().and_then(|error| {
+                    error.downcast_ref::<crate::session::LaunchFinalizationPending>()
+                        .map(|pending| (started.id.clone(), pending.clone()))
+                });
                 let adoption = (|| -> anyhow::Result<_> {
                 let _title = crate::session::acquire_session_title_lock(&started.id)?;
                 let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
@@ -4392,10 +4391,10 @@ async fn prepare_agent_session_inner(
                 adoption_state.runtime.request_publish();
                     Ok(profile)
                 })();
-                if let Some(id) = pending_release {
+                if let Some((id, pending)) = pending_release {
                     native.defer_lifecycle_release(
                         id,
-                        crate::session::LifecycleRelease::IndeterminateLaunch,
+                        crate::session::LifecycleRelease::IndeterminateLaunch(pending),
                         generation,
                         None,
                     );
@@ -5017,6 +5016,7 @@ mod durable_stop_tests {
             only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir_in("/tmp").unwrap();

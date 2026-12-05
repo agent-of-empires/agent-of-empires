@@ -26,13 +26,11 @@ use crate::session::poller::SessionPoller;
 use crate::tmux;
 
 use crate::session::capture::{
-    capture_omp_session_id, codex_poll_fn_sandboxed_store, gemini_poll_fn_sandboxed_store,
-    generate_session_uuid, hermes_poll_fn_sandboxed_store, is_valid_session_id,
-    kimi_poll_fn_sandboxed_store, omp_host_routing_environment, omp_poll_fn, omp_poll_fn_sandboxed,
-    omp_sandbox_launch_marker, prime_agent_poll_fn_sandboxed, reject_omp_secret_args,
-    resolve_omp_store_layout, try_capture_omp_session_id_in_container,
-    validate_omp_capture_metadata, validated_session_id, OmpCaptureMetadata, OmpCapturePlan,
-    OmpCliCaptureOptions, OmpStoreKind, PrimeRootPublication,
+    codex_poll_fn_sandboxed_store, gemini_poll_fn_sandboxed_store, generate_session_uuid,
+    hermes_poll_fn_sandboxed_store, is_valid_session_id, kimi_poll_fn_sandboxed_store,
+    omp_host_routing_environment, omp_sandbox_launch_marker, prime_agent_poll_fn_sandboxed,
+    reject_omp_secret_args, validated_session_id, OmpCaptureMetadata, OmpCapturePlan,
+    OmpCliCaptureOptions, PrimeRootPublication,
 };
 mod accessors;
 pub(crate) use accessors::generate_id;
@@ -60,6 +58,8 @@ mod identity_sidecar;
 mod kill;
 mod last_error;
 mod launch_command;
+#[cfg(test)]
+pub(crate) mod persisted_sample;
 mod prime_capture;
 
 /// Identity extension shared by supported agents. AoE writes it to the app
@@ -976,8 +976,9 @@ pub struct Instance {
     pub agent_name: Option<String>,
     /// Optional model id, injected at spawn as `AOE_AGENT_MODEL` (e.g.,
     /// "claude-opus-4-7", "gpt-5", "gemini-2.5-pro"). Only `aoe-agent` reads
-    /// it, and it routes Anthropic, OpenAI and Google ids only, by bare
-    /// prefix or an explicit `anthropic:`/`openai:`/`google:` prefix.
+    /// it: it routes Anthropic, OpenAI and Google ids by bare prefix or an
+    /// explicit `anthropic:`/`openai:`/`google:` prefix, and
+    /// `openai-compatible:<vendor>/<model>` to an OpenAI-compatible gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model: Option<String>,
     /// LLM backend this session is pinned to, one of

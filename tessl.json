@@ -237,7 +237,11 @@
       "model": "claude-sonnet-5-5",
       "effort": "medium",
       "timeout": "30m",
-      "description": "Daily PR sweep: list ready and takeover PRs, nudge conflicts, rerun known flakes; edits one digest comment."
+      "concurrency": {
+        "keys": [{ "key": "pr-steward-maintainer-digest", "limit": 1 }],
+        "mode": "skip"
+      },
+      "description": "Daily PR sweep: reconcile queue handoffs, nudge conflicts, rerun known flakes, and update the maintainer digest."
     },
     "flaky-hunt": {
       "skill": "tessl/test-health@0.1.2",

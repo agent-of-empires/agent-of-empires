@@ -406,7 +406,7 @@ export function WorkspaceSidebar(props: Props) {
           open ? "" : "md:hidden"
         }`}
       >
-        {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its view options
+        {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its list options
             and filters, stays at the top. */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
           <SidebarNav compact={compact} offline={offline} onNew={() => props.onNew()} onSearch={props.onOpenPalette} />

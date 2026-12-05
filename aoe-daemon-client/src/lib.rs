@@ -165,9 +165,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
-        Some(ApiErrorCode::LaunchIndeterminate) => {
-            committed_failure_message(ApiErrorCode::LaunchIndeterminate).into()
-        }
+        Some(ApiErrorCode::LaunchIndeterminate) =>
+            "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()

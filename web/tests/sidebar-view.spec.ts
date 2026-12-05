@@ -16,7 +16,7 @@ const sessions: MockSessionInput[] = [
   { id: "s-m", title: "mike", project_path: "/tmp/repo-a", branch: "feat/m" },
 ];
 
-/** The View options trigger names the shared grouping and sort it shows. */
+/** The List options trigger marks the shared grouping and sort it shows. */
 async function expectView(page: Page, groupBy: string, sort: string, timeout?: number) {
   await expect(page.locator(TOGGLE)).toHaveAttribute("data-group-by", groupBy, { timeout });
   await expect(page.locator(TOGGLE)).toHaveAttribute("data-sort", sort, { timeout });
@@ -92,12 +92,39 @@ test.describe("shared sidebar view (#5896)", () => {
     await expect(page.getByText(/Grouping changed/)).toHaveCount(0);
   });
 
+  test("the list options button names the view, stays neutral while open, and the heading stays Sessions", async ({
+    page,
+  }) => {
+    await open(page);
+    const toggle = page.locator(TOGGLE);
+    await expect(toggle).toHaveAccessibleName("List options: by repository, in custom order");
+    await toggle.click();
+    await page.getByTestId("sidebar-view-group-group").click();
+    await toggle.click();
+    await page.getByTestId("sidebar-view-sort-name").click();
+    await expect(toggle).toHaveAccessibleName("List options: grouped, sorted by name");
+    await expect(page.getByTestId("sidebar-axis-heading")).toHaveText("Sessions");
+
+    await toggle.click();
+    await expect(page.getByRole("menu", { name: "List options" })).toBeVisible();
+    // Compared with the brand colour as the page resolves it, so a theme change can't make it pass by accident.
+    const [color, brand] = await toggle.evaluate((el) => {
+      const probe = document.createElement("span");
+      probe.className = "text-brand-500";
+      document.body.append(probe);
+      const b = getComputedStyle(probe).color;
+      probe.remove();
+      return [getComputedStyle(el).color, b];
+    });
+    expect(color).not.toBe(brand);
+  });
+
   test("New group ends the Group by list, past a divider, where the arrow keys reach it", async ({ page }) => {
     await open(page);
     const toggle = page.locator(TOGGLE);
     await toggle.focus();
     await page.keyboard.press("Enter");
-    const menu = page.getByRole("menu", { name: "View options" });
+    const menu = page.getByRole("menu", { name: "List options" });
     await expect(menu.getByRole("menuitemradio", { name: "Repository" })).toBeFocused();
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
@@ -116,7 +143,7 @@ test.describe("shared sidebar view (#5896)", () => {
       const toggle = page.locator(TOGGLE);
       await toggle.focus();
       await page.keyboard.press("Enter");
-      const menu = page.getByRole("menu", { name: "View options" });
+      const menu = page.getByRole("menu", { name: "List options" });
       await expect(menu).toHaveAccessibleDescription(reason);
       const current = menu.getByRole("menuitemradio", { name: "Repository" });
       await expect(current).toBeFocused();

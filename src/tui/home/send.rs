@@ -628,6 +628,7 @@ mod deliver_to_live_pane_tests {
     #[test]
     fn a_send_types_into_the_pane_it_checked() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         #[derive(Clone, Copy, PartialEq)]
