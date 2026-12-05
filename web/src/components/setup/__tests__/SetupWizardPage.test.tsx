@@ -145,21 +145,30 @@ it("a Project added during setup becomes where the first session starts", async 
   await waitFor(() => expect(patches).toContainEqual({ project_path: "/src/app" }));
 });
 
-it("a failed save of the added Project's folder is reported, and the wizard waits for it", async () => {
-  let release!: () => void;
+it("the wizard waits for the Project to be added and its folder saved, and reports a failed save", async () => {
+  let created: (() => void) | undefined;
+  let saved: (() => void) | undefined;
   server.use(
-    http.post("*/api/projects", () => HttpResponse.json({ ok: true })),
+    http.post("*/api/projects", async () => {
+      await new Promise<void>((r) => (created = r));
+      return HttpResponse.json({ ok: true });
+    }),
     http.patch("*/api/setup", async () => {
-      await new Promise<void>((r) => (release = r));
+      await new Promise<void>((r) => (saved = r));
       return HttpResponse.json({ message: "disk full" }, { status: 500 });
     }),
   );
   renderPage(status(["agents"]), "/setup?step=project");
+  const next = () => (screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled;
   fireEvent.click(await screen.findByRole("button", { name: "Pick /src/app" }));
-  await waitFor(() => expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true));
-  release();
+  await waitFor(() => expect(created).toBeDefined());
+  expect(next()).toBe(true);
+  created!();
+  await waitFor(() => expect(saved).toBeDefined());
+  expect(next()).toBe(true);
+  saved!();
   expect((await screen.findByRole("alert")).textContent).toMatch(/disk full|Couldn't save this Project/);
-  await waitFor(() => expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false));
+  await waitFor(() => expect(next()).toBe(false));
 });
 
 it("Start session locks Go to dashboard while it saves", async () => {

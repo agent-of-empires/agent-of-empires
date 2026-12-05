@@ -378,17 +378,16 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
             {step.key === "project" && (
               <ProjectStep
                 profile={profile}
-                onAdded={(path) =>
-                  // The first session starts in the Project added here; Start session waits for the save.
-                  void run(async () => {
-                    const result = await updateSetup({ project_path: path });
-                    if (!result.ok) {
-                      setError(result.message ?? "Couldn't save this Project as the first session's folder.");
-                      return;
-                    }
-                    await markConfigured("project");
-                  })
-                }
+                track={run}
+                // The first session starts in the Project added here.
+                onAdded={async (path) => {
+                  const result = await updateSetup({ project_path: path });
+                  if (!result.ok) {
+                    setError(result.message ?? "Couldn't save this Project as the first session's folder.");
+                    return;
+                  }
+                  await markConfigured("project");
+                }}
               />
             )}
             {machine !== null && step.key === "worktrees" && (

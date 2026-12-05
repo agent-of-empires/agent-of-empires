@@ -6,10 +6,12 @@ import { GhostButton, PANEL, Section } from "../ui";
 
 interface Props {
   profile: string;
-  onAdded: (path: string) => void;
+  /** Runs the add as the wizard's busy work, so Start session waits for it. */
+  track: (work: () => Promise<void>) => Promise<void>;
+  onAdded: (path: string) => Promise<void>;
 }
 
-export function ProjectStep({ profile, onAdded }: Props) {
+export function ProjectStep({ profile, track, onAdded }: Props) {
   const [projects, setProjects] = useState<ProjectInfo[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -26,17 +28,18 @@ export function ProjectStep({ profile, onAdded }: Props) {
     };
   }, [profile, loads]);
 
-  const add = async (path: string) => {
-    setError(null);
-    const result = await createProject({ path, scope: "global", profile });
-    if (!result.ok) {
-      setError(result.error ?? "Couldn't add the Project.");
-      return;
-    }
-    setAdding(false);
-    setLoads((n) => n + 1);
-    onAdded(path);
-  };
+  const add = (path: string) =>
+    track(async () => {
+      setError(null);
+      const result = await createProject({ path, scope: "global", profile });
+      if (!result.ok) {
+        setError(result.error ?? "Couldn't add the Project.");
+        return;
+      }
+      setAdding(false);
+      setLoads((n) => n + 1);
+      await onAdded(path);
+    });
 
   if (projects === null) return <p className="text-sm text-text-dim">Loading Projects…</p>;
 
