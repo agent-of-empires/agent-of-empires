@@ -65,13 +65,7 @@ impl Detection {
             .map(|(name, _)| name.clone())
             .collect();
         present_agents.sort();
-        let gateway_credential = if non_empty(env, "OTARI_API_KEY") {
-            Some(GatewayCredential::Otari)
-        } else if non_empty(env, "OPENAI_API_KEY") && non_empty(env, "OPENAI_BASE_URL") {
-            Some(GatewayCredential::Gateway)
-        } else {
-            None
-        };
+        let gateway_credential = GatewayCredential::from_env(env);
         let bundled_installed = app_dir
             .is_some_and(|app_dir| crate::acp::adapters::runtime_is_ready(app_dir, BUNDLED_AGENT));
         Self {
@@ -85,6 +79,19 @@ impl Detection {
     pub fn detect_env() -> Self {
         let app_dir = crate::session::get_app_dir().ok();
         Self::detect(app_dir.as_deref(), &|name| std::env::var(name).ok())
+    }
+}
+
+impl GatewayCredential {
+    /// The gateway credential `env` carries, if any.
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        if non_empty(env, "OTARI_API_KEY") {
+            Some(Self::Otari)
+        } else if non_empty(env, "OPENAI_API_KEY") && non_empty(env, "OPENAI_BASE_URL") {
+            Some(Self::Gateway)
+        } else {
+            None
+        }
     }
 }
 
@@ -241,6 +248,22 @@ pub fn bundled_gateway_model(credential: Option<GatewayCredential>) -> Option<&'
     (credential != Some(GatewayCredential::Gateway)).then_some(OTARI_MODEL_EXAMPLE)
 }
 
+/// The model a Structured launch of `agent` saves before it starts: the bundled
+/// agent's gateway model, while `config` names no model for it.
+pub fn launch_gateway_model(
+    agent: &str,
+    config: &AcpConfig,
+    credential: Option<GatewayCredential>,
+) -> Option<&'static str> {
+    let has_model = config
+        .acp_defaults_for(agent)
+        .and_then(|defaults| defaults.model.as_deref())
+        .is_some_and(|model| !model.trim().is_empty());
+    (agent == BUNDLED_AGENT && !has_model)
+        .then(|| bundled_gateway_model(credential))
+        .flatten()
+}
+
 /// [`bundled_gateway_model`] for the agent this plan chose.
 pub fn gateway_model(plan: &Plan) -> Option<&'static str> {
     plan.bundled
@@ -350,6 +373,33 @@ pub fn apply(config: &mut AcpConfig, plan: &Plan, explicit: bool) -> Applied {
 mod tests {
     use super::*;
     use crate::session::config::DEFAULT_ACP_AGENT;
+
+    #[test]
+    fn a_launch_saves_a_gateway_model_only_for_the_bundled_agent_without_one() {
+        let otari = Some(GatewayCredential::Otari);
+        for (agent, model, credential, saved) in [
+            (BUNDLED_AGENT, None, otari, Some(OTARI_MODEL_EXAMPLE)),
+            (BUNDLED_AGENT, None, None, Some(OTARI_MODEL_EXAMPLE)),
+            (BUNDLED_AGENT, Some(" "), otari, Some(OTARI_MODEL_EXAMPLE)),
+            (BUNDLED_AGENT, Some("mine"), otari, None),
+            (BUNDLED_AGENT, None, Some(GatewayCredential::Gateway), None),
+            ("claude", None, otari, None),
+        ] {
+            let mut config = AcpConfig::default();
+            if let Some(model) = model {
+                config
+                    .acp_defaults
+                    .entry(agent.to_string())
+                    .or_default()
+                    .model = Some(model.to_string());
+            }
+            assert_eq!(
+                launch_gateway_model(agent, &config, credential),
+                saved,
+                "{agent} {model:?} {credential:?}"
+            );
+        }
+    }
 
     fn detection(present: &[&str], bundled_installed: bool, credential: bool) -> Detection {
         Detection {

@@ -25,6 +25,41 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
     (key, config)
 }
 
+/// The bundled agent's built-in model is an Anthropic id an Otari key cannot
+/// authenticate, so its first Structured launch saves the gateway model `aoe setup`
+/// would. `config` gets it too, so this launch runs on it.
+fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config) {
+    let credential =
+        crate::acp::quickstart::GatewayCredential::from_env(&|name| std::env::var(name).ok());
+    let Some(model) = crate::acp::quickstart::launch_gateway_model(agent, &config.acp, credential)
+    else {
+        return;
+    };
+    let saved = crate::session::config::update_config(|global| {
+        let defaults = global
+            .acp
+            .acp_defaults
+            .entry(agent.to_string())
+            .or_default();
+        if defaults
+            .model
+            .as_deref()
+            .is_none_or(|m| m.trim().is_empty())
+        {
+            defaults.model = Some(model.to_string());
+        }
+    });
+    if let Err(error) = saved {
+        tracing::warn!(target: "session.spawn", "could not save {agent}'s gateway model: {error}");
+    }
+    config
+        .acp
+        .acp_defaults
+        .entry(agent.to_string())
+        .or_default()
+        .model = Some(model.to_string());
+}
+
 /// Validated creation inputs shared by HTTP and plugin callers.
 pub(crate) struct StructuredSessionSpec {
     pub title: Option<String>,
@@ -498,7 +533,12 @@ pub(crate) async fn spawn_structured_session(
         let created_workspace_worktrees = build_result.created_workspace_worktrees;
         let mut validation_error = None;
         let agent_effort = if provision_error.is_none() {
-            let (agent_key, resolved_config) = spawn_defaults_agent(&instance);
+            let (agent_key, mut resolved_config) = spawn_defaults_agent(&instance);
+            if instance.is_structured()
+                && agent_model.as_deref().is_none_or(|model| model.trim().is_empty())
+            {
+                pin_bundled_gateway_model(&agent_key, &mut resolved_config);
+            }
             let acp_registry = crate::acp::AgentRegistry::with_defaults();
             let defaults = resolved_config.acp.acp_defaults_for(&agent_key);
             // Preserve the explicit request model separately (trimmed to match the

@@ -114,9 +114,10 @@ a missing key reported. `aoe setup` detects by that rule too, so a lone `OTARI_B
 beside a complete OpenAI pair leaves the pair in charge. Both are per adapter, not per
 session, so they are environment, not settings.
 
-`aoe setup` and the first-run wizard therefore save an Otari model for `aoe-agent` when only
-`OTARI_API_KEY` is present, so the first Structured session reaches Otari without a `--model`
-flag. Any `--model` or picker choice still wins over it.
+`aoe setup`, and the first Structured launch of `aoe-agent` with no model set, therefore save
+an Otari model for `aoe-agent` unless an `OPENAI_BASE_URL` gateway is in charge, so the first
+Structured session reaches Otari without a `--model` flag. Any `--model` or picker choice still
+wins over it.
 
 ## Requirements
 
