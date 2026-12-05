@@ -171,10 +171,11 @@ pub struct AddArgs {
     cmd_override: Option<String>,
 
     /// Render this session in the structured view (ACP-based native
-    /// rendering) instead of the default terminal view. `aoe add` defaults
-    /// to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this
-    /// (or `--agent`) to opt into the structured rendering. Ignored for
-    /// tools with no ACP adapter.
+    /// rendering) instead of the Agent's default view. Without this (or
+    /// `--agent`) the session opens in the view configured for its Agent:
+    /// `acp.structured_view_agents` first, then `acp.structured_view`, and
+    /// terminal view for an Agent that cannot run structured view. Ignored
+    /// for tools with no ACP adapter.
     #[arg(long = "structured-view")]
     structured_view: bool,
 
@@ -509,10 +510,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         custom_instruction: None,
         suggestion: None,
         profile: Some(profile.clone()),
+        // Omitted unless a flag asks for Structured view, so the Daemon opens the Agent's
+        // configured default view. A terminal fork keeps its required terminal view.
         view: if args.structured_view || args.agent.is_some() {
-            crate::session::View::Structured
+            Some(crate::session::View::Structured)
+        } else if args.fork_from.is_some() {
+            Some(crate::session::View::Terminal)
         } else {
-            crate::session::View::Terminal
+            None
         },
         agent_name: args.agent,
         agent_model: args.model,

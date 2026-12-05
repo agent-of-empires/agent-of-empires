@@ -55,9 +55,9 @@ pub(super) struct CreateSessionParams {
     /// Agent to launch, e.g. `claude` or `codex`.
     tool: String,
     title: Option<String>,
-    /// `terminal` (the default) or `structured`.
+    /// `terminal` or `structured`. Omit for the Agent's configured default view.
     #[serde(default)]
-    view: View,
+    view: Option<View>,
     /// The ACP agent for a structured session, when it differs from `tool`.
     agent_name: Option<String>,
     agent_model: Option<String>,
@@ -243,7 +243,23 @@ impl McpServer {
                 .caller_as_parent(&context, params.profile.as_deref())
                 .await;
         }
-        let structured = params.view == View::Structured;
+        // An omitted view takes the Agent's configured default, which decides how the prompt
+        // is delivered below as well as what the create opens.
+        if params.view.is_none() {
+            let profile = params
+                .profile
+                .clone()
+                .unwrap_or_else(|| self.state.served_profile().to_string());
+            params.view = Some(
+                crate::server::api::sessions::default_view_for(
+                    &profile,
+                    std::path::Path::new(&params.path),
+                    &params.tool,
+                )
+                .await,
+            );
+        }
+        let structured = params.view == Some(View::Structured);
         // A terminal prompt is typed into the pane once the agent starts, so it gets what
         // `send` does to keys.
         let prompt = if structured {

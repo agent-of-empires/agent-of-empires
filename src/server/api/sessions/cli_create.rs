@@ -77,7 +77,7 @@ pub(super) async fn resolve_cli_creation(
     let mut inherited_tool = None;
     if let Some(selector) = options.fork_source.as_deref() {
         anyhow::ensure!(
-            body.view == crate::session::View::Terminal && body.agent_name.is_none(),
+            body.view != Some(crate::session::View::Structured) && body.agent_name.is_none(),
             "--fork-from cannot be combined with --structured-view or --agent"
         );
         anyhow::ensure!(
@@ -408,7 +408,7 @@ fn resolve_host_creation(
                 .resolve_image(body.sandbox_image.take().as_deref()),
         );
     }
-    if body.view == crate::session::View::Structured {
+    if body.view == Some(crate::session::View::Structured) {
         use crate::session::builder::structured::{
             preparation_hooks_apply, validate_structured_choice, StructuredChoice,
         };
@@ -442,7 +442,7 @@ fn resolve_host_creation(
                 bail!("{error}");
             }
             warnings.push(format!("{error}; using terminal view"));
-            body.view = crate::session::View::Terminal;
+            body.view = Some(crate::session::View::Terminal);
         }
     }
     if body
@@ -452,7 +452,7 @@ fn resolve_host_creation(
     {
         bail!("--effort cannot be empty");
     }
-    if body.agent_effort.is_some() && body.view != crate::session::View::Structured {
+    if body.agent_effort.is_some() && body.view != Some(crate::session::View::Structured) {
         bail!("--effort needs the structured view; pass --agent or --structured-view");
     }
     if let Some(effort) = body.agent_effort.as_deref() {

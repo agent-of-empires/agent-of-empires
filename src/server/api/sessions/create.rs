@@ -253,7 +253,7 @@ pub(super) async fn resolve_canonical_fork_seed(
                 "A fork must stay in the source session's profile and project",
             ));
         }
-        if body.view != crate::session::View::Terminal {
+        if body.view == Some(crate::session::View::Structured) {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "fork_unsupported",
@@ -278,7 +278,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         .profile
         .clone()
         .unwrap_or_else(|| state.served_profile().clone());
-    let structured_fork_capable = body.view == crate::session::View::Structured
+    let structured_fork_capable = body.view == Some(crate::session::View::Structured)
         && request_structured_fork_capable(&profile, body).await;
     let instances = state.instances.read().await;
     let source = instances
@@ -292,7 +292,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         ));
     }
     if source.tool != body.tool
-        || source.view != body.view
+        || body.view.is_some_and(|view| source.view != view)
         || (source.is_structured()
             && acp_agent_key(&source.tool, source.agent_name.as_deref())
                 != acp_agent_key(&body.tool, body.agent_name.as_deref()))
@@ -410,6 +410,40 @@ pub(super) fn structured_fork_agent_name(
 const FORK_AGENT_MISMATCH: &str = "A structured fork must run the agent of the session it forks";
 const FORK_PROFILE_MISMATCH: &str =
     "A structured fork of a custom agent must stay in the profile of the session it forks";
+
+/// The view a create that names none opens in: the Agent's configured default view, or
+/// terminal when the Agent cannot run Structured view. The default is a preference, so an
+/// Agent that cannot start Structured view still creates a terminal Session. Reads the
+/// config the Daemon serves for `profile`, so `aoe add`, the MCP `create_session` tool and
+/// every other client resolve it the same way.
+pub(crate) async fn default_view_for(
+    profile: &str,
+    project_path: &std::path::Path,
+    tool: &str,
+) -> crate::session::View {
+    let profile = profile.to_string();
+    let project_path = project_path.to_path_buf();
+    let tool = tool.to_string();
+    let structured = tokio::task::spawn_blocking(move || {
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &profile,
+            &project_path,
+        );
+        // A caller that names no view is the command line or an agent's MCP call, so
+        // `auto` reads as terminal view here.
+        config
+            .acp
+            .starts_structured_for(&tool, crate::session::config::AutoView::Terminal)
+            && crate::session::builder::structured::tool_acp_capable(&tool, &config)
+    })
+    .await
+    .unwrap_or(false);
+    if structured {
+        crate::session::View::Structured
+    } else {
+        crate::session::View::Terminal
+    }
+}
 
 /// True iff the agent can run a structured (ACP) session in this project: a
 /// built-in ACP agent in the registry, or a custom tool with a valid
@@ -1437,7 +1471,7 @@ pub(crate) async fn create_session_with(
         body.path = paths.next().unwrap();
         body.extra_repo_paths = paths.collect();
         body.workspace = false;
-        body.view = crate::session::View::Structured;
+        body.view = Some(crate::session::View::Structured);
         // Fork and import resume an existing agent session and would bypass the
         // server-derived path and ACP gate, so they are not honored here.
         body.fork_from = None;
@@ -1634,9 +1668,24 @@ pub(crate) async fn create_session_with(
         );
     }
 
+    // A create that names no view opens in the Agent's configured default view, read
+    // from the config the Daemon serves so every client resolves it the same way. An
+    // Agent that cannot run Structured view opens terminal: the default is a
+    // preference, not a request.
+    if body.view.is_none() {
+        body.view = Some(
+            default_view_for(
+                validation_profile,
+                std::path::Path::new(&body.path),
+                &body.tool,
+            )
+            .await,
+        );
+    }
+
     // A structured fork runs the agent that recorded the conversation, so the
     // policy and capability checks below judge that agent.
-    if body.view == crate::session::View::Structured {
+    if body.view == Some(crate::session::View::Structured) {
         if let Some(parent_id) = body
             .fork_from
             .as_deref()
@@ -1665,7 +1714,7 @@ pub(crate) async fn create_session_with(
     // tool-identity check so an unknown agent reports a 400 about the request
     // rather than a 403 about policy, and gated on the session actually running
     // ACP, since terminal sessions are out of scope.
-    if body.view == crate::session::View::Structured {
+    if body.view == Some(crate::session::View::Structured) {
         let agent_key = acp_agent_key(&body.tool, body.agent_name.as_deref());
         let profile = validation_profile.to_string();
         let project_path = std::path::PathBuf::from(&body.path);
@@ -1693,7 +1742,7 @@ pub(crate) async fn create_session_with(
         .import_acp_session_id
         .as_deref()
         .is_some_and(|id| !id.trim().is_empty());
-    if body.view == crate::session::View::Structured || importing {
+    if body.view == Some(crate::session::View::Structured) || importing {
         let profile = validation_profile.to_string();
         let project_path = std::path::PathBuf::from(&body.path);
         // These launch in a directory provisioned later, not `body.path`.
@@ -1859,7 +1908,7 @@ pub(crate) async fn create_session_with(
                     "fork_from is not a valid session id",
                 );
             }
-            let structured = body.view == crate::session::View::Structured;
+            let structured = body.view == Some(crate::session::View::Structured);
             // A structured fork needs a live ACP connection. Reject it here, or
             // the post-build capability check silently downgrades it to a
             // non-forked terminal session, dropping the fork.
@@ -2003,7 +2052,7 @@ pub(crate) async fn create_session_with(
         parent_session_id: body.parent_session_id,
         cli: body.cli,
         acp_mode_id: None,
-        view: body.view,
+        view: body.view.unwrap_or(crate::session::View::Terminal),
         agent_name: body.agent_name,
         agent_model: body.agent_model,
         agent_effort: body.agent_effort,

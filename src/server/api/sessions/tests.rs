@@ -6289,6 +6289,50 @@ fn create_body_from_json(value: serde_json::Value) -> CreateSessionBody {
     serde_json::from_value(value).expect("valid CreateSessionBody")
 }
 
+/// An omitted `view` asks the Daemon for the Agent's configured default; an explicit one is
+/// taken as the user's choice.
+#[test]
+fn a_create_body_without_a_view_leaves_it_to_the_daemon() {
+    let implicit = create_body_from_json(serde_json::json!({"path": "/tmp", "tool": "claude"}));
+    assert_eq!(implicit.view, None);
+    let explicit = create_body_from_json(
+        serde_json::json!({"path": "/tmp", "tool": "claude", "view": "structured"}),
+    );
+    assert_eq!(explicit.view, Some(crate::session::View::Structured));
+}
+
+/// The default view is the Agent's own opt-in, then the profile-wide setting, and terminal for
+/// an Agent that cannot run Structured view whatever the config says.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_create_that_names_no_view_takes_the_agents_configured_view() -> anyhow::Result<()> {
+    use crate::session::config::StructuredView;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = StructuredView::Terminal;
+        config.acp.structured_view_agents = vec!["claude".into(), "not-an-agent".into()];
+    })?;
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let path = project.path();
+    assert_eq!(
+        default_view_for(&profile, path, "claude").await,
+        crate::session::View::Structured,
+        "the Agent's own opt-in"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "codex").await,
+        crate::session::View::Terminal,
+        "an Agent left to the profile setting"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "not-an-agent").await,
+        crate::session::View::Terminal,
+        "an Agent that cannot run Structured view"
+    );
+    Ok(())
+}
+
 #[test]
 fn create_sources_are_mutually_exclusive() {
     for (import, raw_fork, row_fork, conflicts) in [
