@@ -1839,9 +1839,13 @@ mod tests {
 
             let storage = Storage::open_unwatched("default").unwrap();
             let expected_status = if retire {
-                let stopped = shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                    .await
-                    .into_response();
+                let stopped = shutdown_acp(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response();
                 assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
                 let exit = tokio::time::timeout(Duration::from_secs(5), runner.wait())
                     .await

@@ -1352,6 +1352,10 @@ mod tests {
         assert!(peer.terminal.current_turn() > old_turn);
         peer.assert_local_terminal_ownership();
         assert!(!peer.terminal.failed());
+        assert!(matches!(
+            peer.events.try_recv(),
+            Ok(Event::TurnStarted { .. })
+        ));
         assert!(peer.events.try_recv().is_err());
         peer.send(ControlBody::PromptStarted { prompt_req_id: 9 })
             .await;
@@ -2644,6 +2648,7 @@ mod tests {
             let task = tokio::spawn(run_connection_task(
                 agent_client_protocol::ByteStreams::new(write.compat_write(), read.compat()),
                 ConnectionParams {
+                    state: peer.state.clone(),
                     claude_home: None,
                     event_tx: peer.event_tx.clone(),
                     cmd_rx,
@@ -2672,7 +2677,6 @@ mod tests {
                     mcp_servers: Vec::new(),
                     runner: Some(RunnerLink {
                         control: control.clone(),
-                        state: peer.state.clone(),
                         prompt_in_flight: peer.in_flight.clone(),
                     }),
                     proxy: None,

@@ -1044,7 +1044,7 @@ async fn request_errors_fail_the_turn_without_replacing_the_connection() {
                 matches!(events.last(), Some(Event::Stopped { reason }) if reason == "prompt_rejected")
             );
             assert!(!fake.connection.is_finished());
-            fake.cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+            fake.cmd_tx.send(unconditional_cancel().0).await.unwrap();
             fake.cmd_tx
                 .send(ClientCmd::Prompt(Vec::new().into()))
                 .await
@@ -1122,7 +1122,7 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
                 .unwrap();
         }
         if mode == "cancelling" {
-            fake.cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+            fake.cmd_tx.send(unconditional_cancel().0).await.unwrap();
         }
         if mode != "after_error" {
             fake.agent_write.lock().await.shutdown().await.unwrap();
@@ -2081,7 +2081,7 @@ fn cancel_traces(events: &[Event]) -> usize {
 /// hears nothing and the log gains nothing.
 #[tokio::test]
 async fn a_cancel_naming_another_turn_changes_nothing() {
-    let mut fake = spawn_fake_connection("s-stale", |_| Vec::new()).await;
+    let mut fake = spawn_fake_connection("s-stale", None, false, |_| Vec::new()).await;
     let live = start_turn(&mut fake).await;
     let other = TurnIdentity {
         ordinal: live.ordinal + 1,
@@ -2104,7 +2104,7 @@ async fn a_cancel_naming_another_turn_changes_nothing() {
 /// cancel still resends.
 #[tokio::test]
 async fn a_repeated_matching_cancel_is_reported_and_not_resent() {
-    let mut fake = spawn_fake_connection("s-repeat", |_| Vec::new()).await;
+    let mut fake = spawn_fake_connection("s-repeat", None, false, |_| Vec::new()).await;
     let live = start_turn(&mut fake).await;
 
     assert_eq!(
@@ -2132,7 +2132,7 @@ async fn a_repeated_matching_cancel_is_reported_and_not_resent() {
 /// unconditional one still ends the UI's turn with a synthetic `Stopped`.
 #[tokio::test]
 async fn an_idle_cancel_is_stale_only_when_conditional() {
-    let mut fake = spawn_fake_connection("s-idle", |_| Vec::new()).await;
+    let mut fake = spawn_fake_connection("s-idle", None, false, |_| Vec::new()).await;
     let nobody = TurnIdentity {
         generation: 0,
         ordinal: 1,
@@ -2167,7 +2167,7 @@ async fn an_idle_cancel_is_stale_only_when_conditional() {
 /// adds a second terminal through the idle path.
 #[tokio::test]
 async fn a_cancel_after_the_terminal_was_claimed_is_stale() {
-    let mut fake = spawn_fake_connection("s-claimed", |_| Vec::new()).await;
+    let mut fake = spawn_fake_connection("s-claimed", None, false, |_| Vec::new()).await;
     write_line(
         &fake.agent_write,
         r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-claimed","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}}}"#,
@@ -2278,7 +2278,7 @@ async fn an_adopted_turn_keeps_the_armed_cancel_grace() {
 /// A finished turn no longer answers to its identity.
 #[tokio::test]
 async fn a_finished_turn_is_stale() {
-    let mut fake = spawn_fake_connection("s-done", |id| {
+    let mut fake = spawn_fake_connection("s-done", None, false, |id| {
         vec![format!(
             r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#
         )]
