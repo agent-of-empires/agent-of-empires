@@ -407,9 +407,16 @@ impl AcpTranscript {
                 .any(|agent| agent.ended_at.is_none());
         }
         self.background_agent_active = self.background_subagent_active
-            || !state.background_tasks.is_empty()
+            || state
+                .background_tasks
+                .iter()
+                .any(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
             || !state.lifecycle_runs.is_empty();
-        self.background_task_count = state.background_tasks.len();
+        self.background_task_count = state
+            .background_tasks
+            .iter()
+            .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
+            .count();
         self.lifecycle_runs = state.lifecycle_runs;
         self.pending_wakeup = state.pending_wakeup;
         self.armed_monitor = state.armed_monitor;
@@ -945,14 +952,32 @@ mod tests {
         let mut transcript = AcpTranscript::new("s-1");
         transcript.apply_reduced_state(1, reduced(&[]), &[]);
         let mut busy = reduced(&[]);
-        busy.background_tasks.push("task-1".into());
+        busy.background_tasks
+            .push(crate::acp::state::BackgroundTaskRecord {
+                task_id: "task-1".into(),
+                command: "sleep".into(),
+                status: crate::acp::state::BackgroundTaskStatus::Running,
+                exit_code: None,
+                started_at: None,
+                ended_at: None,
+                workflow: false,
+            });
         transcript.apply_reduced_state(2, busy.clone(), &["background_agents".into()]);
         assert!(transcript.background_agent_active);
         transcript.apply_reduced_state(3, reduced(&[]), &["background_agents".into()]);
         assert!(!transcript.background_agent_active);
-        transcript.apply_reduced_state(4, busy, &[]);
+        transcript.apply_reduced_state(4, busy.clone(), &[]);
         transcript.apply_reduced_state(5, reduced(&[]), &["background_agents".into()]);
         assert!(!transcript.background_agent_active);
+        let mut done = busy.clone();
+        done.background_tasks[0].status = crate::acp::state::BackgroundTaskStatus::Completed;
+        transcript.apply_reduced_state(6, busy, &[]);
+        assert!(transcript.background_agent_active);
+        transcript.apply_reduced_state(7, done, &["background_agents".into()]);
+        assert!(
+            !transcript.background_agent_active,
+            "a retained finished task is not activity"
+        );
     }
 
     #[test]

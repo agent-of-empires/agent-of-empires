@@ -4,6 +4,7 @@
 import { expect, type Page } from "@playwright/test";
 import { clickSidebarSession, openMobileSidebar } from "./sidebar";
 import { sessionResponse } from "./sessions";
+import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 
 const BOOT_PATHS = [
   "settings",
@@ -50,7 +51,9 @@ export async function mockStructuredSessionApis(page: Page, opts: { id: string; 
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   await page.route("**/api/sessions/*/acp/**", (r) => r.fulfill({ json: {} }));
   await page.routeWebSocket(/\/sessions\/[^/]+\/ws(\?|$)/, () => {});
-  await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, () => {});
+  await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
+  });
 }
 
 /** Open the session from the mobile sidebar and wait for the structured view. */
