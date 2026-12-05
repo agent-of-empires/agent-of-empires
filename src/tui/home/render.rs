@@ -1183,11 +1183,13 @@ impl HomeView {
             || self.status_flash_text().is_some()
             || (self.live_send.is_some() && self.live_send_pending_leader);
         let has_update_bar = update_bar.is_some();
+        // Live send relays `+` and `-` to the agent, so the question waits until it ends.
+        let show_telemetry_ask = self.telemetry_ask && !self.is_live_send_capturing();
         let mut constraints = vec![Constraint::Min(0)];
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
         }
-        if self.telemetry_ask {
+        if show_telemetry_ask {
             constraints.push(Constraint::Length(1));
         }
         if has_status_bar {
@@ -1207,7 +1209,7 @@ impl HomeView {
             next_row += 1;
             i
         });
-        let telemetry_ask_idx = self.telemetry_ask.then(|| {
+        let telemetry_ask_idx = show_telemetry_ask.then(|| {
             let i = next_row;
             next_row += 1;
             i

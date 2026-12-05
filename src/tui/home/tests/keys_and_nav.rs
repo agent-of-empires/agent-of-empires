@@ -1733,6 +1733,31 @@ fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
     }
 }
 
+/// The line is answered only while it is on screen: live send relays `+` and `-` to the
+/// agent, so it hides the line, and keys ignore a line that was not drawn.
+#[test]
+#[serial]
+fn telemetry_ask_hides_while_live_send_captures_and_off_screen_keys_do_not_answer() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.ask_telemetry();
+    env.view.live_send = Some(live_send_state("s1", "one", "aoe_one"));
+    let live = render_home_to_string(&mut env.view, 120, 24);
+    assert!(!live.contains("Share anonymous usage counts?"));
+    assert!(env.view.telemetry_ask_targets.is_empty());
+
+    env.view.live_send = None;
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(
+        env.view.telemetry_ask,
+        "a key cannot answer a line not drawn"
+    );
+
+    let shown = render_home_to_string(&mut env.view, 120, 24);
+    assert!(shown.contains("Share anonymous usage counts?"));
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(!env.view.telemetry_ask);
+}
+
 /// An answer given elsewhere, such as in the dashboard, hides the line on the next
 /// heartbeat, and a key or click that would override it only hides the line.
 #[tokio::test(flavor = "current_thread")]

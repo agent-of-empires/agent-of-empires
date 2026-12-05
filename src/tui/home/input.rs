@@ -2160,7 +2160,7 @@ impl HomeView {
         // The gate reads the local state file, so the answer sticks even if the Daemon
         // misses the setup patches below.
         if let Err(e) = update_app_state(|state| state.has_seen_welcome = true) {
-            tracing::warn!(target: "tui.input", "Failed to mark the welcome answered: {e}");
+            tracing::warn!(target: "tui.input", error = %e, "Failed to mark the welcome answered");
         }
         let DialogResult::Submit(surface) = result else {
             crate::tui::first_run::report(serde_json::json!({ "deferred": true }));
@@ -3449,9 +3449,11 @@ impl HomeView {
                     }
                 }
             }
-            // After the registry, so a user binding on `+` or `-` still wins.
+            // After the registry, so a user binding on `+` or `-` still wins. Only a
+            // question on screen takes an answer.
             KeyCode::Char(c @ ('+' | '-'))
                 if self.telemetry_ask
+                    && !self.telemetry_ask_targets.is_empty()
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
