@@ -58,6 +58,7 @@ export const ACP_EVENT_TAGS: Record<AcpEventTag, true> = {
   UserDiffCommentsPrompt: true,
   PromptRejected: true,
   AcpSessionAssigned: true,
+  AcpConnectionUnavailable: true,
   SessionContextReset: true,
   WakeupScheduled: true,
   MonitorArmed: true,
