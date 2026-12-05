@@ -421,8 +421,10 @@ export function SessionWizard({
   );
   // Only a plain open keeps a draft: a suggestion, a reopened failure or CityHall's form has its own content.
   const [plain] = useState(() => !prefill && !restore && !nameOnly);
-  const [draft] = useState(() => (plain ? loadDraft() : []));
+  const [{ edits: draft, raw: loadedDraft }] = useState(() => (plain ? loadDraft() : { edits: [], raw: null }));
   const editedRef = useRef(new Set(draft.map(([field]) => field)));
+  // The stored draft this form restored or saved; only that one is its to drop.
+  const ownDraftRef = useRef(loadedDraft);
   const draftDoneRef = useRef(false);
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? applyEdits(initialWizardData(prefill, nameOnly), draft),
@@ -562,15 +564,14 @@ export function SessionWizard({
     () => () => {
       // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
       if (plain && !draftDoneRef.current && !dataRef.current.importAcpSessionId)
-        saveDraft(dataRef.current, editedRef.current);
+        ownDraftRef.current = saveDraft(dataRef.current, editedRef.current, ownDraftRef.current);
     },
     [plain],
   );
-  // Runs once: after that the stored draft may be a newer form's.
   const dropDraft = () => {
     if (!plain || draftDoneRef.current) return;
     draftDoneRef.current = true;
-    clearDraft();
+    clearDraft(ownDraftRef.current);
   };
   const [resolvingServedProfile, setResolvingServedProfile] = useState(
     !servedProfile && !prefill?.profile && Boolean(onRetryServedProfile),
