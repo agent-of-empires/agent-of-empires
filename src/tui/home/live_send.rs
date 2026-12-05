@@ -991,6 +991,15 @@ impl CaptureTarget {
     }
 }
 
+// The lock holds one immutable snapshot, replaced as a whole. Even after an unwind
+// it contains a complete destination; recovering it avoids a panic or a busy retry.
+fn lock_capture_target(
+    cell: &std::sync::Mutex<std::sync::Arc<CaptureTarget>>,
+) -> std::sync::MutexGuard<'_, std::sync::Arc<CaptureTarget>> {
+    cell.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn frame_needs_publish(
     content_changed: bool,
     last_cursor: Option<crate::tmux::PaneCursor>,
@@ -1399,7 +1408,7 @@ impl LiveCaptureWorker {
                 cycles_cell.fetch_add(1, Ordering::Relaxed);
                 let lines = lines_cell.load(Ordering::Relaxed);
                 // Snapshot the destination and generation together, never locking across tmux.
-                let target = target_cell.lock().unwrap().clone();
+                let target = lock_capture_target(&target_cell).clone();
                 let name = target.session.as_str();
                 let pinned = target.pane.is_some();
                 // How long a change deferred this iteration must wait before re-checking
@@ -1747,7 +1756,7 @@ impl LiveCaptureWorker {
                     // Recheck the target once for both publishes: a retarget mid-fork means
                     // these bytes belong to the old pane. `set_target` also clears the
                     // mailbox, but the fork may have started before that switch.
-                    let still_current = Arc::ptr_eq(&target_cell.lock().unwrap(), &target);
+                    let still_current = Arc::ptr_eq(&lock_capture_target(&target_cell), &target);
                     // Publish an agent clipboard write and wake the render loop even if the
                     // frame dedups, fails or is withheld as half drawn: the read above
                     // already consumed it, and this tap is the agent's only path to the host
@@ -1872,7 +1881,8 @@ impl LiveCaptureWorker {
                 }
                 #[cfg(test)]
                 if let Some(done) = &cycle_done {
-                    if !name.is_empty() && Arc::ptr_eq(&target_cell.lock().unwrap(), &target) {
+                    if !name.is_empty() && Arc::ptr_eq(&lock_capture_target(&target_cell), &target)
+                    {
                         let _ = done.send((generation_now, lines));
                     }
                 }
@@ -2046,9 +2056,13 @@ impl LiveCaptureWorker {
             pane: pane.map(str::to_owned),
             generation: self.target.generation.wrapping_add(1),
         });
-        *self.latest.lock().unwrap() = None;
-        *self.clipboard.lock().unwrap() = None;
-        *self.thread_target.lock().unwrap() = self.target.clone();
+        if let Ok(mut latest) = self.latest.lock() {
+            *latest = None;
+        }
+        if let Ok(mut clipboard) = self.clipboard.lock() {
+            *clipboard = None;
+        }
+        *lock_capture_target(&self.thread_target) = self.target.clone();
         self.nudge();
         true
     }
@@ -3512,6 +3526,30 @@ mod tests {
             Some("current copy"),
         );
     }
+
+    #[test]
+    fn retarget_after_poisoned_locks_publishes_the_new_pane() {
+        let (mut worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            || (Some("new pane output".to_owned()), None),
+        );
+        let target = worker.thread_target.clone();
+        let clipboard = worker.clipboard.clone();
+        let unwind = std::panic::catch_unwind(|| {
+            let _target = target.lock().unwrap();
+            let _clipboard = clipboard.lock().unwrap();
+            panic!("poison both locks before switching panes");
+        });
+        assert!(unwind.is_err());
+        worker.set_capture_lines(10);
+        worker.set_target("session", Some("%2"));
+        wait_for_capture_cycle(&worker, &done, 10);
+        let frame = worker.take_latest().expect("new pane preview");
+        assert!(worker.frame_is_current(&frame));
+        assert_eq!(frame.target, "%2");
+        assert_eq!(frame.content, "new pane output");
+    }
+
     #[test]
     fn capture_wake_before_park_stays_pending() {
         let wake: CaptureWake =
