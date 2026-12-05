@@ -59,3 +59,13 @@ it("a failed save keeps asking and says so", async () => {
   expect((await screen.findByRole("alert")).textContent).toBe("Couldn't save. Try again.");
   expect(screen.getByRole("region", { name: "Usage counts" })).toBeTruthy();
 });
+
+it("an unreadable status is read again once the banner shows, as after a reconnect", async () => {
+  fetchTelemetryStatus.mockResolvedValueOnce(null).mockResolvedValueOnce(status());
+  const { rerender } = render(<UsageCountsBanner />);
+  await waitFor(() => expect(fetchTelemetryStatus).toHaveBeenCalledOnce());
+  rerender(<UsageCountsBanner hidden />);
+  rerender(<UsageCountsBanner />);
+  expect(await screen.findByRole("region", { name: "Usage counts" })).toBeTruthy();
+  expect(fetchTelemetryStatus).toHaveBeenCalledTimes(2);
+});

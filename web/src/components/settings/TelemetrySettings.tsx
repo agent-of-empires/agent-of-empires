@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import { fetchTelemetryStatus, setTelemetryConsent, type TelemetryStatus } from "../../lib/api";
 import { CARD } from "../../lib/surfaces";
+import { onTelemetryConsent } from "../../lib/telemetryConsentEvents";
 import { PanelMessage } from "../panelParts";
 import { ToggleField } from "./FormFields";
 
@@ -20,8 +21,14 @@ export function TelemetrySettings() {
         // Keep the panel rendered even if the fetch throws.
       }
     })();
+    // The usage-counts banner can answer while this panel is open.
+    const unsubscribe = onTelemetryConsent((s) => {
+      active = false;
+      setStatus(s);
+    });
     return () => {
       active = false;
+      unsubscribe();
     };
   }, []);
 
