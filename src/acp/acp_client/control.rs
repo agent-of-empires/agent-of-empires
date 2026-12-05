@@ -352,8 +352,8 @@ impl DaemonControlClient {
         Ok(rx)
     }
 
-    pub(super) async fn cancel(&self) {
-        let _ = self.send(ControlBody::Cancel).await;
+    pub(super) async fn cancel(&self) -> Result<(), AcpError> {
+        self.send(ControlBody::Cancel).await
     }
 
     pub(super) async fn cancel_session(&self, session_id: String) -> bool {
@@ -1352,6 +1352,10 @@ mod tests {
         assert!(peer.terminal.current_turn() > old_turn);
         peer.assert_local_terminal_ownership();
         assert!(!peer.terminal.failed());
+        assert!(matches!(
+            peer.events.try_recv(),
+            Ok(Event::TurnStarted { .. })
+        ));
         assert!(peer.events.try_recv().is_err());
         peer.send(ControlBody::PromptStarted { prompt_req_id: 9 })
             .await;
@@ -1412,7 +1416,7 @@ mod tests {
             .await;
         assert!(duplicate.is_err());
         // Cancel arriving next proves the duplicate sent no Prompt frame.
-        peer.client.cancel().await;
+        peer.client.cancel().await.unwrap();
         assert!(matches!(
             control_protocol::read_frame(&mut peer.peer).await.unwrap(),
             Some(ControlBody::Cancel)
@@ -1473,6 +1477,14 @@ mod tests {
         peer.assert_local_terminal_ownership();
     }
 
+    #[tokio::test]
+    async fn cancel_reports_a_failed_runner_write() {
+        let mut peer = PromptControlPeer::new().await;
+        peer.client.cancel().await.unwrap();
+        peer.peer = UnixStream::pair().unwrap().0;
+        assert!(peer.client.cancel().await.is_err());
+    }
+
     /// The sender is settled before the marker is relayed, so a failed relay
     /// drops it and aborts the waiter while the client still commands the runner.
     #[tokio::test]
@@ -1489,7 +1501,7 @@ mod tests {
             .is_err());
         // The waiter aborted, not the handle: the client still commands the
         // runner.
-        peer.client.cancel().await;
+        peer.client.cancel().await.unwrap();
         assert!(matches!(
             control_protocol::read_frame(&mut peer.peer).await.unwrap(),
             Some(ControlBody::Cancel)
@@ -2636,6 +2648,7 @@ mod tests {
             let task = tokio::spawn(run_connection_task(
                 agent_client_protocol::ByteStreams::new(write.compat_write(), read.compat()),
                 ConnectionParams {
+                    state: peer.state.clone(),
                     claude_home: None,
                     event_tx: peer.event_tx.clone(),
                     cmd_rx,
@@ -2664,7 +2677,6 @@ mod tests {
                     mcp_servers: Vec::new(),
                     runner: Some(RunnerLink {
                         control: control.clone(),
-                        state: peer.state.clone(),
                         prompt_in_flight: peer.in_flight.clone(),
                     }),
                     proxy: None,

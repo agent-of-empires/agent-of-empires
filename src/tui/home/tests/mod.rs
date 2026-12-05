@@ -657,6 +657,7 @@ fn create_test_env_with_group_sessions() -> TestEnv {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     instances.push(inst3);
 
