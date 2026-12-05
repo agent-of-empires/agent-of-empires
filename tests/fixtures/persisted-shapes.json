@@ -12,7 +12,6 @@
       "has_responded_to_telemetry": "boolean",
       "has_seen_custom_instruction_warning": "boolean",
       "has_seen_non_git_project_warning": "boolean",
-      "has_seen_web_tour": "boolean",
       "has_seen_welcome": "boolean",
       "home_list_height": "number",
       "home_list_width": "number",
