@@ -489,7 +489,8 @@ export type AcpEvent =
   | { WorkflowRunFinished: { run_id: string } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
   | { AgentSwitched: { from: string; to: string; reason: string } }
-  | { ConversationSummary: { text: string; summarized_until_seq: number } };
+  | { ConversationSummary: { text: string; summarized_until_seq: number } }
+  | { TurnStarted: { generation: number; ordinal: number } };
 
 export interface PromptAttachmentRefWire {
   id: string;

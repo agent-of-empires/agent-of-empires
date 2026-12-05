@@ -82,6 +82,7 @@ variant_names!(
     WorkflowRunStarted,
     WorkflowRunProgress,
     WorkflowRunFinished,
+    TurnStarted,
 );
 
 fn rows() -> Vec<Value> {
