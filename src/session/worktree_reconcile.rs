@@ -115,7 +115,7 @@ pub(crate) fn inspect_worktree_path(
     ))
 }
 
-pub(crate) fn worktree_path_claimant<'a>(
+fn worktree_path_claimant<'a>(
     rows: &'a [Instance],
     id: &str,
     found: &Path,

@@ -47,7 +47,7 @@ With `session.tie_workdir_to_name` off, `git worktree move` changes only the fin
 | Web | Right-click the row and choose **More > Rename workdir** |
 | REST | `PATCH /api/sessions/{id}/worktree-name` with `{ "name": "<new-name>", "rename_branch": false }` |
 
-The CLI edits the Daemon's selected profile. You can omit `<session>` only from a local AoE agent pane; remote Daemons require a session ID or title.
+Use `--profile` to select the session's profile. If omitted, the CLI uses the Daemon's default profile. You can omit `<session>` only from a local AoE agent pane; remote Daemons require a session ID or title.
 
 ### When the Directory Moves Outside aoe
 

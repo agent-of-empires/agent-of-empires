@@ -2429,7 +2429,11 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
         None => require_local_read_daemon().await?,
     };
     let local = endpoint.unix_path().is_some();
-    let (client, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    let (client, info, _) = HttpClient::new(endpoint)
+        .map_err(worktree_name_terminal_error)?
+        .runtime_mutation_client()
+        .await
+        .map_err(worktree_name_terminal_error)?;
     anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime is not ready"
@@ -2439,7 +2443,11 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
         "Daemon does not support CLI worktree name edits; upgrade the Daemon"
     );
 
-    let mut contents = client.runtime_snapshot(&info.epoch).await?.contents;
+    let mut contents = client
+        .runtime_snapshot(&info.epoch)
+        .await
+        .map_err(worktree_name_terminal_error)?
+        .contents;
     let profile = runtime_profile(profile, &contents.default_profile, &contents.profiles)?;
     let row = if let Some(identifier) = &args.identifier {
         contents.sessions.retain(|row| row.profile == profile);
@@ -2499,8 +2507,12 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
     Ok(())
 }
 
+fn worktree_name_terminal_error(error: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
+}
+
 fn worktree_name_mutation_error(error: DaemonClientError) -> anyhow::Error {
-    let message = || anyhow::anyhow!("{}", super::terminal_text(&error.to_string()));
+    let message = || worktree_name_terminal_error(&error);
     use reqwest::StatusCode;
 
     match &error {

@@ -1715,6 +1715,8 @@ fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
     assert!(refused.contains("not in the selected profile"), "{refused}");
     assert!(new_path.is_dir());
     assert!(!external_parent.join("refused").exists());
+    let unrelated = h.home_path().join("different-tmux.sock");
+    h.set_env("AOE_TMUX_SOCKET", unrelated.to_str().unwrap());
     let local_path = external_parent.join("local-leaf");
     let output = h.run_cli_ok(&[
         "--profile",
@@ -1734,6 +1736,61 @@ fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
         checkout.head().unwrap().shorthand().unwrap(),
         "feature/final"
     );
+}
+
+#[tokio::test]
+#[parallel]
+async fn cli_set_worktree_name_sanitizes_remote_bootstrap_and_snapshot_errors() {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::{http::StatusCode, routing::get, Json, Router};
+
+    for snapshot in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/api/runtime", get(move || async move {
+                if snapshot {
+                    use axum::response::IntoResponse;
+                    (
+                        [(RUNTIME_EPOCH_HEADER, "epoch"), (RUNTIME_REVISION_HEADER, "1")],
+                        Json(json!({
+                            "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+                            "namespace": "fixture", "local_owner": false, "profiles": ["default"],
+                            "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+                            "cli_set_worktree_name": true,
+                            "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    use axum::response::IntoResponse;
+                    (StatusCode::BAD_REQUEST, "bootstrap\u{1b}diagnostic").into_response()
+                }
+            }))
+            .route("/api/runtime/snapshot", get(|| async {
+                (StatusCode::BAD_REQUEST, "snapshot\u{1b}diagnostic")
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = tokio::task::spawn_blocking(move || {
+            TuiTestHarness::new_in_tmp("cli_worktree_remote_error").run_cli_err(&[
+                "--daemon-url",
+                &url,
+                "session",
+                "set-worktree-name",
+                "example",
+                "--name",
+                "edited",
+            ])
+        })
+        .await
+        .unwrap();
+        server.abort();
+        let stage = if snapshot { "snapshot" } else { "bootstrap" };
+        assert!(error.contains(&format!("{stage}diagnostic")), "{error:?}");
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+    }
 }
 
 #[test]

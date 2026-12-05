@@ -116,6 +116,35 @@ impl RuntimeExecutionSnapshot {
         Ok(())
     }
 
+    pub(crate) fn release_stopped_slot(
+        &self,
+        name: &str,
+        id: &str,
+        discard: bool,
+    ) -> anyhow::Result<()> {
+        use super::error::DockerError;
+        let runtime = self.runtime();
+        match runtime.inspect_container_id_with_command(name, &mut self.command(&[])) {
+            Ok(observed) => anyhow::ensure!(observed == id, "sandbox container was replaced"),
+            Err(DockerError::ContainerNotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        anyhow::ensure!(
+            !runtime.is_container_running_with_command(id, &mut self.command(&[]))?,
+            "sandbox container is running"
+        );
+        if !discard {
+            return Ok(());
+        }
+        match runtime
+            .base
+            .remove_with_command(id, false, &mut self.command(&[]))
+        {
+            Ok(()) | Err(super::error::DockerError::ContainerNotFound(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self
             .runtime()

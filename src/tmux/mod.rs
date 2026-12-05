@@ -703,11 +703,15 @@ pub(crate) fn marked_names(
 /// scopes (see [`parse_session_scan`]) followed by one line per live session.
 fn session_scan_command() -> Command {
     let mut command = tmux_query_command();
+    append_session_scan_args(&mut command);
+    command
+}
+
+fn append_session_scan_args(command: &mut Command) {
     for flags in INHERITABLE_KIND_SCOPES {
         command.args(["show-options", flags, session_kind::KIND_OPTION, ";"]);
     }
     command.args(["list-sessions", "-F", SESSION_SCAN_FORMAT]);
-    command
 }
 
 /// The server-wide option scopes a `list-sessions` `#{@aoe_kind}` reads, as
@@ -2776,6 +2780,11 @@ pub(crate) fn current_session_for_current_pane_on(
     let format = "#{pane_id}|#{session_name}|#{socket_path}|#{pid}";
     let mut command = tmux_query_command_for_socket(expected_socket);
     command.args(["display-message", "-p", "-t", pane_id, "-F", format]);
+    if required_socket.is_some() {
+        // Read the pane and the marker from the same Daemon tmux connection.
+        command.arg(";");
+        append_session_scan_args(&mut command);
+    }
     let output = deadline
         .run(&mut command)
         .map_err(|error| anyhow::anyhow!("failed to inspect caller pane: {error}"))?;
@@ -2787,7 +2796,8 @@ pub(crate) fn current_session_for_current_pane_on(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.trim_end_matches(['\r', '\n']);
+    let (line, scan) = stdout.split_once('\n').unwrap_or((&stdout, ""));
+    let line = line.trim_end_matches('\r');
     let (reported_pane, tail) = line.split_once('|').ok_or_else(|| {
         anyhow::anyhow!("tmux returned an invalid context for caller pane {pane_id:?}")
     })?;
@@ -2806,24 +2816,27 @@ pub(crate) fn current_session_for_current_pane_on(
         ));
     }
 
-    let Some((managed_socket, managed_pid)) = configured_tmux_server_identity(&deadline)? else {
-        return Ok(None);
+    let sessions = if required_socket.is_some() {
+        parse_session_scan(scan)
+    } else {
+        let Some((managed_socket, managed_pid)) = configured_tmux_server_identity(&deadline)?
+        else {
+            return Ok(None);
+        };
+        if managed_socket != expected_socket || managed_pid != expected_pid {
+            return Ok(None);
+        }
+        let sessions_output = deadline.run(&mut session_scan_command()).map_err(|error| {
+            anyhow::anyhow!("failed to list the caller's tmux session: {error}")
+        })?;
+        if !sessions_output.status.success() {
+            return Err(anyhow::anyhow!(
+                "tmux could not list the caller's session: {}",
+                String::from_utf8_lossy(&sessions_output.stderr).trim()
+            ));
+        }
+        parse_session_scan(&String::from_utf8_lossy(&sessions_output.stdout))
     };
-    if managed_socket != expected_socket || managed_pid != expected_pid {
-        return Ok(None);
-    }
-
-    let mut scan = session_scan_command();
-    let sessions_output = deadline
-        .run(&mut scan)
-        .map_err(|error| anyhow::anyhow!("failed to list the caller's tmux session: {error}"))?;
-    if !sessions_output.status.success() {
-        return Err(anyhow::anyhow!(
-            "tmux could not list the caller's session: {}",
-            String::from_utf8_lossy(&sessions_output.stderr).trim()
-        ));
-    }
-    let sessions = parse_session_scan(&String::from_utf8_lossy(&sessions_output.stdout));
     let session = sessions
         .get(session_name)
         .ok_or_else(|| anyhow::anyhow!("tmux no longer lists the caller's session"))?;

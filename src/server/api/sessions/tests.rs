@@ -7404,17 +7404,41 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
         )
     };
     let before = std::fs::read(storage.sessions_path())?;
-    for (profile, tied, code) in [
+    for (profile, tied, missing, code) in [
         (
             "default",
             false,
+            false,
             crate::daemon::ApiErrorCode::ProfileMismatch,
         ),
-        (PROFILE, false, crate::daemon::ApiErrorCode::SessionRunning),
-        (PROFILE, true, crate::daemon::ApiErrorCode::WorktreeTied),
+        (
+            PROFILE,
+            false,
+            false,
+            crate::daemon::ApiErrorCode::SessionRunning,
+        ),
+        (
+            PROFILE,
+            true,
+            false,
+            crate::daemon::ApiErrorCode::WorktreeTied,
+        ),
+        (
+            PROFILE,
+            false,
+            true,
+            crate::daemon::ApiErrorCode::SessionRunning,
+        ),
+        (
+            PROFILE,
+            true,
+            true,
+            crate::daemon::ApiErrorCode::WorktreeTied,
+        ),
     ] {
-        if tied {
-            std::fs::write(&config, profile_config(true))?;
+        std::fs::write(&config, profile_config(tied))?;
+        if missing && source.is_dir() {
+            std::fs::remove_dir(&source)?;
         }
         let response = edit(profile).await.into_response();
         let status = response.status();
@@ -7431,7 +7455,7 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
             code.as_str()
         );
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
-        assert!(source.is_dir());
+        assert_eq!(source.is_dir(), !missing);
         assert!(!paths.path().join("new-leaf").exists());
     }
     Ok(())
@@ -10143,6 +10167,346 @@ async fn composed_group_only_rename_preserves_authoritative_title_and_peer_field
         .find(|row| row.id == id)
         .unwrap();
     assert_eq!(published.title, "durable title");
+    Ok(())
+}
+
+fn moved_worktree_fixture() -> anyhow::Result<(tempfile::TempDir, Instance, std::path::PathBuf)> {
+    let root = tempfile::tempdir()?;
+    let base = root.path().canonicalize()?;
+    let main = base.join("repo");
+    let old_parent = base.join("old-parent");
+    std::fs::create_dir(&old_parent)?;
+    let recorded = old_parent.join("recorded");
+    let moved = base.join("moved");
+    let repo = git2::Repository::init(&main)?;
+    let signature = git2::Signature::now("Test", "test@example.com")?;
+    let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+    let git = crate::git::GitWorktree::new(main.clone())?;
+    git.create_worktree("recorded", &recorded, true, None)?;
+    git.move_worktree(&recorded, &moved)?;
+    std::fs::remove_dir(&old_parent)?;
+    std::fs::write(&old_parent, b"no longer a directory")?;
+    let mut row = Instance::new("Managed checkout", recorded.to_str().unwrap());
+    row.status = Status::Idle;
+    row.worktree_info = Some(worktree("recorded", main.to_string_lossy(), None));
+    Ok((root, row, moved))
+}
+
+#[tokio::test]
+#[serial_test::serial]
+#[cfg(unix)]
+async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    let (root, mut row, moved) = moved_worktree_fixture()?;
+    let main = std::path::PathBuf::from(&row.worktree_info.as_ref().unwrap().main_repo_path);
+    let main_alias = root.path().join("repo-alias");
+    std::os::unix::fs::symlink(&main, &main_alias)?;
+    row.worktree_info.as_mut().unwrap().main_repo_path = main_alias.to_str().unwrap().into();
+    let decoy_path = root.path().join("decoy");
+    let decoy = git2::Repository::clone(main.to_str().unwrap(), &decoy_path)?;
+    decoy.branch("recorded", &decoy.head()?.peel_to_commit()?, false)?;
+    let ambient_id = root.path().join("ambient-id");
+    let _docker = crate::session::test_support::install_login_shell_path_command(
+        root.path(),
+        "docker",
+        &format!(
+            "#!/bin/sh\nif [ -f {path} ]; then cat {path}; else echo 'Error: No such container' >&2; exit 1; fi\n",
+            path = shell_words::quote(ambient_id.to_str().unwrap()),
+        ),
+    );
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let (pin, calls) =
+        crate::session::test_support::fake_sandbox_pin(root.path(), "pinned-id", 0, "");
+    let runtime_state = root.path().join("runtime-state");
+    std::fs::write(&runtime_state, "true")?;
+    std::fs::write(
+        &pin.runtime.program,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\n",
+    )?;
+    row.sandbox_pin = Some(pin);
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: Some("pinned-id".into()),
+        image: "fixture".into(),
+        container_name: "fixture".into(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+    });
+    row.view = crate::session::View::Structured;
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let edit = |rename_branch| {
+        set_worktree_name(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(SetWorktreeNameBody {
+                name: "moved".into(),
+                rename_branch,
+                expected_profile: Some("default".into()),
+            })),
+        )
+    };
+    let before = std::fs::read(storage.sessions_path())?;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    assert!(state.acp_supervisor.is_running(&id).await);
+    let no_op = edit(false).await.into_response();
+    assert_eq!(
+        no_op.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeNameUnchanged.as_str()
+    );
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert!(
+        !calls.exists(),
+        "no-op must not probe or discard the sandbox"
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let held = edit(true).await.into_response();
+    assert_eq!(
+        held.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::SessionRunning.as_str()
+    );
+    assert!(std::fs::read_to_string(&calls)?
+        .ends_with("container inspect -f {{.State.Running}} pinned-id\n"));
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "recorded"
+    );
+
+    std::fs::write(&ambient_id, "replacement")?;
+    let replacement = edit(true).await.into_response();
+    assert_eq!(
+        replacement.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::SessionRunning.as_str()
+    );
+    std::fs::remove_file(ambient_id)?;
+    let repo = git2::Repository::open(&main)?;
+    repo.branch("moved", &repo.head()?.peel_to_commit()?, false)?;
+    let conflict = edit(true).await.into_response();
+    assert_eq!(
+        conflict.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeEditConflict.as_str()
+    );
+    repo.find_branch("moved", git2::BranchType::Local)?
+        .delete()?;
+    {
+        let alias = main_alias.clone();
+        *super::rename::AFTER_WORKTREE_OBSERVATION.lock().unwrap() = Some((
+            id.clone(),
+            Box::new(move || {
+                std::fs::remove_file(&alias).unwrap();
+                std::os::unix::fs::symlink(decoy_path, alias).unwrap();
+            }),
+        ));
+    }
+    let retargeted = edit(true).await.into_response();
+    assert_response_status(
+        retargeted,
+        StatusCode::CONFLICT,
+        "main repository retargeted",
+    )
+    .await;
+    assert!(decoy
+        .find_branch("recorded", git2::BranchType::Local)
+        .is_ok());
+    assert!(decoy.find_branch("moved", git2::BranchType::Local).is_err());
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "recorded"
+    );
+    std::fs::remove_file(&main_alias)?;
+    std::os::unix::fs::symlink(&main, &main_alias)?;
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert!(!std::fs::read_to_string(&calls)?
+        .lines()
+        .any(|line| line.starts_with("rm ")));
+    std::fs::write(&runtime_state, "false")?;
+    let response = edit(true).await.into_response();
+    let response =
+        assert_response_status(response, StatusCode::OK, "recovered branch-only edit").await;
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(body["outcome"]["new_path"], moved.to_str().unwrap());
+    assert_eq!(body["outcome"]["new_branch"], "moved");
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "moved"
+    );
+    assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
+    assert!(
+        !state.acp_supervisor.is_running(&id).await,
+        "worker still holds the old cwd"
+    );
+    let log = std::fs::read_to_string(calls)?;
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("rm "))
+            .collect::<Vec<_>>(),
+        ["rm -v pinned-id"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+#[cfg(unix)]
+async fn set_worktree_name_refuses_recovered_checkout_claimed_in_another_profile(
+) -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    let (root, mut row, moved) = moved_worktree_fixture()?;
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&moved, &alias)?;
+    let other = Storage::new_unwatched("another-profile")?;
+    other.update(|rows, _| {
+        rows.push(Instance::new("Existing claimant", alias.to_str().unwrap()));
+        Ok(())
+    })?;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let profile = other.sessions_path().parent().unwrap();
+    let external = root.path().join("external-registry");
+    std::fs::rename(profile, &external)?;
+    std::os::unix::fs::symlink(&external, profile)?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let peer = std::fs::read(other.sessions_path())?;
+    let response = set_worktree_name(
+        State(state),
+        Path(id),
+        Ok(Json(SetWorktreeNameBody {
+            name: "new-name".into(),
+            rename_branch: true,
+            expected_profile: Some("default".into()),
+        })),
+    )
+    .await
+    .into_response();
+    assert_response_status(response, StatusCode::CONFLICT, "cross-profile claim").await;
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(std::fs::read(other.sessions_path())?, peer);
+    assert_eq!(
+        git2::Repository::open(&alias)?.head()?.shorthand()?,
+        "recorded"
+    );
+    assert!(!moved.with_file_name("new-name").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+#[cfg(unix)]
+async fn set_worktree_name_revalidates_claims_observed_without_global_exclusion(
+) -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    for mode in ["new row", "late alias", "stalled registry"] {
+        let late_alias = mode == "late alias";
+        let (root, mut row, moved) = moved_worktree_fixture()?;
+        row.status = Status::Stopped;
+        if late_alias {
+            row.view = crate::session::View::Structured;
+        }
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        let peer = Storage::new_unwatched("another-profile")?;
+        peer.update(|rows, _| {
+            rows.clear();
+            if late_alias {
+                rows.push(Instance::new(
+                    "Dangling claimant",
+                    root.path().join("alias").to_str().unwrap(),
+                ));
+            }
+            Ok(())
+        })?;
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let before = std::fs::read(storage.sessions_path())?;
+        let namespace = state.profile_namespace.clone();
+        let checkout = moved.clone();
+        let alias = root.path().join("alias");
+        let hold = if mode == "stalled registry" {
+            Some(crate::server::alias_io::held::Hold::install(
+                "default",
+                "set-worktree-name-claims",
+            ))
+        } else {
+            None
+        };
+        if late_alias {
+            state.acp_supervisor.test_insert_worker(&id).await;
+            *super::rename::BEFORE_RECOVERED_COMMIT.lock().unwrap() = Some((
+                id.clone(),
+                Box::new(move || std::os::unix::fs::symlink(checkout, alias).unwrap()),
+            ));
+        } else if hold.is_none() {
+            *super::rename::AFTER_WORKTREE_OBSERVATION.lock().unwrap() = Some((
+                id.clone(),
+                Box::new(move || {
+                    let _namespace = namespace
+                        .try_write()
+                        .expect("probe must not hold the namespace");
+                    let _identity = crate::session::try_acquire_session_identity_lock()
+                        .unwrap()
+                        .expect("probe must not hold identity exclusion");
+                    peer.update(|rows, _| {
+                        rows.push(Instance::new("New claimant", checkout.to_str().unwrap()));
+                        Ok(())
+                    })
+                    .unwrap();
+                }),
+            ));
+        }
+        let response = set_worktree_name(
+            State(state.clone()),
+            Path(id),
+            Ok(Json(SetWorktreeNameBody {
+                name: "new-name".into(),
+                rename_branch: true,
+                expected_profile: Some("default".into()),
+            })),
+        )
+        .await
+        .into_response();
+        if let Some(hold) = hold {
+            hold.wait_entered();
+            assert_response_status(
+                response,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "stalled registry",
+            )
+            .await;
+            let _namespace = state.profile_namespace.try_write()?;
+            assert!(crate::session::try_acquire_session_identity_lock()?.is_some());
+            hold.release();
+            crate::server::alias_io::wait_idle_for_test("default");
+        } else {
+            let response =
+                assert_response_status(response, StatusCode::CONFLICT, "late claim").await;
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                crate::daemon::ApiErrorCode::WorktreeEditConflict.as_str()
+            );
+        }
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        assert_eq!(
+            git2::Repository::open(&moved)?.head()?.shorthand()?,
+            "recorded"
+        );
+        assert!(!moved.with_file_name("new-name").exists());
+    }
     Ok(())
 }
 
