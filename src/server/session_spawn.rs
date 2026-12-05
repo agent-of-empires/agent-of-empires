@@ -29,10 +29,8 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
 /// authenticate, so its first Structured launch saves the gateway model `aoe setup`
 /// would. `config` gets it too, so this launch runs on it.
 fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config) {
-    let credential =
-        crate::acp::quickstart::GatewayCredential::from_env(&|name| std::env::var(name).ok());
-    let Some(model) = crate::acp::quickstart::launch_gateway_model(agent, &config.acp, credential)
-    else {
+    let env = |name: &str| std::env::var(name).ok();
+    let Some(model) = crate::acp::quickstart::launch_gateway_model(agent, &config.acp, &env) else {
         return;
     };
     let saved = crate::session::config::update_config(|global| {
@@ -41,11 +39,7 @@ fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config) {
             .acp_defaults
             .entry(agent.to_string())
             .or_default();
-        if defaults
-            .model
-            .as_deref()
-            .is_none_or(|m| m.trim().is_empty())
-        {
+        if !defaults.pin_model && defaults.model().is_none() {
             defaults.model = Some(model.to_string());
         }
     });

@@ -249,17 +249,21 @@ pub fn bundled_gateway_model(credential: Option<GatewayCredential>) -> Option<&'
 }
 
 /// The model a Structured launch of `agent` saves before it starts: the bundled
-/// agent's gateway model, while `config` names no model for it.
+/// agent's gateway model, while `config` names no model for it. An `ANTHROPIC_API_KEY`
+/// without an Otari key already authenticates the adapter's default, and a model
+/// saved under a `pin_model` with none would turn that inert pin on.
 pub fn launch_gateway_model(
     agent: &str,
     config: &AcpConfig,
-    credential: Option<GatewayCredential>,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<&'static str> {
-    let has_model = config
+    let credential = GatewayCredential::from_env(env);
+    let unset = config
         .acp_defaults_for(agent)
-        .and_then(|defaults| defaults.model.as_deref())
-        .is_some_and(|model| !model.trim().is_empty());
-    (agent == BUNDLED_AGENT && !has_model)
+        .is_none_or(|defaults| defaults.model().is_none() && !defaults.pin_model);
+    let anthropic_only =
+        credential != Some(GatewayCredential::Otari) && non_empty(env, "ANTHROPIC_API_KEY");
+    (agent == BUNDLED_AGENT && unset && !anthropic_only)
         .then(|| bundled_gateway_model(credential))
         .flatten()
 }
@@ -376,27 +380,47 @@ mod tests {
 
     #[test]
     fn a_launch_saves_a_gateway_model_only_for_the_bundled_agent_without_one() {
-        let otari = Some(GatewayCredential::Otari);
-        for (agent, model, credential, saved) in [
-            (BUNDLED_AGENT, None, otari, Some(OTARI_MODEL_EXAMPLE)),
-            (BUNDLED_AGENT, None, None, Some(OTARI_MODEL_EXAMPLE)),
-            (BUNDLED_AGENT, Some(" "), otari, Some(OTARI_MODEL_EXAMPLE)),
-            (BUNDLED_AGENT, Some("mine"), otari, None),
-            (BUNDLED_AGENT, None, Some(GatewayCredential::Gateway), None),
-            ("claude", None, otari, None),
+        const OTARI: &[&str] = &["OTARI_API_KEY"];
+        const GATEWAY: &[&str] = &["OPENAI_API_KEY", "OPENAI_BASE_URL"];
+        const ANTHROPIC: &[&str] = &["ANTHROPIC_API_KEY"];
+        for (agent, model, pin, env, saved) in [
+            (BUNDLED_AGENT, None, false, OTARI, Some(OTARI_MODEL_EXAMPLE)),
+            (
+                BUNDLED_AGENT,
+                None,
+                false,
+                &[][..],
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (
+                BUNDLED_AGENT,
+                Some(" "),
+                false,
+                OTARI,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (BUNDLED_AGENT, Some("mine"), false, OTARI, None),
+            (BUNDLED_AGENT, None, false, GATEWAY, None),
+            (BUNDLED_AGENT, None, false, ANTHROPIC, None),
+            (
+                BUNDLED_AGENT,
+                None,
+                false,
+                &["ANTHROPIC_API_KEY", "OTARI_API_KEY"][..],
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (BUNDLED_AGENT, None, true, OTARI, None),
+            ("claude", None, false, OTARI, None),
         ] {
             let mut config = AcpConfig::default();
-            if let Some(model) = model {
-                config
-                    .acp_defaults
-                    .entry(agent.to_string())
-                    .or_default()
-                    .model = Some(model.to_string());
-            }
+            let defaults = config.acp_defaults.entry(agent.to_string()).or_default();
+            defaults.model = model.map(str::to_string);
+            defaults.pin_model = pin;
+            let lookup = |name: &str| env.contains(&name).then(|| "set".to_string());
             assert_eq!(
-                launch_gateway_model(agent, &config, credential),
+                launch_gateway_model(agent, &config, &lookup),
                 saved,
-                "{agent} {model:?} {credential:?}"
+                "{agent} {model:?} pin={pin} {env:?}"
             );
         }
     }

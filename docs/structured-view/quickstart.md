@@ -116,8 +116,9 @@ session, so they are environment, not settings.
 
 `aoe setup`, and the first Structured launch of `aoe-agent` with no model set, therefore save
 an Otari model for `aoe-agent` unless an `OPENAI_BASE_URL` gateway is in charge, so the first
-Structured session reaches Otari without a `--model` flag. Any `--model` or picker choice still
-wins over it.
+Structured session reaches Otari without a `--model` flag. The launch also leaves the model
+unset when `ANTHROPIC_API_KEY` is set without `OTARI_API_KEY`, or when `pin_model` is on. Any
+`--model` or picker choice still wins over it.
 
 ## Requirements
 
