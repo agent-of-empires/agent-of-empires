@@ -1086,19 +1086,24 @@ impl NewSessionDialog {
     /// into a terminal agent that launches its own program, never a custom command,
     /// a shell or an override.
     pub(super) fn prompt_undeliverable(&self) -> bool {
+        let issue_blank = self.sent_issue_text().is_none_or(|t| t.trim().is_empty());
         if (self.structured_enabled && self.structured_capable)
-            || self.prompt.value().trim().is_empty()
+            || (self.prompt.value().trim().is_empty() && issue_blank)
         {
             return false;
         }
-        let mut probe = crate::session::Instance::new("", "/");
-        probe.tool = self.selected_tool().to_string();
-        probe.command = self.command_override.value().trim().to_string();
         // The dialog's config for its profile and path, not the probe's: no disk read per frame.
         let config = crate::session::config::SessionConfig {
             custom_agents: self.custom_agents.clone(),
             agent_command_override: self.agent_command_override.clone(),
             ..Default::default()
+        };
+        let mut probe = crate::session::Instance::new("", "/");
+        probe.tool = self.selected_tool().to_string();
+        // An empty field launches the configured command, as `apply_agent_launch_config` does.
+        probe.command = match self.command_override.value().trim() {
+            "" => config.resolve_tool_command(&probe.tool),
+            set => set.to_string(),
         };
         let declared = probe.declared_agent_in(&config);
         probe.expects_shell_with(declared.as_ref())
@@ -1452,6 +1457,14 @@ impl NewSessionDialog {
     /// Only a suggestion brings a first prompt; a plain session takes its ask once running.
     pub(super) fn has_prompt(&self) -> bool {
         self.prompt_origin.is_some()
+    }
+
+    /// The issue text the launch sends: the suggestion's source text, when its row is on.
+    fn sent_issue_text(&self) -> Option<&str> {
+        self.prompt_origin
+            .as_ref()
+            .and_then(|origin| origin.source_text.as_deref())
+            .filter(|_| self.issue_text_enabled)
     }
 
     /// The Issue text row exists only for a suggestion that carries source text.
@@ -2988,11 +3001,7 @@ impl NewSessionDialog {
             structured: self.structured_enabled && self.structured_capable,
             initial_prompt: (!self.prompt.value().trim().is_empty())
                 .then(|| self.prompt.value().to_string()),
-            issue_text: self
-                .prompt_origin
-                .as_ref()
-                .and_then(|origin| origin.source_text.clone())
-                .filter(|_| self.issue_text_enabled),
+            issue_text: self.sent_issue_text().map(str::to_owned),
             suggestion: self
                 .prompt_origin
                 .as_ref()
