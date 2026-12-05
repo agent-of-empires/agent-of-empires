@@ -185,7 +185,7 @@ import { StopSessionDialog } from "./components/StopSessionDialog";
 import { SwitchViewDialog } from "./components/SwitchViewDialog";
 import { AppShellSkeleton, MainPaneSkeleton } from "./components/AppShellSkeleton";
 import { CreatingSessionView } from "./components/CreatingSessionView";
-import { creatingSession } from "./lib/creatingSessions";
+import { useCreatingSession } from "./lib/creatingSessions";
 import { TrashReadFailed } from "./components/TrashReadFailed";
 import { ContentSplit } from "./components/ContentSplit";
 import { StructuredSessionStack } from "./components/StructuredSessionStack";
@@ -570,6 +570,8 @@ function AppContent({
   const suggestionsMatch = useMatch("/suggestions");
   // A plugin page's split pane shows `?session=` as the routed session, docks and all.
   const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? searchParams.get("session") : null);
+  // Subscribed, so a create that ends before the list has its row re-renders the main pane.
+  const activeCreating = useCreatingSession(activeSessionId ?? "");
   const selectPluginPageSession = useCallback(
     (id: string | null) => {
       if (!confirmFileEditNavigation()) return;
@@ -2835,8 +2837,7 @@ function AppContent({
     }
 
     // A create this tab just opened, before the session list has its row.
-    if (!activeSession && activeSessionId && creatingSession(activeSessionId))
-      return <CreatingSessionView sessionId={activeSessionId} />;
+    if (!activeSession && activeSessionId && activeCreating) return <CreatingSessionView sessionId={activeSessionId} />;
     // Refresh on `/session/<id>` paints once with `sessions === []` before
     // the first poll resolves. Without this guard the lookup misses, the
     // dashboard fallback renders, and the acp/terminal view only
