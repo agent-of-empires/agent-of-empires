@@ -142,6 +142,32 @@ pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
     }
 }
 
+pub(crate) fn wait_for_pane_shell(pane_id: &str) {
+    use super::utils::{is_pane_running_shell_command, PANE_ENV_FILE_PREFIX};
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let state = pane_field(
+            pane_id,
+            "#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
+        );
+        if state
+            .strip_prefix("0|")
+            .and_then(|s| s.split_once('|'))
+            .is_some_and(|(current, start)| {
+                is_pane_running_shell_command(current, start.contains(PANE_ENV_FILE_PREFIX))
+            })
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected a live unprotected shell in pane {pane_id}, got dead|current|start={state:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub(crate) fn wait_for_pane_dead(pane_id: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {

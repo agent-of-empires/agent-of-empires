@@ -371,7 +371,17 @@ impl NativeInputLease {
 
 pub(crate) struct NativePreparation {
     pub lease: NativeLease,
-    pub result: tokio::sync::oneshot::Receiver<Result<String, String>>,
+    pub result: tokio::sync::oneshot::Receiver<Result<PreparedTerminal, String>>,
+}
+
+pub(crate) struct PreparedTerminal {
+    pub tmux_name: String,
+    pub recovery: Option<RecoveryPane>,
+}
+
+pub(crate) struct RecoveryPane {
+    pub generation: u64,
+    pub pane_id: String,
 }
 
 enum CommandRequest {
@@ -502,8 +512,14 @@ struct PendingTerminal {
     /// `None` means the session's own agent pane, which the snapshot reports
     /// through `agent_pane` rather than the auxiliary list.
     target: Option<AuxiliaryTarget>,
+    agent_origin: Option<AgentPreparationOrigin>,
     cancelled: Arc<AtomicBool>,
-    result: tokio::sync::oneshot::Sender<Result<String, String>>,
+    result: tokio::sync::oneshot::Sender<Result<PreparedTerminal, String>>,
+}
+
+struct AgentPreparationOrigin {
+    generation: u64,
+    live_error: bool,
 }
 
 struct DeferredNativePreparation {
@@ -590,15 +606,7 @@ struct PendingCreation {
     receipt: Option<Box<MutationReceipt<crate::daemon::SessionResponse>>>,
 }
 
-/// Whether a snapshot status may accompany a confirmed agent-pane receipt.
-///
-/// Readiness comes from the receipt's identity (generation, profile, tmux
-/// name) and the snapshot's pane observation, so status only has to rule out a
-/// row that is stopped, failed, or mid-teardown. `Unknown` is the live state of
-/// a pane that is alive but whose screen the detector cannot classify (see
-/// `crate::session::instance::pane_status`), which is exactly what an agent
-/// whose status adapter has not reported yet looks like; it is not evidence the
-/// pane is gone.
+/// Statuses that permit attachment without a separate confirmation that the pane survived.
 fn status_allows_attachment(status: &str) -> bool {
     matches!(
         status,
@@ -1933,6 +1941,15 @@ impl SessionFeed {
             }),
             "Runtime snapshot is not current"
         );
+        let agent_origin = if start {
+            None
+        } else {
+            self.applied_session(&id).map(|row| AgentPreparationOrigin {
+                generation: row.lifecycle_generation,
+                live_error: row.status == "Error"
+                    && row.agent_pane.state == crate::session::PanePresence::Alive,
+            })
+        };
         let lease = NativeLease {
             grant: self.native_grant.clone(),
             generation,
@@ -1955,6 +1972,7 @@ impl SessionFeed {
             Some(lease.clone()),
             Some(PendingTerminal {
                 target: None,
+                agent_origin,
                 cancelled: lease.cancelled.clone(),
                 result: ready,
             }),
@@ -1988,6 +2006,7 @@ impl SessionFeed {
             Some(lease.clone()),
             Some(PendingTerminal {
                 target: None,
+                agent_origin: None,
                 cancelled: lease.cancelled.clone(),
                 result: ready,
             }),
@@ -2049,6 +2068,7 @@ impl SessionFeed {
             Some(lease.clone()),
             Some(PendingTerminal {
                 target: Some(target),
+                agent_origin: None,
                 cancelled: lease.cancelled.clone(),
                 result: ready,
             }),
@@ -2282,9 +2302,11 @@ impl SessionFeed {
                         }
                         let PendingTerminal {
                             target,
+                            agent_origin,
                             result: terminal,
                             ..
                         } = terminal;
+                        let mut recovery_generation = None;
                         let alive = snapshot
                             .contents
                             .sessions
@@ -2303,8 +2325,18 @@ impl SessionFeed {
                                             let identity_matches = row.lifecycle_generation
                                                 == receipt.outcome.lifecycle_generation
                                                 && row.profile == receipt.outcome.profile;
-                                            let status_ok =
-                                                status_allows_attachment(row.status.as_str());
+                                            // Recovery checks fence reuse of a running agent, not a
+                                            // new launch performed by this Ensure request.
+                                            let recovering = matches!(receipt.outcome.status, crate::daemon::TerminalTargetStatus::Alive)
+                                                && (row.status == "Error"
+                                                    || agent_origin.as_ref().is_some_and(|origin| origin.live_error));
+                                            recovery_generation = recovering.then_some(receipt.outcome.lifecycle_generation);
+                                            let status_ok = (recovering && row.status == "Error")
+                                                || status_allows_attachment(row.status.as_str());
+                                            let recovery_ok = !recovering
+                                                || (agent_origin.as_ref().is_some_and(|origin|
+                                                        origin.generation == receipt.outcome.lifecycle_generation)
+                                                    && receipt.outcome.agent_process_confirmed);
                                             let pane_ok = match row.agent_pane.state {
                                                 crate::session::PanePresence::Alive => {
                                                     row.agent_pane.tmux_session.as_deref()
@@ -2312,11 +2344,11 @@ impl SessionFeed {
                                                 }
                                                 crate::session::PanePresence::Absent
                                                 | crate::session::PanePresence::Unknown => {
-                                                    row.status == "Starting"
+                                                    !recovering && row.status == "Starting"
                                                 }
                                                 crate::session::PanePresence::Dead => false,
                                             };
-                                            identity_matches && status_ok && pane_ok
+                                            identity_matches && status_ok && pane_ok && recovery_ok
                                         }
                                         _ => false,
                                     },
@@ -2341,12 +2373,22 @@ impl SessionFeed {
                                 "Prepared target no longer matches the applied snapshot".into(),
                             ));
                         } else {
-                            let name = match pending.reply.take() {
-                                Some(CommandReply::Terminal(receipt)) => Some(receipt.outcome.tmux_session),
-                                Some(CommandReply::Restart(receipt)) => receipt.outcome.target.map(|target| target.tmux_session),
+                            let outcome = match pending.reply.take() {
+                                Some(CommandReply::Terminal(receipt)) => Some(receipt.outcome),
+                                Some(CommandReply::Restart(receipt)) => receipt.outcome.target,
                                 _ => None,
                             };
-                            let _ = terminal.send(name.ok_or_else(|| "Prepared target unavailable".into()));
+                            let ready = outcome.and_then(|outcome| {
+                                let recovery = match recovery_generation {
+                                    Some(generation) => Some(RecoveryPane {
+                                        generation,
+                                        pane_id: outcome.agent_pane_id?,
+                                    }),
+                                    None => None,
+                                };
+                                Some(PreparedTerminal { tmux_name: outcome.tmux_session, recovery })
+                            });
+                            let _ = terminal.send(ready.ok_or_else(|| "Prepared target unavailable".into()));
                         }
                     }
                     if let Some(reply) = pending.reply.take() {
@@ -3621,6 +3663,8 @@ mod tests {
                         outcome: TerminalTarget {
                             tmux_session: "native-owned".into(),
                             status: crate::daemon::TerminalTargetStatus::Exists,
+                            agent_process_confirmed: false,
+                            agent_pane_id: None,
                             lifecycle_generation: 4,
                             profile: "test".into(),
                         },
@@ -3632,7 +3676,8 @@ mod tests {
                 feed.publish_for_test(SessionFeedResult::Snapshot(ready.clone()));
                 feed.mark_snapshot_applied(ready);
                 assert!(feed.drain_command_errors().is_empty());
-                assert_eq!(prepared.result.try_recv().unwrap().unwrap(), "native-owned");
+                let ready = prepared.result.try_recv().unwrap().unwrap();
+                assert_eq!(ready.tmux_name, "native-owned");
                 assert!(requests.try_recv().is_err());
                 assert!(feed.can_submit("session"));
             }
@@ -5126,6 +5171,8 @@ mod tests {
                 outcome: TerminalTarget {
                     tmux_session: "agent-3".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 3,
                     profile: "test".into(),
                 },
@@ -5175,6 +5222,8 @@ mod tests {
                 outcome: TerminalTarget {
                     tmux_session: "agent-4".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },
@@ -5189,41 +5238,76 @@ mod tests {
         assert!(prepared.result.try_recv().unwrap().is_ok());
     }
 
-    /// An agent whose screen the detector cannot classify keeps its pane alive
-    /// and alive-pane identity is what the receipt confirms, so the row must
-    /// attach instead of failing as a stale target. A stopped or failed row is
-    /// still refused.
     #[test]
-    fn ensure_agent_accepts_an_unclassified_status_only_with_the_same_live_pane() {
-        use crate::session::PanePresence;
-        for (status, pane, tmux_session, generation, attach) in [
-            ("Unknown", PanePresence::Alive, Some("agent-4"), 4, true),
-            ("Idle", PanePresence::Alive, Some("agent-4"), 4, true),
-            ("Stopped", PanePresence::Alive, Some("agent-4"), 4, false),
-            ("Error", PanePresence::Alive, Some("agent-4"), 4, false),
-            ("Deleting", PanePresence::Alive, Some("agent-4"), 4, false),
+    fn ensure_agent_accepts_a_matching_live_pane_after_a_request_error() {
+        use crate::daemon::TerminalTargetStatus::{Alive as Existing, Restarted};
+        use crate::session::PanePresence::{Absent, Alive, Dead};
+        let same = Some("agent-4");
+        let other = Some("another-agent");
+        let error = ("Error", "Error");
+        let cleared = ("Error", "Idle");
+        let unknown = ("Unknown", "Unknown");
+        let idle = ("Idle", "Idle");
+        let stopped = ("Error", "Stopped");
+        let deleting = ("Error", "Deleting");
+        let starting = ("Error", "Starting");
+        let confirmed = (true, Some("%4"));
+        let unconfirmed = (false, None);
+        for (statuses, pane, tmux_session, generations, receipt, attach) in [
+            (unknown, Alive, same, (4, 4), (Existing, unconfirmed), true),
+            (idle, Alive, same, (4, 4), (Existing, unconfirmed), true),
+            (stopped, Alive, same, (4, 4), (Existing, confirmed), false),
+            (deleting, Alive, same, (4, 4), (Existing, confirmed), false),
             (
-                "Unknown",
-                PanePresence::Alive,
-                Some("another-agent"),
-                4,
+                unknown,
+                Alive,
+                other,
+                (4, 4),
+                (Existing, unconfirmed),
                 false,
             ),
-            ("Unknown", PanePresence::Alive, Some("agent-4"), 5, false),
-            ("Unknown", PanePresence::Dead, Some("agent-4"), 4, false),
-            ("Unknown", PanePresence::Absent, Some("agent-4"), 4, false),
+            (unknown, Alive, same, (4, 5), (Existing, unconfirmed), false),
+            (unknown, Dead, same, (4, 4), (Existing, unconfirmed), false),
+            (
+                unknown,
+                Absent,
+                same,
+                (4, 4),
+                (Existing, unconfirmed),
+                false,
+            ),
+            (error, Alive, same, (4, 4), (Existing, confirmed), true),
+            (error, Alive, same, (4, 4), (Existing, unconfirmed), false),
+            (error, Alive, same, (4, 4), (Existing, (true, None)), false),
+            (
+                starting,
+                Absent,
+                None,
+                (5, 5),
+                (Restarted, unconfirmed),
+                true,
+            ),
+            (cleared, Alive, same, (5, 5), (Restarted, unconfirmed), true),
+            (error, Alive, same, (5, 5), (Restarted, confirmed), false),
+            (error, Dead, same, (4, 4), (Existing, confirmed), false),
+            (error, Alive, other, (4, 4), (Existing, confirmed), false),
+            (error, Alive, same, (4, 5), (Existing, confirmed), false),
+            (error, Alive, same, (5, 5), (Existing, confirmed), false),
+            (cleared, Alive, same, (4, 4), (Existing, confirmed), true),
+            (cleared, Alive, same, (4, 4), (Existing, unconfirmed), false),
+            (cleared, Alive, same, (5, 5), (Existing, confirmed), false),
         ] {
-            let mut row: crate::daemon::SessionResponse =
-                serde_json::from_value(serde_json::json!({
-                    "id": "session",
-                    "profile": "test",
-                    "lifecycle_generation": 4,
-                    "status": status,
-                    "agent_pane": {"state": "alive", "tmux_session": "agent-4"},
-                }))
-                .unwrap();
-            row.agent_pane.state = pane;
-            row.agent_pane.tmux_session = tmux_session.map(str::to_owned);
+            let (selected_status, applied_status) = statuses;
+            let (receipt_generation, generation) = generations;
+            let (receipt_status, (agent_process_confirmed, agent_pane_id)) = receipt;
+            let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
+                "id": "session",
+                "profile": "test",
+                "lifecycle_generation": 4,
+                "status": selected_status,
+                "agent_pane": {"state": "alive", "tmux_session": "agent-4"},
+            }))
+            .unwrap();
             let mut initial = snapshot("test", 1);
             Arc::make_mut(&mut initial).contents.sessions.push(row);
             let mut feed =
@@ -5243,15 +5327,21 @@ mod tests {
                     },
                     outcome: TerminalTarget {
                         tmux_session: "agent-4".into(),
-                        status: crate::daemon::TerminalTargetStatus::Alive,
-                        lifecycle_generation: 4,
+                        status: receipt_status,
+                        agent_process_confirmed,
+                        agent_pane_id: agent_pane_id.map(str::to_owned),
+                        lifecycle_generation: receipt_generation,
                         profile: "test".into(),
                     },
                 })))
                 .unwrap();
             let mut next = initial;
             Arc::make_mut(&mut next).cursor.revision = 2;
-            Arc::make_mut(&mut next).contents.sessions[0].lifecycle_generation = generation;
+            let row = &mut Arc::make_mut(&mut next).contents.sessions[0];
+            row.lifecycle_generation = generation;
+            row.status = applied_status.into();
+            row.agent_pane.state = pane;
+            row.agent_pane.tmux_session = tmux_session.map(str::to_owned);
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
             assert!(feed.drain_command_errors().is_empty());
             feed.mark_snapshot_applied(next);
@@ -5259,7 +5349,7 @@ mod tests {
             assert_eq!(
                 prepared.result.try_recv().unwrap().is_ok(),
                 attach,
-                "{status} {pane:?} {tmux_session:?} generation={generation}"
+                "{statuses:?} {pane:?} {tmux_session:?} generations={generations:?}, confirmed={agent_process_confirmed}"
             );
         }
     }
@@ -5358,6 +5448,8 @@ mod tests {
                 outcome: TerminalTarget {
                     tmux_session: "daemon-owned-target".into(),
                     status: crate::daemon::TerminalTargetStatus::Exists,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },

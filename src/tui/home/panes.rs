@@ -330,10 +330,38 @@ impl HomeView {
         }
         let pending = self.pending_native_attachment.take()?;
         let error = match result {
-            Ok(Ok(tmux_name)) if pending.preparation.lease.is_valid() => {
+            Ok(Ok(ready)) if pending.preparation.lease.is_valid() => {
+                if let Some(recovery) = &ready.recovery {
+                    let current = self.session_feed.applied_session(&pending.id);
+                    if !current.is_some_and(|row| {
+                        row.lifecycle_generation == recovery.generation
+                            && row.agent_pane.state == crate::session::PanePresence::Alive
+                            && row.agent_pane.tmux_session.as_deref() == Some(&ready.tmux_name)
+                            && !matches!(row.status.as_str(), "Stopped" | "Creating" | "Deleting")
+                    }) {
+                        return self.refuse_native_attachment(
+                            pending,
+                            "The prepared agent changed before input could be delivered.",
+                        );
+                    }
+                    // The receipt predates the applied snapshot. Probe the actual
+                    // input target just before handing control to Live Send or Send.
+                    let deadline = crate::tmux::TmuxCommandDeadline::until(
+                        std::time::Instant::now() + std::time::Duration::from_millis(250),
+                    );
+                    if !crate::tmux::Session::from_name(&ready.tmux_name)
+                        .confirms_live_agent_in(&recovery.pane_id, &deadline)
+                    {
+                        return self.refuse_native_attachment(
+                            pending,
+                            "Could not confirm the agent is still running in the prepared pane.",
+                        );
+                    }
+                }
                 return Some(ReadyNativeAttachment {
                     id: pending.id,
-                    tmux_name,
+                    tmux_name: ready.tmux_name,
+                    recovery: ready.recovery,
                     lease: pending.preparation.lease,
                     intent: pending.intent,
                 });
@@ -350,6 +378,14 @@ impl HomeView {
             Ok(Err(error)) => error,
             Err(_) => "Runtime preparation interrupted".into(),
         };
+        self.refuse_native_attachment(pending, &error)
+    }
+
+    fn refuse_native_attachment(
+        &mut self,
+        pending: PendingNativeAttachment,
+        error: &str,
+    ) -> Option<ReadyNativeAttachment> {
         pending.preparation.lease.cancel_continuation();
         let title = match pending.intent {
             PaneIntent::Preview => "Tool preview failed",
@@ -357,11 +393,11 @@ impl HomeView {
             PaneIntent::LiveSend(_) => "Live send failed",
             PaneIntent::Send { message, target } => {
                 let title = self.send_title(&pending.id);
-                self.refuse_send(&pending.id, target, &title, &message, &error);
+                self.refuse_send(&pending.id, target, &title, &message, error);
                 return None;
             }
         };
-        self.info_dialog = Some(InfoDialog::sized_to_fit(title, &error));
+        self.info_dialog = Some(InfoDialog::sized_to_fit(title, error));
         None
     }
 
