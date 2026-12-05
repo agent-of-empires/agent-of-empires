@@ -1404,6 +1404,11 @@
       "yolo_mode": "boolean"
     },
     "WorkerRecord": {
+      "adapter_compat": {
+        "expected_agent_name": "string",
+        "min_version": "string",
+        "steering_min_version": "string"
+      },
       "additional_dirs": [
         "string"
       ],
@@ -1446,6 +1451,11 @@
         "string"
       ],
       "proxy": {
+        "adapter": {
+          "expected_agent_name": "string",
+          "min_version": "string",
+          "steering_min_version": "string"
+        },
         "args": [
           "string"
         ],
@@ -1454,7 +1464,7 @@
           "agent_names": [
             "string"
           ],
-          "version_req": "string"
+          "min_version": "string"
         },
         "display_name": "string",
         "failure_policy": "string",

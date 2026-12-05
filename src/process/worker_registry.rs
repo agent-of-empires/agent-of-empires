@@ -118,6 +118,11 @@ impl WorkerRecord {
 
 #[cfg(test)]
 pub(crate) fn persisted_sample() -> serde_json::Value {
+    let declared = serde_json::json!({
+        "expected_agent_name": "claude",
+        "min_version": "1.0.0",
+        "steering_min_version": "2.0.0",
+    });
     crate::session::test_support::round_trip_sample::<WorkerRecord>(serde_json::json!({
         "runner_version": RUNNER_VERSION,
         "build_version": "1.2.3",
@@ -141,8 +146,10 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
             "args": ["--x"],
             "failure_policy": "neutral_boot",
             "display_name": "Proxy",
-            "compat": {"agent_names": ["claude"], "version_req": ">=1.0.0"},
+            "compat": {"agent_names": ["claude"], "min_version": "1.0.0"},
+            "adapter": declared.clone(),
         },
+        "adapter_compat": declared,
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},
         "started_at": 5_000_000_000_u64,
