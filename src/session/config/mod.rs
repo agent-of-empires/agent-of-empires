@@ -895,10 +895,8 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_split_terminal: Option<bool>,
 
-    /// True once the user has answered the telemetry opt-in prompt (in any
-    /// surface, either by enabling or declining). Gates the one-time
-    /// standalone consent popup shown to users past first run who were never
-    /// asked, so it appears once and never again.
+    /// True once the user has answered the telemetry opt-in on any surface, either
+    /// way. Gates the usage-counts line on Home.
     #[serde(default)]
     pub has_responded_to_telemetry: bool,
 
