@@ -84,6 +84,7 @@ mod v070_favorite_to_pin;
 mod v071_mcp_section;
 mod v072_default_instructions_sent;
 mod v073_live_attach_default;
+mod v074_retire_web_tour_seen;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -124,7 +125,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 73;
+const CURRENT_VERSION: u32 = 74;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -364,6 +365,7 @@ const MIGRATIONS: &[Migration] = &[
         v072_default_instructions_sent::run,
     ),
     (73, "live_attach_default", v073_live_attach_default::run),
+    (74, "retire_web_tour_seen", v074_retire_web_tour_seen::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
