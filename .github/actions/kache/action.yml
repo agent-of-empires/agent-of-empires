@@ -4,8 +4,8 @@ description: >
   `artifacts/`; same-repo PRs read it and write `artifacts-pr/`. Only
   self-hosted runners (RunsOn, EC2 us-east-1 today) use the remote:
   GitHub-hosted runners read from outside AWS and pay S3 egress, so they
-  build without one, as do fork PRs, events other than push, pull_request
-  and merge_group (neither role trusts them), and every job while the
+  build without one, as do fork PRs, events other than a main push,
+  pull_request and merge_group (no role is assumed for them), and every job while the
   RUNS_ON_DISABLED killswitch is on. A calling self-hosted job needs
   `id-token: write`.
 
