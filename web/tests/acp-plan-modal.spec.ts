@@ -5,7 +5,6 @@
 import type { Page } from "@playwright/test";
 import { test, expect, pressShortcut, observeFor } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
-import { diffFileResponse } from "./helpers/diffMocks";
 import { diffFileResponse, mockDiffFileContents } from "./helpers/diffMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
