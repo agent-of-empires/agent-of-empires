@@ -244,8 +244,8 @@ fn handle_daemon_restart_after_update(binary_path: &Path, yes: bool) -> Result<(
 }
 
 fn external_restart_hint() -> &'static str {
-    "  WARNING: an `aoe serve` daemon is running but runs in the\n  \
-     foreground; restart it through whatever launched it (your\n  \
+    "  WARNING: an `aoe serve` daemon is running but has no launch record aoe\n  \
+     can replay; restart it through whatever launched it (your\n  \
      service manager, or the terminal it runs in) so it picks up the new\n  \
      binary."
 }

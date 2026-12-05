@@ -1158,6 +1158,18 @@ pub struct ServeUrl {
     pub url: String,
 }
 
+/// Whether `aoe serve` starts the Daemon in the background. `Err` names the
+/// supervisor that keeps it in the foreground without `--foreground`.
+fn detaches(
+    args: &ServeArgs,
+    supervisor: Option<&'static str>,
+) -> std::result::Result<bool, &'static str> {
+    if args.foreground || args.daemon_child {
+        return Ok(false);
+    }
+    supervisor.map_or(Ok(true), Err)
+}
+
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
 /// primary whose host is loopback.
 fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
@@ -1861,10 +1873,17 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
              --no-open to keep the browser closed. --foreground keeps aoe in this terminal."
         );
     }
-    if !args.foreground && !args.daemon_child && !crate::process::is_supervised() {
+    let background = detaches(&args, crate::process::supervisor()).unwrap_or_else(|reason| {
+        // An inherited marker, such as NOTIFY_SOCKET in a tmux pane, would otherwise hold
+        // the terminal without saying why.
+        eprintln!("Staying in the foreground because {reason}.");
+        false
+    });
+    if background {
         drop(serve_lock);
         start_daemon(profile, &args, &transaction, true).await?;
-        // The child is detached, so the browser opens from here once it is ready.
+        // The child owns the Daemon now; a text browser can block for as long as it runs.
+        drop(transaction);
         if args.opens_browser() && !args.remote && !args.tailnet && cfg!(feature = "web") {
             if let Some(url) = loopback_url(&read_serve_urls()) {
                 if let Err(e) = crate::util::open_url::open_url(&url) {
@@ -3252,6 +3271,32 @@ mod tests {
         );
         assert_eq!(super::funnel_status_line("local", FunnelReach::Lost), None);
         assert_eq!(super::funnel_status_line("tunnel", FunnelReach::Lost), None);
+    }
+
+    #[test]
+    fn serve_detaches_unless_foreground_or_supervised() {
+        use clap::Parser;
+        // (flags, supervisor, result)
+        for (flags, supervisor, want) in [
+            (&[][..], None, Ok(true)),
+            (&[], Some("it runs as PID 1"), Err("it runs as PID 1")),
+            (&["--foreground"], Some("it runs as PID 1"), Ok(false)),
+            (&["--daemon"], None, Ok(true)),
+            (
+                &["--daemon"],
+                Some("NOTIFY_SOCKET is set"),
+                Err("NOTIFY_SOCKET is set"),
+            ),
+        ] {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(flags);
+            let Some(crate::cli::Commands::Serve(args)) =
+                crate::cli::Cli::try_parse_from(&argv).unwrap().command
+            else {
+                unreachable!()
+            };
+            assert_eq!(super::detaches(&args, supervisor), want, "{argv:?}");
+        }
     }
 
     #[test]

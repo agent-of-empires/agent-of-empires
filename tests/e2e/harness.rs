@@ -1609,6 +1609,9 @@ last_seen_version = "{}"
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.
             .env_remove("CLAUDE_CONFIG_DIR")
+            // Host supervisor markers would hold `aoe serve` in the foreground.
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("XPC_SERVICE_NAME")
             // `aoe serve` opens a browser by default; record it instead of launching one.
             .env(
                 "AOE_OPEN_URL_TO",

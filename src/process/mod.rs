@@ -91,23 +91,31 @@ pub(super) struct SupervisorSignals {
     pub(super) xpc_service_name: Option<std::ffi::OsString>,
 }
 
-/// Whether a service manager or container init owns this process, so a server
-/// must stay in the foreground rather than detach from it.
-pub(crate) fn is_supervised() -> bool {
+/// The service manager or container init that owns this process, if any, so a
+/// server must stay in the foreground rather than detach from it.
+pub(crate) fn supervisor() -> Option<&'static str> {
     let mut signals = platform::supervisor_signals();
     #[cfg(unix)]
     {
         signals.notify_socket = systemd::notify::requested();
     }
-    supervised(&signals)
+    supervised_by(&signals)
 }
 
-fn supervised(signals: &SupervisorSignals) -> bool {
+fn supervised_by(signals: &SupervisorSignals) -> Option<&'static str> {
     let launchd_job = signals.xpc_service_name.as_deref().is_some_and(|name| {
         let name = name.to_string_lossy();
         !name.is_empty() && name != "0" && !name.starts_with("application.")
     });
-    signals.notify_socket || signals.container_init || launchd_job
+    if signals.notify_socket {
+        Some("NOTIFY_SOCKET is set")
+    } else if signals.container_init {
+        Some("it runs as PID 1")
+    } else if launchd_job {
+        Some("XPC_SERVICE_NAME names a launchd job")
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2717,7 +2725,7 @@ mod tests {
                 container_init,
                 xpc_service_name: xpc.map(Into::into),
             };
-            assert_eq!(supervised(&signals), want, "{signals:?}");
+            assert_eq!(supervised_by(&signals).is_some(), want, "{signals:?}");
         }
     }
 

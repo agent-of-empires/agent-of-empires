@@ -2437,8 +2437,12 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
 fn cli_serve_daemon_starts_and_stops_cleanly() {
     let h = TuiTestHarness::new("serve_daemon_lifecycle");
     // Plain `aoe serve` backgrounds; the deprecated `--daemon` does the same and says so.
+    let mut plain_port = 0;
     for deprecated in [false, true] {
         let port = pick_free_port();
+        if !deprecated {
+            plain_port = port;
+        }
         let port_s = port.to_string();
 
         let mut argv = vec![
@@ -2470,6 +2474,17 @@ fn cli_serve_daemon_starts_and_stops_cleanly() {
             deprecated,
             "{stderr}"
         );
+        // Only plain `aoe serve` opens its loopback URL, once; the deprecated
+        // `--daemon` iteration runs second and must add nothing.
+        let opens =
+            std::fs::read_to_string(h.home_path().join("browser-opens.txt")).unwrap_or_default();
+        let opened: Vec<&str> = opens.lines().collect();
+        if cfg!(feature = "web") {
+            assert_eq!(opened.len(), 1, "{opens}");
+            assert!(opened[0].contains(&format!(":{plain_port}/")), "{opens}");
+        } else {
+            assert!(opened.is_empty(), "{opens}");
+        }
 
         let pid_path = daemon_pid_path(&h);
         assert!(
