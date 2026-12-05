@@ -58,6 +58,8 @@ struct SetupInputs {
     telemetry_answered: bool,
     agent_installed: bool,
     project_exists: bool,
+    /// A registered Project is a git repository; a Project can be a plain folder.
+    repo_exists: bool,
     session_exists: bool,
     container_runtime: bool,
     config: toml::Table,
@@ -146,7 +148,7 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
 /// were already changed stays so they can be changed back.
 fn step_applies(key: &str, inputs: &SetupInputs, app: &AppStateConfig) -> bool {
     let usable = match key {
-        "worktrees" => inputs.project_exists || app.setup_project_path.is_some(),
+        "worktrees" => inputs.repo_exists || app.setup_project_path.is_some(),
         "sandbox" => inputs.container_runtime,
         _ => true,
     };
@@ -180,9 +182,8 @@ fn open_required_step(inputs: &SetupInputs) -> Option<&'static str> {
 }
 
 /// What the setup record knows before it reads configuration.
-#[derive(Clone, Copy)]
 struct Existing {
-    projects: bool,
+    project_paths: Vec<String>,
     sessions: bool,
 }
 
@@ -193,7 +194,11 @@ fn load_inputs(profile: &str, existing: Existing) -> SetupInputs {
         telemetry_answered: config.app_state.has_responded_to_telemetry
             || crate::telemetry::do_not_track(),
         agent_installed: !detect_agents(profile).available_list().is_empty(),
-        project_exists: existing.projects,
+        project_exists: !existing.project_paths.is_empty(),
+        repo_exists: existing.project_paths.iter().any(|path| {
+            let path = std::path::PathBuf::from(path);
+            crate::git::GitWorktree::is_git_repo(&path.canonicalize().unwrap_or(path))
+        }),
         session_exists: existing.sessions,
         container_runtime: container_runtime_on_path(),
         config: toml::Table::try_from(&config).unwrap_or_default(),
@@ -224,8 +229,12 @@ async fn existing(state: &AppState) -> Existing {
     let sessions = !state.instances.read().await.is_empty();
     let metadata = state.canonical_metadata.read().await;
     Existing {
-        projects: !metadata.global_projects.is_empty()
-            || metadata.profiles.iter().any(|p| !p.projects.is_empty()),
+        project_paths: metadata
+            .global_projects
+            .iter()
+            .chain(metadata.profiles.iter().flat_map(|p| &p.projects))
+            .map(|p| p.path.clone())
+            .collect(),
         sessions,
     }
 }
@@ -464,9 +473,14 @@ mod tests {
             ..inputs("")
         };
         assert!(keys(&bare, &none).is_empty());
-        let with_repo = SetupInputs {
+        let with_folder = SetupInputs {
             project_exists: true,
             ..inputs("")
+        };
+        assert_eq!(keys(&with_folder, &none), ["sandbox"]);
+        let with_repo = SetupInputs {
+            repo_exists: true,
+            ..with_folder
         };
         assert_eq!(keys(&with_repo, &none), ["worktrees", "sandbox"]);
         let handed_off = AppStateConfig {
