@@ -1116,6 +1116,12 @@ fn eligible(instance: &Instance) -> bool {
         )
 }
 
+/// Whether a plugin claims `alias`, a detection alias that [`owned_status`] would read
+/// for `instance` when no plugin claims its own tool.
+pub(crate) fn claims_alias(instance: &Instance, alias: &str) -> bool {
+    eligible(instance) && !matches!(provider(&super::registry(), alias), Ok(None))
+}
+
 pub fn configured(instance: &Instance) -> bool {
     configured_for(instance, false)
 }
