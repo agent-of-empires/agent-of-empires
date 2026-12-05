@@ -2020,6 +2020,7 @@ impl Storage {
         selected: &Path,
         id: &str,
         checkout: &Path,
+        include_descendants: bool,
     ) -> Result<bool> {
         let profile_dir = selected.parent().context("profile directory missing")?;
         let paths =
@@ -2053,7 +2054,12 @@ impl Storage {
                     }));
                 for claim in paths {
                     match Path::new(&claim).canonicalize() {
-                        Ok(path) if path == checkout => return Ok(true),
+                        Ok(path)
+                            if path == checkout
+                                || (include_descendants && path.starts_with(checkout)) =>
+                        {
+                            return Ok(true)
+                        }
                         Ok(_) => {}
                         Err(error)
                             if matches!(

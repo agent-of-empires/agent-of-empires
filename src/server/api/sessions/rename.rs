@@ -144,17 +144,30 @@ fn ensure_standalone_worktree_idle(before: &mut Instance, tied: bool) -> anyhow:
 }
 
 impl RecoveredWorktree {
-    fn ensure_unclaimed(&self, storage: &Storage) -> anyhow::Result<()> {
+    fn ensure_authority(
+        self: &Arc<Self>,
+        storage: &Storage,
+        moves_directory: bool,
+    ) -> anyhow::Result<()> {
         use crate::session::NativeStoreUnavailable;
 
         let registry = storage.sessions_path().to_path_buf();
         let id = self.recorded.id.clone();
-        let checkout = self.path.clone();
+        let observed = self.clone();
         // Registries and checkout aliases may both live on stalled mounts.
         // Never use a cached ownership result or wait indefinitely under exclusion.
         let sample =
             crate::server::alias_io::sample(&self.profile, "set-worktree-name-claims", move || {
-                Storage::checkout_claimed_elsewhere(&registry, &id, &checkout)
+                if Storage::checkout_claimed_elsewhere(
+                    &registry,
+                    &id,
+                    &observed.path,
+                    moves_directory,
+                )? {
+                    return Ok(true);
+                }
+                observed.recheck_checkout()?;
+                Ok::<_, anyhow::Error>(false)
             });
         match (sample.fresh, sample.value.as_deref()) {
             (true, Some(Ok(false))) => Ok(()),
@@ -162,6 +175,9 @@ impl RecoveredWorktree {
                 self.recorded.project_path.clone().into(),
             )
             .into()),
+            (true, Some(Err(error))) if error.is::<crate::session::LifecycleReservationError>() => {
+                Err(crate::session::LifecycleReservationError::Superseded.into())
+            }
             (true, Some(Err(error))) => {
                 tracing::warn!(target: "http.api.sessions", session = %self.recorded.id, %error, "could not verify checkout ownership");
                 Err(NativeStoreUnavailable.into())
@@ -195,21 +211,35 @@ impl RecoveredWorktree {
     }
 }
 
-fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<()> {
+#[derive(Debug, thiserror::Error)]
+#[error("Cannot verify the original sandbox runtime. Start the session on its original runtime to refresh the binding, then stop it before renaming")]
+struct RecoveredSandboxUnverified;
+
+const SANDBOX_REMOVED_NOTICE: &str =
+    " The stopped sandbox was removed before the edit failed; the next start recreates it.";
+
+fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<bool> {
     use crate::containers::{error::DockerError, DockerContainer};
 
     if !row.is_sandboxed() {
-        return Ok(());
+        return Ok(false);
     }
     let container = DockerContainer::from_session_id(&row.id);
     let recorded = row
         .sandbox_info
         .as_ref()
         .and_then(|info| info.container_id.as_deref());
-    let ambient_present = match container.id() {
-        Ok(id) if recorded == Some(id.as_str()) => true,
-        Err(DockerError::ContainerNotFound(_)) => false,
-        _ => return Err(RenameRefusal::ContainerHoldsWorktree.into()),
+    let ambient_present = if container.runtime().kind
+        == crate::containers::RuntimeKind::AppleContainer
+        && !container.exists().map_err(|_| RecoveredSandboxUnverified)?
+    {
+        false
+    } else {
+        match container.id() {
+            Ok(id) if recorded == Some(id.as_str()) => true,
+            Err(DockerError::ContainerNotFound(_)) => false,
+            _ => return Err(RecoveredSandboxUnverified.into()),
+        }
     };
     match (&row.sandbox_pin, recorded) {
         (Some(pin), Some(id)) if pin.container_id == id => {
@@ -220,26 +250,24 @@ fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<()
                             ambient.kind == pin.runtime.kind
                                 && ambient.endpoint == pin.runtime.endpoint
                         });
-                anyhow::ensure!(same_endpoint, RenameRefusal::ContainerHoldsWorktree);
+                anyhow::ensure!(same_endpoint, RecoveredSandboxUnverified);
             }
-            if let Err(error) = pin
-                .runtime
+            pin.runtime
                 .release_stopped_slot(&container.name, id, discard)
-            {
-                tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");
-                return Err(RenameRefusal::ContainerHoldsWorktree.into());
-            }
+                .map_err(|error| {
+                    tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");
+                    RenameRefusal::ContainerHoldsWorktree.into()
+                })
         }
-        (None, None) => {}
-        _ => return Err(RenameRefusal::ContainerHoldsWorktree.into()),
+        (None, None) => Ok(false),
+        _ => Err(RecoveredSandboxUnverified.into()),
     }
-    Ok(())
 }
 
 fn observe_recovered_worktree(
     state: Arc<AppState>,
     live: &Instance,
-) -> anyhow::Result<Option<RecoveredWorktree>> {
+) -> anyhow::Result<Option<Arc<RecoveredWorktree>>> {
     use crate::session::LifecycleReservationError::Superseded;
 
     let profile = &live.source_profile;
@@ -292,7 +320,7 @@ fn observe_recovered_worktree(
     let git = crate::git::GitWorktree::new(proof.common_dir().canonicalize()?)?;
     #[cfg(test)]
     notify_recovery_hook(&AFTER_WORKTREE_OBSERVATION, id);
-    Ok(Some(RecoveredWorktree {
+    Ok(Some(Arc::new(RecoveredWorktree {
         recorded,
         profile: profile.to_owned(),
         profile_identity: storage.bound_profile_identity()?,
@@ -300,7 +328,7 @@ fn observe_recovered_worktree(
         reference,
         proof,
         git,
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -582,8 +610,8 @@ async fn edit_session(
                     WorktreeEditError::Unchanged
                 );
             }
-            if let Some(found) = &recovered {
-                found.recheck_checkout()?;
+            if let Some(found) = recovered.as_ref().filter(|_| before.is_structured()) {
+                found.ensure_authority(native.storage(), change.moves_dir)?;
                 worktree_edit::check_worktree_edit_target(
                     &found.git,
                     current_path,
@@ -612,8 +640,7 @@ async fn edit_session(
         // before git/container effects, including for cross-profile duplicates.
         let target_rows = target.as_ref().map(SessionStore::load).transpose()?;
         ensure_unique(target_rows.as_deref().unwrap_or(&rows), &before, &after)?;
-        if let Some(found) = recovered.as_ref().filter(|_| before.is_structured()) {
-            found.ensure_unclaimed(native.storage())?;
+        if recovered.is_some() && before.is_structured() {
             release_recovered_sandbox(&before, false)?;
         }
         let moves_workspace = after.project_path != before.project_path
@@ -649,7 +676,7 @@ async fn edit_session(
         lifecycle,
     ) = match prepared {
         Ok(Ok(prepared)) => prepared,
-        Ok(Err(error)) => return Err(session_edit_error(&error, false, cli_worktree)),
+        Ok(Err(error)) => return Err(session_edit_error(&error, false, cli_worktree, false)),
         Err(error) => {
             tracing::error!(target: "http.api.sessions", %error, "session edit preparation task failed");
             return Err(api_error(
@@ -669,6 +696,8 @@ async fn edit_session(
     }
     let effect_applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let effect_flag = effect_applied.clone();
+    let sandbox_removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let removed_flag = sandbox_removed.clone();
     let worktree_outcome = Arc::new(std::sync::Mutex::new(None));
     let worktree_outcome_slot = worktree_outcome.clone();
     let old_title = before.title.clone();
@@ -697,8 +726,8 @@ async fn edit_session(
                 rename_branch,
             };
             let result = if let Some(found) = &recovered {
-                found.ensure_unclaimed(native.storage())?;
-                found.recheck_checkout()?;
+                let moves_directory = FsPath::new(&after.project_path) != current_path;
+                found.ensure_authority(native.storage(), moves_directory)?;
                 worktree_edit::check_worktree_edit_target(
                     &found.git,
                     current_path,
@@ -709,7 +738,11 @@ async fn edit_session(
                         .filter(|info| info.branch != request.worktree_info.branch)
                         .map(|info| info.branch.as_str()),
                 )?;
-                release_recovered_sandbox(before, true)?;
+                let removed = release_recovered_sandbox(before, true)?;
+                removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+                if before.is_sandboxed() {
+                    found.ensure_authority(native.storage(), moves_directory)?;
+                }
                 worktree_edit::edit_worktree_workdir_in(request, Some(&found.git))
             } else {
                 ensure_container_released(
@@ -821,7 +854,12 @@ async fn edit_session(
                     })
                     .await;
             }
-            return Err(session_edit_error(&error, partial, cli_worktree));
+            return Err(session_edit_error(
+                &error,
+                partial,
+                cli_worktree,
+                sandbox_removed.load(std::sync::atomic::Ordering::SeqCst),
+            ));
         }
         Err(error) => {
             tracing::error!(target: "http.api.sessions", %error, "session edit task failed after admission");
@@ -865,10 +903,18 @@ fn session_edit_error(
     error: &anyhow::Error,
     partial: bool,
     cli_worktree: bool,
+    sandbox_removed: bool,
 ) -> axum::response::Response {
+    let describe = |message: &str| {
+        if sandbox_removed {
+            format!("{message}{SANDBOX_REMOVED_NOTICE}")
+        } else {
+            message.to_owned()
+        }
+    };
     if partial {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "persist_failed",
-            "Git effects occurred, but the session edit could not be committed and published; the filesystem/branch effects were not rolled back");
+            describe("Git effects occurred, but the session edit could not be committed and published; the filesystem/branch effects were not rolled back"));
     }
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();
@@ -876,6 +922,13 @@ fn session_edit_error(
     if error.is::<crate::session::NativeStoreUnavailable>()
         || error.is::<crate::session::SessionCommitApplied>()
     {
+        if sandbox_removed {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "persist_failed",
+                describe("Could not complete the edit"),
+            );
+        }
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     if error.is::<crate::session::LifecycleReservationError>()
@@ -884,8 +937,19 @@ fn session_edit_error(
         return api_error(
             StatusCode::CONFLICT,
             "superseded",
-            "Session changed while preparing its edit",
+            describe("Session changed while preparing its edit"),
         );
+    }
+    if let Some(error) = error.downcast_ref::<RecoveredSandboxUnverified>() {
+        return if cli_worktree {
+            api_error_with_code_header(ApiErrorCode::WorktreeEditConflict, error.to_string())
+        } else {
+            api_error(
+                StatusCode::CONFLICT,
+                "worktree_edit_failed",
+                error.to_string(),
+            )
+        };
     }
     if let Some(refusal) = error.downcast_ref::<RenameRefusal>() {
         let code = match refusal {
@@ -903,6 +967,11 @@ fn session_edit_error(
     }
     if let Some(error) = error.downcast_ref::<WorktreeEditError>() {
         let (status, message) = worktree_edit_error_response(error);
+        let message = if sandbox_removed {
+            describe(&message)
+        } else {
+            message
+        };
         if !cli_worktree {
             return api_error(status, "worktree_edit_failed", message);
         }
@@ -918,7 +987,7 @@ fn session_edit_error(
     api_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "persist_failed",
-        "Could not persist the session edit",
+        describe("Could not persist the session edit"),
     )
 }
 
