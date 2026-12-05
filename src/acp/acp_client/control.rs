@@ -625,8 +625,8 @@ impl DaemonControlClient {
         Ok(rx)
     }
 
-    pub(super) async fn cancel(&self) {
-        let _ = self.send(ControlBody::Cancel).await;
+    pub(super) async fn cancel(&self) -> Result<(), AcpError> {
+        self.send(ControlBody::Cancel).await
     }
 
     pub(super) async fn cancel_session(&self, session_id: String) -> bool {
@@ -2053,6 +2053,10 @@ mod tests {
         assert!(peer.terminal.current_turn() > old_turn);
         peer.assert_local_terminal_ownership();
         assert!(!peer.terminal.failed());
+        assert!(matches!(
+            peer.events.try_recv(),
+            Ok(Event::TurnStarted { .. })
+        ));
         assert!(peer.events.try_recv().is_err());
         peer.send(ControlBody::PromptStarted { prompt_req_id: 9 })
             .await;
@@ -2118,7 +2122,7 @@ mod tests {
             .await;
         assert!(matches!(duplicate, Err(AcpError::Protocol(_))));
         // Cancel arriving next proves the duplicate sent no Prompt frame.
-        peer.client.cancel().await;
+        peer.client.cancel().await.unwrap();
         assert!(matches!(
             control_protocol::read_frame(&mut peer.peer).await.unwrap(),
             Some(ControlBody::Cancel)
@@ -2188,6 +2192,14 @@ mod tests {
         peer.assert_local_terminal_ownership();
     }
 
+    #[tokio::test]
+    async fn cancel_reports_a_failed_runner_write() {
+        let mut peer = PromptControlPeer::new().await;
+        peer.client.cancel().await.unwrap();
+        peer.peer = UnixStream::pair().unwrap().0;
+        assert!(peer.client.cancel().await.is_err());
+    }
+
     /// Relay loss cannot erase the already received, correlated completion.
     /// The separate connection loss still fences every further native control.
     #[tokio::test]
@@ -2224,7 +2236,7 @@ mod tests {
             peer.client.connection_state.loss().unwrap().cause,
             crate::acp::state::AcpConnectionCause::ForwardPumpEnded
         );
-        peer.client.cancel().await;
+        peer.client.cancel().await.unwrap();
         assert!(matches!(
             peer.client.prompt(serde_json::json!({})).await,
             Err(AcpError::ConnectionUnavailable(_))
@@ -3508,6 +3520,7 @@ mod tests {
                 agent_client_protocol::ByteStreams::new(write.compat_write(), read.compat()),
                 ConnectionParams {
                     connection_state: Arc::clone(&control.connection_state),
+                    state: peer.state.clone(),
                     claude_home: None,
                     event_tx: peer.event_tx.clone(),
                     cmd_rx,
@@ -3538,7 +3551,6 @@ mod tests {
                     mcp_servers: Vec::new(),
                     runner: Some(RunnerLink {
                         control: control.clone(),
-                        state: peer.state.clone(),
                         prompt_in_flight: peer.in_flight.clone(),
                     }),
                     cancellation: tokio_util::sync::CancellationToken::new(),

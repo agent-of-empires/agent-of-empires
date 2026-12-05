@@ -39,6 +39,7 @@ mod test_helpers;
 mod tool_context;
 mod tool_output;
 mod transcript_filter;
+mod turns;
 mod update_events;
 mod watchdog;
 
@@ -58,6 +59,7 @@ pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
 pub(crate) use spawn::host_environment_denyreason;
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
+pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles;
@@ -65,7 +67,7 @@ use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::{build_response, summarize_answers, ElicitationResolution};
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::fs_handler::{FsPolicy, SandboxPathMap};
-use crate::acp::state::{AcpSessionId, Event};
+use crate::acp::state::{AcpSessionId, Event, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
@@ -135,6 +137,7 @@ pub struct AcpClient {
     _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
+    turns: Arc<TurnTracker>,
 }
 
 /// What dialing the same runner again needs; resume sends no session/new or load.
@@ -165,15 +168,16 @@ fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::A
 
 /// Resources and turn ownership survive replacement of the control connection.
 struct SessionState {
-    /// Roots pinned once per session. `AcpClient::spawn` pins them before the
-    /// container is queried or the agent runs; a reattach after a daemon
-    /// restart can only pin them on first use.
+    /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
+    /// before the agent runs; `verify_fs_root` rechecks the recorded root identity
+    /// on every launch and reattach.
     fs_roots: std::sync::OnceLock<FsPolicy>,
     terminals: TerminalManager,
     terminal_claim: Arc<TerminalClaim>,
     cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     publication: Arc<tokio::sync::Mutex<()>>,
+    turns: Arc<TurnTracker>,
     /// Holding its write lock stalls every cancel send.
     #[cfg(test)]
     cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
@@ -191,6 +195,30 @@ impl SessionState {
             FsPolicy::new(roots)
         })
     }
+
+    /// Fails when the pinned cwd root is not the directory the sandbox
+    /// container was created against. Runs on every launch and reattach, so a
+    /// policy reused across a container recreation is rechecked.
+    fn verify_fs_root(
+        &self,
+        cwd: &Path,
+        expected: Option<crate::session::DirectoryIdentity>,
+    ) -> Result<(), AcpError> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let verified = self
+            .fs_roots
+            .get()
+            .is_some_and(|roots| roots.verify_root(&expected).is_ok());
+        if verified {
+            Ok(())
+        } else {
+            Err(AcpError::FsRootIdentityMismatch {
+                path: cwd.to_path_buf(),
+            })
+        }
+    }
 }
 
 impl Default for SessionState {
@@ -202,6 +230,7 @@ impl Default for SessionState {
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
             publication: Arc::default(),
+            turns: Arc::default(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
             #[cfg(test)]
@@ -354,6 +383,7 @@ impl Launch {
             mcp_servers: self.mcp_servers,
             claude_home: self.claude_home,
             runner,
+            state: self.state.clone(),
             cancellation: self.cancellation.clone(),
             shutdown: shutdown.clone(),
         };
@@ -374,6 +404,7 @@ impl Launch {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            turns: self.state.turns.clone(),
         };
         (client, ready_rx)
     }
@@ -400,6 +431,7 @@ impl AcpClient {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            turns: Arc::default(),
         };
         (client, event_tx)
     }
@@ -504,6 +536,18 @@ impl AcpClient {
         Self::fake(session_id, Some(cmd_tx)).0
     }
 
+    /// Every named cancel fails its runner write.
+    #[cfg(test)]
+    pub fn fake_for_test_cancel_write_fails(
+        session_id: AcpSessionId,
+    ) -> (Self, mpsc::Sender<Event>) {
+        Self::fake_with_consumer(session_id, |cmd| {
+            if let ClientCmd::Cancel { respond_to, .. } = cmd {
+                let _ = respond_to.send(Err(AcpError::NotRunning));
+            }
+        })
+    }
+
     /// Flags whether `session/delete` was issued, answering it immediately
     /// (#1710).
     #[cfg(test)]
@@ -555,7 +599,10 @@ impl AcpClient {
                         .push(steer::first_text_block(&input.blocks));
                     "prompt"
                 }
-                ClientCmd::Cancel => "cancel",
+                ClientCmd::Cancel { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(CancelOutcome::Requested));
+                    "cancel"
+                }
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop => "force_stop",
                 ClientCmd::SetMode(_) => "set_mode",
@@ -632,6 +679,14 @@ impl AcpClient {
         }
         let state = Arc::<SessionState>::default();
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
+        state.turns.set_generation(config.generation);
+        state.verify_fs_root(
+            &config.cwd,
+            config
+                .sandbox_info
+                .as_ref()
+                .and_then(|info| info.workspace_root_identity),
+        )?;
         let sandbox = match &config.sandbox_info {
             // Resolving the workdir touches git2 and may shell out to docker.
             Some(info) => {
@@ -847,7 +902,6 @@ impl AcpClient {
         let control_loss = control.loss_handle();
         let runner = RunnerLink {
             control,
-            state: launch.state.clone(),
             prompt_in_flight,
         };
         let (mut client, ready_rx) = launch.start(events, transport, None, Some(runner));
@@ -938,10 +992,20 @@ impl AcpClient {
     ) -> Result<Self, AcpError> {
         // The binary name keeps the compatibility gate active on reattach; an
         // unknown agent maps to `Other` anyway.
+        if let Some(lease) = &launch_lease {
+            spec.state.turns.set_generation(lease.epoch());
+        }
         let install_binary = crate::acp::AgentRegistry::with_defaults()
             .get(&spec.agent_key)
             .map(|agent| agent.command.clone())
             .unwrap_or_default();
+        spec.state.pin_fs_roots(&spec.cwd, &spec.additional_dirs);
+        spec.state.verify_fs_root(
+            &spec.cwd,
+            spec.sandbox
+                .as_ref()
+                .and_then(|(sandbox, _)| sandbox.sandbox_info.workspace_root_identity),
+        )?;
         let launch = Launch {
             session_id,
             mode,
@@ -1126,9 +1190,26 @@ impl AcpClient {
         .await
     }
 
-    /// Best-effort `session/cancel`; Ok even with no turn in flight.
-    pub async fn cancel_prompt(&self) -> Result<(), AcpError> {
-        self.send_cmd(ClientCmd::Cancel).await
+    /// Best-effort `session/cancel`; Ok even with no turn in flight. With
+    /// `expect`, only that turn is cancelled and any other is `Stale`, which
+    /// needs the connection's reply. Without it the cancel is fire-and-forget
+    /// and reports `Requested` once enqueued.
+    pub async fn cancel_prompt(
+        &self,
+        expect: Option<TurnIdentity>,
+    ) -> Result<CancelOutcome, AcpError> {
+        let (respond_to, outcome) = oneshot::channel();
+        self.send_cmd(ClientCmd::Cancel { expect, respond_to })
+            .await?;
+        if expect.is_none() {
+            return Ok(CancelOutcome::Requested);
+        }
+        outcome.await.map_err(|_| AcpError::AgentExited)?
+    }
+
+    /// The live turn of this worker, for conditional stops.
+    pub fn turns(&self) -> &Arc<TurnTracker> {
+        &self.turns
     }
 
     /// Cancel one subagent's work without ending the root turn. False when the
@@ -1528,6 +1609,30 @@ mod fs_roots_tests {
             Err(AcpError::ProjectPathMissing { path }) => assert_eq!(path, missing),
             other => panic!("expected ProjectPathMissing, got {:?}", other.err()),
         }
+    }
+
+    #[test]
+    fn verify_fs_root_checks_the_recorded_identity_on_every_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("wt");
+        std::fs::create_dir(&root).unwrap();
+        let recorded = crate::session::AnchoredDir::open_traversal(&root)
+            .unwrap()
+            .directory_identity()
+            .unwrap();
+        let other = crate::session::DirectoryIdentity {
+            ino: recorded.ino + 1,
+            ..recorded
+        };
+        let state = SessionState::default();
+        state.pin_fs_roots(&root, &[]);
+
+        state.verify_fs_root(&root, None).unwrap();
+        state.verify_fs_root(&root, Some(recorded)).unwrap();
+        assert!(matches!(
+            state.verify_fs_root(&root, Some(other)),
+            Err(AcpError::FsRootIdentityMismatch { .. })
+        ));
     }
 
     #[test]

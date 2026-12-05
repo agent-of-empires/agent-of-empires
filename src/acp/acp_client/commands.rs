@@ -8,6 +8,9 @@ use crate::daemon::PromptAttachmentRef;
 
 use super::delete::DeleteSessionOutcome;
 use super::reset::ResetSessionOutcome;
+use super::turns::CancelOutcome;
+use super::AcpError;
+use crate::acp::state::TurnIdentity;
 
 /// A user prompt as `send_prompt` built it (#1000): the blocks the agent
 /// receives, and refs to the stored attachments among them, which a refusal
@@ -43,7 +46,12 @@ impl From<Vec<ContentBlock>> for PromptInput {
 /// Commands sent from `AcpClient` methods to the background connection task.
 pub(super) enum ClientCmd {
     Prompt(PromptInput),
-    Cancel,
+    /// `session/cancel`. With `expect`, only that turn is cancelled; the
+    /// check runs where the cancel executes, before any effect.
+    Cancel {
+        expect: Option<TurnIdentity>,
+        respond_to: oneshot::Sender<Result<CancelOutcome, AcpError>>,
+    },
     /// `session/cancel` for one subagent session. Answers whether it was sent:
     /// false when the child is unknown or did not advertise `cancel`.
     CancelChild {
