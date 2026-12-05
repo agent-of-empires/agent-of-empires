@@ -1649,6 +1649,17 @@ pub(crate) fn title_from_prompt(prompt: &str, existing_titles: &[&str]) -> Optio
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())?;
+    // A title is a display label, so control and bidi characters split words like spaces.
+    let line: String = line
+        .chars()
+        .map(|c| {
+            if c.is_control() || super::BIDI_CONTROL_CHARS.contains(&c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     let words: Vec<&str> = line.split_whitespace().collect();
     let mut title = String::new();
     for word in words {
@@ -2399,6 +2410,12 @@ mod tests {
                 long,
                 &[],
                 Some("Refactor the session wizard so the first message"),
+            ),
+            (
+                "control and bidi characters",
+                "Fix \u{1b}[31mred\u{202e} text",
+                &[],
+                Some("Fix [31mred text"),
             ),
             (
                 "taken title gets a suffix",
