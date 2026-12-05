@@ -468,6 +468,16 @@ export function SessionWizard({
   const projectRowRef = useRef<HTMLButtonElement>(null);
   const messageRef = useRef<HTMLTextAreaElement>(null);
   const messageFocusTried = useRef(false);
+  const agentRowRef = useRef<HTMLButtonElement>(null);
+  // Read as the field unmounts, while it can still hold focus.
+  const messageHadFocus = useRef(false);
+  const trackMessage = useCallback((el: HTMLTextAreaElement) => {
+    messageRef.current = el;
+    return () => {
+      messageHadFocus.current = document.activeElement === el;
+      messageRef.current = null;
+    };
+  }, []);
   // The create joined a running download, so its pull stage waits rather than pulls.
   const waitingForUpdateRef = useRef(false);
   // The failure box grows the footer and shrinks the form above it; keep the pull box it blames in view.
@@ -708,7 +718,9 @@ export function SessionWizard({
         // A restored form already holds what was sent.
         if (restore) return;
         const image = settings.sandbox?.default_image;
-        if (typeof image === "string" && image) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: image });
+        // A chosen image, typed or from the draft, outranks the profile's.
+        if (typeof image === "string" && image && !editedRef.current.has("sandboxImage"))
+          dispatch({ type: "SET_FIELD", field: "sandboxImage", value: image });
         const defaults = profileDefaults(settings, prefill?.tool ?? "", dataRef.current.tool);
         dispatch({
           type: "APPLY_PROFILE_DEFAULTS",
@@ -777,11 +789,14 @@ export function SessionWizard({
     if (nameOnly || restore || d.path || d.scratch || d.importAcpSessionId || prefill?.initialTab) return;
     const profile = d.profile || servedProfile;
     if (!profile) return;
+    const switchAt = profileSwitchRef.current;
     let cancelled = false;
     void fetchProjects({ profile }).then((projects) => {
       const [only, ...others] = projects ?? [];
       const now = dataRef.current;
-      if (cancelled || !only || others.length > 0 || now.path || now.scratch) return;
+      // After a profile switch, even one still loading, this is another profile's Project.
+      const switched = profileSwitchRef.current !== switchAt;
+      if (cancelled || switched || !only || others.length > 0 || now.path || now.scratch) return;
       // Not an edit, so it stays out of the draft.
       dispatch({ type: "SET_FIELD", field: "path", value: only.path });
       adoptSavedProject(only.overrides, only.path);
@@ -1366,6 +1381,14 @@ export function SessionWizard({
     messageFocusTried.current = true;
     if (document.activeElement === projectRowRef.current) messageRef.current?.focus();
   }, [plainMessageReady]);
+  // A late agent choice without a Structured view removes the field; focus goes to the row that changed it.
+  useEffect(() => {
+    // The overrides that hide it arrive asynchronously, with no handler to do this in.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (messageShown || !messageHadFocus.current) return;
+    messageHadFocus.current = false;
+    if (document.activeElement === document.body) agentRowRef.current?.focus();
+  }, [messageShown]);
   const openPanel = (next: Panel) => () => setPanel(next);
   // A deleted Profile needs a way out even when only one other is left.
   const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
@@ -1473,13 +1496,14 @@ export function SessionWizard({
         <NavRow
           label="Agent"
           testId="wizard-agent-row"
+          buttonRef={agentRowRef}
           value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
           onOpen={openPanel("agent")}
         />
         {messageShown && (
           <textarea
             id="wizard-initial-prompt"
-            ref={messageRef}
+            ref={trackMessage}
             aria-label="First message"
             placeholder="First message (optional)"
             value={d.initialPrompt}
