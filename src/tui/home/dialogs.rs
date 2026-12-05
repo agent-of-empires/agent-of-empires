@@ -5,7 +5,9 @@ use super::*;
 impl HomeView {
     pub fn show_welcome(&mut self) {
         tracing::info!(target: "tui.dialog", dialog = "welcome", "opening");
-        self.welcome_dialog = Some(WelcomeDialog::new(cfg!(feature = "web")));
+        // `aoe serve` refuses while the aoe.web plugin is disabled.
+        let browser = cfg!(feature = "web") && !super::input::web_plugin_disabled();
+        self.welcome_dialog = Some(WelcomeDialog::new(browser));
     }
 
     /// The browser handoff the welcome asked for, if any; the TUI runs it after it exits.

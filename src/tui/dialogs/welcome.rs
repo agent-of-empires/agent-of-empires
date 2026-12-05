@@ -162,7 +162,7 @@ impl WelcomeDialog {
                 if self.browser_available {
                     "chat view, your phone, notifications"
                 } else {
-                    "not in this build of aoe"
+                    "the web dashboard is off in this aoe"
                 },
             ),
         ];
