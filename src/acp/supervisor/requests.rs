@@ -240,7 +240,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         match client.cancel_prompt(expect).await {
             Ok(outcome) => Ok(outcome),
             Err(AcpError::AgentExited) if expect.is_some() => Ok(CancelOutcome::Stale),
-            Err(AcpError::AgentExited | AcpError::NotRunning) => Ok(CancelOutcome::Requested),
+            Err(AcpError::AgentExited | AcpError::NotRunning) if expect.is_none() => {
+                Ok(CancelOutcome::Requested)
+            }
             Err(e) => Err(SupervisorError::Acp(e)),
         }
     }
