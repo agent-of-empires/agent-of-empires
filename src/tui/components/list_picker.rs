@@ -204,7 +204,19 @@ impl ListPicker {
         let list_height = filtered_count.min(max_visible) as u16;
         // filter input (1) + border gap (1) + list + hint (1) + borders (2) + margin (2)
         let dialog_height = (list_height + 7).min(area.height);
-        let dialog_width: u16 = 50;
+        let mut hints = vec![
+            ("Type", "filter", KeyCode::Null),
+            ("Enter", "select", KeyCode::Null),
+        ];
+        hints.extend(self.action);
+        hints.push(("Esc", "cancel", KeyCode::Esc));
+        // Wide enough for every hint: borders and margins take 4 columns.
+        let hints_width: usize = hints
+            .iter()
+            .map(|(key, label, _)| key.chars().count() + 1 + label.chars().count())
+            .sum::<usize>()
+            + 2 * (hints.len() - 1);
+        let dialog_width = 50.max(hints_width as u16 + 4);
 
         let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
         self.dialog_area = dialog_area;
@@ -285,12 +297,6 @@ impl ListPicker {
         }
         frame.render_widget(Paragraph::new(lines), chunks[2]);
 
-        let mut hints = vec![
-            ("Type", "filter", KeyCode::Null),
-            ("Enter", "select", KeyCode::Null),
-        ];
-        hints.extend(self.action);
-        hints.push(("Esc", "cancel", KeyCode::Esc));
         self.footer
             .render(frame, chunks[3], theme, &hints, Alignment::Left);
     }
@@ -362,6 +368,32 @@ mod tests {
             let want = want.map(|o| o.map(str::to_string));
             assert_eq!(outcome, want, "{keys:?}");
             assert_eq!(picker.is_active(), want.is_none(), "{keys:?}");
+        }
+    }
+
+    /// An action hint does not push Esc cancel off the footer.
+    #[test]
+    fn the_footer_keeps_every_hint_with_an_action() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("empire");
+        let mut picker = ListPicker::new("Test").with_action("Tab", "browse", KeyCode::Tab);
+        picker.activate(sample_items());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| picker.render(frame, frame.area(), &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for hint in ["Tab browse", "Esc cancel"] {
+            assert!(screen.contains(hint), "{hint}\n{screen}");
         }
     }
 
