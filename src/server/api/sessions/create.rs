@@ -411,30 +411,45 @@ const FORK_AGENT_MISMATCH: &str = "A structured fork must run the agent of the s
 const FORK_PROFILE_MISMATCH: &str =
     "A structured fork of a custom agent must stay in the profile of the session it forks";
 
-/// The view a create that names none opens in: the Agent's configured default view, or
-/// terminal when the Agent cannot run Structured view. The default is a preference, so an
-/// Agent that cannot start Structured view still creates a terminal Session. Reads the
-/// config the Daemon serves for `profile`, so `aoe add`, the MCP `create_session` tool and
-/// every other client resolve it the same way.
+/// The view a create that names none opens in: the Agent's configured default view when
+/// that Agent can start it, else terminal. The default is a preference, so an Agent whose
+/// adapter is missing still opens a terminal Session rather than refusing the create.
+/// Reads the config the Daemon serves for `profile`, so `aoe add`, the MCP
+/// `create_session` tool and every other client resolve it the same way.
 pub(crate) async fn default_view_for(
     profile: &str,
     project_path: &std::path::Path,
     tool: &str,
+    sandboxed: bool,
 ) -> crate::session::View {
     let profile = profile.to_string();
     let project_path = project_path.to_path_buf();
     let tool = tool.to_string();
     let structured = tokio::task::spawn_blocking(move || {
+        use crate::session::builder::structured::{validate_structured_choice, StructuredChoice};
         let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &profile,
             &project_path,
         );
         // A caller that names no view is the command line or an agent's MCP call, so
         // `auto` reads as terminal view here.
-        config
+        if !config
             .acp
             .starts_structured_for(&tool, crate::session::config::AutoView::Terminal)
-            && crate::session::builder::structured::tool_acp_capable(&tool, &config)
+        {
+            return false;
+        }
+        // A directory that does not exist yet, as a worktree or scratch Session's launch
+        // directory does not, gives the choice the benefit of the doubt.
+        let choice = StructuredChoice {
+            tool: &tool,
+            agent_name: None,
+            command_override: "",
+            sandboxed,
+            project_path: Some(&project_path),
+            preparation_hooks: &|| false,
+        };
+        validate_structured_choice(&choice, &config).is_ok()
     })
     .await
     .unwrap_or(false);
@@ -1392,7 +1407,7 @@ pub(crate) async fn create_session_with(
     };
     let namespace = state.profile_namespace.read().await;
     let default_profile = state.served_profile().to_string();
-    let (mut body, mut resolution_warnings) = match super::cli_create::resolve_cli_creation(
+    let (mut body, cli_warnings) = match super::cli_create::resolve_cli_creation(
         &state,
         body,
         &default_profile,
@@ -1670,15 +1685,15 @@ pub(crate) async fn create_session_with(
 
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way. An
-    // Agent that cannot run Structured view opens terminal: the default is a
+    // Agent that cannot start Structured view opens terminal: the default is a
     // preference, not a request.
-    let defaulted_view = body.view.is_none();
-    if defaulted_view {
+    if body.view.is_none() {
         body.view = Some(
             default_view_for(
                 validation_profile,
                 std::path::Path::new(&body.path),
                 &body.tool,
+                body.sandbox,
             )
             .await,
         );
@@ -1789,13 +1804,7 @@ pub(crate) async fn create_session_with(
         .await
         .unwrap_or(None);
         if let Some(msg) = missing {
-            // A defaulted view is a preference, so an Agent whose adapter is not
-            // installed still opens terminal; an explicit choice is refused.
-            if !defaulted_view || importing {
-                return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", msg);
-            }
-            resolution_warnings.push(format!("{msg}; using terminal view"));
-            body.view = Some(crate::session::View::Terminal);
+            return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", msg);
         }
     }
 
@@ -2141,7 +2150,7 @@ pub(crate) async fn create_session_with(
                 let _ = wait_until_left_starting(&state, &instance.id, WAIT_READY_TIMEOUT).await;
             }
             let mut warnings = outcome.warnings;
-            warnings.extend(resolution_warnings);
+            warnings.extend(cli_warnings);
             created_session_response(&state, &instance.id, warnings, StatusCode::CREATED).await
         }
         Err(e) => {

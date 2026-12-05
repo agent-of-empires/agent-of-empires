@@ -246,6 +246,7 @@ Add a new session
 * `--extra-args <EXTRA_ARGS>` — Extra arguments to append after the agent binary
 * `--cmd-override <CMD_OVERRIDE>` — Override the agent binary command
 * `--structured-view` — Render this session in the structured view (ACP-based native rendering) instead of the Agent's default view. Without this (or `--agent`) the session opens in the view configured for its Agent: `acp.structured_view_agents` first, then `acp.structured_view`, and terminal view for an Agent that cannot run structured view. Ignored for tools with no ACP adapter
+* `--terminal-view` — Render this session in the terminal view even when its Agent's configured default view is structured
 * `--prompt <PROMPT>` — First turn sent to the agent once it is ready. A structured session gets it when `aoe serve` starts the worker. A terminal session keeps it until the agent starts (`--launch`, or later from the dashboard or TUI) and types it into a known agent: one with a ready marker, or one without, which gets 5 seconds to start. A shell and a `--cmd-override` command are refused here, with nothing created. A terminal session whose agent times out or shows a dialog carries `initial_prompt_error`
 * `--prompt-file <PATH>` — Read the first turn from a file. Same rules as `--prompt`
 * `--agent <AGENT>` — Pick a specific ACP agent for the structured view (e.g., claude-code, codex)

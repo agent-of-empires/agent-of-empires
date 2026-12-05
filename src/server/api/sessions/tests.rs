@@ -6302,42 +6302,64 @@ fn a_create_body_without_a_view_leaves_it_to_the_daemon() {
 }
 
 /// The default view is the Agent's own opt-in, then the profile-wide setting, and terminal for
-/// an Agent that cannot run Structured view whatever the config says.
+/// an Agent that cannot start Structured view whatever the config says.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_create_that_names_no_view_takes_the_agents_configured_view() -> anyhow::Result<()> {
     use crate::session::config::StructuredView;
     let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir()?;
+    // One Agent whose adapter exists, so it can start, and one whose does not.
+    let adapter = project.path().join("adapter");
+    std::fs::write(&adapter, "#!/bin/sh\nexit 0\n")?;
     crate::session::config::update_config(|config| {
         config.acp.structured_view = StructuredView::Terminal;
-        config.acp.structured_view_agents = vec!["claude".into(), "not-an-agent".into()];
+        config.acp.structured_view_agents =
+            vec!["ready".into(), "no-adapter".into(), "not-an-agent".into()];
+        config
+            .session
+            .agent_acp_cmd
+            .insert("ready".into(), adapter.to_string_lossy().into_owned());
+        config
+            .session
+            .agent_acp_cmd
+            .insert("no-adapter".into(), "./missing-adapter".into());
     })?;
-    let project = tempfile::tempdir()?;
     let profile = crate::session::config::effective_profile("");
     let path = project.path();
     assert_eq!(
-        default_view_for(&profile, path, "claude").await,
+        default_view_for(&profile, path, "ready", false).await,
         crate::session::View::Structured,
-        "the Agent's own opt-in"
+        "the Agent's own opt-in, with its adapter installed"
     );
     assert_eq!(
-        default_view_for(&profile, path, "codex").await,
+        default_view_for(&profile, path, "claude", false).await,
         crate::session::View::Terminal,
         "an Agent left to the profile setting"
     );
     assert_eq!(
-        default_view_for(&profile, path, "not-an-agent").await,
+        default_view_for(&profile, path, "not-an-agent", false).await,
         crate::session::View::Terminal,
         "an Agent that cannot run Structured view"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "no-adapter", false).await,
+        crate::session::View::Terminal,
+        "an Agent whose adapter is missing"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "no-adapter", true).await,
+        crate::session::View::Structured,
+        "a sandboxed Session runs the adapter from its image"
     );
     Ok(())
 }
 
 /// A defaulted view is a preference, not a request: an Agent whose adapter is not installed
-/// still opens terminal, while an explicit Structured choice is refused.
+/// still creates a terminal Session, while an explicit Structured choice is refused.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_defaulted_view_falls_back_to_terminal_without_an_adapter() {
+async fn a_defaulted_view_opens_terminal_without_an_adapter() {
     use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
     let app = crate::session::get_app_dir().unwrap();
@@ -6368,16 +6390,6 @@ async fn a_defaulted_view_falls_back_to_terminal_without_an_adapter() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    // The warning proves the default resolved Structured and fell back, not that the
-    // config never named this Agent.
-    let warnings = created["warnings"].as_array().expect("warnings");
-    assert!(
-        warnings.iter().any(|w| w
-            .as_str()
-            .unwrap_or_default()
-            .contains("using terminal view")),
-        "{created}"
-    );
     let id = created["id"].as_str().unwrap();
     let row = state
         .instances

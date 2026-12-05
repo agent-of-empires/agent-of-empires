@@ -255,6 +255,7 @@ impl McpServer {
                     &profile,
                     std::path::Path::new(&params.path),
                     &params.tool,
+                    params.sandbox,
                 )
                 .await,
             );

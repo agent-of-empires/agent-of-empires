@@ -179,6 +179,11 @@ pub struct AddArgs {
     #[arg(long = "structured-view")]
     structured_view: bool,
 
+    /// Render this session in the terminal view even when its Agent's
+    /// configured default view is structured.
+    #[arg(long = "terminal-view", conflicts_with_all = ["structured_view", "agent"])]
+    terminal_view: bool,
+
     /// First turn sent to the agent once it is ready. A structured session gets
     /// it when `aoe serve` starts the worker. A terminal session keeps it until
     /// the agent starts (`--launch`, or later from the dashboard or TUI) and
@@ -510,11 +515,11 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         custom_instruction: None,
         suggestion: None,
         profile: Some(profile.clone()),
-        // Omitted unless a flag asks for Structured view, so the Daemon opens the Agent's
+        // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
         // configured default view. A terminal fork keeps its required terminal view.
         view: if args.structured_view || args.agent.is_some() {
             Some(crate::session::View::Structured)
-        } else if args.fork_from.is_some() {
+        } else if args.terminal_view || args.fork_from.is_some() {
             Some(crate::session::View::Terminal)
         } else {
             None
@@ -1370,6 +1375,30 @@ mod tests {
         assert!(
             crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
         );
+    }
+
+    /// `--terminal-view` states a view, so it conflicts with the flags that ask for the
+    /// structured one.
+    #[test]
+    fn terminal_view_conflicts_with_the_structured_flags() {
+        assert!(
+            parse_add(&["aoe", "add", ".", "--terminal-view"])
+                .unwrap()
+                .terminal_view
+        );
+        for argv in [
+            &["aoe", "add", ".", "--terminal-view", "--structured-view"][..],
+            &[
+                "aoe",
+                "add",
+                ".",
+                "--terminal-view",
+                "--agent",
+                "claude-code",
+            ][..],
+        ] {
+            assert!(parse_add(argv).is_err(), "{argv:?}");
+        }
     }
 
     #[test]
