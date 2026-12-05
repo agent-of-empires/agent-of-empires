@@ -65,13 +65,17 @@ where
 
 /// The setup record's answer for a handoff: the dashboard's first-run New Session form
 /// opens in `project_path`, unless that is the home folder, where it keeps its own default.
-/// A blank path clears an earlier answer.
+/// A blank path clears an earlier answer. A symlinked home matches its resolved path.
 fn handoff_patch(project_path: &str, home: Option<&Path>) -> serde_json::Value {
-    let sent = if home == Some(Path::new(project_path)) {
-        ""
-    } else {
-        project_path
-    };
+    let folder = Path::new(project_path);
+    let is_home = home.is_some_and(|home| {
+        home == folder
+            || matches!(
+                (home.canonicalize(), folder.canonicalize()),
+                (Ok(home), Ok(folder)) if home == folder
+            )
+    });
+    let sent = if is_home { "" } else { project_path };
     serde_json::json!({ "welcome_seen": true, "project_path": sent })
 }
 
@@ -224,6 +228,18 @@ mod tests {
             assert_eq!(patch["welcome_seen"], true);
             assert_eq!(patch["project_path"], sent);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_clears_the_folder_for_a_symlinked_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let patch = handoff_patch(real.to_str().unwrap(), Some(&link));
+        assert_eq!(patch["project_path"], "");
     }
 
     #[derive(Default)]
