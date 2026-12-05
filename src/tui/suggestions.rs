@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -33,6 +34,11 @@ use crate::tui::home::icons::{
 use crate::tui::session_feed::MutationBlock;
 use crate::tui::styles::Theme;
 use crate::tui::worker::Worker;
+
+/// How long after the first `X` the second one counts. Terminals here do not
+/// report key-repeat events, so a held key sends ordinary presses: a gap is the
+/// only sign that the user pressed twice on purpose.
+const SEPARATE_PRESS: Duration = Duration::from_millis(700);
 
 /// Open and not started: what Start and batch marking act on.
 fn item_startable(item: &Item) -> bool {
@@ -766,8 +772,9 @@ pub(super) struct SuggestionsView {
     pub(super) retry_pending: bool,
     /// Items marked with Space; Enter starts them all.
     marked: Vec<ItemKey>,
-    /// The item the first `X` asked to dismiss for good; the next `X` confirms.
-    forever_pending: Option<ItemKey>,
+    /// The item the first `X` asked to dismiss for good, the origin it was
+    /// listed under, and when; a later, separate `X` on the same item confirms.
+    forever_pending: Option<(ItemKey, Option<Origin>, Instant)>,
 }
 
 impl SuggestionsView {
@@ -931,11 +938,13 @@ impl SuggestionsView {
     }
 
     /// `block` says why the daemon refuses mutations, or `None` when it allows them.
+    /// `now` keeps a held key from confirming its own confirmation press.
     pub(super) fn handle_key(
         &mut self,
         key: KeyEvent,
         block: Option<MutationBlock>,
         store: &mut SuggestionsFeed,
+        now: Instant,
     ) -> SuggestionsAction {
         let mutations_allowed = block.is_none();
         if self.help {
@@ -1011,13 +1020,23 @@ impl SuggestionsView {
                 if let Some(item) = self.item_at(store, self.selected) {
                     let key = (item.provider_id.clone(), item.id.clone());
                     let permanent = item.dismissal == Some(DismissScope::Item);
+                    let origin = store.origin();
                     self.begin();
                     if permanent {
                         self.notice = Some("Dismissed for good already; z restores it.".into());
-                    } else if forever_pending.as_ref() == Some(&key) {
+                    } else if forever_pending
+                        .as_ref()
+                        .is_some_and(|(pending, listed, armed)| {
+                            pending == &key
+                                && listed == &origin
+                                && now.saturating_duration_since(*armed) >= SEPARATE_PRESS
+                        })
+                    {
                         store.dismiss(&key, true, true);
                     } else {
-                        self.forever_pending = Some(key.clone());
+                        // Auto-repeat arrives as an ordinary press, so a press that
+                        // is not yet separate re-arms instead of confirming.
+                        self.forever_pending = Some((key.clone(), origin, now));
                         self.notice = Some(format!(
                             "Press {} again to dismiss {}/{} for good.",
                             self.key_label('X'),
@@ -2988,6 +3007,15 @@ mod tests {
         Worker::spawn("test-suggestions", |_| unreachable!("no request expected"))
     }
 
+    /// A clock that moves a full [`SEPARATE_PRESS`] per press, so consecutive
+    /// test presses read as deliberate ones.
+    fn test_now() -> Instant {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TICKS: AtomicU64 = AtomicU64::new(0);
+        let tick = TICKS.fetch_add(1, Ordering::Relaxed) as u32;
+        Instant::now() + Duration::from_millis(800) * tick
+    }
+
     fn press(rig: &mut Rig, code: KeyCode, mutations: bool) -> SuggestionsAction {
         press_blocked(rig, code, (!mutations).then_some(MutationBlock::ReadOnly))
     }
@@ -3001,6 +3029,7 @@ mod tests {
             KeyEvent::new(code, KeyModifiers::NONE),
             block,
             &mut rig.store,
+            test_now(),
         )
     }
 
@@ -4228,6 +4257,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
             None,
             &mut store,
+            test_now(),
         );
         assert_eq!(
             requests
@@ -4273,7 +4303,12 @@ mod tests {
         store.set_snapshot_for_test(snapshot());
         let mut view = SuggestionsView::new(&store);
         let press = |view: &mut SuggestionsView, store: &mut SuggestionsFeed, key: KeyCode| {
-            view.handle_key(KeyEvent::new(key, KeyModifiers::NONE), None, store);
+            view.handle_key(
+                KeyEvent::new(key, KeyModifiers::NONE),
+                None,
+                store,
+                test_now(),
+            );
         };
         let timeout = std::time::Duration::from_secs(5);
         press(&mut view, &mut store, KeyCode::Char('z'));
@@ -4295,6 +4330,45 @@ mod tests {
         press(&mut view, &mut store, KeyCode::Char('X'));
         assert_eq!(
             requests.recv_timeout(timeout).unwrap(),
+            "dismiss forever p/a"
+        );
+    }
+
+    #[test]
+    fn a_held_x_never_confirms_dismissing_forever() {
+        let (sink, requests) = std::sync::mpsc::channel();
+        let snapshot = || {
+            serde_json::json!({
+                "providers": [{ "id": "p", "name": "GitHub" }],
+                "items": [{
+                    "provider_id": "p", "id": "a", "title": "a", "reason": "r",
+                    "source_url": "https://example.test/a", "source_ref": "#a",
+                    "preview": "", "draft": { "prompt": "x" }
+                }],
+            })
+        };
+        let mut store = SuggestionsFeed::recording_for_test(snapshot(), sink);
+        store.set_snapshot_for_test(snapshot());
+        let mut view = SuggestionsView::new(&store);
+        let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE);
+        let at = Instant::now();
+        view.handle_key(x, None, &mut store, at);
+        // Auto-repeat reports ordinary presses a few milliseconds apart.
+        for gap in [30, 60, 90] {
+            view.handle_key(x, None, &mut store, at + Duration::from_millis(gap));
+        }
+        assert!(requests.try_recv().is_err(), "a held X only asks");
+        assert!(view.forever_pending.is_some());
+        view.handle_key(
+            x,
+            None,
+            &mut store,
+            at + Duration::from_millis(90) + SEPARATE_PRESS,
+        );
+        assert_eq!(
+            requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
             "dismiss forever p/a"
         );
     }
@@ -4561,7 +4635,8 @@ mod tests {
         assert!(!rig.view.show_dismissed && rig.view.preparing.is_none());
         press(&mut rig, KeyCode::Char('D'), true);
         assert!(rig.view.show_dismissed, "D shows dismissed");
-        rig.view.handle_key(ctrl_n, None, &mut rig.store);
+        rig.view
+            .handle_key(ctrl_n, None, &mut rig.store, test_now());
         assert!(rig.view.preparing.is_some() && rig.view.prepare_another);
         let text = render_text(&rig);
         assert!(text.contains("Ctrl+N another"), "{text}");

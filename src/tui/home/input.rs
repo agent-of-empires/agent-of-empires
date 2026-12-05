@@ -2535,7 +2535,12 @@ impl HomeView {
             overlay,
         ) {
             let block = self.session_feed.mutation_block();
-            match view.handle_key(key, block, &mut self.suggestions_feed) {
+            match view.handle_key(
+                key,
+                block,
+                &mut self.suggestions_feed,
+                std::time::Instant::now(),
+            ) {
                 SuggestionsAction::Continue => {}
                 SuggestionsAction::Unfocus => self.suggestions_focused = false,
                 SuggestionsAction::TurnOnPreTrust if !self.suggestions_feed.hold_pre_trust() => {
