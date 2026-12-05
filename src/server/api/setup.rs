@@ -22,14 +22,23 @@ pub struct SetupStatus {
 }
 
 fn agent_installed(profile: &str) -> bool {
-    !detect_agents(profile).available_list().is_empty()
+    agent_installed_with(profile, || {
+        crate::acp::quickstart::bundled_ready(crate::session::get_app_dir().ok().as_deref())
+    })
+}
+
+/// A ready bundled agent counts, as the TUI's New Session offers it, unless the served
+/// Profile turns Structured view off. Its readiness check may run Node, so it goes last.
+fn agent_installed_with(profile: &str, bundled_ready: impl FnOnce() -> bool) -> bool {
+    let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
+    !detect_agents(&config).available_list().is_empty()
+        || (config.acp.structured_view != crate::session::config::StructuredView::Off
+            && bundled_ready())
 }
 
 /// The new-session form lists the served Profile's Agents, so detect the same set.
-fn detect_agents(profile: &str) -> crate::tmux::AvailableTools {
-    crate::tmux::AvailableTools::detect_with_custom_agents(
-        &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
-    )
+fn detect_agents(config: &crate::session::config::Config) -> crate::tmux::AvailableTools {
+    crate::tmux::AvailableTools::detect_with_custom_agents(&config.session)
 }
 
 fn internal_error(e: impl std::fmt::Display) -> axum::response::Response {
@@ -293,8 +302,30 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(detect_agents("work")
+        let config = crate::session::config::profile_config::resolve_config_or_warn("work");
+        assert!(detect_agents(&config)
             .available_list()
             .contains(&"mine".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_ready_bundle_counts_unless_the_profile_turns_structured_view_off() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        for agent in crate::agents::listed_agents() {
+            memo.seed(agent.name, false);
+        }
+        assert!(!agent_installed_with("work", || false));
+        assert!(agent_installed_with("work", || true));
+        crate::session::config::profile_config::update_profile_config("work", |config| {
+            config.overrides.insert(
+                "acp".into(),
+                serde_json::json!({ "structured_view": "off" }),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(!agent_installed_with("work", || true));
     }
 }
