@@ -203,7 +203,7 @@ it.each([
 });
 
 it.each([
-  { name: "approved", reply: () => new HttpResponse(null, { status: 204 }), note: "status hooks" },
+  { name: "approved", reply: () => new HttpResponse(null, { status: 204 }), note: "agent hooks" },
   {
     name: "passphrase needed",
     reply: () => HttpResponse.json({ error: "elevation_required" }, { status: 403 }),
@@ -223,7 +223,7 @@ it.each([
     }),
   );
   renderPage({ ...status(["agents"]), agent_hooks_acknowledged: false }, "/setup?step=first_session");
-  expect(screen.getByRole("note").textContent).toContain("status hooks");
+  expect(screen.getByRole("note").textContent).toContain("agent hooks");
   fireEvent.click(screen.getByRole("button", { name: "Allow" }));
   await waitFor(() => expect(approvals).toEqual(["POST"]));
   await waitFor(() => expect(screen.getByRole("note").textContent).toContain(note));

@@ -31,7 +31,7 @@ export function FirstSessionStep({ projectPath, scratch, hooksApproved, onAllowH
       {!hooksApproved && (
         <div role="note" className="flex items-center justify-between gap-4 text-sm text-text-secondary">
           <span>
-            {hooksNote ?? "aoe adds status hooks to your agent's settings so it can tell when a session needs you."}
+            {hooksNote ?? "aoe adds agent hooks to your agent's settings so it can tell when a session needs you."}
           </span>
           <GhostButton onClick={() => void onAllowHooks().then(setHooksNote)}>Allow</GhostButton>
         </div>

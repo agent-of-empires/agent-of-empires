@@ -2088,7 +2088,7 @@ describe("SessionWizard create failures", () => {
       approveAgentHooks.mockResolvedValueOnce(approved ? null : "Confirm your passphrase, then allow again.");
       renderWizard({ path: "/tmp/proj", tool: "claude" });
       await launch();
-      expect((await screen.findByTestId("create-failure")).textContent).toContain("Allow status hooks to launch");
+      expect((await screen.findByTestId("create-failure")).textContent).toContain("Allow agent hooks to launch");
       fireEvent.click(screen.getByTestId("create-failure-allow_hooks"));
       await waitFor(() => expect(approveAgentHooks).toHaveBeenCalledOnce());
       await act(async () => {});

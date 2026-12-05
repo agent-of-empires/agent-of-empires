@@ -97,7 +97,7 @@ pub fn offer_approval(profile: &str) -> Result<()> {
         return Ok(());
     }
     print!(
-        "Let aoe add status hooks to your agents' settings so it can tell when a session \
+        "Let aoe add agent hooks to your agents' settings so it can tell when a session \
          needs you? (`aoe hooks status` lists the files) [Y/n] "
     );
     std::io::stdout().flush()?;
@@ -175,12 +175,12 @@ fn print_disclosure(profile: &str) {
         println!("No agent under this profile installs hooks, so there is nothing to");
         println!("approve.");
     } else if status_hooks_active {
-        println!("AoE installs agent hooks into each agent's own config. The status");
-        println!("hooks detect session status (running/waiting/idle); the identity hooks");
-        println!("record the conversation id native resume needs.");
+        println!("AoE installs agent hooks into each agent's own config. Some detect");
+        println!("session status (running/waiting/idle); the identity hooks record the");
+        println!("conversation id native resume needs.");
     } else {
-        println!("No status hook survives this profile, so AoE installs only the");
-        println!("identity hooks native resume needs.");
+        println!("No hook that detects session status survives this profile, so AoE");
+        println!("installs only the identity hooks native resume needs.");
     }
     println!();
     println!("Profile: {profile}");
