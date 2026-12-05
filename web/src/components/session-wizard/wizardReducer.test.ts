@@ -184,6 +184,18 @@ describe("acp.structured_view_agents", () => {
     expect(reducer(initial, set("tool", "claude")).data.useStructuredView).toBe(true);
   });
 
+  it("matches a listed Agent whose name the config padded", () => {
+    const initial = reducer(makeState(), seeded({ structuredViewAgents: [" codex "] }));
+    expect(reducer(initial, set("tool", "codex")).data.useStructuredView).toBe(true);
+  });
+
+  it("seeds the view for the Agent the wizard keeps, not the one the settings name", () => {
+    const dirty = reducer(makeState({ tool: "claude" }), set("yoloMode", true));
+    const late = reducer(dirty, seeded({ tool: "codex" }));
+    expect(late.data.tool).toBe("claude");
+    expect(late.data.useStructuredView).toBe(false);
+  });
+
   it("follows the project's Agent, which outranks the profile default one", () => {
     const withProject = reducer(makeState({ path: "/repo" }), {
       type: "SEED_PROJECT_OVERRIDES",

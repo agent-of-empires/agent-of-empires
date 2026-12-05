@@ -1392,7 +1392,7 @@ pub(crate) async fn create_session_with(
     };
     let namespace = state.profile_namespace.read().await;
     let default_profile = state.served_profile().to_string();
-    let (mut body, cli_warnings) = match super::cli_create::resolve_cli_creation(
+    let (mut body, mut resolution_warnings) = match super::cli_create::resolve_cli_creation(
         &state,
         body,
         &default_profile,
@@ -1672,7 +1672,8 @@ pub(crate) async fn create_session_with(
     // from the config the Daemon serves so every client resolves it the same way. An
     // Agent that cannot run Structured view opens terminal: the default is a
     // preference, not a request.
-    if body.view.is_none() {
+    let defaulted_view = body.view.is_none();
+    if defaulted_view {
         body.view = Some(
             default_view_for(
                 validation_profile,
@@ -1788,7 +1789,13 @@ pub(crate) async fn create_session_with(
         .await
         .unwrap_or(None);
         if let Some(msg) = missing {
-            return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", msg);
+            // A defaulted view is a preference, so an Agent whose adapter is not
+            // installed still opens terminal; an explicit choice is refused.
+            if !defaulted_view || importing {
+                return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", msg);
+            }
+            resolution_warnings.push(format!("{msg}; using terminal view"));
+            body.view = Some(crate::session::View::Terminal);
         }
     }
 
@@ -2134,7 +2141,7 @@ pub(crate) async fn create_session_with(
                 let _ = wait_until_left_starting(&state, &instance.id, WAIT_READY_TIMEOUT).await;
             }
             let mut warnings = outcome.warnings;
-            warnings.extend(cli_warnings);
+            warnings.extend(resolution_warnings);
             created_session_response(&state, &instance.id, warnings, StatusCode::CREATED).await
         }
         Err(e) => {

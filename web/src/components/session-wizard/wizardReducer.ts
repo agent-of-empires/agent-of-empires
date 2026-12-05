@@ -289,12 +289,16 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
 }
 
 /** The view `tool` opens in when the user has not chosen one: its own opt-in outranks the
- *  profile default, and `off` offers no Structured view at all. */
+ *  profile default, and `off` offers no Structured view at all. Agent names are trimmed as
+ *  the Daemon trims them, so a padded entry still names its Agent. */
 function defaultStructuredView(
   data: Pick<WizardData, "structuredViewOffered" | "profileStructuredDefault" | "structuredViewAgents">,
   tool: string,
 ): boolean {
-  return data.structuredViewOffered && (data.structuredViewAgents.includes(tool) || data.profileStructuredDefault);
+  return (
+    data.structuredViewOffered &&
+    (data.structuredViewAgents.some((agent) => agent.trim() === tool) || data.profileStructuredDefault)
+  );
 }
 
 /** An import (structured on disk) outranks everything; `off` outranks a hand-set view. */
@@ -515,15 +519,12 @@ function reduce(state: WizardState, action: Action): WizardState {
           : action.tool;
       const baseTool = keepTool ? state.data.tool : seededTool || state.data.baseTool || state.data.tool;
       const resolvedTool = keepTool ? state.data.tool : (state.data.projectToolOverride ?? baseTool);
-      // The view follows the Agent `resolvedTool` names, not whichever one the settings seeded.
+      // The view follows the Agent the branch keeps, not whichever one the settings seeded.
+      const defaultViewFor = (tool: string) =>
+        defaultStructuredView({ structuredViewOffered, profileStructuredDefault, structuredViewAgents }, tool);
       const useStructuredView = seededStructuredView(
         state.data,
-        {
-          useStructuredView: defaultStructuredView(
-            { structuredViewOffered, profileStructuredDefault, structuredViewAgents },
-            resolvedTool,
-          ),
-        },
+        { useStructuredView: defaultViewFor(resolvedTool) },
         structuredViewOffered,
       );
       // The seeded model and effort describe `action.tool`; another agent's are not its defaults.
@@ -534,12 +535,17 @@ function reduce(state: WizardState, action: Action): WizardState {
           : { agentModel: "", agentEffort: "" };
       if (action.skipIfDirty && state.data.profileDirty) {
         // Still record the real default, or a later project with no override falls back to `false`.
-        // The view is not a profile-tracked field, so it seeds past other edits.
+        // The view is not a profile-tracked field, so it seeds past other edits, for the tool
+        // this branch keeps rather than the one the settings seeded.
         return {
           ...state,
           data: {
             ...state.data,
-            useStructuredView,
+            useStructuredView: seededStructuredView(
+              state.data,
+              { useStructuredView: defaultViewFor(state.data.tool) },
+              structuredViewOffered,
+            ),
             structuredViewOffered,
             profileStructuredDefault,
             structuredViewAgents,
