@@ -154,9 +154,10 @@ impl RetainedView {
         let prepared = tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
             .await
             .expect("copy preparation deadline")
-            .expect("copy preparer replied");
+            .expect("copy preparer replied")
+            .expect("copy export prepared");
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        sender.send(prepared).unwrap();
+        sender.send(Ok(prepared)).unwrap();
         self.copy_result = Some(receiver);
     }
 

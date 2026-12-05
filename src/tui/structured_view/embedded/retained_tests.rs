@@ -951,7 +951,7 @@ async fn source_replacement_cancels_already_prepared_copy_before_clipboard_admis
             if updates.borrow().as_deref().is_some_and(|update| {
                 update
                     .as_ref()
-                    .is_ok_and(|snapshot| snapshot.highest_seq == 2)
+                    .is_ok_and(|snapshot| snapshot.highest_seq == 2 && snapshot.window.is_some())
             }) {
                 break;
             }
@@ -979,38 +979,32 @@ async fn source_replacement_cancels_already_prepared_copy_before_clipboard_admis
         .unwrap()
         .unwrap();
     assert_eq!(*written.lock().unwrap(), ["CLIPBOARD-BARRIER"]);
-    assert!(view
-        .copy_message
-        .as_deref()
-        .is_some_and(|message| message.contains("retained history changed")));
+    assert_eq!(
+        view.copy_message.as_deref(),
+        Some("Copy cancelled: retained history changed.")
+    );
     wait_for(&mut view, &mut terminal, 0, |view, text| {
         view.effective_offset().is_some() && text.contains("GENERATION-B-CONTENT")
     })
     .await;
     assert!(view.copy_all());
     view.wait_for_copy_preparation_for_test().await;
-    view.tick();
-    if let Some(submitted) = view.clipboard_result.take() {
-        tokio::time::timeout(Duration::from_secs(5), submitted)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    } else {
-        assert!(
-            view.copy_message
-                .as_deref()
-                .is_some_and(|message| message.starts_with("Copied ")),
-            "expected clipboard completion, got {:?}",
-            view.copy_message
-        );
-    }
-    assert!(written
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .contains("GENERATION-B-CONTENT"));
+    // The executor may reply in the tick that submits the export.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while view.copy_ticket.is_some() {
+            view.tick();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("clipboard completion deadline");
+    let expected = "• GENERATION-A-CONTENTGENERATION-B-CONTENT\n";
+    let message = format!(
+        "Copied {} bytes via controlled helper. OSC 52 failed: unsupported.",
+        expected.len()
+    );
+    assert_eq!(view.copy_message.as_deref(), Some(message.as_str()));
+    assert_eq!(*written.lock().unwrap(), ["CLIPBOARD-BARRIER", expected]);
     drop(view);
     server.abort();
     let _ = server.await;
