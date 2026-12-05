@@ -113,6 +113,8 @@ export function ContextMenu({
         data-testid={testId}
         role={modal ? "dialog" : role}
         aria-modal={modal || undefined}
+        // It closes on Escape itself, so the app-wide Escape leaves the surface behind it alone.
+        data-owns-escape={onClose ? "open" : undefined}
         aria-label={modal ? label : undefined}
         // The browser's own menu never opens over this one.
         onContextMenu={(e) => e.preventDefault()}

@@ -491,6 +491,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         if !persisted {
             self.sink.delete_attachments_for_seq(session_id, seq);
+            #[cfg(test)]
+            self.pass_prompt_publish_gate().await;
             return unrecorded;
         }
         let last_seq = if is_clear && disposition == PromptDisposition::Forward {
@@ -499,12 +501,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             seq
         };
         #[cfg(test)]
-        let gate = self.prompt_publish_gate.lock().unwrap().take();
-        #[cfg(test)]
-        if let Some(gate) = gate {
-            gate.wait().await;
-            gate.wait().await;
-        }
+        self.pass_prompt_publish_gate().await;
         PublishedPrompt {
             disposition,
             seq: Some(seq),
@@ -513,6 +510,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Publish a "Send diff comments" submission; never treated as a clear command.
+    /// Returns whether the event was journaled.
     pub async fn publish_user_diff_comments_prompt(
         &self,
         session_id: &str,
@@ -521,18 +519,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         is_multi_repo: bool,
         comments: Vec<crate::acp::state::DiffComment>,
         assembled_markdown: String,
-    ) {
+    ) -> bool {
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        self.publish_next(
+        let journaled = super::publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
             session_id,
-            Event::UserDiffCommentsPrompt {
+            AcpEventData::from_host(Event::UserDiffCommentsPrompt {
                 intro,
                 outro,
                 is_multi_repo,
                 comments,
                 assembled_markdown,
-            },
-        );
+            }),
+        )
+        .1;
+        #[cfg(test)]
+        self.pass_prompt_publish_gate().await;
+        journaled
     }
 
     /// The session's agent profile, read from its worker or registry record. A session with

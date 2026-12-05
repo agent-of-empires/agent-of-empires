@@ -279,7 +279,11 @@ mod tests {
     }
 
     fn assert_preserved(app: &Path, conn: &Connection) {
-        assert_eq!(fs::read(app.join("sessions.json")).unwrap(), SESSION_BYTES);
+        let mut expected: serde_json::Value = serde_json::from_slice(SESSION_BYTES).unwrap();
+        expected[0]["default_instructions_sent"] = serde_json::json!(true);
+        let actual: serde_json::Value =
+            serde_json::from_slice(&fs::read(app.join("sessions.json")).unwrap()).unwrap();
+        assert_eq!(actual, expected);
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM acp_events", [], |row| row
                 .get::<_, i64>(0))
@@ -585,8 +589,9 @@ mod tests {
                 v065_account_limit_estimate_rows::run().unwrap();
             }
             let sessions = app.join("profiles/work/sessions.json");
-            let kept = serde_json::json!([{"id": SID, "launch_executable": "/bin/claude"}]);
+            let mut kept = serde_json::json!([{"id": SID, "launch_executable": "/bin/claude"}]);
             let mut legacy = kept.clone();
+            kept[0]["default_instructions_sent"] = serde_json::json!(true);
             legacy[0]["started_at"] = serde_json::json!("2026-01-01T00:00:00Z");
             legacy[0]["launch_resolved_executable"] = serde_json::json!("/opt/claude/2.1");
             fs::write(&sessions, serde_json::to_vec(&legacy).unwrap()).unwrap();

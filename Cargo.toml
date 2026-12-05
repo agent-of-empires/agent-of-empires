@@ -149,7 +149,7 @@ tempfile = "3.14"
 which = "8.0"
 
 # SQLite
-rusqlite = { version = "0.41", features = ["backup"] }
+rusqlite = { version = "0.43", features = ["backup"] }
 
 axum = { version = "0.8", features = ["ws"] }
 # Cross-platform browser launcher: `aoe serve` startup, the plugin host's

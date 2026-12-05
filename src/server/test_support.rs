@@ -407,6 +407,17 @@ pub(crate) fn select_retained_for_test(row: &mut Instance) {
     row.resume_intent = crate::session::ResumeIntent::Use(id);
 }
 
+#[cfg(test)]
+pub(crate) fn seed_applied_acp_selection_for_test(row: &mut Instance) {
+    let sid = row
+        .acp_session_id
+        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    row.resume_intent = crate::session::ResumeIntent::Use(sid.clone());
+    row.acp_establishment = Some(crate::acp::establishment::AcpEstablishment::Applied {
+        attempt_id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
+    });
+}
+
 pub async fn drain_session_id_updates_for_test(state: &Arc<AppState>) {
     super::session_identity::drain_session_id_updates_in_state(state).await;
 }

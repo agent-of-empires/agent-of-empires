@@ -1502,6 +1502,7 @@ mod tests {
                 state.acp_supervisor.send_prompt(
                     id,
                     "same owned conversation after registry refusal",
+                    "same owned conversation after registry refusal",
                     &[],
                 ),
             )

@@ -85,9 +85,9 @@ mod v068_shared_sidebar_view;
 mod v069_shared_custom_order;
 mod v070_favorite_to_pin;
 mod v071_mcp_section;
-// This bridge ran as v070 on the ACP lineage before upstream claimed that slot.
+mod v072_default_instructions_sent;
 #[path = "v070_reconcile_acp_and_sidebar.rs"]
-mod v072_reconcile_acp_and_sidebar;
+mod v073_reconcile_acp_and_sidebar;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -128,7 +128,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 72;
+const CURRENT_VERSION: u32 = 73;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -364,8 +364,13 @@ const MIGRATIONS: &[Migration] = &[
     (71, "mcp_section", v071_mcp_section::run),
     (
         72,
+        "default_instructions_sent",
+        v072_default_instructions_sent::run,
+    ),
+    (
+        73,
         "reconcile_acp_and_sidebar",
-        v072_reconcile_acp_and_sidebar::run,
+        v073_reconcile_acp_and_sidebar::run,
     ),
 ];
 
@@ -570,11 +575,18 @@ fn run_migrations_inner(
                     v068_shared_sidebar_view::reconcile()?;
                     run()?;
                 }
+                // Preserve malformed ACP evidence before v072 rewrites session rows.
+                (72, _) => {
+                    v073_reconcile_acp_and_sidebar::run()?;
+                    run()?;
+                }
                 // A v070 marker may mean the ACP bridge ran instead of Favorite-to-Pin.
                 // The upstream conversion is idempotent on completed rows. Its pending
                 // file, if present, reserves unfinished profiles for explicit recovery.
-                (72, _) if current >= 70 => {
-                    run()?;
+                (73, _) if current >= 70 => {
+                    if current == 72 {
+                        run()?;
+                    }
                     let app = crate::session::get_app_dir()?;
                     if !app.join(".v070_favorites_pending").try_exists()? {
                         v070_favorite_to_pin::run()?;
@@ -727,7 +739,9 @@ mod tests {
             assert_eq!(get_current_version(), CURRENT_VERSION);
             let migrated: serde_json::Value = serde_json::from_slice(&fs::read(&rows)?)?;
             if upstream_deferred {
-                assert_eq!(migrated, legacy_rows);
+                let mut expected = legacy_rows.clone();
+                expected[0]["default_instructions_sent"] = serde_json::json!(true);
+                assert_eq!(migrated, expected);
                 assert_eq!(
                     fs::read_to_string(app.join(".v070_favorites_pending"))?,
                     "drop"
@@ -1084,6 +1098,8 @@ mod tests {
             let mut row = crate::session::Instance::new("old", "/tmp/repo");
             row.view = crate::session::View::Terminal;
             row.terminal_scopes = None;
+            // Already marked, so the newest migration leaves the row's bytes alone.
+            row.default_instructions_sent = true;
             store.update(|rows, _| {
                 rows.push(row.clone());
                 Ok(())
