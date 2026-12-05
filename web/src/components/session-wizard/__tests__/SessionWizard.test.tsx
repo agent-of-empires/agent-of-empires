@@ -3133,9 +3133,10 @@ describe("SessionWizard initial prompt", () => {
   });
 
   it.each([
-    ["keeps a failed create's prompt in Terminal view", "fix it", "fix it"],
-    ["shows no prompt for a failed plain Terminal view create", "", null],
-  ])("a reopened form %s", async (_label, prompt, shown) => {
+    ["keeps a failed create's prompt in Terminal view when its form sent it there", "fix it", true, "fix it"],
+    ["keeps a plain Structured form's First message out of Terminal view", "fix it", false, null],
+    ["shows no prompt for a failed plain Terminal view create", "", false, null],
+  ])("a reopened form %s", async (_label, prompt, promptShown, shown) => {
     const failure = {
       code: "create_failed",
       stage: "preparing",
@@ -3149,7 +3150,14 @@ describe("SessionWizard initial prompt", () => {
       initialPrompt: prompt,
       useStructuredView: false,
     };
-    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={{ data, failure }} />);
+    render(
+      <SessionWizard
+        servedProfile="default"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        restore={{ data, failure, promptShown }}
+      />,
+    );
     await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
     await act(async () => {});
     expect((screen.queryByLabelText("First message") as HTMLTextAreaElement | null)?.value ?? null).toBe(shown);

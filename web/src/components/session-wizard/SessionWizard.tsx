@@ -302,6 +302,8 @@ export interface WizardRestore {
   suggestion?: WizardPrefill["suggestion"];
   /** The source text the Issue text switch offers; the reopened wizard has no prefill to read it from. */
   issueText?: string;
+  /** Whether the form it came from sent its prompt in either view, as a suggestion's does. */
+  promptShown?: boolean;
 }
 
 interface Props {
@@ -427,7 +429,7 @@ export function SessionWizard({
     () =>
       !nameOnly &&
       (restore
-        ? !!restore.data.initialPrompt.trim() || !!restore.suggestion
+        ? (restore.promptShown ?? !!restore.suggestion)
         : !!(prefill?.initialPrompt || prefill?.source || prefill?.template)),
   );
   // Only a plain open keeps a draft: a suggestion, a reopened failure or CityHall's form has its own content.
@@ -1075,6 +1077,7 @@ export function SessionWizard({
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
             issueText,
+            promptShown: showPrompt,
           };
           const { title } = failureView(failure, {
             sandboxEnabled: restored.data.sandboxEnabled,
