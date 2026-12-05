@@ -740,15 +740,8 @@ async fn a_named_cancel_whose_runner_write_fails_is_a_503_not_a_stale_target() {
     let state = structured_state(&id, false).await;
     state
         .acp_supervisor
-        .test_insert_worker_cancel_write_fails(&id)
+        .test_insert_worker_cancel_write_fails(&state.instances.read().await[0])
         .await;
-    let lease = state
-        .acp_supervisor
-        .running_lease(&id)
-        .expect("fixture installed");
-    state
-        .acp_supervisor
-        .test_bind_native_scope(&lease, &state.instances.read().await[0]);
     let live = state.acp_supervisor.test_turns(&id).await.begin_for_test();
     seed_turn(&state, &id, live.generation, live.ordinal);
     let responses = [
@@ -2237,13 +2230,6 @@ async fn a_dropped_prompt_keeps_admission_order_through_its_claim() {
         .unwrap();
         let id = format!("sess-claim-order-{diff}");
         let state = structured_state(&id, true).await;
-        let storage = crate::session::Storage::new_unwatched("default").unwrap();
-        storage
-            .update(|instances, _| {
-                instances.push(structured_instance(&id, true));
-                Ok(())
-            })
-            .unwrap();
         let prompts = state
             .acp_supervisor
             .test_insert_worker_prompt_recording(&state.instances.read().await[0])
