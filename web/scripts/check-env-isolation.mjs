@@ -102,6 +102,7 @@ const TEST_BINARY_READS = new Set([
   "AOE_ENVGUARD_EMPTY",
   "AOE_ENVGUARD_UNSET",
   "AOE_ENVGUARD_UNSET_ME",
+  "UPDATE_PERSISTED_SNAPSHOTS",
 ]);
 
 const rust = join(web, "../src");
