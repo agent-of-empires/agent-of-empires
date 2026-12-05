@@ -342,6 +342,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
         pre_assignment: Arc::new(PreAssignment::new(true)),
         carried_prompts: carried.clone(),
         claude_home: None,
+        state: Arc::default(),
         event_tx,
         cmd_rx,
         child: None,
@@ -370,7 +371,6 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
         mcp_servers: Vec::new(),
         runner: Some(RunnerLink {
             control,
-            state: Arc::new(SessionState::default()),
             prompt_in_flight,
         }),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -1500,6 +1500,7 @@ async fn a_late_terminal_never_ends_a_newer_turn() {
             )),
         ),
         None,
+        Arc::new(PreAssignment::new(false)),
     );
     let old = shared.start_turn().await;
     let newer = shared.start_turn().await;
@@ -1536,6 +1537,7 @@ async fn an_adopted_turn_keeps_the_armed_cancel_grace() {
             )),
         ),
         None,
+        Arc::new(PreAssignment::new(false)),
     );
     *shared.cancel_deadline.lock().unwrap() = Some(tokio::time::Instant::now());
     let adopted = shared.start_turn().await;
@@ -2296,6 +2298,7 @@ async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later()
         pre_assignment: pre_assignment.clone(),
         carried_prompts: Default::default(),
         claude_home: None,
+        state: Arc::default(),
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
         event_tx,
@@ -2400,6 +2403,7 @@ async fn a_discarded_prompt_is_skipped_when_the_session_establishes_later() {
         pre_assignment: pre_assignment.clone(),
         carried_prompts: Default::default(),
         claude_home: None,
+        state: Arc::default(),
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
         event_tx,
@@ -2506,6 +2510,7 @@ async fn a_carried_prompt_reaches_the_agent_before_a_newer_one() {
         pre_assignment: pre_assignment.clone(),
         carried_prompts: CarriedPrompts::for_test(&["carried"]),
         claude_home: None,
+        state: Arc::default(),
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
         event_tx,
@@ -2639,6 +2644,7 @@ async fn carried_fixture_with(
         pre_assignment,
         carried_prompts: carried.clone(),
         claude_home: None,
+        state: Arc::default(),
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
         event_tx,
@@ -2984,6 +2990,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
             pre_assignment: Arc::new(PreAssignment::new(false)),
             carried_prompts: carried.clone(),
             claude_home: None,
+            state: state.clone(),
             event_tx,
             cmd_rx,
             child: None,
@@ -3013,7 +3020,6 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
             mcp_servers: Vec::new(),
             runner: Some(RunnerLink {
                 control,
-                state,
                 prompt_in_flight,
             }),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -3134,6 +3140,7 @@ async fn an_established_reattach_ending_in_a_non_control_error_settles_the_carri
         pre_assignment: Arc::new(PreAssignment::new(false)),
         carried_prompts: carried.clone(),
         claude_home: None,
+        state: Arc::default(),
         event_tx,
         cmd_rx,
         child: None,
@@ -3162,7 +3169,6 @@ async fn an_established_reattach_ending_in_a_non_control_error_settles_the_carri
         mcp_servers: Vec::new(),
         runner: Some(RunnerLink {
             control,
-            state: Arc::new(SessionState::default()),
             prompt_in_flight,
         }),
         cancellation: tokio_util::sync::CancellationToken::new(),
