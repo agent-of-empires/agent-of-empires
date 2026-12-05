@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { fetchCreateProgress } from "../../../lib/api";
 
 /** Launch is gated until the wizard's profile defaults have settled, the
  *  way a real click is; wait for it the same way. */
@@ -25,6 +26,7 @@ const fetchProjects = vi.fn();
 const fetchProfileAgents = vi.fn();
 
 vi.mock("../../../lib/api", () => ({
+  CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
   fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
   fetchSettings: (...args: unknown[]) => fetchSettings(...args),
@@ -236,6 +238,7 @@ describe("SessionWizard last-project memory", () => {
       await act(async () => {});
       expect(document.activeElement).toBe(target());
     });
+
   });
 
   it("shows no terminal-view guess while a structured agent's list loads", async () => {
@@ -294,6 +297,38 @@ describe("SessionWizard last-project memory", () => {
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
       expect(createSession.mock.calls[0][0]).toMatchObject({ initial_prompt: "fix the flaky test", yolo_mode: true });
       await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
+    });
+
+    it("a create that finishes after its form closed leaves a newer form's draft", async () => {
+      let finish!: (r: unknown) => void;
+      createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
+      vi.mocked(fetchCreateProgress).mockResolvedValueOnce({
+        stage: "preparing",
+        hook: null,
+        output: [],
+        session_id: "s1",
+      });
+      const first = render(
+        <SessionWizard
+          onOpenSettingsTab={vi.fn()}
+          servedProfile="default"
+          onClose={() => {}}
+          onCreated={() => {}}
+          onOpenCreating={() => first.unmount()}
+          onCreatedInBackground={vi.fn()}
+        />,
+      );
+      await ready();
+      fireEvent.change(message(), { target: { value: "first" } });
+      await clickLaunch(first.getByText);
+      await waitFor(() => expect(screen.queryByLabelText("First message")).toBeNull());
+
+      renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "newer" } });
+      cleanup();
+      await act(async () => finish({ ok: true, session: { id: "s1" } }));
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "newer"]]);
     });
 
     it("a refused launch keeps it", async () => {
