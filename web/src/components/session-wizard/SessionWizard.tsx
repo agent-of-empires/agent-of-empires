@@ -778,8 +778,12 @@ export function SessionWizard({
   }, [probePath]);
 
   const directEdits = useRef({ sandboxEnabled: 0, useWorktree: 0, useWorkspace: 0 });
+  // Counts Agent and View picks, so a finished install knows whether the user chose since.
+  const viewChoices = useRef(0);
+  const refocusView = useRef(false);
   const handleChange = useCallback((field: string, value: unknown) => {
     if (field === "sandboxEnabled" || field === "useWorktree" || field === "useWorkspace") directEdits.current[field]++;
+    if (field === "tool" || field === "useStructuredView") viewChoices.current++;
     editedRef.current.add(field);
     touchedRef.current = true;
     dispatch({ type: "SET_FIELD", field, value });
@@ -1385,6 +1389,15 @@ export function SessionWizard({
   const structuredOnly = selectedAgent?.structured_only === true;
   const structuredOn = acpCapable && !adapterMissing && (d.useStructuredView || structuredOnly);
   const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
+  // A finished install removes the focused Install it once the agents reload; unless focus
+  // moved elsewhere, land on View. The removal is a render, not an event, hence the effect.
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (structuredBlocked || !refocusView.current) return;
+    refocusView.current = false;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    viewGroupRef.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+  }, [structuredBlocked]);
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
   const worktreeBlocked = d.scratch
@@ -1666,11 +1679,14 @@ export function SessionWizard({
                     }}
                     onInstall={async () => {
                       const tool = d.tool;
+                      const choices = viewChoices.current;
                       const error = await installAgentAdapter(tool);
                       if (error === null) {
+                        refocusView.current = true;
                         setAgentsReload((n) => n + 1);
-                        // An install takes minutes; a different Agent picked meanwhile keeps its View.
-                        if (dataRef.current.tool === tool) handleChange("useStructuredView", true);
+                        // An Agent or View picked during the install wins over turning Structured on.
+                        if (viewChoices.current === choices && dataRef.current.tool === tool)
+                          handleChange("useStructuredView", true);
                       }
                       return error;
                     }}

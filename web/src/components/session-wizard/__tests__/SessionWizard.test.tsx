@@ -581,31 +581,62 @@ describe("SessionWizard rows", () => {
       .mockResolvedValueOnce([agent("claude", { display_name: "Claude Code", acp_install_command: npm })]);
     // Folded, as on a first visit: the offer unfolds More options by itself.
     localStorage.removeItem(MORE_OPTIONS_KEY);
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    // Terminal remembered: only the install itself turns Structured on.
+    renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: false }, "default", true);
+    const install = await screen.findByRole("button", { name: "Install it" });
+    install.focus();
+    fireEvent.click(install);
     await waitFor(() => expect(viewSwitch().disabled).toBe(false));
     expect(installAgentAdapter).toHaveBeenCalledWith("claude");
     expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
     expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
+    // Install it is gone, so keyboard focus lands on the View it changed.
+    expect(document.activeElement).toBe(viewSwitch());
   });
 
-  it("Install it leaves the View alone when another Agent was picked during the install", async () => {
+  const pickAgent = (name: RegExp) => {
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.click(screen.getByRole("button", { name }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  };
+  // [label, remembered View, picks made while the install runs]
+  const choicesDuringInstall: [string, boolean | undefined, () => Promise<void>][] = [
+    [
+      "Terminal view on another Agent, then back",
+      undefined,
+      async () => {
+        pickAgent(/^codex/i);
+        await waitFor(() => expect(viewSwitch().disabled).toBe(false));
+        fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
+        pickAgent(/^claude/i);
+      },
+    ],
+    [
+      "another Agent, then back",
+      false,
+      async () => {
+        pickAgent(/^codex/i);
+        pickAgent(/^claude/i);
+      },
+    ],
+  ];
+  it.each(choicesDuringInstall)("Install it leaves the View alone after picking %s", async (_label, view, choose) => {
     let installed!: (v: null) => void;
     vi.mocked(installAgentAdapter).mockReturnValueOnce(new Promise((r) => (installed = r)));
     vi.mocked(fetchProfileAgents).mockResolvedValue([
       agent("claude", { display_name: "Claude Code", acp_create_ready: false, acp_installable: true }),
       agent("codex", { display_name: "Codex" }),
     ]);
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: view }, "default", true);
     fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    fireEvent.click(screen.getByTestId("wizard-agent-row"));
-    fireEvent.click(screen.getByRole("button", { name: /^codex/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
-    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
+    await choose();
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("claude", { display_name: "Claude Code" }),
+      agent("codex", { display_name: "Codex" }),
+    ]);
     installed(null);
     await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId("wizard-structured-reason")).toBeNull());
     expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
   });
 

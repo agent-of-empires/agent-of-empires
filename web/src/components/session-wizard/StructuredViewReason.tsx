@@ -56,8 +56,9 @@ export function StructuredViewReason({
           type="button"
           className={FIX}
           title={installCommand}
-          disabled={installing}
-          onClick={() => void install()}
+          // aria-disabled, not disabled: a disabled button drops keyboard focus mid-install.
+          aria-disabled={installing}
+          onClick={() => !installing && void install()}
         >
           {installing ? "Installing…" : "Install it"}
         </button>
