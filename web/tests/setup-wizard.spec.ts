@@ -196,5 +196,7 @@ test("Start session finishes setup and opens the new-session form", async ({ pag
   await expect(page).toHaveURL(/\/$/);
   const form = page.getByTestId("session-wizard");
   await expect(form).toBeVisible();
+  // The form opens on the first session's folder from the setup record, not on its picker.
+  await expect(form.getByTestId("wizard-project-row")).toContainText("/src/app");
   await expect(form.getByLabel("Prompt", { exact: true })).toHaveValue("");
 });
