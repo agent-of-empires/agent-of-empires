@@ -1641,6 +1641,25 @@ pub mod structured {
 
 const PROMPT_TITLE_MAX_CHARS: usize = 50;
 
+/// The title an untitled session takes from its first message. A name the
+/// create already has wins: a generated one, or an explicit worktree branch,
+/// which `resolve_title` uses as the title.
+pub(crate) fn untitled_prompt_title(
+    params: &InstanceParams,
+    prompt: &str,
+    existing_titles: &[&str],
+) -> Option<String> {
+    let branch_named = params.worktree_enabled
+        && params
+            .worktree_branch
+            .as_deref()
+            .is_some_and(|branch| !branch.trim().is_empty());
+    if !params.title.trim().is_empty() || params.generated_name || branch_named {
+        return None;
+    }
+    title_from_prompt(prompt, existing_titles)
+}
+
 /// A title for an untitled session from the first line of its first message:
 /// whitespace collapsed, cut at a word boundary within the cap, and suffixed
 /// when another session already has it. `None` for a blank message.
@@ -2391,6 +2410,46 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn an_untitled_session_takes_its_first_message_unless_already_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = custom_agent_params(dir.path(), "claude");
+        let untitled = InstanceParams {
+            title: " ".into(),
+            ..base.clone()
+        };
+        let branch = |enabled: bool, name: &str| InstanceParams {
+            worktree_enabled: enabled,
+            worktree_branch: Some(name.into()),
+            ..untitled.clone()
+        };
+        for (label, params, expected) in [
+            ("untitled", untitled.clone(), Some("Fix it")),
+            ("typed title", base.clone(), None),
+            (
+                "generated name",
+                InstanceParams {
+                    generated_name: true,
+                    ..untitled.clone()
+                },
+                None,
+            ),
+            ("explicit worktree branch", branch(true, "feat/x"), None),
+            ("blank worktree branch", branch(true, " "), Some("Fix it")),
+            (
+                "branch without a worktree",
+                branch(false, "feat/x"),
+                Some("Fix it"),
+            ),
+        ] {
+            assert_eq!(
+                untitled_prompt_title(&params, "Fix it", &[]).as_deref(),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]

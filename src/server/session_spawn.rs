@@ -476,10 +476,9 @@ pub(crate) async fn spawn_structured_session(
         let title_refs: Vec<&str> = existing_titles.iter().map(String::as_str).collect();
         let branch_refs: Vec<&str> = existing_branches.iter().map(String::as_str).collect();
         // An untitled session is named after its first message, and its worktree branch after that.
-        let prompt_title = (params.title.trim().is_empty() && !params.generated_name)
-            .then_some(pending_initial_turn.as_ref())
-            .flatten()
-            .and_then(|(text, _)| builder::title_from_prompt(text, &title_refs));
+        let prompt_title = pending_initial_turn
+            .as_ref()
+            .and_then(|(text, _)| builder::untitled_prompt_title(&params, text, &title_refs));
         if let Some(title) = &prompt_title {
             params.title = title.clone();
         }
