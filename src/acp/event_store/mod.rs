@@ -1061,6 +1061,10 @@ mod tests {
                 },
                 at: now(),
             },
+            "TurnStarted" => Event::TurnStarted {
+                generation: 1,
+                ordinal: 1,
+            },
             other => panic!("no factory for pinned discriminant {other}"),
         }
     }
