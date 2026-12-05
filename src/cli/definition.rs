@@ -313,7 +313,8 @@ pub enum Commands {
 
 #[derive(Subcommand, Clone, Copy)]
 pub enum DaemonCommands {
-    /// Start the daemon in the background without opening a browser (`aoe serve --no-open`)
+    /// Start the daemon in the background without opening a browser (`aoe serve --no-open`);
+    /// a service manager or container init that owns this process keeps it in the foreground
     Start,
     /// Stop the running daemon (`aoe serve --stop`)
     Stop,

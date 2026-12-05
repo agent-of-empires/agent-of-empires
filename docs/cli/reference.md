@@ -1896,7 +1896,7 @@ Control the background aoe daemon; `start` is `aoe serve --no-open`, the other v
 
 ###### **Subcommands:**
 
-* `start` — Start the daemon in the background without opening a browser (`aoe serve --no-open`)
+* `start` — Start the daemon in the background without opening a browser (`aoe serve --no-open`); a service manager or container init that owns this process keeps it in the foreground
 * `stop` — Stop the running daemon (`aoe serve --stop`)
 * `status` — Print the daemon's PID, mode, URLs and log path, or remote reachability with `AOE_DAEMON_URL` (`aoe serve --status`)
 * `restart` — Restart the daemon with its persisted launch config (`aoe serve --restart`)
@@ -1905,7 +1905,7 @@ Control the background aoe daemon; `start` is `aoe serve --no-open`, the other v
 
 ## `aoe daemon start`
 
-Start the daemon in the background without opening a browser (`aoe serve --no-open`)
+Start the daemon in the background without opening a browser (`aoe serve --no-open`); a service manager or container init that owns this process keeps it in the foreground
 
 **Usage:** `aoe daemon start`
 
