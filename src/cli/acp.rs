@@ -567,7 +567,7 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
         }
         Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
             println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
-            match node::download(app_dir).await {
+            match node::download(app_dir, None).await {
                 Ok(node) => {
                     println!("Installed Node {} at {}", node.version, node.path.display());
                     Some(node)

@@ -7,7 +7,7 @@ use crate::server::api::{api_error, find_instance};
 use super::*;
 
 /// Serializes the Daemon's installs: `install-agent`'s `npm install -g` into one global prefix,
-/// and `install_adapter`'s Node download and `npm ci`. Each of those is bounded by
+/// and `install_adapter`'s Node download and `npm ci`. Network and npm steps are bounded by
 /// `INSTALL_TIMEOUT`, so a stalled registry cannot hold the lock.
 static INSTALL_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -430,25 +430,22 @@ pub async fn install_adapter(
         Ok(node) => node,
         Err(
             crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
-        ) => {
-            match tokio::time::timeout(INSTALL_TIMEOUT, crate::acp::node::download(&app_dir)).await
-            {
-                Ok(Ok(node)) => node,
-                Ok(Err(e)) => {
-                    return api_error(
-                        StatusCode::BAD_GATEWAY,
-                        "node_download_failed",
-                        format!("Couldn't download Node: {e}"),
-                    );
-                }
-                Err(_) => {
-                    return install_timed_out(&format!(
-                        "Downloading Node did not finish within {}s.",
-                        INSTALL_TIMEOUT.as_secs()
-                    ));
-                }
+        ) => match crate::acp::node::download(&app_dir, Some(INSTALL_TIMEOUT)).await {
+            Ok(node) => node,
+            Err(crate::acp::node::NodeError::FetchTimedOut(limit)) => {
+                return install_timed_out(&format!(
+                    "Downloading Node did not finish within {}s.",
+                    limit.as_secs()
+                ));
             }
-        }
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "node_download_failed",
+                    format!("Couldn't download Node: {e}"),
+                );
+            }
+        },
         Err(e) => {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,

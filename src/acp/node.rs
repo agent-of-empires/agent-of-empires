@@ -28,6 +28,8 @@ pub enum NodeError {
         found: String,
         min: u32,
     },
+    #[error("downloading Node did not finish within {}s", .0.as_secs())]
+    FetchTimedOut(Duration),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -252,8 +254,13 @@ fn pinned_for(platform: NodePlatform) -> Option<&'static PlatformTarball> {
 }
 
 /// Download the pinned Node tarball from nodejs.org/dist and extract
-/// to the bundled location.
-pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
+/// to the bundled location. `fetch_timeout` bounds only the network fetch;
+/// verification and extraction run on a blocking thread and are awaited to
+/// completion, so a caller holding a lock still owns the directory until they stop.
+pub async fn download(
+    app_dir: &Path,
+    fetch_timeout: Option<Duration>,
+) -> Result<ResolvedNode, NodeError> {
     let platform = detect_platform();
     let tarball = pinned_for(platform).ok_or_else(|| {
         warn!(
@@ -271,8 +278,23 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     );
     info!(target: "acp.node", url = %url, "downloading Node runtime");
 
-    let bytes = reqwest::Client::new()
-        .get(&url)
+    let fetch = fetch_tarball(&url);
+    let bytes = match fetch_timeout {
+        Some(limit) => tokio::time::timeout(limit, fetch)
+            .await
+            .map_err(|_| NodeError::FetchTimedOut(limit))??,
+        None => fetch.await?,
+    };
+
+    let app_dir = app_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || install_tarball(&app_dir, tarball, &bytes))
+        .await
+        .map_err(|e| NodeError::Io(std::io::Error::other(e)))?
+}
+
+async fn fetch_tarball(url: &str) -> Result<Vec<u8>, NodeError> {
+    let body = reqwest::Client::new()
+        .get(url)
         .send()
         .await
         .map_err(|e| NodeError::Io(std::io::Error::other(format!("fetch: {e}"))))?
@@ -281,8 +303,15 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
         .bytes()
         .await
         .map_err(|e| NodeError::Io(std::io::Error::other(format!("body: {e}"))))?;
+    Ok(body.into())
+}
 
-    let actual = sha256_hex(&bytes);
+fn install_tarball(
+    app_dir: &Path,
+    tarball: &PlatformTarball,
+    bytes: &[u8],
+) -> Result<ResolvedNode, NodeError> {
+    let actual = sha256_hex(bytes);
     if !actual.eq_ignore_ascii_case(tarball.sha256) {
         return Err(NodeError::Io(std::io::Error::other(format!(
             "Node tarball SHA-256 mismatch: expected {} got {}",
@@ -291,16 +320,13 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     }
     info!(target: "acp.node", "downloaded {} bytes; SHA-256 verified", bytes.len());
 
-    // Extract under app_dir/acp/.
     let acp_dir = app_dir.join("acp");
     std::fs::create_dir_all(&acp_dir)?;
 
-    let cursor = std::io::Cursor::new(bytes);
-    let xz_decoder = xz2::read::XzDecoder::new(cursor);
+    let xz_decoder = xz2::read::XzDecoder::new(bytes);
     let mut archive = tar::Archive::new(xz_decoder);
     archive.unpack(&acp_dir)?;
 
-    // Move/rename the extracted dir to the stable name.
     let extracted = acp_dir.join(format!("node-v{}-{}", PINNED_NODE_VERSION, tarball.slug));
     let stable = acp_dir.join(format!("node-v{}", PINNED_NODE_VERSION));
     if stable.exists() {
