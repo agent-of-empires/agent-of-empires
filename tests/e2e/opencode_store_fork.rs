@@ -625,7 +625,7 @@ fn opencode_host_launch_preserves_login_or_managed_environment() {
             h.set_env("OPENCODE_DISABLE_CHANNEL_DB", "0");
         }
         h.append_config(&format!(
-            "[session]\nagent_status_hooks=false\nsmart_rename=false\nname_agent_session=false\nopencode_preassign_session_id=false\ninherit_host_environment={inherit}",
+            "[session]\nagent_hooks=false\nsmart_rename=false\nname_agent_session=false\nopencode_preassign_session_id=false\ninherit_host_environment={inherit}",
         ));
         let bin = h.home_path().join("bin=tag");
         fs::create_dir(&bin).unwrap();
@@ -811,9 +811,7 @@ fn opencode_legacy_fork_adoption_uses_the_prepared_strategy() {
     require_tmux!();
     require_python3!();
     let mut h = TuiTestHarness::new("opencode_prepared_fork");
-    h.append_config(
-        "[session]\nagent_status_hooks=false\nsmart_rename=false\nname_agent_session=false",
-    );
+    h.append_config("[session]\nagent_hooks=false\nsmart_rename=false\nname_agent_session=false");
     let database = seed_store(&h);
     rusqlite::Connection::open(&database)
         .unwrap()

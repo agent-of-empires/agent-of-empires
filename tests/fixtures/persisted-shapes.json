@@ -1,5 +1,5 @@
 {
-  "current_version": 72,
+  "current_version": 73,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -241,7 +241,7 @@
         "agent_extra_args": {
           "claude": "string"
         },
-        "agent_status_hooks": "boolean",
+        "agent_hooks": "boolean",
         "auto_resume_on_restart": "boolean",
         "auto_stop_idle_secs": "number",
         "click_action": "string",

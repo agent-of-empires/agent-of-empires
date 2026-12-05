@@ -1901,7 +1901,7 @@ mod tests {
                     "session.agent_command_override",
                     "session.custom_agents",
                     "session.agent_detect_as",
-                    "session.agent_status_hooks",
+                    "session.agent_hooks",
                 ][..],
             ),
             (
