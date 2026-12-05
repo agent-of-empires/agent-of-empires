@@ -5653,7 +5653,6 @@ mod tests {
                 Some(cut_with),
             )
             .await
-            .ok()
             .expect("the turn is delivered");
         service.acp_supervisor.test_flush_worker_commands(id).await;
         assert_eq!(*recorded.lock().unwrap(), ["prompt"]);

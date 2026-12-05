@@ -229,11 +229,13 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// A fake worker whose runner write fails for every named cancel.
-    pub(crate) async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
+    pub(crate) async fn test_insert_worker_cancel_write_fails(
+        &self,
+        row: &crate::session::Instance,
+    ) {
         let (client, _tx) =
-            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{session_id}")));
-        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
-            .await;
+            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{}", row.id)));
+        self.test_install_native_fixture(row, client).await;
     }
 
     /// A fake worker whose command loop records every command it receives.
@@ -258,6 +260,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             AcpSessionId(format!("acp-{}", row.id)),
             Arc::clone(&prompts),
         );
+        self.test_install_native_fixture(row, client).await;
+        prompts
+    }
+
+    async fn test_install_native_fixture(&self, row: &crate::session::Instance, client: AcpClient) {
         client.test_observe_native_ready();
         let lease = self
             .test_install_handle(&row.id, client, WorkerKind::Stdio, None)
@@ -271,7 +278,6 @@ impl<S: BroadcastSink> Supervisor<S> {
             namespace: None,
             native_scope: Some(scope),
         }));
-        prompts
     }
 
     pub(crate) async fn test_insert_classified_worker(

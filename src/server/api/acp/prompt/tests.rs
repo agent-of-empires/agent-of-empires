@@ -366,6 +366,11 @@ async fn state_with_live_turn(id: &str) -> Arc<AppState> {
 
 async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppState> {
     let state = structured_state(id, false).await;
+    seed_turn(&state, id, generation, ordinal);
+    state
+}
+
+fn seed_turn(state: &AppState, id: &str, generation: u64, ordinal: u64) {
     let at = crate::time::Timestamp::now().as_millis();
     for (seq, event) in [
         (
@@ -394,7 +399,6 @@ async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppStat
             .record_at(id, seq, &event, at)
             .expect("seed the live turn");
     }
-    state
 }
 
 async fn json_body(response: Response) -> serde_json::Value {
@@ -736,26 +740,15 @@ async fn a_named_cancel_whose_runner_write_fails_is_a_503_not_a_stale_target() {
     let state = structured_state(&id, false).await;
     state
         .acp_supervisor
-        .test_insert_worker_cancel_write_fails(&id)
+        .test_insert_worker_cancel_write_fails(&state.instances.read().await[0])
         .await;
     let live = state.acp_supervisor.test_turns(&id).await.begin_for_test();
-    state
-        .acp_event_store
-        .record_at(
-            &id,
-            1,
-            &Event::TurnStarted {
-                generation: live.generation,
-                ordinal: live.ordinal,
-            },
-            crate::time::Timestamp::now().as_millis(),
-        )
-        .unwrap();
+    seed_turn(&state, &id, live.generation, live.ordinal);
     let responses = [
-        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(2))
             .await
             .into_response(),
-        acp_cancel_turn(State(state.clone()), Path((id.clone(), 1)))
+        acp_cancel_turn(State(state.clone()), Path((id.clone(), 2)))
             .await
             .into_response(),
     ];
@@ -2236,13 +2229,6 @@ async fn a_dropped_prompt_keeps_admission_order_through_its_claim() {
         .unwrap();
         let id = format!("sess-claim-order-{diff}");
         let state = structured_state(&id, true).await;
-        let storage = crate::session::Storage::new_unwatched("default").unwrap();
-        storage
-            .update(|instances, _| {
-                instances.push(structured_instance(&id, true));
-                Ok(())
-            })
-            .unwrap();
         let prompts = state
             .acp_supervisor
             .test_insert_worker_prompt_recording(&state.instances.read().await[0])

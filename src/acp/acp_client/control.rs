@@ -2236,7 +2236,10 @@ mod tests {
             peer.client.connection_state.loss().unwrap().cause,
             crate::acp::state::AcpConnectionCause::ForwardPumpEnded
         );
-        peer.client.cancel().await.unwrap();
+        assert!(matches!(
+            peer.client.cancel().await,
+            Err(AcpError::ConnectionUnavailable(_))
+        ));
         assert!(matches!(
             peer.client.prompt(serde_json::json!({})).await,
             Err(AcpError::ConnectionUnavailable(_))
