@@ -10329,70 +10329,74 @@ async fn persist_session_update_surfaces_storage_error() {
     assert!(result.is_err(), "a storage failure must surface as Err");
 }
 
-// Group edit (#1726): only the persisted instance's group_path changes; the
-// groups Vec is left alone, since the group list is derived from instance
-// group_path exactly as in create_session.
 #[tokio::test]
 #[serial_test::serial]
-async fn group_edit_set_and_clear_round_trip_to_disk() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let _ = crate::session::get_app_dir().expect("isolated app dir");
+async fn group_move_rechecks_the_choice_against_the_stored_rows() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, GroupLocation, RUNTIME_EPOCH_HEADER};
+    use crate::server::test_support::{build_test_app_state, refresh_canonical_metadata_for_test};
 
-    let profile = "group-edit";
-    let storage = Storage::new_unwatched(profile).unwrap();
-    let seed = make_test_instance(); // seeded in "work/projects"
-    let id = seed.id.clone();
-    storage
-        .update(|instances, _groups| {
-            instances.push(seed.clone());
-            Ok(())
-        })
-        .unwrap();
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("Selected", "/tmp/group-move");
+    row.source_profile = "default".into();
+    let mut peer = Instance::new("Other", "/tmp/group-peer");
+    peer.source_profile = "default".into();
+    let id = row.id.clone();
+    let storage = Storage::new_unwatched("default")?;
+    storage.update(|rows, groups| {
+        rows.extend([row.clone(), peer.clone()]);
+        groups.push(crate::session::Group::new("existing", "existing"));
+        Ok(())
+    })?;
+    let state = build_test_app_state(vec![row, peer]);
+    refresh_canonical_metadata_for_test(&state).await;
+    let snapshot = state.runtime.publish(&state).await?;
+    assert!(snapshot
+        .value
+        .contents
+        .sessions
+        .iter()
+        .any(|row| row.id == id && row.title == "Selected"));
+    storage.update(|rows, _| {
+        rows[0].title = "Renamed on disk".into();
+        rows[1].title = "Selected".into();
+        Ok(())
+    })?;
+    let groups = storage.sessions_path().with_file_name("groups.json");
+    let before = (
+        std::fs::read(storage.sessions_path())?,
+        std::fs::read(&groups)?,
+    );
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(RUNTIME_EPOCH_HEADER, snapshot.value.cursor.epoch.parse()?);
 
-    // Move to a brand-new group.
-    let set_id = id.clone();
-    persist_session_update(
-        profile.to_string(),
-        "group update",
-        crate::file_watch::FileWatchService::noop(),
-        move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == set_id) {
-                apply_session_group(inst, "team/alpha".to_string());
-            }
-        },
+    let refusal = update_session_group(
+        State(state),
+        Path(id),
+        headers,
+        Ok(Json(UpdateGroupBody::Move {
+            destination: GroupLocation {
+                profile: "default".into(),
+                path: "team/new".into(),
+            },
+            identifier: "Selected".into(),
+        })),
     )
     .await
-    .expect("set should succeed");
+    .into_response();
 
-    let reloaded = Storage::new_unwatched(profile).unwrap().load().unwrap();
+    assert_eq!(refusal.status(), StatusCode::CONFLICT);
     assert_eq!(
-        reloaded.iter().find(|i| i.id == id).unwrap().group_path,
-        "team/alpha",
-        "group must move to the new path on disk"
+        refusal.headers()["aoe-error-code"],
+        ApiErrorCode::StaleTarget.as_str()
     );
-
-    // Clear to ungrouped via the empty-string sentinel.
-    let clear_id = id.clone();
-    persist_session_update(
-        profile.to_string(),
-        "group update",
-        crate::file_watch::FileWatchService::noop(),
-        move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == clear_id) {
-                apply_session_group(inst, String::new());
-            }
-        },
-    )
-    .await
-    .expect("clear should succeed");
-
-    let reloaded = Storage::new_unwatched(profile).unwrap().load().unwrap();
     assert_eq!(
-        reloaded.iter().find(|i| i.id == id).unwrap().group_path,
-        "",
-        "empty string must clear the group on disk"
+        (
+            std::fs::read(storage.sessions_path())?,
+            std::fs::read(&groups)?
+        ),
+        before
     );
+    Ok(())
 }
 
 // --- #2066: web-API on_create hook trust + execution ---

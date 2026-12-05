@@ -402,6 +402,13 @@ async fn run(
             let profile = cli.profile.as_deref().unwrap_or_default();
             return exit_zero(cli::add::run(profile, *args).await);
         }
+        Some(Commands::Group {
+            command: command @ cli::group::GroupCommands::Move(_),
+        }) => {
+            return exit_zero(
+                cli::group::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            );
+        }
         Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
         Some(Commands::Session {
             command:

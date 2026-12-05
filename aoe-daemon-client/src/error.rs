@@ -25,7 +25,7 @@ pub enum ApiErrorCode {
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
-    /// A turn-conditioned cancel or stop named a turn that is no longer the live one.
+    /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,

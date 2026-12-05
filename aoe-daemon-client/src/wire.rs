@@ -392,7 +392,8 @@ pub struct AttachProjectOutcome {
     pub worker: AttachedWorkerOutcome,
 }
 
-/// Persisted group identity; empty paths and synthetic sidebar sections are invalid.
+/// A profile-scoped group path. A Session move can use an empty path to clear its group.
+/// Registry operations require an explicit path, not a synthetic sidebar section.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GroupLocation {
     pub profile: String,
@@ -1080,10 +1081,67 @@ pub struct UpdateUnreadBody {
     pub unread: bool,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum UpdateGroupBody {
+    /// Assign an implicit group without writing the group registry.
+    Assign { group: String },
+    /// Retain the destination in the registry after its last Session leaves.
+    /// The distinct payload makes older Daemons reject rather than assign implicitly.
+    Move {
+        destination: GroupLocation,
+        identifier: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for UpdateGroupBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Request {
+            // Decode `group` directly so legacy requests keep field-specific errors.
+            #[serde(default, deserialize_with = "present_group")]
+            group: Option<String>,
+            #[serde(flatten)]
+            move_fields: MoveFields,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum MoveFields {
+            Move {
+                destination: GroupLocation,
+                identifier: String,
+            },
+            Other {},
+        }
+
+        fn present_group<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<String>, D::Error> {
+            String::deserialize(deserializer).map(Some)
+        }
+
+        let Request { group, move_fields } = Request::deserialize(deserializer)?;
+        match (group, move_fields) {
+            (Some(group), _) => Ok(Self::Assign { group }),
+            (
+                None,
+                MoveFields::Move {
+                    destination,
+                    identifier,
+                },
+            ) => Ok(Self::Move {
+                destination,
+                identifier,
+            }),
+            (None, MoveFields::Other {}) => Err(serde::de::Error::missing_field("group")),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-pub struct UpdateGroupBody {
-    /// Empty means ungrouped; nonempty paths create an implicit group.
-    pub group: String,
+pub struct MoveSessionGroupOutcome {
+    pub previous_group: String,
 }
 
 #[derive(Serialize, Deserialize)]

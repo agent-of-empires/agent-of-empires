@@ -1092,33 +1092,33 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
     restart_session(profile, SessionIdArgs { identifier }).await
 }
 
-/// Picks one row from the Daemon's rows, then checks its runtime is ready.
+/// Picks from the Daemon's rows after checking runtime readiness.
 /// `profile` narrows the rows; `None` searches every profile.
-async fn daemon_row(
+pub(super) async fn daemon_row<R>(
     profile: Option<&str>,
-    pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
-) -> Result<(DaemonClient, RuntimeInfo, SessionResponse)> {
+    pick: impl FnOnce(&[SessionResponse]) -> Result<R>,
+) -> Result<(DaemonClient, RuntimeInfo, R)> {
     let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
     row_from_snapshot(client.daemon_client().await?, profile, pick).await
 }
 
 /// Reads the row from a snapshot bound to the checked epoch, so a replaced Daemon fails the read.
-async fn row_from_snapshot(
+async fn row_from_snapshot<R>(
     daemon: DaemonClient,
     profile: Option<&str>,
-    pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
-) -> Result<(DaemonClient, RuntimeInfo, SessionResponse)> {
+    pick: impl FnOnce(&[SessionResponse]) -> Result<R>,
+) -> Result<(DaemonClient, RuntimeInfo, R)> {
     let info = daemon.runtime_info().await?;
     let (_, row) = snapshot_row(&daemon, &info, profile, pick).await?;
     Ok((daemon, info, row))
 }
 
-async fn snapshot_row(
+async fn snapshot_row<R>(
     daemon: &DaemonClient,
     info: &RuntimeInfo,
     profile: Option<&str>,
-    pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
-) -> Result<(crate::daemon::RuntimeCursor, SessionResponse)> {
+    pick: impl FnOnce(&[SessionResponse]) -> Result<R>,
+) -> Result<(crate::daemon::RuntimeCursor, R)> {
     anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime is not ready"
