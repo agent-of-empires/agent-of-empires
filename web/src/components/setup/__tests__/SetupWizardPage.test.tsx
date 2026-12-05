@@ -145,6 +145,23 @@ it("a Project added during setup becomes where the first session starts", async 
   await waitFor(() => expect(patches).toContainEqual({ project_path: "/src/app" }));
 });
 
+it("a failed save of the added Project's folder is reported, and the wizard waits for it", async () => {
+  let release!: () => void;
+  server.use(
+    http.post("*/api/projects", () => HttpResponse.json({ ok: true })),
+    http.patch("*/api/setup", async () => {
+      await new Promise<void>((r) => (release = r));
+      return HttpResponse.json({ message: "disk full" }, { status: 500 });
+    }),
+  );
+  renderPage(status(["agents"]), "/setup?step=project");
+  fireEvent.click(await screen.findByRole("button", { name: "Pick /src/app" }));
+  await waitFor(() => expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true));
+  release();
+  expect((await screen.findByRole("alert")).textContent).toMatch(/disk full|Couldn't save this Project/);
+  await waitFor(() => expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false));
+});
+
 it("Start session locks Go to dashboard while it saves", async () => {
   let release!: () => void;
   server.use(
@@ -166,13 +183,14 @@ it.each([
   { name: "a Project step kept at its defaults", project: { configured: true, confirmed: true }, scratch: true },
   { name: "a registered Project", project: { configured: true }, scratch: false },
 ])("with $name, Start session starts in a scratch folder only when there is no repo", async ({ project, scratch }) => {
+  // A repo with no recorded folder opens the form's picker rather than a remembered project.
   const current = status(["agents"]);
   current.steps = current.steps.map((s) => (s.key === "project" ? { ...s, ...project } : s));
   const { onLeave } = renderPage(current, "/setup?step=first_session");
   expect(screen.queryByText(/starts in a scratch folder/) !== null).toBe(scratch);
   fireEvent.click(await enabled("Start session"));
   await waitFor(() => expect(onLeave).toHaveBeenCalled());
-  expect(onLeave).toHaveBeenCalledWith(scratch ? { scratch: true } : { path: undefined });
+  expect(onLeave).toHaveBeenCalledWith(scratch ? { scratch: true } : { initialTab: "recent" });
 });
 
 it("the first-session step points to the host for hook approval instead of granting it", async () => {

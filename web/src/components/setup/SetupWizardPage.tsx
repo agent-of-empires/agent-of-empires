@@ -219,7 +219,13 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         current = (await refresh()) ?? status;
       }
       if (step.key === "first_session") {
-        await finish(current, scratch ? { scratch: true } : { path: status.project_path });
+        // With a repo but no recorded folder, the form opens on its picker, never a remembered project.
+        const prefill: WizardPrefill = scratch
+          ? { scratch: true }
+          : status.project_path
+            ? { path: status.project_path }
+            : { initialTab: "recent" };
+        await finish(current, prefill);
         return;
       }
       // Next on an optional step keeps its defaults, which counts as set up.
@@ -373,8 +379,15 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
               <ProjectStep
                 profile={profile}
                 onAdded={(path) =>
-                  // The first session starts in the Project added here.
-                  void updateSetup({ project_path: path }).then(() => markConfigured("project"))
+                  // The first session starts in the Project added here; Start session waits for the save.
+                  void run(async () => {
+                    const result = await updateSetup({ project_path: path });
+                    if (!result.ok) {
+                      setError(result.message ?? "Couldn't save this Project as the first session's folder.");
+                      return;
+                    }
+                    await markConfigured("project");
+                  })
                 }
               />
             )}
