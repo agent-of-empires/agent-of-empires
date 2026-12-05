@@ -58,7 +58,8 @@ struct SetupInputs {
     telemetry_answered: bool,
     agent_installed: bool,
     project_exists: bool,
-    /// A registered Project is a git repository; a Project can be a plain folder.
+    /// A registered Project or the first session's folder is a git repository; either
+    /// can be a plain folder.
     repo_exists: bool,
     session_exists: bool,
     container_runtime: bool,
@@ -128,7 +129,7 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
     let confirmed = known_steps(&app.setup_confirmed_steps);
     STEPS
         .iter()
-        .filter(|(key, _)| step_applies(key, inputs, app))
+        .filter(|(key, _)| step_applies(key, inputs))
         .map(|(key, required)| {
             // A required step is only ever done by being configured.
             let from_config = step_configured(key, inputs);
@@ -146,9 +147,9 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
 
 /// Worktrees need a repo and Sandbox a container runtime; a step whose settings
 /// were already changed stays so they can be changed back.
-fn step_applies(key: &str, inputs: &SetupInputs, app: &AppStateConfig) -> bool {
+fn step_applies(key: &str, inputs: &SetupInputs) -> bool {
     let usable = match key {
-        "worktrees" => inputs.repo_exists || app.setup_project_path.is_some(),
+        "worktrees" => inputs.repo_exists,
         "sandbox" => inputs.container_runtime,
         _ => true,
     };
@@ -187,7 +188,7 @@ struct Existing {
     sessions: bool,
 }
 
-fn load_inputs(profile: &str, existing: Existing) -> SetupInputs {
+fn load_inputs(profile: &str, existing: Existing, first_session: Option<&str>) -> SetupInputs {
     // Typed, so a value `Config` rejects counts as unset rather than configured.
     let config = crate::session::Config::load_or_warn();
     SetupInputs {
@@ -195,10 +196,15 @@ fn load_inputs(profile: &str, existing: Existing) -> SetupInputs {
             || crate::telemetry::do_not_track(),
         agent_installed: !detect_agents(profile).available_list().is_empty(),
         project_exists: !existing.project_paths.is_empty(),
-        repo_exists: existing.project_paths.iter().any(|path| {
-            let path = std::path::PathBuf::from(path);
-            crate::git::GitWorktree::is_git_repo(&path.canonicalize().unwrap_or(path))
-        }),
+        repo_exists: existing
+            .project_paths
+            .iter()
+            .map(String::as_str)
+            .chain(first_session)
+            .any(|path| {
+                let path = std::path::PathBuf::from(path);
+                crate::git::GitWorktree::is_git_repo(&path.canonicalize().unwrap_or(path))
+            }),
         session_exists: existing.sessions,
         container_runtime: container_runtime_on_path(),
         config: toml::Table::try_from(&config).unwrap_or_default(),
@@ -266,7 +272,7 @@ pub async fn get_setup(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<SetupStatus> {
         let app = AppStateConfig::load()?;
-        let inputs = load_inputs(&profile, existing);
+        let inputs = load_inputs(&profile, existing, app.setup_project_path.as_deref());
         Ok(SetupStatus {
             finished: app.setup_finished,
             deferred: app.setup_deferred,
@@ -343,7 +349,7 @@ pub async fn patch_setup(
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<(), String>> {
         if patch.finished == Some(true) {
-            if let Some(key) = open_required_step(&load_inputs(&profile, existing)) {
+            if let Some(key) = open_required_step(&load_inputs(&profile, existing, None)) {
                 return Ok(Err(format!("setup step '{key}' is required")));
             }
         }
@@ -483,11 +489,6 @@ mod tests {
             ..with_folder
         };
         assert_eq!(keys(&with_repo, &none), ["worktrees", "sandbox"]);
-        let handed_off = AppStateConfig {
-            setup_project_path: Some("/src/app".into()),
-            ..Default::default()
-        };
-        assert_eq!(keys(&bare, &handed_off), ["worktrees"]);
         let changed = SetupInputs {
             container_runtime: false,
             ..inputs("[worktree]\nenabled = true\n[sandbox]\nenabled_by_default = true\n")
