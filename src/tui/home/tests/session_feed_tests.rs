@@ -1711,7 +1711,8 @@ fn check_recovery_handoff(replace_generation: bool) {
     use crate::daemon::{RuntimeCursor, TerminalTarget, TerminalTargetStatus};
     use crate::session::{PaneObservation, PanePresence};
     use crate::tmux::test_helpers::{
-        only_pane_id, require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+        only_pane_id, require_tmux, settle_server, wait_for_pane_command, wait_for_pane_shell,
+        TmuxTestSession,
     };
     use crate::tui::home::live_send::LiveSendTarget;
 
@@ -1777,7 +1778,7 @@ fn check_recovery_handoff(replace_generation: bool) {
             .status()
             .unwrap()
             .success());
-        wait_for_pane_command(&pane, "sh");
+        wait_for_pane_shell(&pane);
         assert_eq!(only_pane_id(name), pane);
     }
     std::sync::Arc::make_mut(&mut snapshot).cursor.revision = 2;
