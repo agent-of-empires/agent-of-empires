@@ -1081,7 +1081,7 @@ pub struct UpdateUnreadBody {
     pub unread: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 pub enum UpdateGroupBody {
     /// Assign an implicit group without writing the group registry.
@@ -1092,6 +1092,51 @@ pub enum UpdateGroupBody {
         destination: GroupLocation,
         identifier: String,
     },
+}
+
+impl<'de> Deserialize<'de> for UpdateGroupBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Request {
+            // Decode `group` directly so legacy requests keep field-specific errors.
+            #[serde(default, deserialize_with = "present_group")]
+            group: Option<String>,
+            #[serde(flatten)]
+            move_fields: MoveFields,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum MoveFields {
+            Move {
+                destination: GroupLocation,
+                identifier: String,
+            },
+            Other {},
+        }
+
+        fn present_group<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<String>, D::Error> {
+            String::deserialize(deserializer).map(Some)
+        }
+
+        let Request { group, move_fields } = Request::deserialize(deserializer)?;
+        match (group, move_fields) {
+            (Some(group), _) => Ok(Self::Assign { group }),
+            (
+                None,
+                MoveFields::Move {
+                    destination,
+                    identifier,
+                },
+            ) => Ok(Self::Move {
+                destination,
+                identifier,
+            }),
+            (None, MoveFields::Other {}) => Err(serde::de::Error::missing_field("group")),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

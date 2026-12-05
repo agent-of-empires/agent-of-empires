@@ -2768,10 +2768,20 @@ async fn cli_group_move_keeps_empty_groups_in_the_selected_profile() {
         .build()
         .unwrap();
     let url = format!("http://localhost/api/sessions/{id}/group");
+    let invalid = http
+        .patch(&url)
+        .json(&json!({"group": 42}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let diagnostic = invalid.text().await.unwrap();
+    assert!(diagnostic.contains("group: invalid type"), "{diagnostic}");
+
     for (group, count) in [("web/temporary", Some(1)), ("", None)] {
         let response = http
             .patch(&url)
-            .json(&json!({"group": group}))
+            .json(&json!({"group": group, "destination": 42}))
             .send()
             .await
             .unwrap();
@@ -2794,6 +2804,31 @@ async fn cli_group_move_keeps_empty_groups_in_the_selected_profile() {
     let groups_before = std::fs::read(work.join("groups.json")).ok();
     let move_body =
         json!({"destination": {"profile": "work", "path": "refused"}, "identifier": &id});
+    let destination = r#"{"profile":"work","path":"refused"}"#;
+    for body in [
+        format!(
+            r#"{{"identifier":"{id}","destination":{destination},"destination":{destination}}}"#
+        ),
+        format!(r#"{{"identifier":"{id}","identifier":"{id}","destination":{destination}}}"#),
+        format!(
+            r#"{{"identifier":"{id}","destination":{{"profile":"work","path":"refused","path":"other"}}}}"#
+        ),
+        format!(r#"{{"group":42,"identifier":"{id}","destination":{destination}}}"#),
+    ] {
+        let response = http
+            .patch(&url)
+            .header(RUNTIME_EPOCH_HEADER, &epoch)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+    }
     for request_epoch in [None, Some("stale-epoch")] {
         let mut request = http.patch(&url).json(&move_body);
         if let Some(epoch) = request_epoch {

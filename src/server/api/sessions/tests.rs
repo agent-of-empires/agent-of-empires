@@ -10329,6 +10329,76 @@ async fn persist_session_update_surfaces_storage_error() {
     assert!(result.is_err(), "a storage failure must surface as Err");
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn group_move_rechecks_the_choice_against_the_stored_rows() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, GroupLocation, RUNTIME_EPOCH_HEADER};
+    use crate::server::test_support::{build_test_app_state, refresh_canonical_metadata_for_test};
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("Selected", "/tmp/group-move");
+    row.source_profile = "default".into();
+    let mut peer = Instance::new("Other", "/tmp/group-peer");
+    peer.source_profile = "default".into();
+    let id = row.id.clone();
+    let storage = Storage::new_unwatched("default")?;
+    storage.update(|rows, groups| {
+        rows.extend([row.clone(), peer.clone()]);
+        groups.push(crate::session::Group::new("existing", "existing"));
+        Ok(())
+    })?;
+    let state = build_test_app_state(vec![row, peer]);
+    refresh_canonical_metadata_for_test(&state).await;
+    let snapshot = state.runtime.publish(&state).await?;
+    assert!(snapshot
+        .value
+        .contents
+        .sessions
+        .iter()
+        .any(|row| row.id == id && row.title == "Selected"));
+    storage.update(|rows, _| {
+        rows[0].title = "Renamed on disk".into();
+        rows[1].title = "Selected".into();
+        Ok(())
+    })?;
+    let groups = storage.sessions_path().with_file_name("groups.json");
+    let before = (
+        std::fs::read(storage.sessions_path())?,
+        std::fs::read(&groups)?,
+    );
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(RUNTIME_EPOCH_HEADER, snapshot.value.cursor.epoch.parse()?);
+
+    let refusal = update_session_group(
+        State(state),
+        Path(id),
+        headers,
+        Ok(Json(UpdateGroupBody::Move {
+            destination: GroupLocation {
+                profile: "default".into(),
+                path: "team/new".into(),
+            },
+            identifier: "Selected".into(),
+        })),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        refusal.headers()["aoe-error-code"],
+        ApiErrorCode::StaleTarget.as_str()
+    );
+    assert_eq!(
+        (
+            std::fs::read(storage.sessions_path())?,
+            std::fs::read(&groups)?
+        ),
+        before
+    );
+    Ok(())
+}
+
 // --- #2066: web-API on_create hook trust + execution ---
 
 /// Write `.agent-of-empires/config.toml` with the given `on_create` hooks
