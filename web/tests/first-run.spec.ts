@@ -82,7 +82,7 @@ test("a fresh install opens the New Session form in the TUI's folder, once", asy
   await page.goto("/");
   const form = page.getByTestId("session-wizard");
   await expect(form).toBeVisible();
-  await expect(form.getByTestId("wizard-project-row")).toContainText("/src/app");
+  await expect(form.getByTestId("wizard-project-row")).toHaveAttribute("title", "/src/app");
   await expect.poll(() => handle.patches).toEqual([{ finished: true }]);
 
   await page.reload();

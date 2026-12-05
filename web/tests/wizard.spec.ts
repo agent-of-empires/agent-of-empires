@@ -969,11 +969,14 @@ test.describe("Sandbox row", () => {
       const w = wizard(page);
       const box = w.getByRole("checkbox", { name: "Pull latest image first" });
       await expect(box).toBeChecked();
+      // More options can push it below a phone's fold; it only has to be reachable.
+      await box.scrollIntoViewIfNeeded();
       await expect(box).toBeInViewport();
       await launch(page);
 
       await expect(w.getByText("Creating session...")).toBeVisible();
-      expect(created[0]!.pull_latest_image).toBe(true);
+      // The button changes as the request starts, before it reaches the route that records it.
+      await expect.poll(() => created[0]?.pull_latest_image).toBe(true);
       release();
 
       const failure = w.getByRole("alert").filter({ hasText: "Couldn't pull the latest image" });
