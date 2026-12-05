@@ -214,6 +214,8 @@ const SCRATCH_PROJECT = "\0scratch";
 const PROGRESS_POLL_MS = 700;
 // The progress route 404s until the create registers, just after the request lands.
 const REGISTER_RETRY_MS = 100;
+// Misses past this many are a failure, not a registration race, and retry at the poll rate.
+const REGISTER_RETRIES = 10;
 // Retries after a dropped connection; the idempotency key makes them join the running create.
 const NETWORK_RETRIES = 3;
 const MAX_RETRY_DELAY_MS = 30_000;
@@ -816,10 +818,12 @@ export function SessionWizard({
     if (!progressKey) return;
     let cancelled = false;
     let named = false;
+    let misses = 0;
     void (async () => {
       while (!cancelled) {
         const p = await fetchNewerProgress(progressKey, !named);
         if (cancelled) return;
+        misses = p ? 0 : misses + 1;
         if (p) {
           lastProgressRef.current = p;
           setProgress(p);
@@ -829,8 +833,8 @@ export function SessionWizard({
             openCreatingRef.current(p.session_id, progressKey);
           }
         }
-        // The route 404s until the create registers, so retry soon.
-        await new Promise((r) => setTimeout(r, named ? PROGRESS_POLL_MS : REGISTER_RETRY_MS));
+        const soon = !named && misses <= REGISTER_RETRIES;
+        await new Promise((r) => setTimeout(r, soon ? REGISTER_RETRY_MS : PROGRESS_POLL_MS));
       }
     })();
     return () => {

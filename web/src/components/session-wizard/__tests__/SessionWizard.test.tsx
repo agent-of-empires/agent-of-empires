@@ -986,6 +986,19 @@ describe("SessionWizard create progress", () => {
     vi.mocked(fetchCreateProgress).mockResolvedValue(null);
   });
 
+  it("slows to the poll rate once the progress route keeps failing", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => vi.useRealTimers());
+    createSession.mockReturnValueOnce(deferred().promise);
+    renderWizard();
+    await launch();
+    await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalled());
+    const before = vi.mocked(fetchCreateProgress).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(7_000);
+    // About 10 quick retries, then one per 700ms; at 100ms throughout it would be about 70.
+    expect(vi.mocked(fetchCreateProgress).mock.calls.length - before).toBeLessThan(25);
+  });
+
   it("a naming answer that lands after the create settled opens nothing", async () => {
     const created = deferred();
     const named = deferred();

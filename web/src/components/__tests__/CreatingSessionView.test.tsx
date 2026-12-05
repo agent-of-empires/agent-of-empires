@@ -36,6 +36,20 @@ describe("CreatingSessionView", () => {
     expect(fetchCreateProgress).toHaveBeenCalledWith("k2");
   });
 
+  it("waits for each answer before asking again", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchCreateProgress.mockReturnValue(new Promise(() => {}));
+      render(<CreatingSessionView sessionId="s1" idempotencyKey="k4" />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(fetchCreateProgress).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says the outcome is unknown and offers Delete once the Daemon has no create behind the row", async () => {
     fetchCreateProgress.mockResolvedValue("create_outcome_unknown");
     const onDelete = vi.fn();
