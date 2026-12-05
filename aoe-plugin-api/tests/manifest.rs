@@ -553,12 +553,12 @@ fn ready_markers_require_api_31_and_reject_unusable_text() {
 }
 
 #[test]
-fn blocked_markers_require_api_32_and_reject_unusable_text() {
+fn blocked_markers_require_api_36_and_reject_unusable_text() {
     let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
                        [agent_integrations.launch]\n\
                        blocked_markers = [\"reached the limit\"]\n";
 
-    let parsed = parse(32, declaration);
+    let parsed = parse(36, declaration);
     let launch = parsed.agent_integrations[0]
         .launch
         .as_ref()
@@ -575,18 +575,20 @@ fn blocked_markers_require_api_32_and_reject_unusable_text() {
         &["reached the limit"]
     );
 
-    let errors = invalid(31, declaration);
+    // API 33 is published without this field, so the floor is a version no
+    // released host advertises.
+    let errors = invalid(35, declaration);
     assert!(
         errors
             .iter()
-            .any(|error| error.contains("blocked_markers requires api_version >= 32")),
+            .any(|error| error.contains("blocked_markers requires api_version >= 36")),
         "{errors:?}"
     );
 
     // A blocked marker is the same kind of value as a ready marker: on-screen
     // text compared against a capture. It holds to the same rules.
     for marker in ["\"\"", "\"  \"", "\"blocked\\u001b[2J\""] {
-        let errors = invalid(32, &declaration.replace("\"reached the limit\"", marker));
+        let errors = invalid(36, &declaration.replace("\"reached the limit\"", marker));
         assert!(
             errors
                 .iter()
@@ -598,7 +600,7 @@ fn blocked_markers_require_api_32_and_reject_unusable_text() {
 
     let too_many: Vec<String> = (0..17).map(|i| format!("\"m{i}\"")).collect();
     let errors = invalid(
-        32,
+        36,
         &declaration.replace(
             "[\"reached the limit\"]",
             &format!("[{}]", too_many.join(", ")),
@@ -611,8 +613,8 @@ fn blocked_markers_require_api_32_and_reject_unusable_text() {
         "{errors:?}"
     );
 
-    // An empty list declares nothing, so it stays valid before API 32.
-    parse(31, &declaration.replace("[\"reached the limit\"]", "[]"));
+    // An empty list declares nothing, so it stays valid before API 36.
+    parse(35, &declaration.replace("[\"reached the limit\"]", "[]"));
 }
 
 #[test]
