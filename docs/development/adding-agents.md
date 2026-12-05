@@ -52,7 +52,7 @@ Evidence may also borrow a diagnostic from the original capture. Extract only th
 
 An agent that shows a persistent mode line under its input box (Claude Code's `⏵⏵ auto mode on`) can declare it in an optional `[mode]` table: `line` is a regex with a named `label` group, matched against each trimmed row below the closing rule under the live `[input_box]` prompt, so a multiline draft isn't read. The closing rule follows the same column-0 rule as `[input_line]`, so an indented rule is a draft row. It needs `[input_box]`. The first non-empty `label` becomes `Detection::mode` and the session's `agent_mode` (see [the API](../api.md)); with no match the field is absent. The mode is read on every capture that reads the screen, whichever rule matches, configured status rules included. It is absent when a poll doesn't read the screen (a plugin owns the status, or the session is stopped, archived or structured, or its container isn't running) and once the pane is back at a shell or has died, whatever status a rule gives it. A poll that skips an unchanged screen keeps the previous mode, unless the pane has died or is back at a shell, and so do a failed capture and a brief tmux outage, as they keep the status. A command-override session keeps its mode at a shell while its pane lives.
 
-**4. Hooks**: for non-Claude formats add an installer in `src/hooks/mod.rs` (see `install_hermes_hooks_with_events`), wire it into `SidecarHooks::install`, and add the agent to `status_hook_env_prefix()` so `AOE_INSTANCE_ID` and `AOE_PROFILE` reach the hook. Without the instance id, hooks write nothing. Use `HookStatus` rather than raw strings, and keep installers pure file IO: any subprocess work belongs in a separate function so `cargo test` cannot mutate a developer's real environment.
+**4. Hooks**: for non-Claude formats add an installer in `src/hooks/mod.rs` (see `install_hermes_hooks_with_events`), wire it into `SidecarHooks::install`, and add the agent to `host_launch_env_prefix()` so `AOE_INSTANCE_ID` and `AOE_PROFILE` reach the hook. Without the instance id, hooks write nothing. Use `HookStatus` rather than raw strings, and keep installers pure file IO: any subprocess work belongs in a separate function so `cargo test` cannot mutate a developer's real environment.
 
 **5. Container mount**: add an `AgentConfigMount` (`tool_name`, `host_rel`, `container_suffix`, `skip_entries`) so the resolved config store is mounted where the containerized binary reads it, and install hooks and session-id sidecars into that mounted store. Declare a sandbox capture context only after this path is proven.
 
@@ -94,7 +94,7 @@ Each `HookEvent` carries:
 | `name` | The agent's event name, e.g. `"PreToolUse"`. |
 | `matcher` | Optional pattern, for events that need one. |
 | `status` | `Some(HookStatus::…)` installs a status writer on this event; `None` is a purely lifecycle event. |
-| `identity_field` | Installs a command that extracts the declared top-level native identity from stdin into the pane-scoped `session_id` sidecar. Use only a field documented upstream. With `status` also set, the identity command runs first, and it stays installed when `agent_status_hooks = false`. |
+| `identity_field` | Installs a command that extracts the declared top-level native identity from stdin into the pane-scoped `session_id` sidecar. Use only a field documented upstream. With `status` also set, the identity command runs first, and it stays installed when `agent_hooks = false`. |
 | `waiting_tools` | Tool names whose invocation blocks on the user for the tool's whole execution (Claude's `AskUserQuestion`). The status writer then inspects the payload's `tool_name` and writes `waiting` instead of the event's status. Pair it with a tool-scoped event that restores the normal status, or the status sticks on `waiting`. |
 
 ### Other formats
@@ -107,7 +107,7 @@ Each `HookEvent` carries:
 
 ## Common pitfalls
 
-- **Missing `status_hook_env_prefix`**: without `AOE_INSTANCE_ID` hooks write nothing. Test by sending a message and checking `/tmp/aoe-hooks-$(id -u)/*/status` on the host, or `/tmp/aoe-hooks/*/status` inside the sandbox.
+- **Missing `host_launch_env_prefix`**: without `AOE_INSTANCE_ID` hooks write nothing. Test by sending a message and checking `/tmp/aoe-hooks-$(id -u)/*/status` on the host, or `/tmp/aoe-hooks/*/status` inside the sandbox.
 - **Sandbox hooks are separate**: host installation skips containers, so wire into `build_container_config` too.
 - **Waiting status needs its own event**: not every agent exposes an approval event. Document the gap and consider filing upstream.
 - **Sidebar quick permission response**: the TUI's `a` / `A` action needs each agent's exact keystroke sequence, not detection. Set `AgentDef.permission_response` only once you have confirmed by hand how the agent's prompt is answered (bare digit, arrow plus Enter, no assumed trailing Enter). Set `allow_always: None` when the prompt offers no "don't ask again" choice, and leave the whole field `None` until verified: the action then tells the user the agent is not supported yet.

@@ -150,7 +150,7 @@ pub(crate) fn install_codex_hooks_with_preserved_state(
     })
 }
 
-/// Remove AoE status hooks from Codex's `config.toml`.
+/// Remove AoE agent hooks from Codex's `config.toml`.
 pub fn uninstall_codex_hooks(config_path: &Path) -> Result<bool> {
     if !config_path.exists() {
         return Ok(false);
@@ -340,7 +340,7 @@ fn codex_hooks_feature_is_disabled(config: &DocumentMut, config_path: &Path) -> 
         .is_some_and(|enabled| !enabled);
     if disabled {
         tracing::warn!(target: "hooks.install",
-            "Codex hooks are explicitly disabled in {}; skipping AoE status hooks",
+            "Codex hooks are explicitly disabled in {}; skipping AoE agent hooks",
             config_path.display()
         );
     }
