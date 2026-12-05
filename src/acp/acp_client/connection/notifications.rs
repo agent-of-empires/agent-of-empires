@@ -4,7 +4,7 @@
 use super::subagents::BackgroundReport;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
-use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord};
+use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::v1::schema::{
     ContentBlock, SessionId, SessionNotification, SessionUpdate,
@@ -28,6 +28,7 @@ use crate::acp::acp_client::tool_context::{
     ToolContextCache,
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
+use crate::acp::acp_client::turns::TurnTracker;
 use crate::acp::acp_client::update_events::{
     lifecycle_events, map_update_to_events, qualify_compaction_id, restored_wake_tool_event,
     AgentMessageDedup, CompactionFold, CompactionTracker,
@@ -75,6 +76,7 @@ pub(super) struct Shared {
     pub(super) prompt_epoch: AtomicU64,
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
+    pub(super) turns: Arc<TurnTracker>,
     /// Reset epochs (unix seconds) per rejected quota window. Cleared at each
     /// prompt and drained when a turn parks; a window that later reports a
     /// non-rejected status is removed (#3028, #3152).
@@ -145,6 +147,7 @@ impl Shared {
             prompt_epoch: AtomicU64::new(0),
             lifecycle_tx,
             between_prompt: BetweenPromptTracker::default(),
+            turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             cancel_deadline: state.cancel_deadline.clone(),
             #[cfg(test)]
@@ -193,18 +196,38 @@ impl Shared {
             )
             .await;
         } else {
-            self.arm_for_subagent_activity();
+            self.arm_for_subagent_activity().await;
         }
     }
 
-    pub(super) fn arm_for_subagent_activity(&self) {
-        self.between_prompt.observe(
+    pub(super) async fn arm_for_subagent_activity(&self) {
+        let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
+        let armed = self.between_prompt.observe(
             Some(&LifecycleSignal::SubagentActivity),
             None,
             now_ms(),
-            self.adopted_turn_active.load(Ordering::Relaxed),
+            adopted,
             &self.terminal_claim,
         );
+        if armed && !adopted {
+            self.start_turn().await;
+        }
+    }
+
+    /// Records a new turn and publishes its start, so it precedes the turn's
+    /// first event.
+    pub(super) async fn start_turn(&self) -> TurnIdentity {
+        let identity = self.turns.begin();
+        // An adopted turn inherits the cancel grace its predecessor armed.
+        if self.cancel_deadline.lock().unwrap().is_some() {
+            self.turns.begin_cancel(None);
+        }
+        self.emit(Event::TurnStarted {
+            generation: identity.generation,
+            ordinal: identity.ordinal,
+        })
+        .await;
+        identity
     }
 
     pub(super) async fn emit(&self, event: Event) {
@@ -220,7 +243,15 @@ impl Shared {
     }
 
     /// A claimed terminal must reach the drain even if SDK teardown cancels its caller.
-    pub(super) async fn publish_terminal(&self, reason: String, preceding: Vec<Event>) {
+    /// `owner` is the turn this terminal ends, read before a newer turn could begin.
+    pub(super) async fn publish_terminal(
+        &self,
+        owner: Option<TurnIdentity>,
+        reason: String,
+        preceding: Vec<Event>,
+    ) {
+        // Ended before `Stopped` is visible, so no cancel can claim a finished turn.
+        self.turns.end(owner);
         self.observe_turn_text(&Event::Stopped {
             reason: reason.clone(),
         });
@@ -472,12 +503,13 @@ impl Shared {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
         }
         let prompt_active = self.prompt_in_flight.load(Ordering::Relaxed);
+        let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         if !prompt_active
             && self.between_prompt.observe(
                 lifecycle.as_ref(),
                 wakeup.as_ref(),
                 now_ms(),
-                self.adopted_turn_active.load(Ordering::Relaxed),
+                adopted,
                 &self.terminal_claim,
             )
         {
@@ -486,6 +518,10 @@ impl Shared {
                 session = %self.session_label,
                 "between-prompt watchdog armed for an agent-initiated turn"
             );
+            // An adopted turn already started when it was adopted.
+            if !adopted {
+                self.start_turn().await;
+            }
         }
         self.capture_rate_limit(&notification.update);
         let session_id = notification.session_id.0.to_string();

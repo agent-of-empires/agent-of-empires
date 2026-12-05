@@ -644,6 +644,7 @@ mod tests {
             host_url: Some("http://127.0.0.1:4321".into()),
             sandbox_url: sandbox_url.map(str::to_string),
             sandbox_socket: None,
+            mcp: false,
             secret: Arc::new(McpSessionSecret::load_or_generate(&dir.join("secret")).unwrap()),
         }
     }

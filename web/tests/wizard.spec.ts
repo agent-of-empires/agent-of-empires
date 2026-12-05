@@ -515,7 +515,7 @@ test.describe("agents and presets", () => {
     await expectHidden(hidden);
     // Without agent_acp_cmd a custom agent is terminal-only; the override preview may show its binary by design.
     await expect(w.getByRole("radio", { name: "Structured view" })).toBeDisabled();
-    await expect(w.getByText(/needs agent_acp_cmd/)).toBeVisible();
+    await expect(w.getByTestId("wizard-structured-reason")).toContainText("has no Structured view command.");
     await openPanel(page, "Agent");
     await expectHidden(hidden.slice(1));
     await closePanel(page);
@@ -771,6 +771,92 @@ test.describe("View row", () => {
       expect(overflow).toBeLessThanOrEqual(0);
     });
   });
+
+  // The reason and its fix wrap on their own line under the row, inside the dialog, with nothing cut off (#5999).
+  const INSTALL = "npm install --global @agentclientprotocol/claude-agent-acp@latest --prefer-online --no-fund";
+  for (const width of [1280, 375]) {
+    test.describe(`at ${width}px, an unavailable Structured view`, () => {
+      const fits = async (page: import("@playwright/test").Page, fix: import("@playwright/test").Locator) => {
+        const row = wizard(page).getByTestId("wizard-view-row");
+        const reason = row.getByTestId("wizard-structured-reason");
+        const segments = (await row.getByRole("radiogroup").boundingBox())!;
+        const dialog = (await wizard(page).boundingBox())!;
+        const box = (await reason.boundingBox())!;
+        expect(box.y).toBeGreaterThanOrEqual(segments.y + segments.height - 1);
+        expect(box.x + box.width).toBeLessThanOrEqual(dialog.x + dialog.width);
+        await expect(fix).toBeInViewport();
+        if (width < 768) expect((await fix.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        // Nothing inside is cut off, so the sentence and an open command show in full.
+        const clipped = await reason.evaluate((el) =>
+          [el, ...el.querySelectorAll("*")]
+            .filter((e) => e.clientWidth > 0)
+            .filter((e) => e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1)
+            .map((e) => e.textContent),
+        );
+        expect(clipped, "nothing in the reason is cut off").toEqual([]);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow).toBeLessThanOrEqual(0);
+      };
+
+      test("not allowed: the reason and Change in Settings fit", async ({ page }) => {
+        await startWizard(page, { agents: [{ ...CLAUDE_AGENT, display_name: "Claude Code", acp_allowed: false }] });
+        // startWizard opens at 1280px.
+        await page.setViewportSize({ width, height: 812 });
+        const reason = wizard(page).getByTestId("wizard-structured-reason");
+        await expect(reason).toContainText("Structured view isn't allowed for Claude Code on this machine.");
+        await fits(page, reason.getByRole("button", { name: "Change in Settings" }));
+
+        // The link opens Settings on the Allowed Agents field, in its Advanced fold.
+        await page.route("**/api/settings/schema", (r) =>
+          r.fulfill({
+            json: [
+              {
+                section: "acp",
+                field: "allowed_agents",
+                label: "Allowed Agents",
+                category: "acp",
+                description: "",
+                widget: { kind: "list" },
+                advanced: true,
+                profile_overridable: false,
+                validation: { rule: "str_list" },
+                web_write: { policy: "requires_elevation", reason: "restricts which coding agents a session may run" },
+              },
+            ],
+          }),
+        );
+        await reason.getByRole("button", { name: "Change in Settings" }).click();
+        await expect(page).toHaveURL(/\/settings\/structured-view\?(.*&)?field=acp\.allowed_agents$/);
+        await expect(page.locator('[data-settings-field="acp.allowed_agents"]')).toBeVisible();
+      });
+
+      test("adapter missing: the reason and the open install command fit", async ({ page }) => {
+        const projectAgents = page.waitForResponse((r) => {
+          const url = new URL(r.url());
+          return url.pathname === "/api/agents" && url.searchParams.get("path") === "/tmp/example";
+        });
+        await startWizard(page, {
+          agents: [
+            {
+              ...CLAUDE_AGENT,
+              display_name: "Claude Code",
+              acp_create_ready: false,
+              acp_install_command: INSTALL,
+            },
+          ],
+        });
+        await projectAgents;
+        await page.setViewportSize({ width, height: 812 });
+        const reason = wizard(page).getByTestId("wizard-structured-reason");
+        await reason.getByRole("button", { name: "Show install command" }).click();
+        await expect(reason.getByTestId("wizard-structured-install-command")).toHaveText(INSTALL);
+        await fits(page, reason.getByRole("button", { name: "Hide install command" }));
+        await expect(reason.getByRole("button", { name: "Copy" })).toBeInViewport();
+      });
+    });
+  }
 });
 
 test.describe("Sandbox row", () => {
@@ -789,7 +875,7 @@ test.describe("Sandbox row", () => {
         const asked: string[] = [];
         await page.route("**/api/sandbox/image-status**", (r) => {
           asked.push(new URL(r.request().url()).search);
-          return r.fulfill({ json: { image, ...reply } });
+          return r.fulfill({ json: { image, pull: { state: "idle" }, ...reply } });
         });
         await startWizard(page, {
           docker: true,
@@ -833,6 +919,7 @@ test.describe("Sandbox row", () => {
             image,
             state: "available",
             remote_digest: "sha256:b",
+            pull: { state: "idle" },
             dismissed: false,
             pull_blocked: null,
             pull_command: `docker pull ${image}`,
@@ -903,7 +990,7 @@ test.describe("Sandbox row", () => {
     }) => {
       const image = "ghcr.io/example-org/a-long-sandbox-image-name-for-narrow-screens:2026.11.12";
       await page.route("**/api/sandbox/image-status**", (r) =>
-        r.fulfill({ json: { image, state: "check_failed", error: "registry unreachable" } }),
+        r.fulfill({ json: { image, state: "check_failed", error: "registry unreachable", pull: { state: "idle" } } }),
       );
       await page.route("**/api/sandbox/volume-ignores-preview**", (r) =>
         r.fulfill({ json: { acknowledged: true, globs: [] } }),
@@ -1036,7 +1123,9 @@ test.describe("create failure", () => {
     const terminal = w.getByRole("radiogroup", { name: "View" }).getByRole("radio", { name: "Terminal view" });
     await expect(terminal).toBeFocused();
     await expect(terminal).toBeInViewport();
-    await expect(w.getByTestId("wizard-view-row")).toContainText("ACP adapter not installed");
+    await expect(w.getByTestId("wizard-structured-reason")).toContainText(
+      "ACP adapter isn't installed where the Daemon runs.",
+    );
     await expect(switchNamed(page, "Run in a safe container")).toHaveAttribute("aria-checked", "false");
     expect(created).toHaveLength(1);
     expect(created[0]!.view).toBe("structured");
@@ -1082,6 +1171,7 @@ test.describe("create failure", () => {
   });
 
   test("a background refusal's Reopen stays in view when the toasts overflow the column at 375px", async ({ page }) => {
+    await page.route("**/api/sessions/create-progress/**", (r) => r.fulfill({ status: 404 }));
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     await startWizard(page, {

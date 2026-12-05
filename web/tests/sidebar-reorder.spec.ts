@@ -2,7 +2,14 @@
 // 150ms touch hold with under 8px of movement.
 
 import { devices, type CDPSession, type Page } from "@playwright/test";
-import { test, expect, observeFor, publishedRequests, waitForResponseBody } from "./helpers/mockedTest";
+import {
+  test,
+  expect,
+  installDefaultMocks,
+  observeFor,
+  publishedRequests,
+  waitForResponseBody,
+} from "./helpers/mockedTest";
 import {
   installSidebarMocks,
   threeSessionsInOneRepo,
@@ -101,6 +108,7 @@ test.describe("desktop rows", () => {
       ["new-ws", "old-ws"],
     ]) {
       await page.unrouteAll({ behavior: "ignoreErrors" });
+      await installDefaultMocks(page);
       await openDesktop(page, sessions, {
         ordering: order.map((title) => workspaceId(sessions.find((s) => s.title === title)!)),
       });
@@ -511,6 +519,25 @@ test.describe("Groups headers", () => {
         },
       ]);
     expect(handle.puts).toEqual([]);
+  });
+
+  test("a CityHall client under Newest first gets no draggable Group header", async ({ page }) => {
+    const handle = await openDesktop(page, grouped, {
+      groupOrder,
+      cityhall: true,
+      view: { group_by: "group", sort: "newest" },
+    });
+    await waitForResponseBody(page, "/api/about");
+    await expect.poll(() => names(page), { timeout: 8_000 }).toEqual(["gamma", "beta", "alpha"]);
+    await expect(page.locator("[data-testid='sidebar-group-header'][data-draggable='true']")).toHaveCount(0);
+    await dragHeader(page, 2, 0);
+    await observeFor(page, 500, async () => {
+      expect(handle.viewPatches).toEqual([]);
+      expect(handle.reorders).toEqual([]);
+      await expect(page.getByText("Couldn't switch to Custom")).toBeHidden();
+    });
+    expect(handle.viewPatches).toEqual([]);
+    expect(handle.reorders).toEqual([]);
   });
 
   test("a read-only viewer gets no draggable Group header", async ({ page }) => {

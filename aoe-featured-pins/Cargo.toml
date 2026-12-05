@@ -1,0 +1,18 @@
+[package]
+name = "aoe-featured-pins"
+version = "1.27.0"
+edition = "2021"
+publish = false
+description = "Pins new featured plugin releases in plugins/featured.toml"
+
+# The release workflow builds this on a small runner, so it must not depend on
+# the agent-of-empires crate.
+[dependencies]
+aoe-plugin-api = { path = "../aoe-plugin-api" }
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+semver = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.14"
+toml_edit = "0.25"

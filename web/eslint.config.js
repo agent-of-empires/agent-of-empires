@@ -78,6 +78,11 @@ export default defineConfig([
             "CallExpression[callee.object.object.name='window'][callee.object.property.name='localStorage'][callee.property.name='setItem']",
           message: "Use safeSetItem from src/lib/safeStorage.ts instead of bare window.localStorage.setItem.",
         },
+        {
+          selector: "CallExpression[callee.property.name='randomUUID'], CallExpression[callee.name='randomUUID']",
+          message:
+            "crypto.randomUUID throws on plain-HTTP LAN dashboards (non-secure context). Use newRandomId from src/lib/randomId.ts.",
+        },
       ],
     },
   },

@@ -43,10 +43,18 @@ pub struct HostApiState {
     publishes: Mutex<HashMap<String, u64>>,
     /// Wakes the auto start sweep; a permit is kept when nothing waits, so publishes coalesce.
     published: tokio::sync::Notify,
+    /// Criteria whose switch was just turned on, each for a sweep of that kind
+    /// alone. A publish sweeps every kind, so a wake lost to a slow receiver
+    /// only delays one kind to the next publish.
+    auto_start_wakes: tokio::sync::broadcast::Sender<(String, String)>,
 }
 
 /// A worker that never answers stops counting as refreshing after this long.
 const REFRESH_TTL: Duration = Duration::from_secs(120);
+
+/// Switch-ons buffered for the sweep; a batch larger than this only costs one
+/// kind a wait until the next publish.
+const AUTO_START_WAKES: usize = 32;
 
 impl HostApiState {
     pub fn open(
@@ -77,6 +85,7 @@ impl HostApiState {
             refreshing: Mutex::new(HashMap::new()),
             publishes: Mutex::new(HashMap::new()),
             published: tokio::sync::Notify::new(),
+            auto_start_wakes: tokio::sync::broadcast::channel(AUTO_START_WAKES).0,
         })
     }
 
@@ -108,6 +117,16 @@ impl HostApiState {
 
     pub(crate) fn notify_published(&self) {
         self.published.notify_one();
+    }
+
+    /// Wakes the sweep for the criterion whose switch was just turned on, so it
+    /// starts what it can before the next publish.
+    pub(crate) fn wake_auto_start(&self, provider_id: String, criterion: String) {
+        let _ = self.auto_start_wakes.send((provider_id, criterion));
+    }
+
+    pub(crate) fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
+        self.auto_start_wakes.subscribe()
     }
 
     pub(crate) async fn wait_published(&self) {
@@ -308,8 +327,9 @@ pub fn dispatch(
         "suggestions.set" => {
             ctx.require(CAP_WORKER)?;
             let spec = suggestions_spec(ctx)?;
+            let api_version = plugin_api_version(ctx);
             let stored = state.with_suggestions_db_as(ctx, |conn, profile| {
-                suggestions::set(conn, profile, &ctx.plugin_id, &spec, params)
+                suggestions::set(conn, profile, &ctx.plugin_id, &spec, api_version, params)
             });
             if stored.is_ok() {
                 state.record_publish(&ctx.plugin_id);
@@ -416,6 +436,15 @@ pub fn dispatch(
         }
         other => Err(DispatchError::method_not_found(other)),
     }
+}
+
+/// The `api_version` of the plugin's manifest, which gates payload fields a
+/// worker may publish.
+fn plugin_api_version(ctx: &PluginRpcContext) -> u32 {
+    crate::plugin::registry()
+        .get(&ctx.plugin_id)
+        .filter(|p| p.active())
+        .map_or(0, |p| p.manifest.api_version)
 }
 
 /// The spec the worker launched with, refused once the installed manifest has moved on.

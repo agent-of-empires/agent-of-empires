@@ -666,6 +666,7 @@ mod tests {
     #[serial_test::serial]
     async fn queued_tick_preserves_an_auxiliary_created_while_waiting_for_reload() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();

@@ -34,6 +34,20 @@ pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
 
+#[doc(hidden)]
+#[cfg(feature = "e2e-tests")]
+pub fn tmux_pipe_input_version_supported(version: &str) -> bool {
+    #[cfg(unix)]
+    {
+        vt::parse_tmux_pipe_input_support(version) == Some(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = version;
+        false
+    }
+}
+
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 pub mod test_support {
@@ -415,6 +429,16 @@ impl TmuxCommandDeadline {
             budget: None,
         }
     }
+
+    /// [`Self::new`] cut short at `at`, for a command inside a caller's own polling budget.
+    pub(crate) fn until(at: Instant) -> Self {
+        Self {
+            deadline: at.min(Instant::now() + TMUX_COMMAND_TIMEOUT),
+            #[cfg(test)]
+            budget: None,
+        }
+    }
+
     #[cfg(test)]
     fn with_timeout(timeout: Duration) -> Self {
         Self {
@@ -3592,6 +3616,16 @@ impl AvailableTools {
         !self.available.is_empty()
     }
 
+    /// This set plus `tool`, for a surface that has another way to start a
+    /// session besides a terminal command.
+    pub(crate) fn with_tool(&self, tool: &str) -> Self {
+        let mut available = self.available.clone();
+        if !available.iter().any(|name| name == tool) {
+            available.push(tool.to_string());
+        }
+        Self { available }
+    }
+
     #[cfg(test)]
     pub fn with_tools(tools: &[&str]) -> Self {
         Self {
@@ -5495,6 +5529,7 @@ mod tests {
     #[serial_test::serial]
     fn session_exists_does_not_accept_a_sibling_name_prefix() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -5903,7 +5938,7 @@ mod tests {
         // fork per row per frame (~1.7ms each), which is what stalled the
         // Terminal-view list at ~19fps.
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -5937,7 +5972,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_adopts_peer_renamed_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Fix login bug");
@@ -5970,7 +6005,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_refreshes_the_status_bar_title() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Britons");
@@ -6009,7 +6044,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_reports_false_for_vanished_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // Keep the isolated tmux server alive after the target is killed, so

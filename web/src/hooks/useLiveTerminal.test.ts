@@ -2,9 +2,11 @@
 
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
 import { applyPatch, frameLines, useLiveTerminal } from "./useLiveTerminal";
 
-vi.mock("../lib/token", () => ({ getToken: () => null }));
+const auth = vi.hoisted(() => ({ token: null as string | null }));
+vi.mock("../lib/token", () => ({ getToken: () => auth.token }));
 vi.mock("../lib/deviceBinding", () => ({ getOrCreateDeviceBindingSecret: () => "test-secret" }));
 
 class FakeWS {
@@ -20,7 +22,10 @@ class FakeWS {
   onclose: ((e: CloseEvent) => void) | null = null;
   onerror: ((e: Event) => void) | null = null;
   sent: Array<string | Uint8Array> = [];
-  constructor() {
+  constructor(
+    public url: string,
+    public protocols: string[],
+  ) {
     FakeWS.sockets.push(this);
   }
   send(data: string | ArrayBufferLike | ArrayBufferView) {
@@ -47,6 +52,7 @@ class FakeWS {
 }
 
 beforeEach(() => {
+  auth.token = null;
   FakeWS.sockets.length = 0;
   vi.stubGlobal("WebSocket", FakeWS);
 });
@@ -185,7 +191,70 @@ describe("clipboard", () => {
   });
 });
 
+describe("socket protocols", () => {
+  it.each([
+    ["a token", "tok", ["aoe-auth", "tok", "aoe-device.test-secret"]],
+    ["no token", null, ["aoe-auth", "aoe-device.test-secret"]],
+  ])("offers aoe-auth, the token if any, then the device binding with %s", (_label, token, expected) => {
+    auth.token = token;
+    const { ws } = mount(false);
+    expect(ws.protocols).toEqual(expected);
+  });
+});
+
 describe("reconnect", () => {
+  const closeAbnormally = (ws: FakeWS) => {
+    ws.readyState = FakeWS.CLOSED;
+    act(() => ws.onclose?.(new CloseEvent("close", { code: 1006 })));
+  };
+
+  const exhaustRetries = () => {
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+      closeAbnormally(FakeWS.sockets.at(-1)!);
+      act(() => vi.advanceTimersByTime(retryDelayMs(attempt)));
+    }
+    closeAbnormally(FakeWS.sockets.at(-1)!);
+  };
+
+  it("stops dialing after MAX_RETRIES failed redials and shows no reconnect banner", () => {
+    vi.useFakeTimers();
+    try {
+      const { result } = mount(false);
+      exhaustRetries();
+      expect(FakeWS.sockets).toHaveLength(MAX_RETRIES + 1);
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(FakeWS.sockets).toHaveLength(MAX_RETRIES + 1);
+      expect(result.current.state).toMatchObject({ reconnecting: false, retryCount: MAX_RETRIES });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["visibilitychange", () => document.dispatchEvent(new Event("visibilitychange"))],
+    ["pageshow", () => window.dispatchEvent(new Event("pageshow"))],
+  ])("after exhaustion, %s redials once and resets the retry count", (_name, wake) => {
+    vi.useFakeTimers();
+    try {
+      const { result } = mount(false);
+      exhaustRetries();
+      const exhausted = FakeWS.sockets.length;
+
+      act(wake);
+      expect(FakeWS.sockets).toHaveLength(exhausted + 1);
+      // The new socket is still CONNECTING: a second wake must not dial again.
+      act(wake);
+      expect(FakeWS.sockets).toHaveLength(exhausted + 1);
+
+      closeAbnormally(FakeWS.sockets.at(-1)!);
+      expect(result.current.state).toMatchObject({ reconnecting: true, retryCount: 1 });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("replays the desired grid, window and cadence on the new socket", () => {
     vi.useFakeTimers();
     try {

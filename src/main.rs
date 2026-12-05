@@ -402,10 +402,12 @@ async fn run(
             let profile = cli.profile.as_deref().unwrap_or_default();
             return exit_zero(cli::add::run(profile, *args).await);
         }
+        Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
         Some(Commands::Session {
             command:
                 command @ (cli::session::SessionCommands::Pin(_)
-                | cli::session::SessionCommands::Unpin(_)),
+                | cli::session::SessionCommands::Unpin(_)
+                | cli::session::SessionCommands::SetBase(_)),
         }) => {
             return exit_zero(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
@@ -425,7 +427,10 @@ async fn run(
     let profile = cli.profile.unwrap_or_default();
 
     let serve_lock = match &mut cli.command {
-        Some(Commands::Serve(args)) => cli::serve::lock_for_startup(&profile, args, true).await?,
+        Some(Commands::Serve(args)) => {
+            args.take_cli_secrets()?;
+            cli::serve::lock_for_startup(&profile, args, true).await?
+        }
         _ => None,
     };
 

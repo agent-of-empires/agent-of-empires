@@ -36,6 +36,7 @@ import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./devi
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
 
@@ -93,12 +94,19 @@ async function kindRequest<Ok>(
   return { kind: "error", message };
 }
 
-async function okWithMessage(url: string, init: RequestInit): Promise<{ ok: boolean; message?: string }> {
+async function okWithMessage(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
     const res = await fetch(url, init);
     if (res.ok) return { ok: true };
     const payload = (await res.json().catch(() => null)) as Payload | null;
-    return { ok: false, message: stringField(payload, "message") };
+    return {
+      ok: false,
+      message: stringField(payload, "message"),
+      code: res.headers.get("AoE-Error-Code") ?? undefined,
+    };
   } catch {
     return { ok: false };
   }
@@ -680,7 +688,7 @@ export type SaveOutcome = "committed" | "rejected" | "uncertain";
 const POST_PERSIST_ERRORS = new Set(["partially_saved", "load_failed"]);
 
 // Stamps each settings PATCH so the server can drop one that commits after a newer edit of the same field.
-const writeTab = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+const writeTab = newRandomId();
 let writeSeq = 0;
 
 function saveOutcome({ ok, status, payload }: Reply): SaveOutcome {
@@ -993,6 +1001,23 @@ export interface PluginAgentLaunch {
   };
 }
 
+/** The declared client profile, mirroring the Rust `AgentProfileDeclaration`. */
+export interface PluginAgentProfile {
+  parent_meta_namespaces?: string[];
+  supports_exit_plan_mode?: boolean;
+  supports_wakeup_tools?: boolean;
+  emits_heartbeat_keepalives?: boolean;
+  supports_subagents?: boolean;
+  todos?: boolean;
+  skills?: boolean;
+  subagent_tool_names?: string[];
+  mcp_prefixes?: string[];
+  card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
+  special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
+  memory_path_regex?: string | null;
+  mobile_monitor_only?: boolean;
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   command?: string;
@@ -1000,6 +1025,7 @@ export interface PluginAgentIntegration {
   replies?: boolean;
   launch?: PluginAgentLaunch;
   detection?: { mode: "native_only" };
+  profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
 }
 
@@ -1016,6 +1042,8 @@ export interface PluginUpdateConsent {
   ui: PluginUpdateUiView[];
   agent_integrations: PluginAgentIntegration[];
   build_steps: string[];
+  /** Container path a sandboxed provider's integration reports are read from. */
+  sandbox_report_dir: string;
   runtime_change: string | null;
   trust_downgrade: boolean;
   fingerprint: string;
@@ -1093,6 +1121,8 @@ export interface PluginInstallConsent {
   ui: PluginUpdateUiView[];
   agent_integrations: PluginAgentIntegration[];
   build_steps: string[];
+  /** Container path a sandboxed provider's integration reports are read from. */
+  sandbox_report_dir: string;
   fingerprint: string;
 }
 
@@ -1848,8 +1878,21 @@ export async function dismissUpdate(version: string): Promise<boolean> {
 
 // --- Sandbox image ---
 
-/** The Daemon's last pull of an image, kept until the next one starts. */
-export type SandboxImagePull = { state: "idle" | "running" | "done" } | { state: "failed"; error: string };
+/** Where a running pull is; each count is left out until the runtime's output shows it. */
+export interface SandboxImagePullProgress {
+  phase?: "downloading" | "unpacking";
+  layers_done?: number;
+  layers_known?: number;
+}
+
+export type SandboxImagePullFailure = "timeout" | "network" | "disk_space" | "auth" | "other";
+
+/** The Daemon's last pull of an image, kept until the next one starts. `cancelled` is an explicit
+ *  Cancel; `message` is the failure's shared wording and `error` the runtime's output. */
+export type SandboxImagePull =
+  | { state: "idle" | "done" | "cancelled" }
+  | ({ state: "running" } & SandboxImagePullProgress)
+  | { state: "failed"; reason: SandboxImagePullFailure; message: string; error: string };
 
 export type SandboxImageState =
   | { state: "available"; remote_digest: string }
@@ -1888,9 +1931,26 @@ export async function fetchSandboxImageStatus(
   return { error: stringField(reply.payload, "error") ?? `http_${reply.status}` };
 }
 
-/** `message` explains a refusal: the gate is off, read-only, or the configuration is unreadable. */
-export function pullSandboxImage(): Promise<{ ok: boolean; message?: string }> {
-  return okWithMessage("/api/sandbox/image-pull", { method: "POST" });
+/** Pulls the default image as of the request's arrival; `image` is the one the Daemon took. `message`
+ *  explains a refusal: the gate is off, read-only, or the configuration is unreadable. */
+export async function pullSandboxImage(): Promise<{ ok: boolean; image?: string; message?: string }> {
+  const reply = await send("/api/sandbox/image-pull", { method: "POST" }).catch(() => null);
+  if (!reply) return { ok: false };
+  if (!reply.ok) return { ok: false, message: stringField(reply.payload, "message") };
+  const image = stringField(reply.payload, "image");
+  return image === undefined ? { ok: true } : { ok: true, image };
+}
+
+/** Cancels `image`'s pull for every client; `pull` is the state it ended in, only when the reply is
+ *  about that image. */
+export async function cancelSandboxImagePull(
+  image: string,
+): Promise<{ ok: boolean; pull?: SandboxImagePull; message?: string }> {
+  const reply = await send("/api/sandbox/image-pull/cancel", jsonInit("POST", { image })).catch(() => null);
+  if (!reply) return { ok: false };
+  if (!reply.ok) return { ok: false, message: stringField(reply.payload, "message") };
+  const payload = reply.payload as { image?: string; pull?: SandboxImagePull } | null;
+  return payload?.pull && payload.image === image ? { ok: true, pull: payload.pull } : { ok: true };
 }
 
 export function dismissSandboxImage(digest: string): Promise<boolean> {
@@ -2074,14 +2134,67 @@ export async function acpEnable(sessionId: string): Promise<ViewSwitchResponse |
   return fetchJson<ViewSwitchResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/enable`, { method: "POST" });
 }
 
-export async function acpDisable(
+/** Mirrors `TerminalSwitchReason` in src/acp/protocol.rs. */
+export type TerminalSwitchReason =
+  | "agent_not_resumable"
+  | "no_conversation_yet"
+  | "earlier_conversation"
+  | "conversation_not_bound"
+  | "sandboxed"
+  | "handoff_pending"
+  | "no_terminal_tool"
+  | "context_unconfirmed"
+  | "session_changed"
+  | "plan_changed"
+  | "not_structured"
+  | "command_selects_conversation"
+  | "command_selector_conflict"
+  | "sandbox_start_failed"
+  | "resume_unverifiable";
+
+/** `GET /acp/terminal-check` response. */
+export interface TerminalCheck {
+  context: "continues" | "starts_fresh" | "blocked" | "command_decides";
+  reason: TerminalSwitchReason | null;
+  agent: string;
+  container: "running" | "stopped" | null;
+}
+
+/** What a switch to Terminal view would do with the conversation. */
+export async function acpTerminalCheck(
   sessionId: string,
-): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string }> {
+  signal?: AbortSignal,
+): Promise<{ ok: true; data: TerminalCheck } | { ok: false; message?: string }> {
   try {
-    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", { method: "POST" });
-    if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
+    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/terminal-check", { signal });
+    if (response.ok) return { ok: true, data: (await response.json()) as TerminalCheck };
     const message = (await response.text()).trim();
     return message ? { ok: false, message } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Switch a session into terminal view. Without `conversation` the server picks. `expected` is the
+ *  plan the user confirmed; the server refuses with `plan_changed` when it no longer holds. A body is
+ *  sent only when `conversation` or `expected` is given. `code` is the `AoE-Error-Code` of a refusal. */
+export async function acpDisable(
+  sessionId: string,
+  conversation?: "continue" | "fresh",
+  expected?: Pick<TerminalCheck, "context" | "reason">,
+): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string }> {
+  try {
+    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
+      method: "POST",
+      ...((conversation || expected) && {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversation, expected }),
+      }),
+    });
+    if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
+    const message = (await response.text()).trim();
+    const code = response.headers.get("AoE-Error-Code") ?? undefined;
+    return { ok: false, ...(message && { message }), ...(code && { code }) };
   } catch {
     return { ok: false };
   }
@@ -2777,14 +2890,7 @@ export async function login(passphrase: string): Promise<{ ok: boolean; error?: 
   });
 }
 
-/** The browser can parse and serialize WebAuthn JSON, which the passkey calls rely on. */
-export function passkeysSupported(): boolean {
-  return (
-    typeof PublicKeyCredential !== "undefined" &&
-    typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function" &&
-    typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function"
-  );
-}
+export { passkeysSupported } from "./passkeySupport";
 
 interface PasskeyCeremony<Options> {
   transaction_id: string;
@@ -2980,10 +3086,17 @@ export async function recreateSessionContainer(id: string): Promise<{ ok: boolea
   return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
 }
 
-/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes. */
-export async function restartSession(id: string): Promise<{ ok: boolean; message?: string }> {
+/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.
+ *  With `tool`, the session restarts on that tool instead. */
+export async function restartSession(
+  id: string,
+  opts?: { tool?: string },
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
-    return await okWithMessage(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: "POST" });
+    return await okWithMessage(
+      `/api/sessions/${encodeURIComponent(id)}/restart`,
+      opts?.tool ? jsonInit("POST", { tool: opts.tool }) : { method: "POST" },
+    );
   } catch {
     return { ok: false };
   }

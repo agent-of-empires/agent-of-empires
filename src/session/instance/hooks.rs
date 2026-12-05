@@ -2330,6 +2330,7 @@ mod tests {
             .output()
             .is_ok_and(|output| output.status.success())
         {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -2439,6 +2440,7 @@ mod tests {
             .output()
             .is_ok_and(|output| output.status.success())
         {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -2550,6 +2552,7 @@ mod tests {
             .output()
             .is_ok_and(|output| output.status.success())
         {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -2594,6 +2597,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             storage
                 .update(|instances, _groups| {

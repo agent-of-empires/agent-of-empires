@@ -1,0 +1,70 @@
+name: Self-merge guard rerun
+
+# Keeps a current Self-merge guard result on every open PR head; see rerun()
+# in .github/scripts/self-merge-guard.cjs. CodeRabbit often finishes by only
+# editing its summary comment, so that refreshes a PR too. The sweep covers
+# events that never reach the relay; GitHub drops most of its scheduled runs,
+# so it can also be started by hand, which also refreshes every lane PR.
+
+on:
+  # Default-branch code only; reads no artifacts or PR code.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Self-merge guard relay, CI]
+    types: [completed]
+  # Default-branch code only, like workflow_run.
+  issue_comment:
+    types: [created, edited]
+  schedule:
+    # Off the top of the hour, when GitHub drops the most scheduled runs.
+    - cron: '7,27,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  checks: read
+  pull-requests: read
+
+jobs:
+  rerun:
+    name: Re-run self-merge guard
+    # A comment run that would do nothing must not enter its PR's group, where
+    # it could replace a pending relay run, so the lane test is repeated here;
+    # keep it in step with SELF_MERGER and LANE_LABEL in the script. A CI run
+    # that replaces a relay run still sees the review through needsGuard().
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.issue.user.login == 'Seluj78' &&
+        contains(github.event.issue.labels.*.name, 'self-merge') &&
+        github.event.comment.user.login == 'coderabbitai[bot]' &&
+        github.event.sender.login == 'coderabbitai[bot]') ||
+      github.event.workflow_run.event == 'pull_request' ||
+      github.event.workflow_run.event == 'pull_request_review'
+    # One run per PR, so events on different PRs never displace each other's
+    # pending run; a fork PR's workflow_run lists no PR, so its head stands
+    # in. The sweep and manual runs get their own groups. Job level, so runs
+    # that skip the job never cancel a pending one. Across groups, refresh()
+    # waits for a busy guard run; re-runs of one job never overlap, so the
+    # last one read the newest state.
+    concurrency:
+      group: >-
+        self-merge-guard-rerun-${{ github.event.issue.number ||
+        github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha ||
+        github.event_name }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/
+      - uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const { rerun } = require('./.github/scripts/self-merge-guard.cjs');
+            await rerun({ github, context, core });

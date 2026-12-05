@@ -207,6 +207,93 @@ if (args[0] === "container" && args[1] === "inspect" && args.at(-1) === fixture.
     ])
 }
 
+/// Puts on PATH a runtime whose running container for `inst` was built with
+/// `container_workdir` and runs Codex over the session's private store, which
+/// records `rollout` as `(sid, cwd)` when given. Keep the guard bound.
+pub(crate) fn install_running_codex_sandbox(
+    root: &std::path::Path,
+    inst: &Instance,
+    container_workdir: &str,
+    rollout: Option<(&str, &str)>,
+) -> crate::session::test_support::EnvGuard {
+    use std::os::unix::fs::PermissionsExt;
+    let name = &inst.sandbox_info.as_ref().unwrap().container_name;
+    admit_sandbox_fixture(inst);
+    let mut built = inst.clone();
+    built.sandbox_info.as_mut().unwrap().container_workdir = Some(container_workdir.into());
+    let config = built.build_container_config_for_test().unwrap();
+    let transport = install_container_transport(root, name, &config.volumes);
+    std::fs::copy(
+        root.join("native-bin/prime-agent"),
+        root.join("native-bin/codex"),
+    )
+    .unwrap();
+    let store = inst.sandbox_capture_store_dir().unwrap();
+    std::fs::write(
+        store.join("auth.json"),
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"t"}}"#,
+    )
+    .unwrap();
+    if let Some((sid, cwd)) = rollout {
+        let day = store.join("sessions/2026/11/08");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join(format!("rollout-2026-11-08T12-00-00-{sid}.jsonl")),
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid}\",\"cwd\":\"{cwd}\"}}}}\n"),
+        )
+        .unwrap();
+    }
+    // The container's own state, which the transport fixture does not model.
+    let bin = root.join("running-container");
+    std::fs::create_dir_all(&bin).unwrap();
+    let runtime = bin.join("docker");
+    let mounts = config.volumes.iter().map(|mount| {
+        serde_json::json!({
+            "Type": "bind", "Source": mount.host_path,
+            "Destination": mount.container_path, "RW": !mount.read_only,
+        })
+    });
+    std::fs::write(
+        bin.join("inspect.json"),
+        serde_json::json!([{
+            "Id": format!("fixture:{name}"),
+            "State": {"Running": true},
+            "Mounts": mounts.collect::<Vec<_>>(),
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &runtime,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             'container inspect {name}') cat '{inspect}' ;;\n\
+             'container inspect -f {{{{json .Config.Labels}}}} fixture:{name}') echo null ;;\n\
+             'container inspect -f {{{{.State.Running}}}} {name}') echo true ;;\n\
+             'container inspect -f {{{{.Id}}}} {name}') echo 'fixture:{name}' ;;\n\
+             'container inspect -f {{{{.Config.WorkingDir}}}} {name}') echo '{container_workdir}' ;;\n\
+             *sandbox-store-generation*) echo {generation} ;;\n\
+             *{shared}*) echo 1 ;;\n\
+             'container inspect -f {{{{index .Config.Labels'*) ;;\n\
+             *) exec '{}' \"$@\" ;;\n\
+             esac\n",
+            root.join("transport/docker").display(),
+            inspect = bin.join("inspect.json").display(),
+            generation = crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION,
+            shared = crate::containers::container_interface::SHARED_CREDENTIAL_MOUNTS_LABEL,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    transport.and_set(
+        "PATH",
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap(),
+    )
+}
+
 pub(super) fn write_sidecar(instance_id: &str, sid: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let base = crate::hooks::hook_base_path();
@@ -250,6 +337,7 @@ pub(super) fn test_sandbox(name: &str, workdir: Option<&str>) -> SandboxInfo {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: workdir.map(str::to_string),
+        workspace_root_identity: None,
     }
 }
 
@@ -294,6 +382,7 @@ pub(super) fn reserved_claude_instance(root: &std::path::Path, sid: &str) -> Ins
         binding: execution.clone(),
         capture: None,
         container: None,
+        container_cwd: None,
     });
     instance.set_agent_conversation(
         Some(sid.into()),

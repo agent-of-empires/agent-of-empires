@@ -28,6 +28,8 @@ pub struct DetectionPlan<'a> {
     profile: &'a str,
     rules_tool: &'a str,
     detector: Option<&'static Detector>,
+    /// Reads the mode line even when configured rules decide the status.
+    mode_detector: &'static Detector,
 }
 
 impl<'a> DetectionPlan<'a> {
@@ -38,6 +40,7 @@ impl<'a> DetectionPlan<'a> {
             profile,
             rules_tool,
             detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
+            mode_detector: detector,
         })
     }
 
@@ -50,6 +53,12 @@ impl<'a> DetectionPlan<'a> {
     pub fn detector_id(&self) -> Option<usize> {
         self.detector
             .map(|detector| std::ptr::from_ref(detector) as usize)
+    }
+
+    /// True when a manifest rule other than a hook or the title can read idle; a sandboxed resume
+    /// is watched until it does, so adding one changes that agent's resume timing.
+    pub fn screen_can_read_idle(&self) -> bool {
+        self.detector.is_some_and(Detector::screen_can_read_idle)
     }
 
     pub fn capture_policy(&self) -> CapturePolicy {
@@ -83,12 +92,16 @@ impl<'a> DetectionPlan<'a> {
                 visible: true,
                 rule: "configured_status_rule",
                 diagnostic: None,
+                mode: self.mode_detector.mode_label(clean),
             };
         }
-        self.detector
-            .map_or_else(Detection::idle_by_default, |detector| {
-                detector.detect(clean, observation)
-            })
+        self.detector.map_or_else(
+            || Detection {
+                mode: self.mode_detector.mode_label(clean),
+                ..Detection::idle_by_default()
+            },
+            |detector| detector.detect(clean, observation),
+        )
     }
 }
 
@@ -174,6 +187,23 @@ mod tests {
             .detect(running, &Observation::new("", None, true));
         assert_eq!(detection.status, Some(Status::Waiting));
         assert_eq!(detection.rule, "configured_status_rule");
+
+        // Configured rules decide the status, never whether the mode line is read.
+        let rule = "\u{2500}".repeat(40);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        for (body, status) in [
+            ("deploy to prod?", Status::Waiting),
+            ("turn over", Status::Idle),
+        ] {
+            let screen =
+                format!("{body}\n{rule}\n\u{276F} \n{rule}\n  \u{23F5}\u{23F5} auto mode on");
+            let detection = plan.detect(&screen, &Observation::new("", None, true));
+            assert_eq!(
+                (detection.status, detection.mode),
+                (Some(status), Some("auto mode on")),
+                "{body}"
+            );
+        }
 
         let idle_screen = "turn over\n";
         let titled =

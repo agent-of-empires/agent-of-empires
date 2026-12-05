@@ -28,7 +28,14 @@ import {
 } from "../../lib/api";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
-import { acpAdapterMissing, isAcpCapable, isAcpEligible, structuredAvailable } from "../../lib/acpCapableTools";
+import { StructuredViewReason } from "./StructuredViewReason";
+import {
+  acpAdapterMissing,
+  isAcpCapable,
+  isAcpEligible,
+  structuredAvailable,
+  structuredBlock,
+} from "../../lib/acpCapableTools";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { toastBus } from "../../lib/toastBus";
 import { normalizeProjectPathKey, overridesForPath } from "../../lib/registeredProjects";
@@ -37,7 +44,6 @@ import {
   claimPendingCreate,
   isPendingCreateExpired,
   PENDING_CREATE_EXPIRED_MESSAGE,
-  newIdempotencyKey,
   peekPendingCreate,
   registerPendingCreate,
   releasePendingCreate,
@@ -45,6 +51,7 @@ import {
   retryBody,
   type PendingCreate,
 } from "../../lib/pendingCreates";
+import { newRandomId } from "../../lib/randomId";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { hasFinePointer } from "../../lib/platform";
 import { useServerDown } from "../../lib/connectionState";
@@ -69,8 +76,9 @@ import { profileDefaults, type ProfileDefaults } from "./profileDefaults";
 import { useSandboxImageRowStatus } from "./useSandboxImageRowStatus";
 import { useLatestRef } from "../../hooks/useLatestRef";
 import { PULL_GATED_HINT, PULL_LATEST_HINT, pullLatestChecked, pullLatestOffer } from "./pullLatestImage";
+import { WaitForUpdateChoice } from "./WaitForUpdateChoice";
 import { CopyCommand } from "../SandboxImageBanner";
-import { notifySandboxImagePulled } from "../../lib/sandboxImageEvents";
+import { notifySandboxImagePulled, notifySandboxImagePullStarted } from "../../lib/sandboxImageEvents";
 import { BUTTON_INLINE, BUTTON_SECONDARY } from "../../lib/surfaces";
 import { CloseButton, DialogHeader, ModalFrame } from "../Dialog";
 import { DIALOG_BODY } from "../../lib/surfaces";
@@ -263,8 +271,8 @@ interface Props {
   onClose: () => void;
   /** The element focused before the wizard opened, when something above a lazy boundary captured it. */
   opener?: HTMLElement | null;
-  /** Opens a Settings tab in the app; the wizard closes first. */
-  onOpenSettingsTab: (tab: string) => void;
+  /** Opens a Settings tab in the app, on `field` when given; the wizard closes first. */
+  onOpenSettingsTab: (tab: string, field?: string) => void;
   onCreated: (session?: SessionResponse) => void;
   /** A create the user sent to the background finished; the wizard is already closed. */
   onCreatedInBackground?: (session?: SessionResponse) => void;
@@ -278,6 +286,8 @@ interface Props {
   onRetryServedProfile?: () => Promise<void>;
   /** CityHall client mode: only a title is asked; the server derives the rest. */
   nameOnly?: boolean;
+  /** Offers the fix for an unavailable Structured view; off on read-only and CityHall dashboards. */
+  canFixStructuredView?: boolean;
   /** Opens the preset that produced the prefilled fields for editing. */
   onEditPreset?: (preset: NonNullable<WizardPrefill["template"]>) => void;
 }
@@ -319,6 +329,7 @@ export function SessionWizard({
   servedProfile,
   onRetryServedProfile,
   nameOnly = false,
+  canFixStructuredView = false,
   onEditPreset,
 }: Props) {
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
@@ -360,6 +371,8 @@ export function SessionWizard({
     if (!hasFinePointer() && !panelRef.current?.contains(document.activeElement)) closeRef.current?.focus();
   }, []);
   const pullLatestRef = useRef<HTMLDivElement>(null);
+  // The create joined a running download, so its pull stage waits rather than pulls.
+  const [waitingForUpdate, setWaitingForUpdate] = useState(false);
   // The failure box grows the footer and shrinks the form above it; keep the pull box it blames in view.
   useEffect(() => {
     if (state.failure && failureFields(state.failure).includes("pullLatestImage"))
@@ -794,7 +807,13 @@ export function SessionWizard({
         : null;
       // Recorded before the request goes out, so a reload mid-flight still has the key.
       if (pending) registerPendingCreate(pending, { claimed: true });
-      const send = (retry: boolean) => createSession(pending && retry ? retryBody(pending) : body);
+      const send = (retry: boolean) => {
+        // Decided at each send, network retries and resends included: the download this create
+        // would join may have ended.
+        setWaitingForUpdate(!!body.pull_latest_image && !!pullOfferRef.current?.running);
+        return createSession(pending && retry ? retryBody(pending) : body);
+      };
+      if (body.pull_latest_image) notifySandboxImagePullStarted();
       let result = await send(!!resume);
       for (let attempt = 0; result.network && pending && attempt < NETWORK_RETRIES; attempt++) {
         await waitUntilOnline();
@@ -831,7 +850,8 @@ export function SessionWizard({
         safeSetItem(LAST_USED_INSTRUCTION_KEY, body.custom_instruction ?? "");
         if (body.path.startsWith("/")) safeSetItem(LAST_USED_PROJECT_KEY, body.path);
         for (const w of result.session?.warnings ?? []) toastBus.handler?.error(w);
-        if (body.pull_latest_image) notifySandboxImagePulled();
+        // An empty image is the Daemon's default, which only the banner's status resolves.
+        if (body.pull_latest_image) notifySandboxImagePulled(body.sandbox_image || undefined);
         if (background) onCreatedInBackground?.(result.session);
         else onCreated(result.session);
       } else if (background) {
@@ -913,7 +933,7 @@ export function SessionWizard({
         },
       ),
       suggestion: prefill?.suggestion ?? restore?.suggestion,
-      idempotency_key: newIdempotencyKey(),
+      idempotency_key: newRandomId(),
     };
     // A failed preview counts as nothing to confirm, so it never blocks creation.
     if (d.sandboxEnabled && !d.scratch && d.path) {
@@ -1078,6 +1098,7 @@ export function SessionWizard({
   // `agents` is the list loaded for the selected Profile and project, whose hooks `acp_create_ready` counts.
   const adapterMissing = acpCapable && acpAdapterMissing(selectedAgent, d);
   const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
+  const structuredBlocked = structuredBlock(selectedAgent, acpCapable, adapterMissing);
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
   const worktreeBlocked = d.scratch
@@ -1248,22 +1269,31 @@ export function SessionWizard({
                 value: "structured",
                 label: "Structured",
                 name: "Structured view",
-                disabled: !acpCapable || adapterMissing,
+                disabled: !!structuredBlocked,
               },
               { value: "terminal", label: "Terminal", name: "Terminal view" },
             ]}
             summary={
-              !acpCapable
-                ? selectedAgent?.acp_allowed === false
-                  ? "not on the allowed agents list"
-                  : selectedAgent?.kind === "custom"
-                    ? "needs agent_acp_cmd"
-                    : "no ACP adapter, terminal only"
-                : adapterMissing
-                  ? "ACP adapter not installed"
-                  : d.useStructuredView
-                    ? "plan, tool calls and diffs as cards"
-                    : "the Agent's own terminal UI"
+              structuredBlocked
+                ? "Terminal view only"
+                : d.useStructuredView
+                  ? "plan, tool calls and diffs as cards"
+                  : "the Agent's own terminal UI"
+            }
+            note={
+              structuredBlocked && (
+                <StructuredViewReason
+                  key={d.tool}
+                  block={structuredBlocked}
+                  name={selectedAgent?.display_name ?? d.tool}
+                  installCommand={selectedAgent?.acp_install_command}
+                  canFix={canFixStructuredView}
+                  onOpenSettings={() => {
+                    onClose();
+                    onOpenSettingsTab("structured-view", "acp.allowed_agents");
+                  }}
+                />
+              )
             }
           />
         )}
@@ -1364,7 +1394,16 @@ export function SessionWizard({
           </div>
         )}
       </RowGroup>
-      {pullOffer && (
+      {pullOffer?.running && (
+        <div ref={pullLatestRef} className="mt-3">
+          <WaitForUpdateChoice
+            progress={pullOffer.running}
+            wait={pullLatestChecked(pullOffer, d.pullLatestImage)}
+            onChange={(wait) => handleChange("pullLatestImage", wait)}
+          />
+        </div>
+      )}
+      {pullOffer && !pullOffer.running && (
         <div ref={pullLatestRef} className="mt-3 flex flex-col gap-1" data-testid="wizard-pull-latest">
           <label className={`flex items-center gap-2 ${pullOffer.command ? "" : "cursor-pointer"}`}>
             <input
@@ -1458,7 +1497,7 @@ export function SessionWizard({
           </div>
         )}
         {creating ? (
-          <CreateProgressView progress={progress} />
+          <CreateProgressView progress={progress} waitingForUpdate={waitingForUpdate} />
         ) : panel ? (
           <>
             <PanelHeader title={PANEL_TITLE[panel]} onBack={() => setPanel(null)} />

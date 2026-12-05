@@ -327,6 +327,30 @@ impl ResolvedDataFile {
         Ok(Some(content))
     }
 
+    /// Limits an existing regular file to its owner. A data-file link is followed at
+    /// resolution; the resolved leaf is opened without following links, so a later swap to a
+    /// link is refused. A dangling link is refused.
+    pub(crate) fn restrict_to_owner(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let fd = match openat(
+            &self.parent.fd,
+            self.leaf.as_os_str(),
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) if self._source.is_none() => return Ok(()),
+            Err(Errno::ENOENT) => bail!("data file is a dangling symlink"),
+            Err(error) => return Err(error).context("opening data file to restrict it"),
+        };
+        let file = File::from(fd);
+        if !file.metadata()?.is_file() {
+            bail!("data file is not a regular file");
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .context("restricting data file")
+    }
+
     /// Refuse a missing or read-only evidence slot before a destructive operation.
     pub(crate) fn require_writable_existing(&self) -> Result<()> {
         let fd = openat(
@@ -418,6 +442,11 @@ impl AnchoredDir {
         let left = fstat(&self.fd)?;
         let right = fstat(&other.fd)?;
         Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
+    }
+
+    pub(crate) fn directory_identity(&self) -> Result<crate::session::DirectoryIdentity> {
+        let (dev, ino) = self.identity()?;
+        Ok(crate::session::DirectoryIdentity { dev, ino })
     }
 
     pub(crate) fn open_lock(&self, name: &std::ffi::OsStr) -> Result<(File, PathBuf)> {

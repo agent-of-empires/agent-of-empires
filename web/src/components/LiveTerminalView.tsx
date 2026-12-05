@@ -1,15 +1,24 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
-import { useLiveTerminal } from "../hooks/useLiveTerminal";
+import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
+import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
-import { KeyboardFab } from "./KeyboardFab";
+import { TerminalTypingBar } from "./TerminalTypingBar";
+
+/** The typing bar's padding above the screen edge with no key row under it, in pixels (index.css). */
+function typingBarEdgeGap(): number {
+  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap")) || 0;
+}
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
-import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
+import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
+import { isSecretPromptAt } from "../lib/secretPrompt";
+import { cursorLineIndex } from "../lib/liveMouse";
+import { EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
@@ -139,6 +148,60 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const { keyboardHeight, keyboardOpen } = useMobileKeyboard(inputRef);
   const [inputFocused, setInputFocused] = useState(false);
+  const { settings: webSettings } = useWebSettings();
+  const mobileKeyBar = useMobileKeyBar();
+  const [proxyFocused, setProxyFocused] = useState(false);
+  // App's keyboard proxy keeps focus after a tap on iOS and types into this terminal, so it counts as focus here.
+  const terminalFocused = inputFocused || proxyFocused;
+  // Focus stands in for the keyboard only until it first opens, since a tap focuses before iOS reports the keyboard.
+  // After that the keyboard alone counts: Android's back gesture closes it but leaves the input focused.
+  const [keyboardSeen, setKeyboardSeen] = useState(false);
+  const seen = terminalFocused && (keyboardSeen || keyboardOpen);
+  if (seen !== keyboardSeen) setKeyboardSeen(seen);
+  const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
+  // With no keys the toolbar renders nothing, so the bar keeps the bottom edge.
+  const keyRowShown =
+    !readOnly && coarse && live.state.connected && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
+  // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
+  // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
+  // Always the row is part of the layout and counts.
+  const [keyRowEl, setKeyRowEl] = useState<HTMLDivElement | null>(null);
+  const [keyRowSpace, setKeyRowSpace] = useState(0);
+  useLayoutEffect(() => {
+    if (!keyRowEl) return;
+    const observer = new ResizeObserver(() => setKeyRowSpace(Math.max(0, keyRowEl.offsetHeight - typingBarEdgeGap())));
+    observer.observe(keyRowEl);
+    return () => observer.disconnect();
+  }, [keyRowEl]);
+  const transientRowHeight = keyRowShown && keyRowEl && mobileKeyBar === "keyboard" ? keyRowSpace : 0;
+  const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
+  const notOwner = live.state.ownerKnown && !live.state.isOwner;
+  // A reconnect keeps the line, as tmux does; another Session, a view-only switch or another window taking
+  // control starts it over.
+  const typedScope = `${session.id}:${readOnly}:${notOwner}`;
+  const [typedFor, setTypedFor] = useState(typedScope);
+  if (typedScope !== typedFor) {
+    setTypedFor(typedScope);
+    onTyped({ type: "clear" });
+  }
+  // A password prompt ending at the cursor hides the bar's copy of the line. A frame without a reliable cursor keeps
+  // the last answer, so a prompt stays masked until a frame shows it gone.
+  const frame = live.state.frame;
+  const frameRows = frame?.cursor ? (frame.lines ?? frameLines(frame.content)) : null;
+  const [secretPrompt, setSecretPrompt] = useState(false);
+  const atSecretPrompt =
+    frame?.cursor && frameRows
+      ? isSecretPromptAt(
+          frameRows,
+          frame.wrapped,
+          cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y),
+          typedLine,
+        )
+      : secretPrompt;
+  if (atSecretPrompt !== secretPrompt) {
+    setSecretPrompt(atSecretPrompt);
+    onTyped({ type: "mask", on: atSecretPrompt });
+  }
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
   useLayoutEffect(() => {
@@ -164,7 +227,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, [ctrlActive]);
   const [composeOpen, setComposeOpen] = useState(false);
 
-  const notOwner = live.state.ownerKnown && !live.state.isOwner;
   const viewOnly = !readOnly && live.state.connected && notOwner;
   // Take control hides the strip first, so the claim resizes the pane once, to the grid without it.
   const { claimAfterResize } = live;
@@ -290,18 +352,53 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const sendArrow = useCallback(
     (sequence: string) => {
       invalidateRetainedImeContext(inputRef.current);
-      sendDataOrReport(sequence);
+      if (sendDataOrReport(sequence)) onTyped({ type: "clear" });
     },
     [sendDataOrReport],
   );
   const submitCompose = useCallback(
     (text: string, submit: boolean) => {
       invalidateRetainedImeContext(inputRef.current);
-      return sendPasteOrReport(text, submit);
+      const ok = sendPasteOrReport(text, submit);
+      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
+      return ok;
     },
     [sendPasteOrReport],
   );
-  const { settings: webSettings } = useWebSettings();
+  const sendToolbarKeys = useCallback(
+    (data: string) => {
+      const ok = sendDataOrReport(data);
+      if (ok) onTyped(typedLineEventForKeys(data));
+      return ok;
+    },
+    [sendDataOrReport],
+  );
+  const sendToolbarPaste = useCallback(
+    (text: string, submit: boolean) => {
+      const ok = sendPasteOrReport(text, submit);
+      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
+      return ok;
+    },
+    [sendPasteOrReport],
+  );
+  // The pane line may change while the keyboard is closed, so each open starts from an empty bar.
+  const onInputFocusChange = useCallback((focused: boolean) => {
+    setInputFocused(focused);
+    onTyped({ type: "clear" });
+  }, []);
+  const onProxyFocusChange = useCallback((focused: boolean) => {
+    setProxyFocused(focused);
+    onTyped({ type: "clear" });
+  }, []);
+  // What was typed at a password prompt also sits in the hidden inputs as IME context: drop it on entering and on
+  // leaving, so none of it stays in the page. Only the foreground terminal may reset App's proxy.
+  const maskedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (maskedRef.current === secretPrompt) return;
+    maskedRef.current = secretPrompt;
+    if (active) invalidateRetainedImeContext(inputRef.current);
+    else if (inputRef.current) resetHiddenInput(inputRef.current);
+  }, [secretPrompt, active]);
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
@@ -464,15 +561,16 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     }
   }, [session.id, session.status, sessionActive, paneDead, connected, surface, retryEnsure, readOnly]);
 
-  // Focus/blur MUST be first in the handler so iOS keeps the user-gesture
-  // chain and actually shows the keyboard.
-  const toggleKeyboard = useCallback(() => {
+  // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
+  const openKeyboard = useCallback(() => {
     if (policyRef.current.readOnly) return;
-    const ta = inputRef.current;
-    if (!ta) return;
-    if (inputFocused) ta.blur();
-    else ta.focus();
-  }, [inputFocused]);
+    inputRef.current?.focus();
+  }, []);
+  const closeKeyboard = useCallback(() => {
+    inputRef.current?.blur();
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.matches("[data-keyboard-proxy]")) focused.blur();
+  }, []);
 
   if (errorHeld) return <SessionErrorPanel session={session} readOnly={readOnly} />;
 
@@ -586,13 +684,14 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           ctrlActiveRef={ctrlActiveRef}
           clearCtrl={clearCtrl}
           inputRef={inputRef}
-          onInputFocusChange={setInputFocused}
+          onInputFocusChange={onInputFocusChange}
           chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
+          transientRowHeight={transientRowHeight}
+          onTyped={onTyped}
+          onProxyFocusChange={onProxyFocusChange}
+          inputDescription={coarse ? `Message ${session.title}` : undefined}
         />
-        {!readOnly && coarse && live.state.connected && (
-          <KeyboardFab keyboardOpen={inputFocused} onToggle={toggleKeyboard} />
-        )}
         {!readOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
           <ArrowJoystick onArrow={sendArrow} />
         )}
@@ -610,19 +709,36 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         takeControlRef={takeControlRef}
       />
 
-      {!readOnly && coarse && live.state.connected && (
+      {/* Mounted before the socket opens, so the first resize already counts its height. */}
+      {!readOnly && coarse && (
+        <TerminalTypingBar
+          title={session.title}
+          disabled={!live.state.connected}
+          waiting={surface === "agent" && session.status === "Waiting"}
+          keyboardOpen={inputFocused || proxyFocused}
+          typed={typedLine}
+          onOpen={openKeyboard}
+          onClose={closeKeyboard}
+          onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          bottomEdge={!keyRowShown}
+        />
+      )}
+
+      {keyRowShown && (
         <MobileTerminalToolbar
           keys={webSettings.mobileToolbarKeys}
           captureWriteAdmission={captureWriteAdmission}
-          sendData={sendDataOrReport}
-          sendPaste={sendPasteOrReport}
+          sendData={sendToolbarKeys}
+          sendPaste={sendToolbarPaste}
           onCompose={openCompose}
+          secretPrompt={typedLine.masked}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
           compact={!keyboardOpen && !inputFocused}
           ctrlActive={ctrlActive}
           onCtrlToggle={() => setCtrlActive((v) => !v)}
           onCtrlClear={clearCtrl}
+          rowRef={setKeyRowEl}
         />
       )}
 

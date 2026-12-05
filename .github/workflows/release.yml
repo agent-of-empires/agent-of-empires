@@ -56,6 +56,18 @@ jobs:
           fi
           echo "✓ Versions match"
 
+  deny-advisories:
+    name: Deny Advisories
+    # Dispatch rebuilds old tags whose deny.toml predates current ignores, and is the escape hatch for a tag blocked by a new advisory; Supply Chain still runs full cargo deny in the merge queue.
+    if: github.event_name != 'workflow_dispatch'
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deny-advisories.yml
+    with:
+      # RELEASE_REF; `env` is not available to a reusable workflow call.
+      ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+
   build:
     needs: validate
     permissions:
@@ -67,7 +79,8 @@ jobs:
 
   release:
     name: Create Release
-    needs: build
+    needs: [build, deny-advisories]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.deny-advisories.result != 'failure' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -114,7 +127,7 @@ jobs:
           cat release-notes.md
 
       - name: Create Release
-        uses: softprops/action-gh-release@v3.0.3
+        uses: softprops/action-gh-release@v3.0.4
         with:
           tag_name: ${{ steps.version.outputs.version }}
           name: Agent of Empires ${{ steps.version.outputs.version }}

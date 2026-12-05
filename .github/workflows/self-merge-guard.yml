@@ -1,0 +1,62 @@
+name: Self-merge guard
+
+# Required check; rules are in .github/scripts/self-merge-guard.cjs. merge_group
+# runs the queued workflow file but loads the script and CODEOWNERS from the base.
+# A PR run loads them from the base branch tip, so a re-run applies current rules.
+# Resolving a review thread fires no event: edit the PR or submit a review.
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# A re-run joins this group, so only a first attempt may cancel others;
+# otherwise re-runs of two runs on one head cancel each other.
+concurrency:
+  group: self-merge-guard-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
+
+jobs:
+  guard:
+    name: Self-merge guard
+    runs-on: ubuntu-latest
+    # Keep the required job check red. Only the reporter fails the run.
+    continue-on-error: true
+    timeout-minutes: 5
+    outputs:
+      report_failure: >-
+        ${{ job.status != 'success' &&
+            (steps.evaluate.conclusion != 'failure' || steps.evaluate.outputs.approval_only != 'true') }}
+    steps:
+      # Finish fetching trusted inputs before the verdict; no checkout post hook.
+      - name: Fetch guard from the base
+        env:
+          BASE_REF: ${{ github.event.merge_group.base_sha || format('refs/heads/{0}', github.event.pull_request.base.ref) }}
+        run: |
+          git init --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git sparse-checkout set --no-cone '/.github/scripts/' '/.github/CODEOWNERS'
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_REF"
+          git checkout --quiet --detach FETCH_HEAD
+      - uses: actions/github-script@v9.0.0
+        id: evaluate
+        with:
+          script: |
+            const guard = require('./.github/scripts/self-merge-guard.cjs');
+            await guard({ github, context, core });
+
+  report-failure:
+    name: Report self-merge guard failure
+    needs: guard
+    if: ${{ !cancelled() && needs.guard.outputs.report_failure != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - run: |
+          echo "::error::See the Self-merge guard job for the failure."
+          exit 1

@@ -124,52 +124,6 @@ pub(crate) fn persist_session_to_storage(
 }
 
 impl Instance {
-    /// Consume an explicit OMP resume pin only after the matching launch
-    /// reports the already-durable sid. All three facts are checked under the
-    /// storage flock so a concurrent re-pin or relaunch cannot be consumed.
-    pub(crate) fn persist_omp_pin_confirmation(
-        storage: &dyn crate::session::SessionStore,
-        instance_id: &str,
-        session_id: &str,
-        generation: &str,
-    ) -> Result<CaptureCommit> {
-        if !is_valid_session_id(session_id) {
-            return Ok(CaptureCommit::unapplied(SidWrite::Failed));
-        }
-        storage.update(|instances, _groups| {
-            let Some(instance) = instances
-                .iter_mut()
-                .find(|instance| instance.id == instance_id)
-            else {
-                return Err(LifecycleReservationError::Superseded.into());
-            };
-            let intent_matches = matches!(
-                &instance.resume_intent,
-                ResumeIntent::Use(pinned) if pinned == session_id
-            );
-            if instance.agent_session_id.as_deref() != Some(session_id)
-                || !intent_matches
-                || instance.omp_capture_generation.as_deref() != Some(generation)
-            {
-                tracing::warn!(target: "session.store",
-                    instance = %instance_id,
-                    sid = %session_id,
-                    generation = %generation,
-                    disk_sid = ?instance.agent_session_id,
-                    disk_intent = ?instance.resume_intent,
-                    disk_generation = ?instance.omp_capture_generation,
-                    "OMP pin confirmation CAS mismatch"
-                );
-                return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
-            }
-            instance.resume_intent = ResumeIntent::Default;
-            Ok(CaptureCommit {
-                outcome: SidWrite::Applied,
-                failed_sid: instance.resume_probe_failed_sid.clone(),
-            })
-        })
-    }
-
     pub(super) fn persist_session_id_with_storage(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -184,27 +138,13 @@ impl Instance {
         {
             return SidPersistOutcome::Skip;
         }
-        // Cleared and Fork are one-shot launch directives. Use stays durable
-        // only when no pane-scoped capture backend can observe a later `/new`;
+        // Cleared is a one-shot launch directive; so is Fork, unless its agent
+        // mints the child and none is captured yet. Use stays durable only when
+        // no pane-scoped capture backend can observe a later `/new`;
         // capture-backed agents hand ownership back to their poller.
-        let promote_one_shot = matches!(
-            self.resume_intent,
-            ResumeIntent::Cleared | ResumeIntent::Fork { .. }
-        ) || matches!(self.resume_intent, ResumeIntent::Use(_))
-            && self.launch_has_session_publisher();
-        // OMP seeds its poller with the in-memory sid. Keeping the pin there
-        // would suppress the first equal observation, which is the launch's
-        // confirmation. Leave the durable sid intact but make this launch's
-        // generation report it back through the guarded sync path.
-        let await_omp_pin_confirmation = matches!(
-            (&expected_prior_intent, new_sid.as_deref()),
-            (ResumeIntent::Use(pinned), Some(sid)) if pinned == sid
-        ) && self.resolved_capture_backend()
-            == Some(crate::agents::SessionCaptureBackend::Omp)
-            && self
-                .omp_capture_generation
-                .as_deref()
-                .is_some_and(|generation| !generation.starts_with("tombstone-"));
+        let promote_one_shot = self
+            .conversation_state()
+            .promotes_on_launch(self.launch_has_session_publisher());
 
         let instance_id = self.id.clone();
         let new_sid_for_closure = new_sid.clone();
@@ -356,9 +296,6 @@ impl Instance {
                         }
                     }
                 }
-                if await_omp_pin_confirmation {
-                    self.set_agent_conversation(None, None, None);
-                }
                 SidPersistOutcome::Published
             }
             Ok(SidWrite::Skipped)
@@ -368,13 +305,6 @@ impl Instance {
                     Some(disk) => {
                         self.adopt_conversation_state(disk.conversation_state());
                         self.resume_probe_failed_sid = disk.resume_probe_failed_sid;
-                        let disk_still_awaits_confirmation = matches!(
-                            (&self.resume_intent, self.agent_session_id.as_deref()),
-                            (ResumeIntent::Use(pinned), Some(sid)) if pinned == sid
-                        );
-                        if await_omp_pin_confirmation && disk_still_awaits_confirmation {
-                            self.set_agent_conversation(None, None, None);
-                        }
                         SidPersistOutcome::Published
                     }
                     None => {
@@ -484,13 +414,29 @@ impl Instance {
     }
 }
 
+/// Whether a captured `sid` may commit over `intent`, and whether it completes
+/// a pending fork. A minting fork stays pending until its child is seen, so the
+/// parent id is refused; any other fork refuses capture entirely.
+pub(crate) fn fork_capture_gate(
+    intent: &ResumeIntent,
+    expected: &ConversationState,
+    sid: &str,
+) -> Option<bool> {
+    match intent {
+        ResumeIntent::Fork { from } if expected.awaits_fork_child() => {
+            (from != sid).then_some(true)
+        }
+        ResumeIntent::Fork { .. } => None,
+        _ => Some(false),
+    }
+}
+
 pub(crate) fn persist_session_with_storage(
     storage: &dyn crate::session::SessionStore,
     instance_id: &str,
     observation: &crate::session::poller::SessionIdObservation,
     expected: &ConversationState,
 ) -> CaptureCommit {
-    use crate::session::poller::SessionIdGuard;
     let session_id = observation.sid.as_str();
     if !is_valid_session_id(session_id) {
         return CaptureCommit::unapplied(SidWrite::Failed);
@@ -507,22 +453,13 @@ pub(crate) fn persist_session_with_storage(
             return Ok(CaptureCommit::unapplied(SidWrite::Failed));
         };
         let instance = &instances[index];
-        if !expected.matches(instance)
-            || matches!(instance.resume_intent, ResumeIntent::Fork { .. })
-        {
+        if !expected.matches(instance) {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
-        match &observation.guard {
-            SessionIdGuard::OmpGeneration(generation)
-                if instance.omp_capture_generation.as_ref() != Some(generation) =>
-            {
-                return Ok(CaptureCommit::unapplied(SidWrite::Skipped))
-            }
-            SessionIdGuard::OmpLegacy if instance.omp_capture_generation.is_some() => {
-                return Ok(CaptureCommit::unapplied(SidWrite::Skipped))
-            }
-            _ => {}
-        }
+        let Some(completes_fork) = fork_capture_gate(&instance.resume_intent, expected, session_id)
+        else {
+            return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
+        };
         // A pin to another conversation is a deliberate refusal, not a race:
         // report it distinctly so teardown can proceed without touching the
         // pin. Only the sid mismatch qualifies; a divergent execution binding
@@ -559,18 +496,10 @@ pub(crate) fn persist_session_with_storage(
                     )
                 }))
         });
-        // Read before the conflict verdict: a pin confirmation is not a fresh
-        // claim, so it keeps the retryable outcome instead of becoming one.
-        let confirms_pin = observation.confirms_omp_pin(&instance.resume_intent);
         if conflict {
             // A peer durably owns this sid, so the publication is a conflict to
-            // retry rather than a divergence to abandon. A pin confirmation is
-            // exempt: the row armed the pin and must be able to re-prove it.
-            return Ok(CaptureCommit::unapplied(if confirms_pin {
-                SidWrite::Skipped
-            } else {
-                SidWrite::OwnershipConflict
-            }));
+            // retry rather than a divergence to abandon.
+            return Ok(CaptureCommit::unapplied(SidWrite::OwnershipConflict));
         }
         let pi_session_path = instance.observed_pi_session_path(observation);
         let instance = &mut instances[index];
@@ -582,7 +511,7 @@ pub(crate) fn persist_session_with_storage(
         if new_conversation {
             instance.resume_probe_failed_sid = None;
         }
-        if confirms_pin {
+        if completes_fork {
             instance.resume_intent = ResumeIntent::Default;
             instance.resume_binding = None;
         }
@@ -727,6 +656,7 @@ mod tests {
                 binding,
                 capture: None,
                 container: None,
+                container_cwd: None,
             });
             if conflict == "after" {
                 storage
@@ -753,6 +683,59 @@ mod tests {
                 assert_eq!(disk[0].resume_intent, ResumeIntent::Default);
             }
         }
+    }
+
+    #[test]
+    #[serial]
+    fn minting_fork_keeps_intent_until_the_child_is_captured() {
+        const PARENT: &str = "019342ab-1234-7def-8901-abcdef000001";
+        let profile = "fork-awaits-child";
+        let mut inst = make_inst(profile, "fork");
+        inst.tool = "codex".into();
+        let parent = crate::session::ConversationBinding {
+            session_id: PARENT.into(),
+            execution: None,
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+        inst.resume_intent = ResumeIntent::Fork {
+            from: PARENT.into(),
+        };
+        inst.resume_binding = Some(parent.clone());
+        let (_temp, _home, storage) = seeded(profile, &[&inst]);
+        let expected = inst.conversation_state();
+        assert!(expected.awaits_fork_child());
+
+        // Launch finalization with no child observed keeps the fork target.
+        let _ = inst.persist_session_id_with_storage(&storage, &expected);
+        let row = storage.load().unwrap().remove(0);
+        assert_eq!(
+            row.resume_intent,
+            ResumeIntent::Fork {
+                from: PARENT.into()
+            }
+        );
+        assert_eq!(row.resume_binding, Some(parent));
+        assert_eq!(row.agent_session_id, None);
+
+        // The parent id is not the child.
+        let expected = row.conversation_state();
+        let parent_commit =
+            persist_session_with_storage(&storage, &inst.id, &observation(PARENT), &expected);
+        assert_eq!(parent_commit.outcome, SidWrite::Skipped);
+        assert!(matches!(
+            storage.load().unwrap()[0].resume_intent,
+            ResumeIntent::Fork { .. }
+        ));
+
+        // The captured child binds and retires the fork target in one commit.
+        let commit =
+            persist_session_with_storage(&storage, &inst.id, &observation(VALID_SID), &expected);
+        assert_eq!(commit.outcome, SidWrite::Applied);
+        let row = storage.load().unwrap().remove(0);
+        assert_eq!(row.agent_session_id.as_deref(), Some(VALID_SID));
+        assert_eq!(row.resume_intent, ResumeIntent::Default);
+        assert!(row.resume_binding.is_none());
     }
 
     #[test]
@@ -830,6 +813,7 @@ mod tests {
                 binding: source.clone(),
                 capture: None,
                 container: None,
+                container_cwd: None,
             });
             let mut observed = observation(captured_sid);
             observed.execution = inst.active_execution.clone();
@@ -904,64 +888,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn omp_pin_confirmation_keeps_retrying_an_ownership_conflict() {
-        use crate::session::instance::ActiveExecution;
-        use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
 
-        let profile = "sid-omp-pin-conflict";
-        let generation = "019342ab-1234-7def-8901-999999999999";
-        let source = ExecutionBinding {
-            agent: "omp".into(),
-            stores: vec!["/tmp/omp-store".into()],
-            configuration: Vec::new(),
-            exported_default_store: Some(false),
-            cwd: "/tmp/x".into(),
-            cwd_filesystem: "host".into(),
-            filesystem: "host".into(),
-        };
-        let conversation = ConversationBinding {
-            session_id: VALID_SID.into(),
-            execution: Some(source.clone()),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        };
-        let mut owner = make_inst(profile, "owner");
-        owner.set_agent_conversation(Some(VALID_SID.into()), Some(conversation.clone()), None);
-        let mut claimant = make_inst(profile, "pin-confirmation");
-        claimant.tool = "omp".into();
-        claimant.agent_session_id = Some(VALID_SID.into());
-        claimant.agent_session_binding = Some(conversation.clone());
-        claimant.resume_intent = ResumeIntent::Use(VALID_SID.into());
-        claimant.resume_binding = Some(conversation);
-        claimant.omp_capture_generation = Some(generation.into());
-        claimant.active_execution = Some(ActiveExecution {
-            launch_id: generation.into(),
-            binding: source.clone(),
-            capture: None,
-            container: None,
-        });
-        let (_temp, _home, storage) = seeded(profile, &[&owner, &claimant]);
-        let mut observed =
-            crate::session::poller::SessionIdObservation::omp(VALID_SID.into(), generation.into());
-        observed.execution = claimant.active_execution.clone();
-        observed.scope_to(source);
-        assert!(observed.confirms_omp_pin(&claimant.resume_intent));
-
-        assert_eq!(
-            persist_session_with_storage(
-                &storage,
-                &claimant.id,
-                &observed,
-                &claimant.conversation_state(),
-            )
-            .outcome,
-            SidWrite::Skipped,
-            "an unproven pin must remain retryable"
-        );
-    }
-
-    #[test]
-    #[serial]
     fn foreign_and_parked_owners_guard_published_sid_by_namespace() {
         use crate::session::instance::{ActiveExecution, PriorToolSession};
         use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
@@ -987,6 +914,7 @@ mod tests {
                 binding: source.clone(),
                 capture: None,
                 container: None,
+                container_cwd: None,
             });
             let mut parked = make_inst(profile, "parked");
             let mut other = source.clone();
@@ -1115,6 +1043,7 @@ mod tests {
                     root: root.clone(),
                 }),
                 container: None,
+                container_cwd: None,
             });
             let (_temp, _home, storage) = seeded(&profile, &[&owner, &claimant]);
             crate::hooks::write_session_id_via_guard(&claimant.id, sid, Some(launch)).unwrap();
@@ -1182,6 +1111,7 @@ mod tests {
                 root: root.clone(),
             }),
             container: None,
+            container_cwd: None,
         });
         let (_temp, _home, storage) = seeded(profile, &[&claimant]);
         crate::hooks::write_session_id_via_guard(&claimant.id, sid, Some(launch)).unwrap();
@@ -1453,6 +1383,7 @@ mod tests {
             binding: binding(Some(true)),
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut inst = make_inst(profile, "pinned");
         inst.agent_session_id = Some(VALID_SID.into());
@@ -1578,7 +1509,7 @@ mod tests {
         fn no_tmux() -> bool {
             let missing = crate::tmux::tmux_command().arg("-V").output().is_err();
             if missing {
-                eprintln!("Skipping: tmux not available");
+                crate::test_require::skip_or_fail("tmux not available");
             }
             missing
         }
@@ -1618,20 +1549,6 @@ mod tests {
                 disk[0].omp_capture_generation.as_deref(),
                 Some(old_generation)
             );
-            assert_eq!(
-                persist_session_to_storage(
-                    profile,
-                    &inst.id,
-                    &crate::session::poller::SessionIdObservation::omp(
-                        "019342ab-1234-7def-8901-abcdef012349".into(),
-                        old_generation.into(),
-                    ),
-                    &inst.conversation_state(),
-                    &FileWatchService::noop(),
-                )
-                .outcome,
-                SidWrite::Skipped
-            );
         }
 
         #[test]
@@ -1640,10 +1557,8 @@ mod tests {
             let temp = tempdir().unwrap();
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
             let profile = "omp-restart-final-flush";
-            let generation = "omp-restart-generation";
             let sid = "019342ab-1234-7def-8901-abcdef012348";
             let mut inst = omp_inst(profile, "omp-restart-flush");
-            inst.omp_capture_generation = Some(generation.to_string());
             inst.status = Status::Stopped;
             seed(profile, &[&inst]);
 
@@ -1656,9 +1571,9 @@ mod tests {
             );
             poller.inject_test_observation(
                 &inst.id,
-                crate::session::poller::SessionIdObservation::omp(
+                crate::session::poller::SessionIdObservation::instance_sidecar(
                     sid.to_owned(),
-                    generation.to_owned(),
+                    None,
                 ),
             );
             inst.capture_poller
@@ -1775,69 +1690,6 @@ mod tests {
             assert!(metadata.layout.terminal_sessions.is_absolute());
             assert!(metadata.layout.managed_sessions.is_absolute());
             assert_eq!(metadata.launch_id, plan.launch_id);
-        }
-
-        #[test]
-        #[serial]
-        fn only_a_generationless_omp_pane_backfills_legacy_metadata() {
-            if no_tmux() {
-                return;
-            }
-            let temp = tempdir().unwrap();
-            let _home_guard = crate::session::test_support::isolate_home(temp.path());
-
-            let mut inst = omp_inst("omp-legacy-metadata", "legacy-omp");
-            inst.agent_session_id = Some(VALID_SID.to_string());
-            let tmux = TmuxSession::create(&inst.id, &inst.title);
-            let meta_key = crate::tmux::env::AOE_OMP_CAPTURE_META_KEY;
-            assert!(hidden_env(tmux.name(), meta_key).is_none());
-
-            let expected_launch = crate::tmux::Session::from_name(tmux.name())
-                .created_at_ms()
-                .unwrap();
-            let options = inst.omp_capture_options().unwrap();
-            let metadata = inst
-                .omp_capture_metadata(tmux.name(), &options, None)
-                .expect("legacy pane should migrate");
-            assert_eq!(metadata.launched_at_ms, expected_launch);
-            assert_eq!(
-                metadata.launch_id,
-                format!("legacy-{}-{expected_launch}", inst.id)
-            );
-            assert!(metadata.layout.managed_sessions.is_absolute());
-            let persisted: crate::session::capture::OmpCaptureMetadata =
-                serde_json::from_str(&hidden_env(tmux.name(), meta_key).expect("backfilled"))
-                    .unwrap();
-            assert_eq!(
-                serde_json::to_value(persisted).unwrap(),
-                serde_json::to_value(metadata).unwrap()
-            );
-            inst.omp_capture_generation = Some("modern-generation".to_string());
-            assert!(inst
-                .omp_capture_metadata(tmux.name(), &options, None)
-                .is_none());
-
-            // A current pane missing its hidden launch snapshot fails closed.
-            let mut modern = omp_inst("omp-modern-missing-metadata", "modern-omp");
-            let generation = "modern-launch-generation";
-            modern.omp_capture_generation = Some(generation.to_string());
-            let tmux = TmuxSession::create(&modern.id, &modern.title);
-            let status = crate::tmux::tmux_command()
-                .args([
-                    "set-environment",
-                    "-t",
-                    tmux.name(),
-                    crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY,
-                    generation,
-                ])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            let options = modern.omp_capture_options().unwrap();
-            assert!(modern
-                .omp_capture_metadata(tmux.name(), &options, None)
-                .is_none());
-            assert!(hidden_env(tmux.name(), meta_key).is_none());
         }
 
         #[test]

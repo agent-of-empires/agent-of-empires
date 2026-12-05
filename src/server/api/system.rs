@@ -2505,11 +2505,11 @@ pub struct UpdateStatusResponse {
     /// dismissal sticks across devices and matches the TUI (#release-notes
     /// should only be acknowledged once, not per browser).
     pub dismissed_version: Option<String>,
-    /// How the Daemon's own binary was installed, so the banner can say how to update it;
-    /// `unknown` while update checks are off, since nothing is offered then.
+    /// How the Daemon's own binary was installed, so the banner can say how to update it.
     pub install_method: crate::update::install::InstallKind,
-    /// What to run on the Daemon's machine to update.
-    pub update_command: &'static str,
+    /// What to run on the Daemon's machine to update; with checks off, a command that does not
+    /// rely on them.
+    pub update_command: String,
 }
 
 pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<UpdateStatusResponse> {
@@ -2521,8 +2521,9 @@ pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<Updat
     let mode = cfg.updates.update_check_mode;
 
     if !mode.is_enabled() {
-        // No banner shows, so don't shell out to `brew` to detect the install method.
-        let install_method = crate::update::install::InstallKind::Unknown;
+        let install = crate::update::install::detected_install().await;
+        let update_command = install.update_command_without_checks(&current);
+        let install_method = install.kind;
         return Json(UpdateStatusResponse {
             update_check_mode: mode,
             current_version: current,
@@ -2532,12 +2533,12 @@ pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<Updat
             error: None,
             dismissed_version: cfg.app_state.dismissed_update_version.clone(),
             install_method,
-            update_command: install_method.update_command(),
+            update_command,
         });
     }
 
     let install_method = crate::update::install::install_kind().await;
-    let update_command = install_method.update_command();
+    let update_command = install_method.update_command().to_string();
 
     match crate::update::check_for_update(&current, false).await {
         Ok(info) => {
@@ -3622,7 +3623,7 @@ mod tests {
             entered,
             resume: paused,
         });
-        let requester = tokio::spawn(commit_profile(
+        let mut requester = tokio::spawn(commit_profile(
             state.clone(),
             crate::daemon::ProfileMutation::Rename {
                 name: "source".into(),
@@ -3631,7 +3632,13 @@ mod tests {
                 },
             },
         ));
-        committed.await?;
+        reach_checkpoint(
+            &PROFILE_COMMIT_PAUSE,
+            committed,
+            &mut requester,
+            "the rename",
+        )
+        .await;
         assert!(root.join("profiles/renamed").is_dir());
         assert!(!root.join("profiles/source").exists());
         requester.abort();
@@ -4270,6 +4277,32 @@ mod tests {
             assert_eq!(status.runtime.as_deref(), Some(value), "{display}");
             assert_eq!(status.runtime_name, Some(display));
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn update_status_with_checks_off_reports_a_command_that_updates() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|c| {
+            c.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Json(status) = get_update_status(State(state)).await;
+        assert!(!status.update_available);
+        let exe_dir = std::env::current_exe().unwrap();
+        let exe_dir =
+            shell_words::quote(&exe_dir.parent().unwrap().display().to_string()).into_owned();
+        assert_eq!(
+            status.install_method,
+            crate::update::install::InstallKind::Unknown
+        );
+        assert_eq!(
+            status.update_command,
+            format!(
+                "curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | INSTALL_DIR={exe_dir} bash"
+            )
+        );
     }
 
     #[tokio::test]
@@ -5103,11 +5136,11 @@ command = "zzplain"
                 entered,
                 resume: paused,
             });
-            let put = tokio::spawn({
+            let mut put = tokio::spawn({
                 let state = state.clone();
                 async move { put_default_model(&state, "work", "claude", "m").await }
             });
-            checked.await?;
+            reach_checkpoint(&AGENT_DEFAULT_MODEL_CHECKED, checked, &mut put, &name).await;
             let put = if cancelled {
                 put.abort();
                 assert!(put.await.unwrap_err().is_cancelled(), "{name}");
@@ -5228,12 +5261,34 @@ command = "zzplain"
         Ok(())
     }
 
+    /// What an op paused at a checkpoint answered, for the failure when it answers first.
+    trait CheckpointAnswer {
+        async fn describe(self) -> String;
+    }
+
+    impl CheckpointAnswer for axum::response::Response {
+        async fn describe(self) -> String {
+            let status = self.status();
+            let body = axum::body::to_bytes(self.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            format!("{status}: {}", String::from_utf8_lossy(&body))
+        }
+    }
+
+    impl CheckpointAnswer for (StatusCode, Option<String>, serde_json::Value) {
+        async fn describe(self) -> String {
+            let (status, code, body) = self;
+            format!("{status} ({code:?}): {body}")
+        }
+    }
+
     /// Waits for `op` to signal `entered` from `slot`'s pause. If `op` answers first, or never
     /// gets there, it clears the slot and fails with what `op` answered instead of hanging.
-    async fn reach_checkpoint(
+    async fn reach_checkpoint<T: CheckpointAnswer>(
         slot: &std::sync::Mutex<Option<ProfileCommitPause>>,
         entered: tokio::sync::oneshot::Receiver<()>,
-        op: &mut tokio::task::JoinHandle<axum::response::Response>,
+        op: &mut tokio::task::JoinHandle<T>,
         what: &str,
     ) {
         let answered = tokio::select! {
@@ -5249,13 +5304,9 @@ command = "zzplain"
         slot.lock().unwrap().take();
         match answered {
             Some(Ok(answer)) => {
-                let status = answer.status();
-                let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
-                    .await
-                    .unwrap_or_default();
                 panic!(
-                    "{what} answered {status} before its checkpoint: {}",
-                    String::from_utf8_lossy(&body)
+                    "{what} answered before its checkpoint: {}",
+                    answer.describe().await
                 );
             }
             Some(Err(e)) => panic!("{what} ended before its checkpoint: {e}"),
@@ -5567,11 +5618,11 @@ command = "zzplain"
             entered,
             resume: paused,
         });
-        let put = tokio::spawn({
+        let mut put = tokio::spawn({
             let state = state.clone();
             async move { put_default_model(&state, "work", "claude", "m").await }
         });
-        read.await?;
+        reach_checkpoint(&AGENT_DEFAULT_MODEL_READ, read, &mut put, "the PUT").await;
         set_machine_acp_defaults(json!({"claude": {"model": "p", "pin_model": true}}));
         resume.send(())?;
         let (status, _, body) = put.await?;

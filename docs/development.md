@@ -24,6 +24,13 @@ The core-rest CI leg requires the scoped cancellation case to run with
 may skip the scoped case when no usable user manager exists; unscoped
 cancellation still runs.
 
+The aoe-agent contract test needs `npm ci` in `acp-worker/aoe-agent` and skips
+without it. Set `AOE_REQUIRE_AOE_AGENT_TESTS=1` in a job that installs those
+dependencies to fail instead of skip.
+
+CI sets `AOE_REQUIRE_TOOLS=1`: a test that would skip for a missing required tool
+such as tmux, node, jq, python3, curl, perl or the ACP shim fails instead. Local runs keep skipping.
+
 The process-inspection executor test is ignored by default on Linux because it
 requires Python 3 and private user, mount and PID namespaces. Run it explicitly
 on a host that supports `unshare`:
@@ -73,7 +80,7 @@ in `src/logging.rs`. A unit test checks both trees. Targets outside the default
 roots log at `warn` and above unless overridden. Clearing one override in
 Settings > Logging restores inheritance without clearing other targets.
 
-Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace. Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
+Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace (runners pick up filter changes within about 10 s). Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
 
 Debug builds are isolated from installed release state:
 

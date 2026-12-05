@@ -1,7 +1,6 @@
 import { createContext, useContext } from "react";
 
 import type { SettingsResponse } from "./api";
-import type { SettingsField } from "./generated/settingsKeys";
 
 /** The Daemon's `web.auto_open_*` settings. */
 export interface PanelDefaults {
@@ -10,26 +9,22 @@ export interface PanelDefaults {
   plugins: boolean;
 }
 
-/** The `web` fields the Panels tab renders rather than the Notifications tab. */
-export const PANEL_SETTING_FIELDS: readonly SettingsField<"web">[] = [
-  "auto_open_diff_pane",
-  "auto_open_terminal_pane",
-  "auto_open_plugin_panes",
-];
+/** State before settings arrive, not a copy of the Daemon defaults. */
+export const LOADING_PANELS: PanelDefaults = { diff: false, terminal: false, plugins: false };
 
-/** Matches the Daemon defaults, and stands in until the first settings read lands. */
-const CLOSED: PanelDefaults = { diff: false, terminal: false, plugins: false };
-
+/** A stored boolean opens the panel, anything else leaves it closed. */
 export function parsePanelDefaults(settings: SettingsResponse | null | undefined): PanelDefaults {
-  const web = settings?.web;
+  const resolve = (field: "auto_open_diff_pane" | "auto_open_terminal_pane" | "auto_open_plugin_panes") => {
+    return settings?.web?.[field] === true;
+  };
   return {
-    diff: web?.auto_open_diff_pane === true,
-    terminal: web?.auto_open_terminal_pane === true,
-    plugins: web?.auto_open_plugin_panes === true,
+    diff: resolve("auto_open_diff_pane"),
+    terminal: resolve("auto_open_terminal_pane"),
+    plugins: resolve("auto_open_plugin_panes"),
   };
 }
 
-export const PanelDefaultsContext = createContext<PanelDefaults>(CLOSED);
+export const PanelDefaultsContext = createContext<PanelDefaults>(LOADING_PANELS);
 
 export function usePanelDefaults(): PanelDefaults {
   return useContext(PanelDefaultsContext);

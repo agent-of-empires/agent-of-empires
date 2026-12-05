@@ -1,6 +1,6 @@
 # Installation
 
-**Prerequisites:** [tmux](https://github.com/tmux/tmux/wiki). Docker (or another container runtime) is optional, for [sandboxing](guides/sandbox.md).
+**Prerequisites:** [tmux](https://github.com/tmux/tmux/wiki) 3.4 or newer. Older tmux is best effort: AoE falls back to polling instead of the live terminal stream (see [Live mode](guides/live-mode.md)). Docker (or another container runtime) is optional, for [sandboxing](guides/sandbox.md).
 
 [Node.js](https://nodejs.org/) is needed only for:
 
@@ -9,6 +9,8 @@
 - Building the web dashboard from source: 22.12 or newer.
 
 Building also needs a C toolchain for native dependencies; a stock `cc` covers most platforms, and targets without pre-generated AWS-LC bindings also need CMake.
+
+Intel macOS (`x86_64-apple-darwin`) binaries are built but not tested in CI.
 
 ## Install
 

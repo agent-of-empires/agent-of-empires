@@ -3,6 +3,7 @@
 
 const PREFIXES = [
   'src/process/', 'src/git/', 'src/migrations/', 'src/containers/',
+  'src/tmux/', 'src/acp/', 'src/daemon/',
   'src/session/config/container_config/',
   '.github/actions/rust-toolchain/',
 ];
@@ -11,6 +12,10 @@ const LINUX_ONLY = ['src/process/linux.rs'];
 // Existing macOS-only bodies can change without touching their cfg.
 const EXACT = [
   'src/hooks/dir_guard.rs',
+  'src/cli/serve.rs', 'src/server/peer.rs', 'src/server/startup.rs',
+  'src/status_hooks.rs',
+  'src/session/storage.rs', 'src/session/deletion.rs', 'src/session/trash.rs',
+  'src/session/purge_owners.rs', 'src/session/projects.rs',
   'src/server/api/sessions/file_edit.rs', 'src/session/anchored_fs.rs',
   'src/session/mod.rs', 'src/sound/playback.rs',
   'src/tui/clipboard.rs', 'src/util/open_url.rs',
@@ -44,7 +49,7 @@ function sensitiveFile(files, queue) {
   return files.find(f =>
     sensitivePath(f.filename, queue) || sensitivePath(f.previous_filename, queue) ||
     // Only Rust and TOML hold the cfg; binaries have no patch.
-    (!f.patch && /\.(rs|toml)$/.test(f.filename)) ||
+    (!f.patch && [f.filename, f.previous_filename].some(n => /\.(rs|toml)$/.test(n))) ||
     f.patch?.split('\n').some(line =>
       /^[+-](?![+-]{2} )/.test(line) &&
       (CFG.test(line) || (CLIENT_PORTABLE.includes(f.filename) && NOT_PORTABLE.test(line)))));

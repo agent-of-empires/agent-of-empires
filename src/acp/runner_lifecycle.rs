@@ -120,6 +120,16 @@ pub struct WorkerStart {
     pub started_at: Timestamp,
 }
 
+fn report_exit(
+    status: std::io::Result<std::process::ExitStatus>,
+    exited: &tokio::sync::watch::Sender<Option<String>>,
+) {
+    let _ = exited.send(Some(match status {
+        Ok(status) => status.to_string(),
+        Err(error) => format!("wait failed: {error}"),
+    }));
+}
+
 /// Authority token for one epoch of one session.
 #[derive(Debug, Clone)]
 pub struct Lease {
@@ -401,6 +411,7 @@ impl Lease {
         &self,
         mut child: tokio::process::Child,
         identity: RunnerIdentity,
+        exited: tokio::sync::watch::Sender<Option<String>>,
     ) {
         {
             let mut runner = self
@@ -413,7 +424,7 @@ impl Lease {
         }
         if identity.birth_fingerprint.is_some() {
             tokio::spawn(async move {
-                let _ = child.wait().await;
+                report_exit(child.wait().await, &exited);
             });
             return;
         }
@@ -442,7 +453,7 @@ impl Lease {
                     break;
                 }
             }
-            let _ = child.wait().await;
+            report_exit(child.wait().await, &exited);
         });
     }
 
@@ -1821,6 +1832,49 @@ mod tests {
 
     fn identity(pid: u32, generation: u64) -> RunnerIdentity {
         RunnerIdentity::unattested(pid, generation)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_child_publishes_its_exit_status() {
+        for deferred in [false, true] {
+            let mut table = LifecycleTable::new(1);
+            let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "read _; exit 3"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            let stdin = child.stdin.take();
+            let birth_fingerprint = (!deferred).then(|| {
+                let birth = crate::process::process_birth_identity(pid)
+                    .unwrap()
+                    .expect("running child");
+                crate::process::process_birth_fingerprint(&birth)
+            });
+            let (exited, mut status) = tokio::sync::watch::channel(None);
+            lease.record_spawned_child(
+                child,
+                RunnerIdentity {
+                    birth_fingerprint,
+                    ..identity(pid, lease.epoch())
+                },
+                exited,
+            );
+            if deferred {
+                assert!(lease.attest_runner().await);
+            }
+            drop(stdin);
+            let status =
+                tokio::time::timeout(Duration::from_secs(10), status.wait_for(Option::is_some))
+                    .await
+                    .unwrap_or_else(|_| panic!("deferred={deferred}: no exit status"))
+                    .expect("status published before the sender drops")
+                    .clone()
+                    .unwrap();
+            assert!(status.contains('3'), "deferred={deferred}: {status}");
+        }
     }
 
     #[cfg(unix)]
