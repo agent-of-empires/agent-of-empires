@@ -2171,9 +2171,12 @@ impl HomeView {
             .unwrap_or_default();
         match surface {
             Surface::Terminal => {
-                // Separate patches: a refused `finished` (the Daemon sees no agent yet)
-                // must not drop the folder.
-                crate::tui::first_run::report(serde_json::json!({ "project_path": project_path }));
+                // Separate patches: a refused `finished` (the Daemon sees no agent yet, as
+                // with only the bundled adapter) must not drop the folder, and `deferred`
+                // still ends web first run then.
+                crate::tui::first_run::report(
+                    serde_json::json!({ "project_path": project_path, "deferred": true }),
+                );
                 crate::tui::first_run::report(serde_json::json!({ "finished": true }));
                 self.open_new_session_dialog();
                 None
