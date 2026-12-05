@@ -150,6 +150,20 @@ describe("SessionWizard last-project memory", () => {
     }
   });
 
+  it("warns when only the Issue text would reach a custom agent", async () => {
+    fetchProfileAgents.mockResolvedValue([
+      { name: "shell", display_name: "shell", installed: true, acp_capable: false, kind: "custom" },
+    ]);
+    const { findByTestId, getByRole } = renderWizard({
+      path: "/tmp/other",
+      tool: "shell",
+      source: { label: "GitHub", title: "Bug", url: "", text: "steps to reproduce" },
+    });
+    const toggle = await waitFor(() => getByRole("switch", { name: "Add the issue text to the prompt" }));
+    fireEvent.click(toggle);
+    expect((await findByTestId("wizard-prompt-undeliverable")).textContent).toMatch(/custom agent/);
+  });
+
   const prefillCases: Array<{ name: string; stored: string | null; expectedPath: string }> = [
     { name: "a launch writes the path it used", stored: null, expectedPath: "/tmp/other" },
     {

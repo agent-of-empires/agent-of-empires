@@ -1402,7 +1402,7 @@ export function SessionWizard({
   const promptUndeliverable =
     showPrompt &&
     !structuredOn &&
-    !!d.initialPrompt.trim() &&
+    (!!d.initialPrompt.trim() || (d.includeIssueText && !!issueText?.trim())) &&
     (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
   // Held in place, disabled, while the view is pending, so the form doesn't grow when it resolves.
