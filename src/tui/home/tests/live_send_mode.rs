@@ -720,7 +720,9 @@ fn accepted_capture_keeps_content_and_cursor_in_one_cache_frame() {
 #[test]
 #[serial]
 fn warm_predicates_stay_cold_without_a_live_pane() {
-    // Only a confirmed live target may skip revival feedback.
+    use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PanePresence, Status};
+    use crate::tui::home::live_send::LiveSendTarget;
+
     let mut env = create_test_env_with_sessions(1);
     let id = env
         .view
@@ -733,13 +735,20 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
         .expect("test env has one session");
 
     // Unknown session id: cold.
-    assert!(!env.view.agent_pane_is_warm("no-such-session"));
-    assert!(!env.view.live_entry_is_warm("no-such-session"));
+    assert_eq!(
+        env.view
+            .input_preparation_feedback("no-such-session", &LiveSendTarget::Agent),
+        Some("Reviving session...")
+    );
 
     // Live status but no tmux session behind it: cold.
     env.view
         .set_instance_status(&id, crate::session::Status::Idle);
-    assert!(!env.view.agent_pane_is_warm(&id));
+    assert_eq!(
+        env.view
+            .input_preparation_feedback(&id, &LiveSendTarget::Agent),
+        Some("Reviving session...")
+    );
 
     // Non-live statuses are cold regardless of pane state.
     let cache = crate::tmux::SessionCacheGuard::capture();
@@ -751,26 +760,32 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
         crate::session::Status::Starting,
     ] {
         env.view.set_instance_status(&id, status);
-        assert!(
-            !env.view.agent_pane_is_warm(&id),
-            "status {status:?} must not count as warm"
+        assert_eq!(
+            env.view
+                .input_preparation_feedback(&id, &LiveSendTarget::Agent),
+            Some("Reviving session..."),
+            "{status:?}"
         );
     }
 
-    use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PanePresence};
-    env.view
-        .set_instance_status(&id, crate::session::Status::Error);
-    for state in [
-        PanePresence::Dead,
-        PanePresence::Unknown,
-        PanePresence::Alive,
+    for (state, feedback, status) in [
+        (PanePresence::Dead, "Reviving session...", Status::Starting),
+        (
+            PanePresence::Unknown,
+            "Reviving session...",
+            Status::Starting,
+        ),
+        (PanePresence::Alive, "Checking agent...", Status::Error),
     ] {
+        env.view.set_instance_status(&id, Status::Error);
         env.view
             .mutate_instance(&id, |inst| inst.agent_pane.state = state);
         assert_eq!(
-            env.view.live_entry_is_warm(&id),
-            state == PanePresence::Alive
+            env.view
+                .input_preparation_feedback(&id, &LiveSendTarget::Agent),
+            Some(feedback)
         );
+        assert_eq!(env.view.get_instance(&id).unwrap().status, status);
     }
 
     for status in [
@@ -781,15 +796,19 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
     ] {
         env.view.set_instance_status(&id, status);
         assert!(
-            env.view.agent_pane_is_warm(&id),
+            env.view
+                .input_preparation_feedback(&id, &LiveSendTarget::Agent)
+                .is_none(),
             "status {status:?} with a live pane must count as warm"
         );
     }
 
     env.view
         .set_instance_status(&id, crate::session::Status::Stopped);
-    env.view.pending_live_send_target = crate::tui::home::live_send::LiveSendTarget::Terminal;
-    assert!(!env.view.live_entry_is_warm(&id));
+    assert!(env
+        .view
+        .input_preparation_feedback(&id, &LiveSendTarget::Terminal)
+        .is_some());
     for state in [
         PanePresence::Absent,
         PanePresence::Dead,
@@ -807,7 +826,9 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
             }];
         });
         assert_eq!(
-            env.view.live_entry_is_warm(&id),
+            env.view
+                .input_preparation_feedback(&id, &LiveSendTarget::Terminal)
+                .is_none(),
             state == PanePresence::Alive,
             "{state:?}"
         );
