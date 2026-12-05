@@ -718,7 +718,10 @@ pub async fn lock_for_startup(
         let starts = tokio::task::spawn_blocking(move || {
             launch_starts_daemon(
                 daemon_status(),
-                |pid| managed_launch(pid).is_ok_and(|launch| launch.core_only),
+                // A historical record counts: the reconciliation under the lock accepts it too.
+                |pid| {
+                    replayable_launch(pid).is_ok_and(|launch| launch.is_some_and(|l| l.core_only))
+                },
                 core_only,
             )
         })
@@ -1655,9 +1658,9 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
     managed_launch(daemon_pid()?).ok()
 }
 
-/// Whether `serve.launch` proves aoe launched `pid` and replay can use it. Replay
+/// The `serve.launch` record when it proves aoe launched `pid` and replay can use it. Replay
 /// reconciles older schemas first, so judge the record in that upgraded shape.
-fn launch_is_replayable(pid: u32) -> Result<bool> {
+fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
     let raw = launch_file("serve.launch")?
         .read()?
         .context("Missing daemon launch record")?;
@@ -1667,18 +1670,15 @@ fn launch_is_replayable(pid: u32) -> Result<bool> {
         .entry("has_passphrase")
         .or_insert_with(|| false.into());
     let launch: ServeLaunch = serde_json::from_value(record.into())?;
-    Ok(launch_authorizes(
-        &launch,
-        pid,
-        instance_is_live(&launch, pid),
-    ))
+    let live = instance_is_live(&launch, pid);
+    Ok(launch_authorizes(&launch, pid, live).then_some(launch))
 }
 
 /// Who can restart the outdated Daemon at `pid`. A restart offer follows the
 /// startup migration offer's rule, so `--no-autostart` only ever gets the command.
 pub(crate) fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
     use crate::daemon::{DaemonIncarnation, OutdatedDaemonRemedy};
-    if !launch_is_replayable(pid).unwrap_or(false) {
+    if !replayable_launch(pid).is_ok_and(|launch| launch.is_some()) {
         return OutdatedDaemonRemedy::External;
     }
     match DaemonIncarnation::of(pid) {
@@ -5709,6 +5709,8 @@ mod tests {
         write(&launch_record(1, me, None))?;
         let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
         assert!(managed_launch(me).is_err(), "not yet reconciled");
+        // The hooks question before the lock counts it as the core-only Daemon it replaces.
+        assert!(replayable_launch(me)?.is_some_and(|launch| launch.core_only));
         drop(migrate_managed_launch(transaction, false).await?);
         assert_eq!(managed_launch(me)?.schema, SERVE_LAUNCH_SCHEMA);
 
