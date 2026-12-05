@@ -3144,6 +3144,8 @@ function AppContent({
         onLeave={(firstSession) => {
           navigate("/");
           if (firstSession) {
+            // A leftover failed-create restore would outrank this prefill.
+            clearRestore();
             setWizardPrefill(firstSession);
             setShowSessionWizard(true);
           }
