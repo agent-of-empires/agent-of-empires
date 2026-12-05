@@ -1009,3 +1009,147 @@ async fn source_replacement_cancels_already_prepared_copy_before_clipboard_admis
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn oversized_tool_output_copies_exactly_after_width_eviction() {
+    use super::super::retained::worker::{CopyRange, Request};
+    use crate::tui::rich_text::window::Selection;
+    use std::io::{BufRead, BufReader};
+
+    const WIDTH: u16 = 128;
+    const END: &str = "END-🦀";
+    let first = "0123456789abcdef".repeat(8);
+    let second = "fedcba9876543210".repeat(8);
+    let line = format!("{first}{second}\n");
+    let count = (17 * 1024 * 1024) / line.len() + 1;
+    let mut content = String::with_capacity(count * line.len() + 32);
+    content.push_str("BEGIN-OUTPUT\n");
+    for _ in 0..count {
+        content.push_str(&line);
+    }
+    content.push_str(END);
+    let mut inst = crate::session::Instance::new("oversized retained copy", "/repo");
+    inst.trash();
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+    state
+        .acp_event_store
+        .record(&inst.id, 1, &tool("large"))
+        .unwrap();
+    state
+        .acp_event_store
+        .record(
+            &inst.id,
+            2,
+            &Event::ToolCallCompleted {
+                tool_call_id: "large".into(),
+                is_error: false,
+                content,
+                output: Vec::new(),
+                completed_at: at(),
+                async_subagent: false,
+            },
+        )
+        .unwrap();
+    let (endpoint, server) = serve(
+        Router::new()
+            .route(
+                "/api/sessions/{id}/acp/retained-source",
+                get(crate::server::api::acp_retained_source),
+            )
+            .with_state(state),
+    )
+    .await;
+    let view = RetainedView::new(Some(endpoint), &inst);
+    let worker = view.worker.as_ref().unwrap();
+    let mut results = worker.results.clone();
+    let mut end_row = 0;
+    let mut identity = String::new();
+    for (epoch, width) in [(1, WIDTH), (2, 160), (3, 192)] {
+        worker.epoch.store(epoch, Ordering::Relaxed);
+        worker.requests.send_replace(Some(Request {
+            epoch,
+            document_epoch: 1,
+            theme: Theme::default(),
+            width,
+            height: 8,
+            offset: 0,
+            anchor: None,
+        }));
+        let update = tokio::time::timeout(
+            Duration::from_secs(60),
+            results.wait_for(|update| {
+                update.as_deref().is_some_and(|update| match update {
+                    Ok(snapshot) => snapshot
+                        .window
+                        .as_ref()
+                        .is_some_and(|window| window.epoch == epoch),
+                    Err(_) => true,
+                })
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("oversized tool output did not render at width {width}"))
+        .unwrap();
+        let snapshot = update.as_deref().unwrap().as_ref().unwrap();
+        assert_eq!(snapshot.highest_seq, 2);
+        if width == WIDTH {
+            let window = snapshot.window.as_ref().unwrap();
+            end_row = window.first
+                + window
+                    .text
+                    .lines
+                    .iter()
+                    .position(|row| row.to_string() == END)
+                    .unwrap();
+            identity.clone_from(&snapshot.identity);
+        } else {
+            assert_eq!(snapshot.identity, identity);
+        }
+    }
+    let copy = |range| async {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            worker.copy(identity.clone(), range),
+        )
+        .await
+        .expect("oversized retained copy deadline")
+        .unwrap()
+        .unwrap()
+    };
+    let mut all = BufReader::new(copy(CopyRange::All).await);
+    let mut actual = String::new();
+    for expected in [
+        "tool ✓ · RetainedTool\n",
+        "{}\n",
+        "Before: src/test.rs\n",
+        "before\n",
+        "After: src/test.rs\n",
+        "after\n",
+        "BEGIN-OUTPUT\n",
+    ]
+    .into_iter()
+    .chain(std::iter::repeat_n(line.as_str(), count))
+    .chain([format!("{END}\n").as_str()])
+    {
+        actual.clear();
+        all.read_line(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(all.read_line(&mut actual).unwrap(), 0);
+
+    // The third width evicts WIDTH. Select beyond the eight-row viewport at WIDTH.
+    let mut selection = copy(CopyRange::Selection {
+        width: WIDTH,
+        selection: Selection {
+            start: (0, (end_row - 16) as u64),
+            end: (WIDTH - 1, end_row as u64),
+        },
+    })
+    .await;
+    let mut copied = String::new();
+    selection.read_to_string(&mut copied).unwrap();
+    assert_eq!(copied, format!("{first}\n{second}\n").repeat(8) + END);
+    drop(view);
+    server.abort();
+    let _ = server.await;
+}
