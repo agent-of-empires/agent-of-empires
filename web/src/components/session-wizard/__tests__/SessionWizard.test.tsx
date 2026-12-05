@@ -611,6 +611,12 @@ describe("SessionWizard rows", () => {
         pickAgent(/^claude/i);
       },
     ],
+    // Structured remembered, so the click re-picks the Terminal view the row shows.
+    [
+      "the shown Terminal view",
+      undefined,
+      async () => fireEvent.click(screen.getByRole("radio", { name: "Terminal view" })),
+    ],
     [
       "another Agent, then back",
       false,
