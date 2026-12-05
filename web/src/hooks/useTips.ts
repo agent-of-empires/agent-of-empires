@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { fetchTips, markTipSeen, setShowTips, type TipDto } from "../lib/api";
 
 /** Sessions a user must have created before a tip opens on its own, so early visits stay uninterrupted. */
-export const TIPS_AUTO_POP_MIN_SESSIONS = 5;
+const TIPS_AUTO_POP_MIN_SESSIONS = 5;
 
 export interface TipsAutoPopGate {
   loaded: boolean;
