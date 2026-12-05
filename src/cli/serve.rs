@@ -1170,6 +1170,16 @@ fn detaches(
     supervisor.map_or(Ok(true), Err)
 }
 
+/// The URL a background start opens, as a foreground one would: the primary
+/// when plaintext remote is allowed, otherwise the loopback one.
+fn browser_url(urls: &[ServeUrl], allow_plaintext_remote: bool) -> Option<String> {
+    if allow_plaintext_remote {
+        urls.first().map(|u| u.url.clone())
+    } else {
+        loopback_url(urls)
+    }
+}
+
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
 /// primary whose host is loopback.
 fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
@@ -1885,7 +1895,9 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         // The child owns the Daemon now; a text browser can block for as long as it runs.
         drop(transaction);
         if args.opens_browser() && !args.remote && !args.tailnet && cfg!(feature = "web") {
-            if let Some(url) = loopback_url(&read_serve_urls()) {
+            if let Some(url) =
+                browser_url(&read_serve_urls(), args.dangerously_allow_plaintext_remote)
+            {
                 if let Err(e) = crate::util::open_url::open_url(&url) {
                     tracing::info!(target: "serve.daemon", "browser open skipped: {e}");
                 }
@@ -3300,18 +3312,21 @@ mod tests {
     }
 
     #[test]
-    fn open_picks_the_loopback_url() {
+    fn open_picks_the_loopback_url_unless_plaintext_remote() {
         let url = |label: Option<&str>, url: &str| super::ServeUrl {
             label: label.map(str::to_string),
             url: url.to_string(),
         };
-        for (urls, want) in [
+        // (urls, plaintext remote allowed, opened)
+        for (urls, plaintext, want) in [
             (
                 vec![url(None, "http://127.0.0.1:8080/?token=t")],
+                false,
                 Some("http://127.0.0.1:8080/?token=t"),
             ),
             (
                 vec![url(None, "http://[::1]:8080/?token=t")],
+                false,
                 Some("http://[::1]:8080/?token=t"),
             ),
             (
@@ -3319,11 +3334,22 @@ mod tests {
                     url(None, "http://192.168.1.2:8080/"),
                     url(Some("localhost"), "http://localhost:8080/"),
                 ],
+                false,
                 Some("http://localhost:8080/"),
             ),
-            (vec![url(None, "https://box.ts.net/")], None),
+            (vec![url(None, "https://box.ts.net/")], false, None),
+            (
+                vec![url(None, "http://192.168.1.2:8080/")],
+                true,
+                Some("http://192.168.1.2:8080/"),
+            ),
+            (vec![], true, None),
         ] {
-            assert_eq!(super::loopback_url(&urls).as_deref(), want);
+            assert_eq!(
+                super::browser_url(&urls, plaintext).as_deref(),
+                want,
+                "{urls:?} {plaintext}"
+            );
         }
     }
 
