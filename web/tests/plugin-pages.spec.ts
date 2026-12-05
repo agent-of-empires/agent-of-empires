@@ -94,6 +94,8 @@ async function mockApis(page: Page, pages: unknown[]) {
   await mockSessionShellApis(page);
   await mockSessionsList(page, () => [{ id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires" }]);
   await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
+  await page.route("**/api/plugins/*/sessions", (r) => r.fulfill({ json: { sessions: [] } }));
+  await page.route("**/api/plugins/*/action", (r) => r.fulfill({ status: 202, json: { ok: true } }));
   await page.route(`**${PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
   await page.route(`**${PAGE.url}`, (r) =>
     r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: FIXTURE }),
@@ -137,7 +139,8 @@ test.describe("Plugin pages (#4460)", () => {
   test.beforeEach(async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.addInitScript(() => {
-      localStorage.setItem("aoe_auth_token", "secret-token");
+      // The sandboxed plugin frame has an opaque origin and no storage.
+      if (window.origin !== "null") localStorage.setItem("aoe_auth_token", "secret-token");
       const w = window as typeof window & { __frameReports: unknown[] };
       w.__frameReports = [];
       window.addEventListener("message", (e) => w.__frameReports.push(e.data));

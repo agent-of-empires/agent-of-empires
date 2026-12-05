@@ -191,6 +191,7 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
 }) => {
   const mock = await mockAcpSession(page, {
     title: "story-adapter-newer",
+    nativeAvailable: false,
     initialEvents: [
       {
         IncompatibleAgent: {
@@ -232,7 +233,7 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
       },
     }),
   );
-  await openStructuredSession(page, mock);
+  await page.goto(`/session/${mock.sessionId}`);
   const screen = page.getByTestId("startup-error-screen");
   await expect(
     screen.getByRole("heading", { name: "Claude's adapter is newer than this version of AoE" }),

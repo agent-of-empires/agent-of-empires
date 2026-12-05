@@ -1349,6 +1349,7 @@ mod tests {
     async fn tool_stop_advances_generation_without_coarse_reservation_before_journal_lock(
     ) -> anyhow::Result<()> {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1500,6 +1501,7 @@ mod tests {
             Ok(ids)
         }
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1676,6 +1678,7 @@ mod tests {
     async fn stop_recovers_absent_unconfigured_debt_without_stopping_replacement(
     ) -> anyhow::Result<()> {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1761,6 +1764,7 @@ mod tests {
     #[serial_test::serial]
     fn whole_row_cleanup_drains_original_debt_before_tmux_absence() -> anyhow::Result<()> {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1784,6 +1788,7 @@ mod tests {
     async fn obsolete_boot_recovery_consumes_original_without_adopting_legacy_replacement(
     ) -> anyhow::Result<()> {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1884,6 +1889,7 @@ mod tests {
     #[serial_test::serial]
     fn ensure_refuses_changed_original_then_drains_debt_before_new_launch() -> anyhow::Result<()> {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         let _home = crate::session::test_support::isolate_app_dir();

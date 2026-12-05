@@ -633,7 +633,9 @@ export interface SettingsFieldDescriptor {
   web_only?: boolean;
   /** Read once when an AoE process starts; sent only when set. */
   restart?: boolean;
-  /** Present only on plugin fields, which have no stored value until saved. */
+  /** Dashboard tab id overriding the section's tab; sent only when set. */
+  web_tab?: string;
+  /** The value when unset: the manifest default for plugin fields, the `Default` value for core fields. */
   default?: unknown;
   /** Plugin field that can also be set per registered project. */
   per_project?: boolean;

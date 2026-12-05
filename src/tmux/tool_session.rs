@@ -1155,6 +1155,7 @@ mod tests {
         }
 
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1382,6 +1383,7 @@ mod tests {
     #[serial_test::serial]
     fn prepared_retirement_refuses_owner_change_and_stale_adoption_without_signals() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1461,6 +1463,7 @@ mod tests {
     #[serial_test::serial]
     fn prepared_retirement_requires_socket_server_birth_and_operation_token() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1594,6 +1597,7 @@ mod tests {
     #[serial_test::serial]
     fn old_tmux_only_retirement_receipt_is_not_overwritten_or_recaptured() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1643,6 +1647,7 @@ mod tests {
     fn legacy_adoption_and_verified_stop_fence_replacement_owner_and_pane_races() {
         use crate::tmux::test_helpers::{pane_field, wait_for_pane_command};
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1976,7 +1981,7 @@ mod tests {
     fn wait_until_ready_errs_with_pane_tail_when_pane_dies_immediately() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -2014,6 +2019,7 @@ mod tests {
     #[serial_test::serial]
     fn creation_owns_the_tool_not_the_inherited_tmux_context() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -2092,6 +2098,7 @@ mod tests {
             socket.as_os_str(),
         )]);
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         struct PrivateServer<'a>(&'a std::path::Path);

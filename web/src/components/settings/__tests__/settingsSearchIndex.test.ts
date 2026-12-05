@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildSettingsSearchIndex, type SettingsSearchHit } from "../settingsSearchIndex";
 import type { SettingsSearchRow } from "../settingsSearchRows";
 import type { SidebarItem } from "../settingsSidebar";
-import type { TabId } from "../../SettingsView";
+import type { TabId } from "../settingsTabs";
 import { descriptor } from "./fixtures";
 
 const tab = (id: TabId, label: string, extra: Partial<SidebarItem> = {}): SidebarItem =>
@@ -14,6 +14,7 @@ const SIDEBAR: SidebarItem[] = [
   tab("theme", "Theme"),
   tab("notifications", "Notifications"),
   tab("panels", "Panels"),
+  tab("terminal", "Terminal"),
   divider("Sessions"),
   tab("session", "Session"),
   tab("structured-view", "Structured view"),
@@ -32,7 +33,8 @@ describe("buildSettingsSearchIndex", () => {
           descriptor({ section: "sandbox", field: "enabled_by_default", label: "Enabled by Default" }),
           descriptor({ section: "acp", field: "show_tool_durations", label: "Show tool-call durations" }),
           descriptor({ section: "web", field: "notify_on_idle", label: "Notify on idle" }),
-          descriptor({ section: "web", field: "auto_open_diff_pane", label: "Open the diff panel" }),
+          descriptor({ section: "web", field: "auto_open_diff_pane", label: "Open the diff panel", web_tab: "panels" }),
+          descriptor({ section: "web", field: "mobile_key_bar", label: "Key bar", web_tab: "terminal" }),
         ],
         SIDEBAR,
       ),
@@ -43,11 +45,52 @@ describe("buildSettingsSearchIndex", () => {
       "acp.show_tool_durations",
       "web.notify_on_idle",
       "web.auto_open_diff_pane",
+      "web.mobile_key_bar",
     ]);
     expect(index.find((h) => h.field === "auto_open_diff_pane")?.tab).toBe("panels");
+    expect(index.find((h) => h.field === "mobile_key_bar")?.tab).toBe("terminal");
     expect(index.find((h) => h.section === "acp")?.tab).toBe("structured-view");
     expect(index.find((h) => h.field === "notify_on_idle")?.tab).toBe("notifications");
     expect(index.find((h) => h.section === "sandbox")?.tab).toBe("sandbox");
+  });
+
+  it("omits diff, skills and telemetry fields: their pages render no schema control to focus", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [
+          descriptor({ section: "diff", field: "context_lines", label: "Context lines" }),
+          descriptor({ section: "skills", field: "auto_propagate", label: "Auto propagate" }),
+          descriptor({ section: "telemetry", field: "enabled", label: "Telemetry" }),
+        ],
+        [tab("diff", "Diff"), tab("skills", "Skills"), tab("telemetry", "Telemetry")],
+      ),
+    );
+    expect(index).toEqual([]);
+  });
+
+  it("indexes plugin:<id> sections on the plugins tab", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [descriptor({ section: "plugin:demo", field: "api_url", label: "API URL" })],
+        [...SIDEBAR, tab("plugins", "Plugins")],
+      ),
+    );
+    expect(index.map((h) => `${h.section}:${h.tab}`)).toEqual(["plugin:demo:plugins"]);
+  });
+
+  it("honors a known web_tab and falls back to the section tab for an unknown one", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [
+          descriptor({ section: "web", field: "a", label: "A", web_tab: "panels" }),
+          descriptor({ section: "web", field: "b", label: "B", web_tab: "not-a-tab" }),
+          descriptor({ section: "web", field: "c", label: "C" }),
+          descriptor({ section: "serve", field: "d", label: "D" }),
+        ],
+        [...SIDEBAR, tab("updates", "Updates")],
+      ),
+    );
+    expect(index.map((h) => h.tab)).toEqual(["panels", "notifications", "notifications", "updates"]);
   });
 
   it("skips local_only fields and fields on a page the sidebar lacks, so every hit can jump", () => {
@@ -98,7 +141,7 @@ describe("buildSettingsSearchIndex", () => {
       [
         divider("Dashboard"),
         tab("panels", "Panels", { blurb: "Side panels.", keywords: ["dock"] }),
-        ...SIDEBAR.slice(5),
+        ...SIDEBAR.slice(6),
       ],
       ROWS,
     );

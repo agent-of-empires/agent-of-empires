@@ -585,6 +585,7 @@ impl NativeRuntime {
             protocol_version: RUNTIME_PROTOCOL_VERSION,
             app_version: Some(env!("CARGO_PKG_VERSION").into()),
             cli_creation: true,
+            cli_set_base_selection: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),

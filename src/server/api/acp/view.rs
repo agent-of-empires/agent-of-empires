@@ -765,6 +765,9 @@ impl Drop for TerminalHandoff {
 }
 
 fn handoff_unavailable(error: &anyhow::Error) -> Response {
+    if let Some(refusal) = error.downcast_ref::<crate::session::UnreceiptedTerminalPane>() {
+        return (StatusCode::CONFLICT, refusal.to_string()).into_response();
+    }
     tracing::warn!(target: "acp.switch", %error, "terminal handoff remains pending");
     terminal_refusal(TerminalSwitchReason::HandoffPending, "")
 }
@@ -777,6 +780,7 @@ fn switch_unavailable(error: &anyhow::Error, message: &'static str) -> Response 
 
 const CHECK_UNAVAILABLE: &str = "Couldn't check the switch to Terminal view; retry shortly";
 const SWITCH_UNAVAILABLE: &str = "Couldn't start the switch to Terminal view; retry shortly";
+
 const COMMAND_SELECTOR_CONFLICT: &str = "This Session's command picks a conversation with its own session flag, and AoE holds one for it too; remove the session flag from its command or arguments to switch";
 /// A handoff owed from before the refusal above, whose launch the command's own session selector
 /// refused; it ended in Terminal view. Clearing AoE's id is a way out only there; Structured view
@@ -1418,6 +1422,17 @@ fn reserve_handoff_in(
                 && expected.conversation_state().matches(row),
             LifecycleReservationError::Superseded
         );
+        if row.ensure_startable().is_ok() {
+            match row.capture_revival_target()?.map(|target| target.state) {
+                None | Some(crate::tmux::utils::PaneProbe::Dead) => {}
+                Some(crate::tmux::utils::PaneProbe::Alive) => {
+                    return Err(crate::session::UnreceiptedTerminalPane.into());
+                }
+                Some(_) => {
+                    return Err(crate::session::LaunchIndeterminateCause::ObservationFailed.into());
+                }
+            }
+        }
         let source_generation = row.lifecycle_generation;
         let generation = row.try_acquire_lifecycle_reservation(
             LifecycleOperation::Launch,
@@ -1996,6 +2011,9 @@ async fn terminal_handoff_request(
         let owner = match reserved {
             Ok(Ok(owner)) => owner,
             Ok(Err(error)) if error.is::<HandoffReserved>() => return handoff_unavailable(&error),
+            Ok(Err(error)) if error.is::<crate::session::UnreceiptedTerminalPane>() => {
+                return (StatusCode::CONFLICT, error.to_string()).into_response()
+            }
             Ok(Err(error)) if error.is::<crate::session::LifecycleReservationError>() => {
                 return (StatusCode::CONFLICT, format!("{error:#}")).into_response()
             }
@@ -3007,6 +3025,18 @@ mod tests {
     #[cfg(unix)]
     async fn disable_retires_a_pending_handshake_before_publishing_terminal() -> anyhow::Result<()>
     {
+        pending_handshake_handoff(false).await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn pane_created_during_retirement_refuses_adoption_on_retry() -> anyhow::Result<()> {
+        pending_handshake_handoff(true).await
+    }
+
+    #[cfg(unix)]
+    async fn pending_handshake_handoff(create_external_pane: bool) -> anyhow::Result<()> {
         use crate::acp::runner_lifecycle::{test_support::FakeProcessControl, ProcessControl};
         use crate::process::worker_registry;
         use std::sync::atomic::Ordering;
@@ -3143,12 +3173,55 @@ mod tests {
             "the original child still executes before physical retirement"
         );
         assert!(futures_util::poll!(&mut disabling).is_pending());
+        let external_pane = if create_external_pane {
+            let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+            let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "sleep 600"]
+                .map(String::from)
+                .into();
+            crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+            assert!(crate::tmux::tmux_command().args(&args).status()?.success());
+            let pane = crate::tmux::first_pane_id(&name).expect("external pane exists");
+            Some((name, pane))
+        } else {
+            None
+        };
         child.start_kill()?;
         child.wait().await?;
         control.exit(pid);
         let response = tokio::time::timeout(Duration::from_secs(10), disabling)
             .await?
             .into_response();
+        if let Some((name, pane)) = external_pane {
+            assert!(spawner.await?.is_err());
+            assert!(worker_registry::load(&row.id)?.is_none());
+            assert!(!state.acp_supervisor.is_owned(&row.id).await);
+            let retry = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                Default::default(),
+            )
+            .await
+            .into_response();
+            for refusal in [response, retry] {
+                assert_eq!(refusal.status(), StatusCode::CONFLICT);
+                let body = axum::body::to_bytes(refusal.into_body(), 8192).await?;
+                assert!(std::str::from_utf8(&body)?.contains("close it when safe"));
+            }
+            let stored = storage
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap();
+            assert_eq!(stored.view, View::Terminal);
+            let handoff = stored.terminal_handoff.unwrap();
+            assert_eq!(handoff.stage, HandoffStage::TerminalLaunchOwed);
+            assert!(handoff.launch.is_none());
+            assert_eq!(
+                crate::tmux::first_pane_id(&name).as_deref(),
+                Some(pane.as_str())
+            );
+            return Ok(());
+        }
         if response.status() != StatusCode::OK {
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
@@ -7179,32 +7252,28 @@ mod tests {
         );
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-        let response = acp_disable(
-            State(state.clone()),
-            Path(row.id.clone()),
-            axum::body::Bytes::from_static(b""),
-        )
-        .await
-        .into_response();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 8192).await?;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
-        let stored = crate::session::Storage::open_unwatched("default")?
-            .load()?
-            .into_iter()
-            .find(|r| r.id == row.id)
-            .unwrap();
-        assert_eq!(
-            stored.terminal_handoff.as_ref().unwrap().stage,
-            HandoffStage::TerminalLaunchOwed
-        );
-        assert_eq!(stored.view, View::Terminal);
-        assert_ne!(stored.status, Status::Error);
-        assert_eq!(
-            crate::tmux::first_pane_id(&name),
-            live,
-            "the live pane was kept"
-        );
+        for _ in 0..2 {
+            let response = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::from_static(b""),
+            )
+            .await
+            .into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+            assert!(std::str::from_utf8(&body)?.contains("close it when safe"));
+            let stored = crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap();
+            assert_eq!(stored.view, View::Structured);
+            assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
+            assert!(stored.terminal_handoff.is_none());
+            assert_eq!(crate::tmux::first_pane_id(&name), live);
+        }
         let cached = find_instance(&state, &row.id).await.unwrap();
         assert_ne!(cached.status, Status::Error);
         assert!(cached.last_error.is_none());
@@ -7266,17 +7335,14 @@ mod tests {
         .into_response();
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 8192).await?;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
+        assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
         let stored = crate::session::Storage::open_unwatched("default")?
             .load()?
             .into_iter()
             .find(|r| r.id == row.id)
             .unwrap();
-        assert_eq!(stored.view, View::Terminal);
-        assert_eq!(
-            stored.terminal_handoff.as_ref().unwrap().stage,
-            HandoffStage::TerminalLaunchOwed
-        );
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
         assert_eq!(crate::tmux::first_pane_id(&name), live);
         assert!(
             std::fs::read_to_string(&calls)

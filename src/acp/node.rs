@@ -519,7 +519,7 @@ mod tests {
             ));
         }
         let Some(p) = which("node") else {
-            eprintln!("skipping: node not on PATH");
+            crate::test_require::skip_or_fail("node not on PATH");
             return;
         };
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &p)]);

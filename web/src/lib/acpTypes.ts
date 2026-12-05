@@ -380,6 +380,7 @@ export type AcpEvent =
         todos: Array<{ id: string; text: string; completed: boolean }>;
       };
     }
+  | { SessionTitleSuggested: { title: string } }
   | { ToolCallStarted: { tool_call: ToolCall } }
   | {
       ToolCallCompleted: {
@@ -425,6 +426,7 @@ export type AcpEvent =
   | "SessionCleared"
   | "ConversationCompactionStarted"
   | "ConversationCompacted"
+  | "ConversationCompactionFailed"
   | { ConversationCompactionSummary: { compaction_id: string; text: string } }
   | { DiffEmitted: { diff: DiffPreview } }
   | "ThinkingStarted"
