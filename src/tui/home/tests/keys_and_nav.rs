@@ -1784,3 +1784,17 @@ async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
         );
     }
 }
+
+/// A machine whose only agent is the bundled adapter opens the form in Structured,
+/// since `aoe-agent` has no terminal command.
+#[test]
+#[serial]
+fn a_bundle_only_form_opens_structured() {
+    let mut env = create_test_env_with_sessions(1);
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    env.view
+        .open_new_session_dialog_with(crate::tmux::AvailableTools::with_tools(&[bundle]));
+    let dialog = env.view.new_dialog.as_ref().expect("the form opens");
+    assert!(dialog.structured_value());
+}
+

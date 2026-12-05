@@ -632,7 +632,7 @@ impl NewSessionDialog {
             })
             .collect();
 
-        Self {
+        let mut dialog = Self {
             profile: profile.to_string(),
             available_profiles,
             profile_descriptions,
@@ -718,7 +718,10 @@ impl NewSessionDialog {
             confirm_create_rects: Vec::new(),
             hover_rects: Vec::new(),
             hover: HoverState::default(),
-        }
+        };
+        // The bundled adapter has no terminal command, so it opens Structured.
+        dialog.apply_structured_default();
+        dialog
     }
 
     pub fn set_path(&mut self, path: String) {
