@@ -1132,6 +1132,8 @@ mod tests {
             },
             "BackgroundTaskFinished" => Event::BackgroundTaskFinished {
                 task_id: "b-1".into(),
+                status: None,
+                exit_code: None,
                 ended_at: None,
             },
             "WorkflowRunStarted" => Event::WorkflowRunStarted {
