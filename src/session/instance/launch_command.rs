@@ -955,6 +955,17 @@ impl Instance {
         crate::tmux::utils::is_shell_command(&self.get_tool_command())
     }
 
+    /// As [`Self::expects_shell`], with the caller's declaration lookup.
+    pub(crate) fn expects_shell_with(
+        &self,
+        declared: Option<&crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
+        if !self.command.is_empty() {
+            return crate::tmux::utils::is_shell_command(&self.command);
+        }
+        crate::tmux::utils::is_shell_command(&self.tool_command_with(declared))
+    }
+
     pub fn get_tool_command(&self) -> std::borrow::Cow<'_, str> {
         if !self.command.is_empty() {
             return std::borrow::Cow::Borrowed(&self.command);

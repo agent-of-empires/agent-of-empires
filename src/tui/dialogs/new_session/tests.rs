@@ -242,6 +242,55 @@ fn the_agent_row_warns_when_the_prompt_would_go_unsent() {
     assert!(screen.contains("won't receive the prompt"), "{screen}");
 }
 
+/// A plugin agent's prompt warning follows the dialog's config, which a selected profile
+/// or project can change: an override there means its command is no longer plugin-owned.
+#[test]
+#[serial_test::serial]
+fn the_prompt_warning_reads_the_dialogs_config_for_a_plugin_agent() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+    let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        r#"
+id = "acme.owner"
+name = "Owner"
+version = "1.0.0"
+api_version = 31
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "owner"
+command = "owner-cli"
+provider_versions = ["^18"]
+"#,
+    )
+    .unwrap();
+    let _registry =
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+    for (override_in_config, warns) in [(false, false), (true, true)] {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["owner"], TEST_PATH.to_string());
+        dialog.command_override = Input::new("owner-cli".to_string());
+        dialog.prompt = Input::new("fix it".to_string());
+        if override_in_config {
+            dialog
+                .agent_command_override
+                .insert("owner".to_string(), "my-owner".to_string());
+        }
+        assert_eq!(
+            dialog.prompt_undeliverable(),
+            warns,
+            "override={override_in_config}"
+        );
+    }
+}
+
 #[test]
 fn a_pasted_prompt_keeps_its_newlines_but_other_fields_stay_single_line() {
     for editor in [false, true] {
