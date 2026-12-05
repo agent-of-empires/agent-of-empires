@@ -2563,9 +2563,11 @@ pub async fn create_session_progress(
     if let Some(snapshot) = snapshot {
         return Json(snapshot).into_response();
     }
-    let orphaned = !state.create_progress.is_registered(&key)
-        && find_by_idempotency_key(&state.instances.read().await, &key)
-            .is_some_and(|row| row.status == Status::Creating);
+    // The row first: a create registers before it adds its row, so a Creating row read here
+    // belongs to a create that is either still registered or gone.
+    let creating = find_by_idempotency_key(&state.instances.read().await, &key)
+        .is_some_and(|row| row.status == Status::Creating);
+    let orphaned = creating && !state.create_progress.is_registered(&key);
     if orphaned {
         return crate::server::api::api_error_with_code_header(
             crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
