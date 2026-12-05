@@ -235,10 +235,15 @@ test.describe("create progress", () => {
         },
       });
     });
+    // The Daemon lists the row once the create answers, as it would have all along.
+    const sessions = [sessionStub()];
     const created = await startWizard(page, {
+      sessions,
       onCreate: async (_body, route) => {
         await held;
-        await route.fulfill({ json: sessionStub({ id: "slow-session", title: "slow-one" }) });
+        const session = sessionStub({ id: "slow-session", title: "slow-one" });
+        sessions.push(session);
+        await route.fulfill({ json: session });
         return true;
       },
     });
@@ -253,6 +258,14 @@ test.describe("create progress", () => {
     release();
     await expect(creating).toHaveCount(0);
     await expect(page.getByText('"slow-one" is ready')).toHaveCount(0);
+    // Still on the Session once the next list read reconciles it, not back on the dashboard.
+    await page.waitForResponse(/\/api\/sessions(\?.*)?$/);
+    await expect(page).toHaveURL(/\/session\/slow-session$/);
+    await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "slow-one" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(page.getByTestId("dashboard-new-session")).toHaveCount(0);
   });
 });
 
