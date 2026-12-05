@@ -2578,10 +2578,10 @@ fn preview_rejects_frames_from_previous_generation() {
     env.view.selected_session = Some(id.clone());
     env.view
         .sync_preview_capture_worker(Some("aoe_test_new_target".to_string()));
-    if let Some(worker) = env.view.preview_capture_worker.as_ref() {
+    if let Some(worker) = env.view.preview_capture_worker.as_mut() {
         // Idle the real capture thread before injection, so it cannot overwrite the
         // synthetic stale frame and pass the test by accident.
-        worker.set_target(String::new());
+        worker.set_target("", None);
         worker.inject_stale_generation_frame_for_test(40, "previous pane bytes");
     }
 

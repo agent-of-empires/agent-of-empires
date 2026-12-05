@@ -156,6 +156,7 @@ fn live_send_attaches_to_live_error_pane() {
     const BANNER: &str = "Offline request failed";
     const MARKER: &str = "E2E_AGENT_INPUT_OK";
     const FENCE: &str = "E2E_AGENT_INPUT_END";
+    const OTHER: &str = "OTHER_PANE_NOT_THE_AGENT";
 
     let mut h = TuiTestHarness::new_in_tmp("live_error_pane");
     let bin = h.install_path_command("omp");
@@ -186,6 +187,7 @@ agent_detect_as = { offline-probe = "omp" }"#,
     let session = agent_of_empires::tmux::Session::generate_name(&id, TITLE);
     wait_for_persisted_status(&h, TITLE, "error");
     let original_pane = pane_identity(&h, &session);
+    let agent = original_pane.split_whitespace().next().unwrap();
     let launch_log = h.home_path().join("omp-launches");
     let launch = fs::read_to_string(&launch_log).expect("read agent launch PID");
     assert_eq!(
@@ -201,6 +203,36 @@ agent_detect_as = { offline-probe = "omp" }"#,
     h.send_keys("Enter");
     h.wait_for_timeout("LIVE", Duration::from_secs(10));
 
+    // Both panes remain alive. The new first pane would win a capture by session name.
+    let split = h
+        .tmux()
+        .args([
+            "split-window",
+            "-b",
+            "-h",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            agent,
+        ])
+        .arg(format!("printf '%s\\n' '{OTHER}'; exec cat"))
+        .output()
+        .expect("split the agent window");
+    assert!(
+        split.status.success(),
+        "{}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+    let other = String::from_utf8(split.stdout).unwrap();
+    let other = other.trim();
+    wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+        h.capture_session_screen(other)
+            .contains(OTHER)
+            .then_some(())
+            .ok_or_else(|| "the other pane has not printed its marker".to_owned())
+    });
+
     h.type_text(MARKER);
     h.send_keys("Enter");
     // The following line crosses the same ordered input path, so capture
@@ -208,7 +240,7 @@ agent_detect_as = { offline-probe = "omp" }"#,
     h.type_text(FENCE);
     h.send_keys("Enter");
     let pane = wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
-        let pane = h.capture_session_screen(&session);
+        let pane = h.capture_session_screen(agent);
         if pane.lines().any(|line| line.trim_end() == FENCE) {
             Ok(pane)
         } else {
@@ -218,8 +250,15 @@ agent_detect_as = { offline-probe = "omp" }"#,
     assert!(pane.lines().any(|line| line.trim_end() == MARKER), "{pane}");
     assert_eq!(pane.matches(MARKER).count(), 1, "{pane}");
     assert!(pane.contains(BANNER), "agent error disappeared:\n{pane}");
-    h.wait_for_timeout(BANNER, Duration::from_secs(10));
-    assert_eq!(pane_identity(&h, &session), original_pane);
+    h.wait_for_timeout(FENCE, Duration::from_secs(10));
+    let preview = h.capture_screen();
+    assert!(
+        preview.contains(BANNER) && !preview.contains(OTHER),
+        "{preview}"
+    );
+    let other_screen = h.capture_session_screen(other);
+    assert!(other_screen.contains(OTHER) && !other_screen.contains(MARKER));
+    assert_eq!(pane_identity(&h, agent), original_pane);
     assert_eq!(
         fs::read_to_string(launch_log).expect("read agent launch PID"),
         launch,

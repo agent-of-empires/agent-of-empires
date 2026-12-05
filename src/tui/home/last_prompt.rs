@@ -55,9 +55,9 @@ pub(super) struct LastPromptCache {
 }
 
 /// Capture the pane for `tmux_name` and return its last submitted prompt.
-fn scrape(tmux_name: &str, tool: &str) -> Option<String> {
+fn scrape(tmux_name: &str, pinned_pane: Option<&str>, tool: &str) -> Option<String> {
     let pane = Session::from_name(tmux_name)
-        .capture_plain(CAPTURE_LINES)
+        .capture_plain_for_preview(CAPTURE_LINES, pinned_pane)
         .ok()?;
     extract_last_prompt(&pane, |line| {
         crate::tmux::detect::submitted_prompt(tool, line)
@@ -157,7 +157,7 @@ impl super::HomeView {
     fn last_prompt_matches(&self, cache: &LastPromptCache, pane: &str) -> bool {
         self.last_prompt_identity()
             .is_some_and(|(epoch, id, generation)| {
-                cache.pane == pane
+                cache.pane == self.live_pinned_pane().unwrap_or(pane)
                     && cache.epoch == epoch
                     && cache.session_id == id
                     && cache.lifecycle_generation == generation
@@ -202,13 +202,14 @@ impl super::HomeView {
             let epoch = epoch.to_owned();
             let session_id = id.to_owned();
             let tool = self.last_prompt_row().map(footer_tool).unwrap_or_default();
+            let pinned_pane = self.live_pinned_pane().map(str::to_owned);
             self.last_prompt_in_flight = true;
             let slot = self.last_prompt_slot.clone();
             std::thread::spawn(move || {
-                let text = scrape(&pane, &tool);
+                let text = scrape(&pane, pinned_pane.as_deref(), &tool);
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(LastPromptCache {
-                        pane,
+                        pane: pinned_pane.unwrap_or(pane),
                         epoch,
                         session_id,
                         lifecycle_generation,
