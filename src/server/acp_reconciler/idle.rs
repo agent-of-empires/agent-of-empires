@@ -227,6 +227,16 @@ async fn persist_dormant(state: &AppState, profile: &str, id: &str, dormant: boo
     .is_ok_and(|r| r.is_ok())
 }
 
+/// An armed `Monitor` or pending wakeup lives in the agent process, so stopping
+/// the worker drops it. A failed lookup counts as waiting.
+async fn awaits_background_wake(state: &AppState, id: &str) -> bool {
+    let store = Arc::clone(&state.acp_event_store);
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || store.awaits_background_wake(&id).unwrap_or(true))
+        .await
+        .unwrap_or(true)
+}
+
 /// Shuts down idle workers and marks them dormant so the resume pass skips
 /// them. Dormancy is persisted before shutdown so a persist failure leaves the
 /// worker alive rather than orphaned.
@@ -294,6 +304,7 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         .flatten()
         .unwrap_or(true);
         if !should_auto_stop(now_ms, last_ms, idle_secs, holds_live_work)
+            || awaits_background_wake(state, &id).await
             || !set_dormant_in_memory(state, &id, true).await
         {
             continue;
@@ -630,6 +641,72 @@ mod tests {
             sup.worker_state(id).await,
             crate::daemon::AcpWorkerState::Running
         );
+    }
+
+    /// The agent's own wait holds the worker; a user prompt after it releases it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_armed_monitor_or_pending_wakeup_holds_the_worker() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let monitor = || Event::MonitorArmed {
+            description: Some("watch the job".into()),
+        };
+        let wakeup = || Event::WakeupScheduled {
+            at: Timestamp::now() + crate::time::Duration::seconds(3600),
+            reason: None,
+        };
+        // (case, events after the first prompt, reaped)
+        let cases: [(&str, Vec<Event>, bool); 4] = [
+            ("monitor armed", vec![monitor(), stopped("end_turn")], false),
+            (
+                "monitor fired an agent turn",
+                vec![
+                    monitor(),
+                    stopped("end_turn"),
+                    Event::AgentMessageChunk {
+                        text: "still running".into(),
+                        message_id: None,
+                    },
+                    stopped("agent_idle"),
+                ],
+                false,
+            ),
+            ("wakeup pending", vec![wakeup(), stopped("end_turn")], false),
+            (
+                "user took over",
+                vec![
+                    monitor(),
+                    stopped("end_turn"),
+                    prompt("never mind"),
+                    stopped("end_turn"),
+                ],
+                true,
+            ),
+        ];
+        for (name, events, reaped) in cases {
+            let id = "watching-session";
+            let (_home, state, _project) = super::super::test_fixtures::test_state(id);
+            let app_dir = crate::session::get_app_dir().unwrap();
+            std::fs::write(
+                app_dir.join("config.toml"),
+                "[acp]\nauto_stop_idle_secs = 60\n",
+            )
+            .unwrap();
+            let store = &state.acp_event_store;
+            let stale_ms = Timestamp::now().as_millis() - 3_600_000;
+            for (seq, event) in (1..).zip(std::iter::once(prompt("watch it")).chain(events)) {
+                store.record_at(id, seq, &event, stale_ms).unwrap();
+            }
+            let sup = &state.acp_supervisor;
+            sup.test_insert_worker(id).await;
+            sup.running_lease(id)
+                .unwrap()
+                .test_backdate_idle_baseline(stale_ms);
+
+            reap_idle_workers(&state).await;
+            let running = sup.worker_state(id).await == crate::daemon::AcpWorkerState::Running;
+            assert_eq!(!running, reaped, "{name}");
+        }
     }
 
     /// Case 0 replays the real occurrence: an agent-initiated turn after the
