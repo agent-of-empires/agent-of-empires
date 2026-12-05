@@ -6296,6 +6296,120 @@ fn create_body_from_json(value: serde_json::Value) -> CreateSessionBody {
     serde_json::from_value(value).expect("valid CreateSessionBody")
 }
 
+/// An omitted `view` asks the Daemon for the Agent's configured default; an explicit one is
+/// taken as the user's choice.
+#[test]
+fn a_create_body_without_a_view_leaves_it_to_the_daemon() {
+    let implicit = create_body_from_json(serde_json::json!({"path": "/tmp", "tool": "claude"}));
+    assert_eq!(implicit.view, None);
+    let explicit = create_body_from_json(
+        serde_json::json!({"path": "/tmp", "tool": "claude", "view": "structured"}),
+    );
+    assert_eq!(explicit.view, Some(crate::session::View::Structured));
+}
+
+/// The default view is the Agent's own opt-in, then the profile-wide setting, and terminal for
+/// an Agent that cannot start Structured view whatever the config says.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_create_that_names_no_view_takes_the_agents_configured_view() -> anyhow::Result<()> {
+    use crate::session::config::StructuredView;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir()?;
+    // One Agent whose adapter exists, so it can start, and one whose does not.
+    let adapter = project.path().join("adapter");
+    std::fs::write(&adapter, "#!/bin/sh\nexit 0\n")?;
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = StructuredView::Terminal;
+        config.acp.structured_view_agents =
+            vec!["ready".into(), "no-adapter".into(), "not-an-agent".into()];
+        config
+            .session
+            .agent_acp_cmd
+            .insert("ready".into(), adapter.to_string_lossy().into_owned());
+        config
+            .session
+            .agent_acp_cmd
+            .insert("no-adapter".into(), "./missing-adapter".into());
+    })?;
+    let profile = crate::session::config::effective_profile("");
+    let path = project.path();
+    assert_eq!(
+        default_view_for(&profile, path, "ready", false).await,
+        crate::session::View::Structured,
+        "the Agent's own opt-in, with its adapter installed"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "claude", false).await,
+        crate::session::View::Terminal,
+        "an Agent left to the profile setting"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "not-an-agent", false).await,
+        crate::session::View::Terminal,
+        "an Agent that cannot run Structured view"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "no-adapter", false).await,
+        crate::session::View::Terminal,
+        "an Agent whose adapter is missing"
+    );
+    assert_eq!(
+        default_view_for(&profile, path, "no-adapter", true).await,
+        crate::session::View::Structured,
+        "a sandboxed Session runs the adapter from its image"
+    );
+    Ok(())
+}
+
+/// A defaulted view is a preference, not a request: an Agent whose adapter is not installed
+/// still creates a terminal Session, while an explicit Structured choice is refused.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_defaulted_view_opens_terminal_without_an_adapter() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app).unwrap();
+    crate::tmux::tool_retirement::initialize(&app).unwrap();
+    crate::session::config::update_config(|config| {
+        config.session.default_tool = Some("fake".into());
+        config
+            .session
+            .custom_agents
+            .insert("fake".into(), "/bin/true".into());
+        config
+            .session
+            .agent_acp_cmd
+            .insert("fake".into(), "./adapter".into());
+        config.acp.structured_view_agents = vec!["fake".into()];
+    })
+    .unwrap();
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = support::build_test_app_state(Vec::new());
+    state.acp_supervisor.test_insert_worker("occupant").await;
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, created) = post_create(
+        &state,
+        serde_json::json!({
+            "path": "", "scratch": true, "tool": "fake", "profile": "test", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap();
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(row.view, crate::session::View::Terminal);
+    assert_eq!(row.status, crate::session::Status::Stopped);
+}
+
 #[test]
 fn create_sources_are_mutually_exclusive() {
     for (import, raw_fork, row_fork, conflicts) in [
