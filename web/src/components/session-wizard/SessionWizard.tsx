@@ -796,6 +796,8 @@ export function SessionWizard({
   // Counts Agent and View picks, so a finished install knows whether the user chose since.
   const viewChoices = useRef(0);
   const refocusView = useRef(false);
+  // The View picked during an install, a re-pick of the shown one included.
+  const installViewPick = useRef<boolean | null>(null);
   const handleChange = useCallback((field: string, value: unknown) => {
     if (field === "sandboxEnabled" || field === "useWorktree" || field === "useWorkspace") directEdits.current[field]++;
     if (field === "tool" || field === "useStructuredView") viewChoices.current++;
@@ -1688,7 +1690,11 @@ export function SessionWizard({
               testId="wizard-view-row"
               groupRef={viewGroupRef}
               value={structuredOn || (viewPending && d.useStructuredView) ? "structured" : "terminal"}
-              onChange={(v) => handleChange("useStructuredView", v === "structured")}
+              onChange={(v) => {
+                installViewPick.current = v === "structured";
+                handleChange("useStructuredView", v === "structured");
+              }}
+              onRepick={(v) => (installViewPick.current = v === "structured")}
               options={[
                 {
                   value: "structured",
@@ -1725,13 +1731,17 @@ export function SessionWizard({
                     onInstall={async () => {
                       const tool = d.tool;
                       const choices = viewChoices.current;
+                      installViewPick.current = null;
                       const error = await installAgentAdapter(tool);
                       if (error === null) {
                         refocusView.current = true;
                         setAgentsReload((n) => n + 1);
-                        // An Agent or View picked during the install wins over turning Structured on.
-                        if (viewChoices.current === choices && dataRef.current.tool === tool)
-                          handleChange("useStructuredView", true);
+                        // A View picked during the install wins; an Agent picked keeps its own View.
+                        const picked = installViewPick.current;
+                        if (dataRef.current.tool === tool) {
+                          if (picked !== null) handleChange("useStructuredView", picked);
+                          else if (viewChoices.current === choices) handleChange("useStructuredView", true);
+                        }
                       }
                       return error;
                     }}
