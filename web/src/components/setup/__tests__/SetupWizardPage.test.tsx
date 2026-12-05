@@ -206,7 +206,11 @@ it.each([
   { name: "approved", reply: () => new HttpResponse(null, { status: 204 }), note: "agent hooks" },
   {
     name: "passphrase needed",
-    reply: () => HttpResponse.json({ error: "elevation_required" }, { status: 403 }),
+    reply: () =>
+      HttpResponse.json(
+        { error: "elevation_required" },
+        { status: 403, headers: { "AoE-Error-Code": "elevation_required" } },
+      ),
     note: "Confirm your passphrase, then allow again.",
   },
   {
