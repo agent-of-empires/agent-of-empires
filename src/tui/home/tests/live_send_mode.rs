@@ -607,6 +607,136 @@ fn paste_into_dialog_over_live_send_clears_preview_selection() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+#[serial]
+fn recovered_live_send_previews_and_types_into_the_same_pane() {
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+        TmuxTestSession,
+    };
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::session_feed::NativeLease;
+    use std::time::{Duration, Instant};
+
+    fn wait_for_screen(view: &mut HomeView, wanted: &str, forbidden: Option<&str>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let screen = render_home_to_string(view, 120, 45);
+            if let Some(wrong) = forbidden {
+                assert!(
+                    !screen.contains(wrong),
+                    "displayed the wrong pane:\n{screen}"
+                );
+            }
+            if screen.contains(wanted) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never displayed {wanted}:\n{screen}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    require_tmux!();
+    let mut env = create_test_env_with_sessions(1);
+    let _native = env.view.session_feed.terminal_driver_for_test();
+    let inst = env.view.instance_at(0);
+    let id = inst.id.clone();
+    let fixture = TmuxTestSession::from_name(crate::tmux::Session::generate_name(&id, &inst.title));
+    let name = fixture.name();
+    env.view
+        .mutate_instance(&id, |inst| inst.tool = "claude".into());
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &id, "Error");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    env.view.select_session_by_id(&id);
+    env.view.split_terminal = false;
+    env.view.vt_live_enabled = true;
+    env.view.show_last_prompt = true;
+    settle_server();
+    let mut args: Vec<String> = [
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "sh",
+        "-c",
+        "stty -echo; printf '%s\\n' '❯ default-question' 'DEFAULT_PANEL'; exec cat",
+    ]
+    .map(String::from)
+    .into();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, name);
+    assert!(crate::tmux::tmux_command()
+        .args(args)
+        .status()
+        .unwrap()
+        .success());
+    let first = only_pane_id(name);
+    let receipt = split_pane(
+        name,
+        "stty -echo; printf '%s\\n' '❯ receipt-question' 'RECEIPT_PANEL'; exec cat",
+    );
+    wait_for_pane_command(&first, "cat");
+    wait_for_pane_command(&receipt, "cat");
+    let present = crate::tmux::SessionCacheGuard::capture();
+    present.force_present(&[name]);
+
+    // Warm the actual window cache before pinning another pane in that same window.
+    wait_for_screen(&mut env.view, "DEFAULT_PANEL", None);
+    wait_for_screen(&mut env.view, "last prompt: default-question", None);
+    let enter = |view: &mut HomeView, pane: &str| {
+        view.enter_live_send_with(
+            &id,
+            name,
+            LiveSendTarget::Agent,
+            NativeLease::valid_for_test(),
+            Some(pane.to_owned()),
+        )
+        .expect("enter recovered live send");
+    };
+    enter(&mut env.view, &receipt);
+    wait_for_screen(&mut env.view, "RECEIPT_PANEL", Some("DEFAULT_PANEL"));
+    wait_for_screen(
+        &mut env.view,
+        "last prompt: receipt-question",
+        Some("default-question"),
+    );
+    for ch in "typed-marker".chars() {
+        env.view.handle_key(key(KeyCode::Char(ch)), None);
+    }
+    env.view.handle_key(key(KeyCode::Enter), None);
+    wait_for_screen(&mut env.view, "typed-marker", Some("DEFAULT_PANEL"));
+    let tmux = crate::tmux::Session::from_name(name);
+    assert!(tmux
+        .capture_pane_at(&receipt, 30)
+        .unwrap()
+        .contains("typed-marker"));
+    assert!(!tmux
+        .capture_pane_at(&first, 30)
+        .unwrap()
+        .contains("typed-marker"));
+
+    enter(&mut env.view, &first);
+    wait_for_screen(&mut env.view, "DEFAULT_PANEL", Some("RECEIPT_PANEL"));
+    env.view.preview_selection = Some(PreviewSelection {
+        anchor: (0, 0),
+        extent: (1, 0),
+        finalized: true,
+    });
+    assert!(crate::tmux::tmux_command()
+        .args(["kill-pane", "-t", &first])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(only_pane_id(name), receipt);
+    wait_for_screen(&mut env.view, "No output available", Some("RECEIPT_PANEL"));
+    env.view.teardown_live_send();
+    wait_for_screen(&mut env.view, "RECEIPT_PANEL", Some("DEFAULT_PANEL"));
+}
+
 #[test]
 #[serial]
 fn refresh_preserves_cache_when_live_capture_fails() {

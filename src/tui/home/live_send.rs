@@ -8,8 +8,8 @@
 //! encoded to raw terminal bytes and written into the pane socket, bypassing tmux's key
 //! translation, so the encoder honors the pane's DECCKM itself. That is the default:
 //! ordinary batches use the live input channel as their single writer. A batch containing
-//! `Paste` uses tmux for the entire batch to preserve ordering. A recovered agent also
-//! uses tmux: its session-keyed VT channel need not belong to the receipt's pane.
+//! `Paste` uses tmux for the entire batch to preserve ordering. Recovery captures and
+//! sends through tmux by pane ID: the session's VT channel may belong to another pane.
 //!
 //! Otherwise each action forks `tmux send-keys`: plain characters literally, every other
 //! key by tmux key name with `C-` / `M-` prefixes. That covers tmux older than 3.8 (where
@@ -498,6 +498,7 @@ pub(super) enum WorkerMsg {
 /// acquiring size ownership and before each fork, including queued work.
 pub(in crate::tui) struct LiveSendWorker {
     tx: Sender<WorkerMsg>,
+    pinned_pane: Option<String>,
     /// Set (sticky) by the worker when the size-owner lock is seen held by another
     /// surface. The UI loop polls it and exits live mode; the worker never steals back
     /// after entry, so a web "take over" wins instead of ping-ponging.
@@ -521,6 +522,7 @@ impl LiveSendWorker {
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
         let resize_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_resize_failed = std::sync::Arc::clone(&resize_failed);
+        let input_pane = pinned_pane.clone();
 
         std::thread::spawn(move || {
             use std::sync::atomic::Ordering;
@@ -626,7 +628,7 @@ impl LiveSendWorker {
                                 &owner_id,
                                 batch,
                                 &lease,
-                                pinned_pane.as_deref(),
+                                input_pane.as_deref(),
                             ) {
                                 ResizeDispatchResult::Failed => {
                                     owned = false;
@@ -663,9 +665,14 @@ impl LiveSendWorker {
         });
         Self {
             tx,
+            pinned_pane,
             lock_lost,
             resize_failed,
         }
+    }
+
+    pub(super) fn pinned_pane(&self) -> Option<&str> {
+        self.pinned_pane.as_deref()
     }
 
     /// True once the worker saw the size-owner lock held elsewhere. Sticky for the
@@ -969,16 +976,19 @@ struct ClipboardFrame {
     text: String,
 }
 
-/// Whether the worker must reset target-scoped dedup and transport state. Generation is
-/// part of the identity: A -> B -> A can happen between cycles, leaving the name unchanged
-/// but the mailbox cleared.
-fn capture_target_changed(
-    last_name: &str,
-    last_generation: u64,
-    name: &str,
+/// An immutable capture destination. A recovered agent uses only its receipt pane;
+/// a normal preview can follow the session's VT channel or composite its window.
+#[derive(Default)]
+struct CaptureTarget {
+    session: String,
+    pane: Option<String>,
     generation: u64,
-) -> bool {
-    last_name != name || last_generation != generation
+}
+
+impl CaptureTarget {
+    fn key(&self) -> &str {
+        self.pane.as_deref().unwrap_or(&self.session)
+    }
 }
 
 fn frame_needs_publish(
@@ -1004,28 +1014,18 @@ pub(in crate::tui) struct LiveCaptureWorker {
     /// Lines the render loop wants captured (height + scrollback + buffer). `0` means not
     /// set yet and the worker captures nothing; `capture_lines_for` never yields 0.
     capture_lines: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// tmux session name being captured, swapped in place by `set_target` when the
-    /// displayed pane changes, so one thread serves every view. Empty means idle.
-    target: std::sync::Arc<std::sync::Mutex<String>>,
+    target: std::sync::Arc<CaptureTarget>,
+    thread_target: std::sync::Arc<std::sync::Mutex<std::sync::Arc<CaptureTarget>>>,
     /// Single-slot mailbox holding the newest unconsumed [`CaptureFrame`]. A new frame
     /// overwrites an unconsumed one, since the render only wants the latest, so it cannot
     /// grow unbounded if the render thread stalls.
     latest: std::sync::Arc<std::sync::Mutex<Option<CaptureFrame>>>,
-    /// Bumped on every `set_target` change. Frames carry the value read at capture time
-    /// and consumers drop mismatches, so bytes captured mid-switch never land under a new
-    /// view.
-    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Sleep between captures, in ms. Adaptive: fast under live-send, idle
     /// otherwise. Read by the worker thread each cycle.
     interval_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Whether live-send is attached to this worker's pane. A failed capture means
-    /// opposite things on the two sides: outside live mode it surfaces as an empty frame,
-    /// during live-send the #1501 kill switch preserves the last-good frame.
+    /// An ordinary live agent preview preserves its last frame on transient tmux failures.
     live: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Whether an empty capture is forwarded (clearing stale preview text) or dropped
-    /// (the #1501 kill switch). Terminal / container panes forward so a cleared shell
-    /// stops showing stale output; agent / tool panes preserve. Set per target by
-    /// `set_forward_empty`.
+    /// Shell previews forward empty captures even in live mode.
     forward_empty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Interrupts the inter-capture wait so a cadence or target change takes effect at
     /// once; without it, entering live-send mid-idle-sleep would lag the first fast
@@ -1213,13 +1213,13 @@ fn capture_composited_over_grid(
 /// The default capture transport: one `capture-pane` fork that folds in the
 /// cursor probe. Shared by the worker's non-VT path on all platforms.
 fn capture_via_tmux(
-    name: &str,
+    target: &CaptureTarget,
     lines: usize,
     forward_empty: bool,
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> (Option<String>, Option<crate::tmux::PaneCursor>) {
-    let session = crate::tmux::Session::from_name(name);
-    match session.capture_pane_with_cursor_with_deadline(lines, deadline) {
+    let session = crate::tmux::Session::from_name(&target.session);
+    match session.capture_pane_with_cursor_with_deadline(lines, target.pane.as_deref(), deadline) {
         Ok((content, cur)) => (Some(content), cur),
         Err(_) if forward_empty => (Some(String::new()), None),
         Err(_) => (None, None),
@@ -1289,7 +1289,8 @@ impl LiveCaptureWorker {
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::sync::{Arc, Condvar, Mutex};
         let capture_lines = Arc::new(AtomicUsize::new(0));
-        let target: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let target = Arc::new(CaptureTarget::default());
+        let thread_target = Arc::new(Mutex::new(target.clone()));
         let latest: Arc<Mutex<Option<CaptureFrame>>> = Arc::new(Mutex::new(None));
         let interval_ms = Arc::new(AtomicU64::new(LIVE_CAPTURE_INTERVAL_IDLE_MS));
         let live = Arc::new(AtomicBool::new(false));
@@ -1297,7 +1298,6 @@ impl LiveCaptureWorker {
         let nudge: CaptureWake = Arc::new((Mutex::new(0), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let clipboard: Arc<Mutex<Option<ClipboardFrame>>> = Arc::new(Mutex::new(None));
-        let generation = Arc::new(AtomicU64::new(0));
         // Spawned enabled; the render reconcile pushes the real `[tmux] vt_live` value
         // right after spawn and on every config refresh, so the worker never reads config.
         let vt_enabled = Arc::new(AtomicBool::new(true));
@@ -1308,15 +1308,14 @@ impl LiveCaptureWorker {
         let cycles = Arc::new(AtomicU64::new(0));
         let cycles_cell = cycles.clone();
         let lines_cell = capture_lines.clone();
-        let target_cell = target.clone();
         let slot = latest.clone();
+        let target_cell = thread_target.clone();
         let interval_cell = interval_ms.clone();
         let live_cell = live.clone();
         let forward_empty_cell = forward_empty.clone();
         let nudge_thread = nudge.clone();
         let stop_flag = stop.clone();
         let clipboard_cell = clipboard.clone();
-        let generation_cell = generation.clone();
         #[cfg(unix)]
         let vt_enabled_cell = vt_enabled.clone();
         #[cfg(unix)]
@@ -1324,7 +1323,6 @@ impl LiveCaptureWorker {
         #[cfg(unix)]
         let clipboard_capture_enabled_cell = clipboard_capture_enabled.clone();
         let thread = std::thread::spawn(move || {
-            let mut last_target = String::new();
             let mut last_generation = 0;
             let mut observed_wake = 0;
 
@@ -1400,13 +1398,10 @@ impl LiveCaptureWorker {
             while !stop_flag.load(Ordering::Relaxed) {
                 cycles_cell.fetch_add(1, Ordering::Relaxed);
                 let lines = lines_cell.load(Ordering::Relaxed);
-                // Read the target without holding the lock across the fork:
-                // `set_target` must never wait on a `capture-pane`.
-                let name = target_cell
-                    .lock()
-                    .ok()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                // Snapshot the destination and generation together, never locking across tmux.
+                let target = target_cell.lock().unwrap().clone();
+                let name = target.session.as_str();
+                let pinned = target.pane.is_some();
                 // How long a change deferred this iteration must wait before re-checking
                 // (the sooner of the publish-floor and debounce remainders). `Some` shrinks
                 // the wait below so the held frame goes out as its blockers reopen.
@@ -1414,7 +1409,7 @@ impl LiveCaptureWorker {
                 // The generation this cycle's frames belong to, read once per cycle so a
                 // mid-fork retarget is caught by the still_current recheck and a frame that
                 // slips past still carries the old generation for the consumer to drop.
-                let generation_now = generation_cell.load(Ordering::Relaxed);
+                let generation_now = target.generation;
                 let command_deadline = crate::tmux::TmuxCommandDeadline::new();
                 #[cfg(unix)]
                 let vt_lease_now = vt_lease_cell.lock().ok().and_then(|lease| lease.clone());
@@ -1432,8 +1427,7 @@ impl LiveCaptureWorker {
                 // A retarget resets the dedup so the new generation's first frame always
                 // publishes, even in an A -> B -> A switch between cycles that leaves the
                 // name unchanged.
-                if capture_target_changed(&last_target, last_generation, &name, generation_now) {
-                    last_target = name.clone();
+                if last_generation != generation_now {
                     last_generation = generation_now;
                     last_captured = None;
                     last_published_budget = 0;
@@ -1500,10 +1494,12 @@ impl LiveCaptureWorker {
                 // channel, and resetting the arm latch lets a later re-enable arm afresh for
                 // the same target instead of waiting for a retarget.
                 #[cfg(unix)]
-                let vt_enabled = !scripted_capture && vt_enabled_cell.load(Ordering::Relaxed);
+                let vt_enabled =
+                    !pinned && !scripted_capture && vt_enabled_cell.load(Ordering::Relaxed);
                 #[cfg(unix)]
-                let clipboard_capture_enabled =
-                    !scripted_capture && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
+                let clipboard_capture_enabled = !pinned
+                    && !scripted_capture
+                    && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
                 // The throttle resets even when no channel is armed (a failed
                 // arm attempt), so re-enabling always arms on the next cycle.
                 #[cfg(unix)]
@@ -1533,13 +1529,14 @@ impl LiveCaptureWorker {
                     let forward_empty_policy = forward_empty_cell.load(Ordering::Relaxed);
                     // Keep a lazy count of the target window's panes so a hand-made split
                     // stops being invisible: one tiny fork every couple of seconds.
-                    if !scripted_capture
+                    if !pinned
+                        && !scripted_capture
                         && last_pane_probe.is_none_or(|t| {
                             t.elapsed() >= std::time::Duration::from_millis(PANE_COUNT_PROBE_MS)
                         })
                     {
                         last_pane_probe = Some(std::time::Instant::now());
-                        let seen = probe_pane_count(&name, &command_deadline);
+                        let seen = probe_pane_count(name, &command_deadline);
                         if seen != pane_count {
                             // Layout changed under us; the cached rectangles no
                             // longer describe this window.
@@ -1574,7 +1571,7 @@ impl LiveCaptureWorker {
                     {
                         last_osc52_arm = Some(std::time::Instant::now());
                         pending_osc52_arm = Some(PendingArm::spawn(
-                            name.clone(),
+                            name.to_owned(),
                             generation_now,
                             nudge_thread.clone(),
                             None,
@@ -1606,11 +1603,9 @@ impl LiveCaptureWorker {
                     // this target (cursor and alt/mouse flags come authoritatively from the
                     // grid). Until armed, or if arming fails, one `capture-pane` fork serves
                     // the pane and retries on the `VT_REARM_INTERVAL` throttle.
-                    // Capture-path policy: outside live-send an empty capture is forwarded,
-                    // so a killed pane surfaces as "No output available" rather than stale
-                    // bytes; during live-send the #1501 kill switch preserves the last-good
-                    // frame against transient tmux errors.
-                    let forward_empty = forward_empty_policy || !live_cell.load(Ordering::Relaxed);
+                    // A missing receipt pane must clear the screen, never reveal its neighbour.
+                    let forward_empty =
+                        pinned || forward_empty_policy || !live_cell.load(Ordering::Relaxed);
                     #[cfg(test)]
                     let capture_override = test_capture.as_mut().map(|capture| capture());
                     #[cfg(not(test))]
@@ -1640,7 +1635,7 @@ impl LiveCaptureWorker {
                                 .expect("authorized VT arm must retain its native lease");
                             last_vt_arm = Some(std::time::Instant::now());
                             pending_vt_arm = Some(PendingArm::spawn(
-                                name.clone(),
+                                name.to_owned(),
                                 generation_now,
                                 nudge_thread.clone(),
                                 Some(lease.clone()),
@@ -1696,7 +1691,7 @@ impl LiveCaptureWorker {
                                 clipboard_now = v.take_clipboard();
                                 if composite {
                                     capture_composited_over_grid(
-                                        &name,
+                                        name,
                                         v,
                                         CompositeCaptureState {
                                             layout: &mut composite_layout,
@@ -1723,24 +1718,24 @@ impl LiveCaptureWorker {
                             // No grid for pane 0, so every pane comes from the
                             // fork instead.
                             None if composite => {
-                                capture_composited(&name, lines, forward_empty, &command_deadline)
+                                capture_composited(name, lines, forward_empty, &command_deadline)
                             }
                             None => {
-                                capture_via_tmux(&name, lines, forward_empty, &command_deadline)
+                                capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                             }
                         }
                     } else if composite {
-                        capture_composited(&name, lines, forward_empty, &command_deadline)
+                        capture_composited(name, lines, forward_empty, &command_deadline)
                     } else {
-                        capture_via_tmux(&name, lines, forward_empty, &command_deadline)
+                        capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                     };
                     #[cfg(not(unix))]
                     let (capture, cursor_now) = if let Some(capture) = capture_override {
                         capture
                     } else if composite {
-                        capture_composited(&name, lines, forward_empty, &command_deadline)
+                        capture_composited(name, lines, forward_empty, &command_deadline)
                     } else {
-                        capture_via_tmux(&name, lines, forward_empty, &command_deadline)
+                        capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                     };
                     // Chunk-arrival timing for the repaint-quiescence debounce, only while
                     // sampling a live VT grid; `None` on the capture fallback and non-unix,
@@ -1752,8 +1747,7 @@ impl LiveCaptureWorker {
                     // Recheck the target once for both publishes: a retarget mid-fork means
                     // these bytes belong to the old pane. `set_target` also clears the
                     // mailbox, but the fork may have started before that switch.
-                    let still_current = target_cell.lock().ok().is_some_and(|g| *g == name)
-                        && generation_cell.load(Ordering::Relaxed) == generation_now;
+                    let still_current = Arc::ptr_eq(&target_cell.lock().unwrap(), &target);
                     // Publish an agent clipboard write and wake the render loop even if the
                     // frame dedups, fails or is withheld as half drawn: the read above
                     // already consumed it, and this tap is the agent's only path to the host
@@ -1763,7 +1757,7 @@ impl LiveCaptureWorker {
                             if let Ok(mut guard) = clipboard_cell.lock() {
                                 *guard = Some(ClipboardFrame {
                                     generation: generation_now,
-                                    target: name.clone(),
+                                    target: target.key().to_owned(),
                                     text,
                                 });
                             }
@@ -1821,7 +1815,7 @@ impl LiveCaptureWorker {
                                     if let Ok(mut guard) = slot.lock() {
                                         *guard = Some(CaptureFrame {
                                             generation: generation_now,
-                                            target: name.clone(),
+                                            target: target.key().to_owned(),
                                             budget: lines,
                                             content: content.clone(),
                                             cursor: cursor_now,
@@ -1878,10 +1872,7 @@ impl LiveCaptureWorker {
                 }
                 #[cfg(test)]
                 if let Some(done) = &cycle_done {
-                    if !name.is_empty()
-                        && generation_cell.load(Ordering::Relaxed) == generation_now
-                        && target_cell.lock().is_ok_and(|target| *target == name)
-                    {
+                    if !name.is_empty() && Arc::ptr_eq(&target_cell.lock().unwrap(), &target) {
                         let _ = done.send((generation_now, lines));
                     }
                 }
@@ -1949,7 +1940,7 @@ impl LiveCaptureWorker {
             capture_lines,
             target,
             latest,
-            generation,
+            thread_target,
             interval_ms,
             live,
             forward_empty,
@@ -2029,12 +2020,13 @@ impl LiveCaptureWorker {
             .store(forward, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Current empty-frame policy, re-read by the render consumer after a potentially
-    /// blocking capture. Terminal and container panes always clear; agent and tool panes
-    /// clear only outside live-send, preserving #1501 across a racing live-mode transition.
+    /// Recheck after a potentially blocking capture: ordinary live agent/tool panes
+    /// retain their last frame, even when live mode began mid-capture (#1501).
     pub(in crate::tui) fn should_forward_empty(&self) -> bool {
-        self.forward_empty
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.target.pane.is_some()
+            || self
+                .forward_empty
+                .load(std::sync::atomic::Ordering::Relaxed)
             || !self.live.load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -2044,37 +2036,21 @@ impl LiveCaptureWorker {
         signal_capture_wake(&self.nudge);
     }
 
-    /// Point the worker at a different pane (its tmux session name; empty to idle). Cheap:
-    /// swaps the shared name and drops any capture queued from the previous pane, so the
-    /// render never applies stale bytes under the new view, and never blocks on a fork.
-    pub(in crate::tui) fn set_target(&self, name: String) {
-        let changed = if let Ok(mut guard) = self.target.lock() {
-            if *guard != name {
-                *guard = name;
-                // Invalidate every frame the in-flight cycle might publish: it tagged them
-                // with the old generation, so even one that slips past the mailbox clear is
-                // dropped by `frame_is_current`.
-                self.generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut latest) = self.latest.lock() {
-                    *latest = None;
-                }
-                // pane must not land on the host clipboard under the new
-                // view.
-                if let Ok(mut clipboard) = self.clipboard.lock() {
-                    *clipboard = None;
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if changed {
-            // Capture the new pane now instead of after the current sleep.
-            self.nudge();
+    /// Retarget both the transport and its mailboxes, even for a new pane in the same session.
+    pub(in crate::tui) fn set_target(&mut self, session: &str, pane: Option<&str>) -> bool {
+        if self.target.session == session && self.target.pane.as_deref() == pane {
+            return false;
         }
+        self.target = std::sync::Arc::new(CaptureTarget {
+            session: session.to_owned(),
+            pane: pane.map(str::to_owned),
+            generation: self.target.generation.wrapping_add(1),
+        });
+        *self.latest.lock().unwrap() = None;
+        *self.clipboard.lock().unwrap() = None;
+        *self.thread_target.lock().unwrap() = self.target.clone();
+        self.nudge();
+        true
     }
 
     /// Switch the capture cadence between live-send (fast) and background preview (idle).
@@ -2140,12 +2116,7 @@ impl LiveCaptureWorker {
         target: &str,
         generation: u64,
     ) -> bool {
-        self.generation.load(std::sync::atomic::Ordering::Relaxed) == generation
-            && self
-                .target
-                .lock()
-                .ok()
-                .is_some_and(|current| *current == target)
+        self.target.generation == generation && self.target.key() == target
     }
     #[cfg(test)]
     pub(in crate::tui) fn inject_stale_generation_frame_for_test(
@@ -2157,12 +2128,7 @@ impl LiveCaptureWorker {
         if let Ok(mut latest) = self.latest.lock() {
             *latest = Some(CaptureFrame {
                 generation: generation.wrapping_sub(1),
-                target: self
-                    .target
-                    .lock()
-                    .ok()
-                    .map(|value| value.clone())
-                    .unwrap_or_default(),
+                target: self.target.key().to_owned(),
                 budget,
                 content: content.to_string(),
                 cursor: None,
@@ -2181,7 +2147,7 @@ impl LiveCaptureWorker {
     /// Current target generation for tests that hand-build frames.
     #[cfg(test)]
     pub(in crate::tui) fn current_generation_for_test(&self) -> u64 {
-        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+        self.target.generation
     }
     #[cfg(test)]
     pub(in crate::tui) fn stop_for_test(&mut self) {
@@ -2218,12 +2184,7 @@ impl LiveCaptureWorker {
         if let Ok(mut latest) = self.latest.lock() {
             *latest = Some(CaptureFrame {
                 generation: self.current_generation_for_test(),
-                target: self
-                    .target
-                    .lock()
-                    .ok()
-                    .map(|value| value.clone())
-                    .unwrap_or_default(),
+                target: self.target.key().to_owned(),
                 budget,
                 content: content.to_string(),
                 cursor,
@@ -3291,14 +3252,14 @@ mod tests {
     fn live_capture_worker_idle_until_geometry_set() {
         let captures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = captures.clone();
-        let (worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
+        let (mut worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
             std::sync::Arc::new(tokio::sync::Notify::new()),
             move || {
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 (Some("geometry-ready".into()), None)
             },
         );
-        worker.set_target("aoe_test_capture_no_geometry".into());
+        worker.set_target("aoe_test_capture_no_geometry", None);
         wait_for_capture_cycle(&worker, &done, 0);
         assert_eq!(captures.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(worker.take_latest().is_none());
@@ -3313,7 +3274,7 @@ mod tests {
     fn live_capture_worker_skips_empty_captures() {
         let captures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = captures.clone();
-        let (worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
+        let (mut worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
             std::sync::Arc::new(tokio::sync::Notify::new()),
             move || {
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3322,7 +3283,7 @@ mod tests {
         );
         worker.set_live(true);
         worker.set_capture_lines(40);
-        worker.set_target("aoe_test_capture_empty".into());
+        worker.set_target("aoe_test_capture_empty", None);
         loop {
             wait_for_capture_cycle(&worker, &done, 40);
             if captures.load(std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -3472,12 +3433,13 @@ mod tests {
 
     #[test]
     fn capture_target_change_detects_aba_generation() {
-        assert!(!capture_target_changed("a", 7, "a", 7));
-        assert!(capture_target_changed("a", 7, "b", 8));
-        assert!(
-            capture_target_changed("a", 7, "a", 9),
-            "A -> B -> A between worker cycles must still reset dedup"
-        );
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        assert!(worker.set_target("a", None));
+        let before = worker.current_generation_for_test();
+        assert!(!worker.set_target("a", None));
+        assert!(worker.set_target("a", Some("%1")));
+        assert!(worker.set_target("a", None));
+        assert!(!worker.capture_identity_is_current("a", before));
     }
 
     #[test]
@@ -3508,7 +3470,7 @@ mod tests {
     fn retarget_invalidates_capture_and_clipboard_mailboxes() {
         // Swapping the target must clear any queued capture so the render
         // never applies the previous pane's bytes under the new view.
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
         worker.set_capture_lines(40);
         if let Ok(mut latest) = worker.latest.lock() {
             *latest = Some(CaptureFrame {
@@ -3519,7 +3481,7 @@ mod tests {
                 cursor: None,
             });
         }
-        worker.set_target("aoe_test_capture_new_target".into());
+        worker.set_target("aoe_test_capture_new_target", None);
         assert!(
             worker.take_latest().is_none(),
             "retarget must drop the previous pane's queued capture",
@@ -3733,8 +3695,8 @@ mod tests {
         // Terminal / container panes set `forward_empty`, so a missing or cleared pane must
         // surface as an empty capture rather than being dropped like the agent kill switch.
         // Deterministic without tmux: a missing pane reads empty.
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_forward_empty".into());
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        worker.set_target("aoe_test_capture_forward_empty", None);
         worker.set_forward_empty(true);
         // Fast cadence so the worker captures during the polling window.
         worker.set_live(true);
@@ -3753,8 +3715,8 @@ mod tests {
         // live-send a failed capture must publish an empty frame, so the preview shows "No
         // output available" instead of the dead pane's last bytes. Live mode keeps the
         // #1501 kill switch.
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_dead_agent".into());
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        worker.set_target("aoe_test_capture_dead_agent", None);
         worker.set_capture_lines(40);
         assert_eq!(
             wait_for_latest(&worker, std::time::Duration::from_secs(2)),
@@ -3769,8 +3731,8 @@ mod tests {
         // the bytes are identical, or consumers waiting for a deeper capture stall forever.
         // Deterministic without tmux: forward-empty plus a missing pane is empty at every
         // budget.
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_budget_change".into());
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        worker.set_target("aoe_test_capture_budget_change", None);
         worker.set_forward_empty(true);
         worker.set_live(true);
         worker.set_capture_lines(40);
