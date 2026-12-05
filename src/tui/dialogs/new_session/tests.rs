@@ -233,6 +233,29 @@ fn the_agent_row_warns_when_the_prompt_would_go_unsent() {
             "{command:?} {prompt:?}\n{screen}"
         );
     }
+    // Issue text on is a prompt too, and an empty field launches the configured override.
+    for (issue_on, config_override, warns) in [
+        (true, None, true),
+        (false, None, false),
+        (false, Some("my-claude"), true),
+    ] {
+        let mut dialog = multi_tool_dialog();
+        dialog.set_suggestion(String::new(), github_origin());
+        dialog.issue_text_enabled = issue_on;
+        if let Some(command) = config_override {
+            dialog.prompt = Input::new("fix it".to_string());
+            dialog
+                .agent_command_override
+                .insert("claude".to_string(), command.to_string());
+        } else {
+            dialog.command_override = Input::new("bash".to_string());
+        }
+        assert_eq!(
+            dialog.prompt_undeliverable(),
+            warns,
+            "issue={issue_on} override={config_override:?}"
+        );
+    }
     // The focused Agent row's hints never crowd it out.
     let mut dialog = multi_tool_dialog();
     dialog.set_suggestion("fix it".to_string(), github_origin());
