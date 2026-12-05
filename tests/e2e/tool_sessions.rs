@@ -894,6 +894,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
         container_workdir: None,
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
+        workspace_root_identity: None,
     });
     persist(container_row);
     let container_name = container_row

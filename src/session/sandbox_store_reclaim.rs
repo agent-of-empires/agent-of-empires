@@ -1242,6 +1242,7 @@ mod tests {
             container_workdir: None,
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         instance.sandbox_store_generation =
             crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
