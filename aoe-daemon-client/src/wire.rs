@@ -285,10 +285,6 @@ pub struct CreateSessionBody {
     /// Structured view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<crate::View>,
-    /// The caller resolved `view` from the Agent's configured default rather than from a
-    /// user's choice, so a missing adapter opens terminal instead of refusing the create.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub view_implicit: bool,
     #[serde(default)]
     pub agent_name: Option<String>,
     #[serde(default)]

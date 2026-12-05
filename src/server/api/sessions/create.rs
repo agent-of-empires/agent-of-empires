@@ -431,8 +431,9 @@ pub(crate) async fn default_view_for(
             &profile,
             &project_path,
         );
-        // The Agent the create runs, which an explicit ACP `agent_name` can change.
-        let agent = agent_name.as_deref().unwrap_or(&tool);
+        // The Agent the create runs, which an explicit ACP `agent_name` can change; an empty
+        // one is unset, as the validator and the spawn read it.
+        let agent = acp_agent_key(&tool, agent_name.as_deref());
         // A caller that names no view is the command line or an agent's MCP call, so
         // `auto` reads as terminal view here.
         config
@@ -1553,9 +1554,8 @@ pub(crate) async fn create_session_with(
         body.path = paths.next().unwrap();
         body.extra_repo_paths = paths.collect();
         body.workspace = false;
-        // CityHall owns the view, so the caller cannot mark it a default that falls back.
+        // CityHall owns the view, so the caller cannot leave it unset and have it fall back.
         body.view = Some(crate::session::View::Structured);
-        body.view_implicit = false;
         // Fork and import resume an existing agent session and would bypass the
         // server-derived path and ACP gate, so they are not honored here.
         body.fork_from = None;
@@ -1745,9 +1745,9 @@ pub(crate) async fn create_session_with(
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
     //
-    // A client that resolved the default itself, as the MCP tool and the web wizard do,
-    // marks it as one, so the adapter fallback below treats it as a preference.
-    let implicit_view = body.view.is_none() || body.view_implicit;
+    // Such a view is a default rather than a request, so the adapter fallback below treats
+    // it as a preference.
+    let implicit_view = body.view.is_none();
     if body.view.is_none() {
         body.view = Some(resolve_omitted_view(&body, validation_profile).await);
     }

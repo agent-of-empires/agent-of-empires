@@ -2036,6 +2036,67 @@ async fn create_session_refuses_an_empty_prompt() {
     assert!(state.instances.read().await.is_empty());
 }
 
+/// An omitted view is the Daemon's to resolve, so its prompt follows the view the create opened
+/// the session in: an Agent named for Structured view whose adapter is missing opens terminal,
+/// and nothing is stored as a Structured turn.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_session_delivers_an_omitted_views_prompt_in_the_opened_view() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
+    crate::session::Storage::new_unwatched("test").unwrap();
+    test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = test_support::build_test_app_state_impl(
+        Vec::new(),
+        vecs(&["localhost"]),
+        Vec::new(),
+        Some(TOKEN.to_string()),
+        false,
+        |state| state.mcp_config.enabled = true,
+        std::convert::identity,
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = test_support::build_router_for_test(state.clone());
+    let project = tempfile::tempdir().unwrap();
+
+    let created = call(
+        &app,
+        "create_session",
+        json!({"path": project.path(), "tool": "claude", "prompt": "review the diff"}),
+    )
+    .await;
+    let id = created["session"]["id"].as_str().unwrap();
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+        .unwrap();
+    assert!(!row.is_structured(), "{created}");
+    assert_eq!(created["prompt_delivery"], "not_running", "{created}");
+    assert_eq!(created["prompt_sent"], false, "{created}");
+    assert!(row.pending_initial_turn.is_none(), "{created}");
+    assert!(
+        state
+            .session_service
+            .queued_prompts_snapshot(id)
+            .await
+            .is_empty(),
+        "{created}"
+    );
+}
+
 fn approval_requested(
     nonce: &str,
     options: Vec<crate::acp::approvals::ApprovalOption>,

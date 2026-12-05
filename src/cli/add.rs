@@ -524,7 +524,6 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         } else {
             None
         },
-        view_implicit: false,
         agent_name: args.agent,
         agent_model: args.model,
         agent_effort: args.effort,
