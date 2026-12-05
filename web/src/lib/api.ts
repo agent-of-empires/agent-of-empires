@@ -2822,6 +2822,16 @@ export async function fetchCreateProgress(
   }
 }
 
+/** Whether a Creating row has a create behind it, for a row with no `idempotency_key` to poll. */
+export async function fetchCreationOutcome(sessionId: string): Promise<typeof CREATE_OUTCOME_UNKNOWN | null> {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/creation`);
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
+  } catch {
+    return null;
+  }
+}
+
 // --- Login ---
 
 export interface LoginStatus {

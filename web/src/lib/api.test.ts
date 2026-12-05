@@ -1743,6 +1743,16 @@ describe("createSession errors", () => {
     await api.fetchCreateProgress("k", true);
     expect(lastCall().url).toBe("/api/sessions/create-progress/k?wait=session_id");
   });
+
+  it("fetchCreationOutcome names only an orphaned create", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+    );
+    expect(await api.fetchCreationOutcome("s/1")).toBe(api.CREATE_OUTCOME_UNKNOWN);
+    expect(lastCall().url).toBe("/api/sessions/s%2F1/creation");
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.fetchCreationOutcome("s1")).toBeNull();
+  });
 });
 
 describe("passkey ceremonies", () => {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CREATE_OUTCOME_UNKNOWN, fetchCreateProgress } from "../lib/api";
+import { CREATE_OUTCOME_UNKNOWN, fetchCreateProgress, fetchCreationOutcome } from "../lib/api";
 import { useCreatingSession } from "../lib/creatingSessions";
 import type { CreateProgress } from "../lib/types";
 import { CreateProgressView } from "./session-wizard/CreateProgressView";
@@ -18,15 +18,19 @@ interface Props {
  *  create is behind the row, that its outcome is unknown. */
 export function CreatingSessionView({ sessionId, idempotencyKey, onDelete }: Props) {
   const entry = useCreatingSession(sessionId);
-  const probeKey = entry ? null : (idempotencyKey ?? null);
+  // A keyed row polls its progress; a keyless one, as plugins and MCP may create, only whether
+  // a create is still behind it.
+  const probeKey = entry ? null : idempotencyKey ? `key:${idempotencyKey}` : `id:${sessionId}`;
   const [probed, setProbed] = useState<{ key: string; answer: CreateProgress | typeof CREATE_OUTCOME_UNKNOWN }>();
   useEffect(() => {
     if (!probeKey) return;
+    const target = probeKey.slice(probeKey.indexOf(":") + 1);
+    const ask = probeKey.startsWith("key:") ? fetchCreateProgress : fetchCreationOutcome;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     // One request at a time, so a stalled Daemon never piles them up.
     const poll = async () => {
-      const answer = await fetchCreateProgress(probeKey);
+      const answer = await ask(target);
       if (!alive) return;
       if (answer) setProbed({ key: probeKey, answer });
       if (answer !== CREATE_OUTCOME_UNKNOWN) timer = setTimeout(() => void poll(), POLL_MS);

@@ -39,6 +39,11 @@ export async function installDefaultMocks(page: Page) {
     (url) => url.pathname.startsWith("/api/sessions/create-progress/"),
     (r) => (r.request().method() === "GET" ? r.fulfill({ status: 404, body: "" }) : r.fallback()),
   );
+  // A Creating row with no key asks whether its create is still running; it is, until a spec says not.
+  await page.route(
+    (url) => /^\/api\/sessions\/[^/]+\/creation$/.test(url.pathname),
+    (r) => (r.request().method() === "GET" ? r.fulfill({ status: 204, body: "" }) : r.fallback()),
+  );
   await inert("/api/tips", { enabled: false, tips: [] });
   await inert("/api/projects", []);
   await inert("/api/suggestions/presets", { presets: [] });
