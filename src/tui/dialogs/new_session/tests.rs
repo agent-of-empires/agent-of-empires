@@ -3478,6 +3478,16 @@ fn ctrl_p_on_path_offers_recent_projects_then_the_browser() {
         assert!(!dialog.dir_picker.is_active(), "click={by_click}");
     }
 
+    // A paste filters the list and leaves Path alone.
+    let mut dialog = open(&[Instance::new("a", "/alpha"), Instance::new("b", &picked)]);
+    let path_before = dialog.path.value().to_string();
+    dialog.handle_paste("alph");
+    assert_eq!(dialog.path.value(), path_before);
+    assert_eq!(
+        dialog.recent_picker.filtered_items(),
+        [&"/alpha".to_string()]
+    );
+
     // Nothing recent: straight to the browser, and Esc returns to the dialog.
     let mut dialog = open(&[]);
     assert!(!dialog.recent_picker.is_active());
