@@ -53,6 +53,31 @@ describe("StructuredViewReason", () => {
     },
   );
 
+  it("Install it keeps focus while installing and ignores a second click", async () => {
+    let done!: (v: null) => void;
+    const onInstall = vi.fn().mockReturnValue(new Promise((r) => (done = r)));
+    render(
+      <StructuredViewReason
+        block="adapter_missing"
+        name="Claude"
+        installable
+        canFix
+        onOpenSettings={vi.fn()}
+        onInstall={onInstall}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Install it" });
+    button.focus();
+    fireEvent.click(button);
+    const pending = await screen.findByRole("button", { name: "Installing…" });
+    expect(pending.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(pending);
+    fireEvent.click(pending);
+    expect(onInstall).toHaveBeenCalledOnce();
+    done(null);
+    await screen.findByRole("button", { name: "Install it" });
+  });
+
   it("offers no Install it for an adapter aoe doesn't pin", () => {
     render(
       <StructuredViewReason
