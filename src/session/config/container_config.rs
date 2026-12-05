@@ -9374,6 +9374,7 @@ sandbox = "pane_scoped"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "plugin-hook-mount";
         let config = build_container_config(
@@ -9478,6 +9479,7 @@ sandbox = "pane_scoped"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let config = build_container_config(
             project_dir.path().to_str().unwrap(),
@@ -9550,6 +9552,7 @@ sandbox = "pane_scoped"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let config = build_container_config(
             project_dir.path().to_str().unwrap(),
