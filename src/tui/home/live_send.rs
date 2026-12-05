@@ -494,11 +494,16 @@ pub(super) enum WorkerMsg {
     Resize { cols: u16, rows: u16 },
 }
 
+struct PinnedAgentPane {
+    id: String,
+    lost: std::sync::atomic::AtomicBool,
+}
+
 /// Coalesced one-shot tmux dispatcher. The grant lease is checked before
 /// acquiring size ownership and before each fork, including queued work.
 pub(in crate::tui) struct LiveSendWorker {
     tx: Sender<WorkerMsg>,
-    pinned_pane: Option<String>,
+    pinned_pane: Option<std::sync::Arc<PinnedAgentPane>>,
     /// Set (sticky) by the worker when the size-owner lock is seen held by another
     /// surface. The UI loop polls it and exits live mode; the worker never steals back
     /// after entry, so a web "take over" wins instead of ping-ponging.
@@ -522,6 +527,12 @@ impl LiveSendWorker {
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
         let resize_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_resize_failed = std::sync::Arc::clone(&resize_failed);
+        let pinned_pane = pinned_pane.map(|id| {
+            std::sync::Arc::new(PinnedAgentPane {
+                id,
+                lost: std::sync::atomic::AtomicBool::new(false),
+            })
+        });
         let input_pane = pinned_pane.clone();
 
         std::thread::spawn(move || {
@@ -572,6 +583,7 @@ impl LiveSendWorker {
             // ownership is re-asserted at most once per heartbeat. Resize batches keep the
             // steal-before-dispatch ordering, since geometry must not race another grid.
             let mut last_owner_maintenance = std::time::Instant::now();
+            let mut last_pin_check = last_owner_maintenance;
             // The sender may be revoked while a batch is queued.
             // The dispatch path checks again before every fork.
             loop {
@@ -628,7 +640,7 @@ impl LiveSendWorker {
                                 &owner_id,
                                 batch,
                                 &lease,
-                                input_pane.as_deref(),
+                                input_pane.as_ref().map(|pane| pane.id.as_str()),
                             ) {
                                 ResizeDispatchResult::Failed => {
                                     owned = false;
@@ -660,6 +672,20 @@ impl LiveSendWorker {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+                // A shell may replace the agent without changing either the session or
+                // pane ID. Detect it even when nobody types; never probe on the UI thread.
+                if let Some(pane) = &input_pane {
+                    if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
+                        if !session.confirms_live_agent_in(
+                            &pane.id,
+                            &crate::tmux::TmuxCommandDeadline::new(),
+                        ) {
+                            pane.lost.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        last_pin_check = std::time::Instant::now();
+                    }
+                }
             }
             session.release_size_owner(&owner_id);
         });
@@ -672,7 +698,13 @@ impl LiveSendWorker {
     }
 
     pub(super) fn pinned_pane(&self) -> Option<&str> {
-        self.pinned_pane.as_deref()
+        self.pinned_pane.as_ref().map(|pane| pane.id.as_str())
+    }
+
+    pub(super) fn pinned_pane_lost(&self) -> bool {
+        self.pinned_pane
+            .as_ref()
+            .is_some_and(|pane| pane.lost.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// True once the worker saw the size-owner lock held elsewhere. Sticky for the
