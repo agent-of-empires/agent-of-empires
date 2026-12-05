@@ -416,7 +416,12 @@ jobs:
             fi
           fi
           # A git failure fails this job, which makes the builds run.
-          files=$(git diff --name-only "$BASE"...HEAD)
+          # The empty tree is not a commit, so `...` needs a merge base it lacks.
+          if [ "$BASE" = "$(git hash-object -t tree /dev/null)" ]; then
+            files=$(git diff --name-only "$BASE" HEAD)
+          else
+            files=$(git diff --name-only "$BASE"...HEAD)
+          fi
           changed() {
             if grep -qE "$1" <<<"$files"; then
               echo true
