@@ -61,6 +61,7 @@ judge() {
 
 # Both workflows are judged in every poll, so a rerun during the wait is seen.
 end=$((SECONDS + TIMEOUT))
+hinted=""
 while :; do
   failed=0 pending=0 greens=() waiting=() timeouts=()
   for wf in tests.yml ci.yml; do
@@ -72,6 +73,14 @@ while :; do
         pending=1
         waiting+=("Waiting for $wf on $SHA (status: $detail)")
         if [ "$state" = missing ]; then
+          # A missing run never appears by itself; say how to create one while the gate still waits.
+          case " $hinted " in
+            *" $wf "*) ;;
+            *)
+              hinted="$hinted $wf"
+              echo "::warning::No $wf run for $SHA yet. Start one now with 'gh workflow run $wf --ref <tag or branch at $SHA>'; this job keeps waiting and picks it up."
+              ;;
+          esac
           timeouts+=("::error::No $wf run found for $SHA (push or workflow_dispatch; merge_group runs do not count). Run 'gh workflow run $wf --ref <tag or branch at $SHA>' (the workflow file at that ref needs the workflow_dispatch trigger), then rerun this job. For a nightly, main has usually moved past $SHA and no ref names it, so the next nightly is the recovery.")
         else
           timeouts+=("::error::$wf is still $detail on $SHA after ${TIMEOUT}s ($url).")
