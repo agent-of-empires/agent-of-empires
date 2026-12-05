@@ -40,7 +40,11 @@ describe("pullLatestOffer", () => {
         pull: { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 },
       }),
       ON,
-      { checkedByDefault: true, command: null, running: { phase: "downloading", done: 3, known: 7 } },
+      {
+        checkedByDefault: true,
+        command: null,
+        running: { phase: "downloading", done: 3, known: 7 },
+      },
     ],
     [
       "a download while a check failed",
@@ -50,7 +54,11 @@ describe("pullLatestOffer", () => {
     ],
     [
       "a first pull's download, with no current image to start on",
-      status({ state: "unknown", reason: "not_pulled", pull: { state: "running", phase: "downloading" } }),
+      status({
+        state: "unknown",
+        reason: "not_pulled",
+        pull: { state: "running", phase: "downloading" },
+      }),
       ON,
       null,
     ],

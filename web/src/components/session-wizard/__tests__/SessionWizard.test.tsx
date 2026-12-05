@@ -61,7 +61,14 @@ vi.mock("../../../lib/api", () => ({
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   // One recent keeps ProjectStep on the Recent tab instead of the directory browser.
   fetchRecentProjects: vi.fn().mockResolvedValue({
-    projects: [{ path: "/tmp/proj", display_name: "proj", tool: "claude", last_used_at: "2026-01-01T00:00:00Z" }],
+    projects: [
+      {
+        path: "/tmp/proj",
+        display_name: "proj",
+        tool: "claude",
+        last_used_at: "2026-01-01T00:00:00Z",
+      },
+    ],
   }),
   fetchProjects: vi.fn().mockResolvedValue([]),
   listImportableSessions: vi.fn().mockResolvedValue({
@@ -158,7 +165,9 @@ const sessionOpens = async () => {
     output: [],
     session_id: "s1",
   });
-  await waitFor(() => expect(onOpenCreating.mock.calls.slice(before)).toEqual([["s1"]]), { timeout: 3000 });
+  await waitFor(() => expect(onOpenCreating.mock.calls.slice(before)).toEqual([["s1"]]), {
+    timeout: 3000,
+  });
 };
 
 describe("SessionWizard dialog semantics", () => {
@@ -257,7 +266,9 @@ describe("SessionWizard structured view payload", () => {
     ["terminal", "structured"],
     ["off", "terminal"],
   ])("keeps a prefilled Structured view over the %s default, unless it's off", async (setting, view) => {
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ acp: { structured_view: setting } } as never);
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      acp: { structured_view: setting },
+    } as never);
     renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: true });
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
@@ -561,7 +572,9 @@ describe("SessionWizard rows", () => {
     if (agents) await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
     if (commandOverride) {
       fireEvent.click(screen.getByTestId("wizard-agent-row"));
-      fireEvent.change(screen.getByLabelText("Command override"), { target: { value: commandOverride } });
+      fireEvent.change(screen.getByLabelText("Command override"), {
+        target: { value: commandOverride },
+      });
       fireEvent.click(screen.getByRole("button", { name: "Done" }));
     }
     await waitFor(() => expect(viewSwitch().disabled).toBe(disabled));
@@ -584,7 +597,10 @@ describe("SessionWizard rows", () => {
     ["not allowed", agent("claude", { acp_allowed: false }), "Change in Settings"],
     [
       "adapter missing",
-      agent("claude", { acp_create_ready: false, acp_install_command: "npm i -g acp-claude (then `claude acp`)" }),
+      agent("claude", {
+        acp_create_ready: false,
+        acp_install_command: "npm i -g acp-claude (then `claude acp`)",
+      }),
       "Show install command",
     ],
     ["adapter missing, no known command", agent("claude", { acp_create_ready: false }), null],
@@ -616,7 +632,10 @@ describe("SessionWizard rows", () => {
 
   it("shows the install command with Copy, without its trailing note", async () => {
     vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
-      agent("claude", { acp_create_ready: false, acp_install_command: "npm i -g acp-claude (then `claude acp`)" }),
+      agent("claude", {
+        acp_create_ready: false,
+        acp_install_command: "npm i -g acp-claude (then `claude acp`)",
+      }),
     ]);
     renderWizard(undefined, "default", true);
     const toggle = await screen.findByRole("button", { name: "Show install command" });
@@ -630,7 +649,11 @@ describe("SessionWizard rows", () => {
   });
 
   const missing = (name: string, overrides: Partial<AgentInfo> = {}) =>
-    agent(name, { acp_create_ready: false, acp_install_command: `npm i -g acp-${name}`, ...overrides });
+    agent(name, {
+      acp_create_ready: false,
+      acp_install_command: `npm i -g acp-${name}`,
+      ...overrides,
+    });
   const installCommand = () => screen.queryByTestId("wizard-structured-install-command");
   const showInstall = async () => fireEvent.click(await screen.findByRole("button", { name: "Show install command" }));
 
@@ -666,7 +689,10 @@ describe("SessionWizard rows", () => {
     renderWizard();
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(fetchProfileAgents).toHaveBeenCalledWith("default", { path: "/tmp/proj", scratch: false });
+    expect(fetchProfileAgents).toHaveBeenCalledWith("default", {
+      path: "/tmp/proj",
+      scratch: false,
+    });
     expect(payload()).toMatchObject({ view: "structured" });
     expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
   });
@@ -674,8 +700,18 @@ describe("SessionWizard rows", () => {
   it("keeps Structured view selectable while the new project's readiness is pending", async () => {
     vi.mocked(fetchRecentProjects).mockResolvedValueOnce({
       projects: [
-        { path: "/tmp/proj", display_name: "proj", tool: "claude", last_used_at: "2026-01-01T00:00:00Z" },
-        { path: "/tmp/other", display_name: "other", tool: "claude", last_used_at: "2026-01-01T00:00:00Z" },
+        {
+          path: "/tmp/proj",
+          display_name: "proj",
+          tool: "claude",
+          last_used_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          path: "/tmp/other",
+          display_name: "other",
+          tool: "claude",
+          last_used_at: "2026-01-01T00:00:00Z",
+        },
       ],
     });
     let answerOther!: (agents: AgentInfo[]) => void;
@@ -687,10 +723,16 @@ describe("SessionWizard rows", () => {
     fireEvent.click(screen.getByTestId("wizard-project-row"));
     fireEvent.click((await screen.findByText("/tmp/other")).closest("button")!);
     // /tmp/proj's answer isn't /tmp/other's, before the fetch starts and while it is held.
-    expect(fetchProfileAgents).not.toHaveBeenCalledWith("default", { path: "/tmp/other", scratch: false });
+    expect(fetchProfileAgents).not.toHaveBeenCalledWith("default", {
+      path: "/tmp/other",
+      scratch: false,
+    });
     expect(viewSwitch().disabled).toBe(false);
     await waitFor(() =>
-      expect(fetchProfileAgents).toHaveBeenCalledWith("default", { path: "/tmp/other", scratch: false }),
+      expect(fetchProfileAgents).toHaveBeenCalledWith("default", {
+        path: "/tmp/other",
+        scratch: false,
+      }),
     );
     expect(viewSwitch().disabled).toBe(false);
     await act(async () => answerOther(noAdapter));
@@ -976,7 +1018,11 @@ describe("SessionWizard create progress", () => {
     await sessionOpens();
     unmount();
     const polled = vi.mocked(fetchCreateProgress).mock.calls.length;
-    vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "running_hooks", hook: "npm ci", output: ["added 3"] });
+    vi.mocked(fetchCreateProgress).mockResolvedValue({
+      stage: "running_hooks",
+      hook: "npm ci",
+      output: ["added 3"],
+    });
     // Three and a half intervals: one poller makes three requests, two would make six.
     await vi.advanceTimersByTimeAsync(700 * 3.5);
     expect(vi.mocked(fetchCreateProgress).mock.calls.length - polled).toBe(3);
@@ -988,8 +1034,13 @@ describe("SessionWizard create progress", () => {
 
   it("slows to the poll rate once the progress route keeps failing", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    onTestFinished(() => vi.useRealTimers());
-    createSession.mockReturnValueOnce(deferred().promise);
+    const created = deferred();
+    onTestFinished(async () => {
+      vi.useRealTimers();
+      created.resolve({ ok: true, session: { id: "s1" } });
+      await waitFor(() => expect(creatingSession("s1")).toBeUndefined());
+    });
+    createSession.mockReturnValueOnce(created.promise);
     renderWizard();
     await launch();
     await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalled());
@@ -997,6 +1048,8 @@ describe("SessionWizard create progress", () => {
     await vi.advanceTimersByTimeAsync(7_000);
     // About 10 quick retries, then one per 700ms; at 100ms throughout it would be about 70.
     expect(vi.mocked(fetchCreateProgress).mock.calls.length - before).toBeLessThan(25);
+    // Slower, not stopped: a later answer that names the Session still opens it.
+    await sessionOpens();
   });
 
   it("a naming answer that lands after the create settled opens nothing", async () => {
@@ -1224,7 +1277,10 @@ describe("SessionWizard unknown create outcome", () => {
 
   it("a wizard reopened from a failure sends its own form, not a closed wizard's unresolved create", async () => {
     const { key } = await launchInBackgroundAndClose();
-    const restore = { data: { ...initialData, path: "/tmp/other", tool: "claude" }, failure: REFUSED.failure };
+    const restore = {
+      data: { ...initialData, path: "/tmp/other", tool: "claude" },
+      failure: REFUSED.failure,
+    };
     render(
       <SessionWizard
         onOpenSettingsTab={onOpenSettingsTab}
@@ -1305,7 +1361,10 @@ describe("SessionWizard served-profile authority", () => {
     { name: "Beta", is_default: false },
   ];
   const settings = (profile: string) => ({
-    session: { yolo_mode_default: profile === "Beta", agent_command_override: { claude: profile + "-claude" } },
+    session: {
+      yolo_mode_default: profile === "Beta",
+      agent_command_override: { claude: profile + "-claude" },
+    },
     worktree: { enabled: true },
     acp: { structured_view: "terminal" },
   });
@@ -1379,7 +1438,13 @@ describe("SessionWizard served-profile authority", () => {
     cleanup();
     createSession.mockClear();
     renderWizard(
-      { path: "/tmp/proj", tool: "claude", profile: "Beta", yoloMode: false, worktreeEnabled: false },
+      {
+        path: "/tmp/proj",
+        tool: "claude",
+        profile: "Beta",
+        yoloMode: false,
+        worktreeEnabled: false,
+      },
       "Alpha",
     );
     await launch();
@@ -1486,7 +1551,10 @@ describe("SessionWizard served-profile authority", () => {
         await act(async () => pending.resolve(settings("Alpha")));
         await launch();
         await waitFor(() => expect(createSession).toHaveBeenCalled());
-        expect(payload()).toMatchObject({ yolo_mode: false, view: editWhilePending ? "structured" : "terminal" });
+        expect(payload()).toMatchObject({
+          yolo_mode: false,
+          view: editWhilePending ? "structured" : "terminal",
+        });
         expect(payload().profile).toBeUndefined();
         expect(confirmSpy).toHaveBeenCalledTimes(1);
       } finally {
@@ -1537,7 +1605,10 @@ describe("SessionWizard Docker readiness", () => {
   it("holds a sandboxed Launch for the probe, then reports an unavailable runtime", async () => {
     const answer = pendingProbe();
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "opencode" }, sandbox: {} } as never);
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { default_tool: "opencode" },
+      sandbox: {},
+    } as never);
     renderWizard({ path: "/tmp/proj", sandboxEnabled: true });
     // The seeded defaults are applied, so only the Docker probe can still hold Launch.
     await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("opencode"));
@@ -1598,7 +1669,11 @@ describe("SessionWizard Group field", () => {
 
   it("refetches Groups when the served profile changes, dropping the old list first", async () => {
     vi.mocked(fetchGroups).mockResolvedValueOnce([{ path: "alpha-group", session_count: 1 }]);
-    const props = { onClose: () => {}, onCreated: () => {}, prefill: { path: "/tmp/proj", tool: "claude" } };
+    const props = {
+      onClose: () => {},
+      onCreated: () => {},
+      prefill: { path: "/tmp/proj", tool: "claude" },
+    };
     const view = render(<SessionWizard onOpenSettingsTab={onOpenSettingsTab} servedProfile="Alpha" {...props} />);
     const field = await screen.findByRole("combobox", { name: "Group" });
     fireEvent.focus(field);
@@ -1669,7 +1744,10 @@ describe("SessionWizard Yolo mode", () => {
       agent("claude"),
       agent("pi", { always_yolo: true, acp_capable: false }),
     ]);
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { yolo_mode_default: false }, sandbox: {} } as never);
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: false },
+      sandbox: {},
+    } as never);
     renderWizard({ path: "/tmp/proj", tool: "pi" });
     await waitFor(() => expect(yoloRow()).toContain("always on for pi"));
     expect(yolo().disabled).toBe(true);
@@ -1692,7 +1770,10 @@ describe("SessionWizard Yolo mode", () => {
       agent("claude"),
       agent("pi", { always_yolo: true, acp_capable: false }),
     ]);
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { yolo_mode_default: true }, sandbox: {} } as never);
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: true },
+      sandbox: {},
+    } as never);
     renderWizard({ path: "/tmp/proj", tool: "pi" });
     await waitFor(() => expect(yoloRow()).toContain("always on for pi"));
     pickAgent("claude");
@@ -1704,7 +1785,10 @@ describe("SessionWizard Yolo mode", () => {
     // A structured session runs own-pi's adapter; a terminal one runs the Pi CLI it detects as.
     const ownPi = agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false });
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), ownPi]);
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { yolo_mode_default: false }, sandbox: {} } as never);
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: false },
+      sandbox: {},
+    } as never);
     renderWizard({ path: "/tmp/proj", tool: "own-pi" });
     await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
     expect(yolo().disabled).toBe(false);
@@ -1768,7 +1852,10 @@ describe("SessionWizard Yolo mode", () => {
   it("waits for the agent list before promising prompts or launching", async () => {
     let answer: (agents: typeof AGENTS) => void = () => {};
     vi.mocked(fetchProfileAgents).mockReturnValue(new Promise((resolve) => (answer = resolve)));
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { yolo_mode_default: false }, sandbox: {} } as never);
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: false },
+      sandbox: {},
+    } as never);
     renderWizard({ path: "/tmp/proj", tool: "pi" });
     await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
     // Let the profile defaults settle, which alone used to enable Launch.
@@ -1930,7 +2017,11 @@ describe("SessionWizard Sandbox image status", () => {
   });
 
   it("leads the row with the status of the Profile's image, checked fresh on open", async () => {
-    vi.mocked(fetchDockerStatus).mockResolvedValue({ available: true, runtime: "docker", runtime_name: "Docker" });
+    vi.mocked(fetchDockerStatus).mockResolvedValue({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       sandbox: { enabled_by_default: true, default_image: "ghcr.io/x/sb:1" },
     } as never);
@@ -1953,8 +2044,14 @@ describe("SessionWizard Sandbox image status", () => {
   });
 
   it("asks for the served profile's automatic image when no image is set", async () => {
-    vi.mocked(fetchDockerStatus).mockResolvedValue({ available: true, runtime: "docker", runtime_name: "Docker" });
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ sandbox: { enabled_by_default: true } } as never);
+    vi.mocked(fetchDockerStatus).mockResolvedValue({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      sandbox: { enabled_by_default: true },
+    } as never);
     vi.mocked(fetchSandboxImageStatus).mockResolvedValueOnce({
       image: "ghcr.io/x/sb:2",
       state: "current",
@@ -1986,7 +2083,11 @@ describe("SessionWizard Pull latest image first", () => {
   });
   // The image comes from the settings' default, and only that image has a status.
   const open = (status: object) => {
-    vi.mocked(fetchDockerStatus).mockResolvedValue({ available: true, runtime: "docker", runtime_name: "Docker" });
+    vi.mocked(fetchDockerStatus).mockResolvedValue({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
     vi.mocked(fetchSettings).mockResolvedValue({ sandbox: { default_image: IMAGE } } as never);
     vi.mocked(fetchSandboxImageStatus).mockImplementation(async (image) =>
@@ -2034,7 +2135,11 @@ describe("SessionWizard Pull latest image first", () => {
       onTestFinished(() => window.removeEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started));
       let resolve!: (v: unknown) => void;
       createSession.mockReturnValueOnce(new Promise((r) => (resolve = r)));
-      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      vi.mocked(fetchCreateProgress).mockResolvedValue({
+        stage: "pulling_image",
+        hook: null,
+        output: [],
+      });
       onTestFinished(() => {
         resolve({ ok: true, session: { id: "s1" } });
         vi.mocked(fetchCreateProgress).mockResolvedValue(null);
@@ -2056,9 +2161,13 @@ describe("SessionWizard Pull latest image first", () => {
 
     it("says a resend pulls on its own once the download it would have joined has ended", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
-      onTestFinished(() => {
+      // The last create stays out until the test ends, then settles so its poller and Creating entry go.
+      let settleLast: (result: object) => void = () => {};
+      onTestFinished(async () => {
         vi.useRealTimers();
         vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+        settleLast({ ok: false, error: "test over" });
+        await waitFor(() => expect(creatingSession("s1")).toBeUndefined());
       });
       let current: object = RUNNING;
       open(RUNNING);
@@ -2067,15 +2176,23 @@ describe("SessionWizard Pull latest image first", () => {
       );
       await choice("Wait for the update");
       // Every response to the first send is lost, so its outcome is unknown.
-      createSession.mockResolvedValue({ ok: false, error: "Network error: offline", network: true });
+      createSession.mockResolvedValue({
+        ok: false,
+        error: "Network error: offline",
+        network: true,
+      });
       await launch();
       await vi.advanceTimersByTimeAsync(60_000);
       await waitFor(() => expect(screen.getByText(/may still be created/)).toBeTruthy());
       // The download ends before the user resends.
       current = { ...UPDATE, state: "current", pull: { state: "done" } };
       await vi.advanceTimersByTimeAsync(RUNNING_RECHECK_MS * 2);
-      createSession.mockReturnValue(new Promise(() => {}));
-      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      createSession.mockReturnValue(new Promise((resolve) => (settleLast = resolve)));
+      vi.mocked(fetchCreateProgress).mockResolvedValue({
+        stage: "pulling_image",
+        hook: null,
+        output: [],
+      });
       const sent = createSession.mock.calls.length;
       await launch();
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(sent + 1));
@@ -2086,9 +2203,13 @@ describe("SessionWizard Pull latest image first", () => {
 
     it("says a network retry pulls on its own once the download it would have joined has ended", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
-      onTestFinished(() => {
+      // The last create stays out until the test ends, then settles so its poller and Creating entry go.
+      let settleLast: (result: object) => void = () => {};
+      onTestFinished(async () => {
         vi.useRealTimers();
         vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+        settleLast({ ok: false, error: "test over" });
+        await waitFor(() => expect(creatingSession("s1")).toBeUndefined());
       });
       let current: object = RUNNING;
       open(RUNNING);
@@ -2098,8 +2219,12 @@ describe("SessionWizard Pull latest image first", () => {
       await choice("Wait for the update");
       let loseFirst: (result: object) => void = () => {};
       createSession.mockImplementationOnce(() => new Promise((resolve) => (loseFirst = resolve)));
-      createSession.mockReturnValue(new Promise(() => {}));
-      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      createSession.mockReturnValue(new Promise((resolve) => (settleLast = resolve)));
+      vi.mocked(fetchCreateProgress).mockResolvedValue({
+        stage: "pulling_image",
+        hook: null,
+        output: [],
+      });
       await launch();
       await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
       // The download ends while the first send is out, and then its answer is lost.
@@ -2225,7 +2350,11 @@ describe("SessionWizard create failures", () => {
     vi.mocked(fetchCreateProgress).mockResolvedValue(null);
   });
   const sandboxed = () => {
-    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({ available: true, runtime: "docker", runtime_name: "Docker" });
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
     return renderWizard({ path: "/tmp/proj", tool: "claude", sandboxEnabled: true });
   };
@@ -2300,7 +2429,11 @@ describe("SessionWizard create failures", () => {
     await screen.findByTestId("create-failure");
     await waitFor(() => expect(document.activeElement).toBe(box()));
     expect(screen.getByTestId("wizard-sandbox-row").textContent).toContain("couldn't start");
-    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({ available: false, runtime: "docker", runtime_name: "Docker" });
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+      available: false,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     const checks = vi.mocked(fetchDockerStatus).mock.calls.length;
 
     fireEvent.click(screen.getByTestId("create-failure-retry_runtime"));
@@ -2323,7 +2456,11 @@ describe("SessionWizard create failures", () => {
     sandboxed();
     await launch();
     for (const available of answers) {
-      vi.mocked(fetchDockerStatus).mockResolvedValueOnce({ available, runtime: "docker", runtime_name: "Docker" });
+      vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+        available,
+        runtime: "docker",
+        runtime_name: "Docker",
+      });
       const checks = vi.mocked(fetchDockerStatus).mock.calls.length;
       fireEvent.click(await screen.findByTestId("create-failure-retry_runtime"));
       await waitFor(() => expect(fetchDockerStatus).toHaveBeenCalledTimes(checks + 1));
@@ -2410,7 +2547,11 @@ describe("SessionWizard create failures", () => {
   it("a failed hook shows the message as sent and its last output, with no Sandbox action", async () => {
     let finish!: (r: unknown) => void;
     createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
-    vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "running_hooks", hook: null, output: ["npm ERR! 404"] });
+    vi.mocked(fetchCreateProgress).mockResolvedValue({
+      stage: "running_hooks",
+      hook: null,
+      output: ["npm ERR! 404"],
+    });
     sandboxed();
     await launch();
     await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalled(), { timeout: 3000 });
@@ -2489,7 +2630,13 @@ describe("SessionWizard create failures", () => {
     beforeLaunch?: () => void,
   ) => {
     const toastAction = vi.fn();
-    toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: toastAction };
+    toastBus.handler = {
+      push: vi.fn(),
+      error: vi.fn(),
+      info: vi.fn(),
+      openLink: vi.fn(),
+      action: toastAction,
+    };
     let finish!: (r: unknown) => void;
     createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
     const onReopenFailure = vi.fn();
@@ -2620,7 +2767,14 @@ describe("SessionWizard create failures", () => {
       failure("validation_failed", null, "Title is too long."),
       "claude",
       undefined,
-      { source: { label: "GitHub", title: "Fix", url: "https://example.test/1", text: "issue body" } },
+      {
+        source: {
+          label: "GitHub",
+          title: "Fix",
+          url: "https://example.test/1",
+          text: "issue body",
+        },
+      },
       () => fireEvent.click(screen.getByRole("switch", { name: "Add the issue text to the prompt" })),
     );
     createSession.mockClear();
@@ -2643,7 +2797,13 @@ describe("SessionWizard create failures", () => {
       },
     );
     const toastAction = vi.fn();
-    toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: toastAction };
+    toastBus.handler = {
+      push: vi.fn(),
+      error: vi.fn(),
+      info: vi.fn(),
+      openLink: vi.fn(),
+      action: toastAction,
+    };
     let finish!: (r: unknown) => void;
     createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
     const onReopenFailure = vi.fn();
@@ -2765,7 +2925,13 @@ describe("SessionWizard create failures", () => {
     const toastAction = vi.fn();
     const launchAndBackground = async () => {
       toastAction.mockReset();
-      toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: toastAction };
+      toastBus.handler = {
+        push: vi.fn(),
+        error: vi.fn(),
+        info: vi.fn(),
+        openLink: vi.fn(),
+        action: toastAction,
+      };
       let finish!: (r: unknown) => void;
       createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
       const onReopenFailure = vi.fn();
@@ -2788,14 +2954,26 @@ describe("SessionWizard create failures", () => {
       await launch();
       await sessionOpens();
       expect(screen.queryByTestId("session-wizard")).toBeNull();
-      return { finish: (r: unknown) => act(async () => finish(r)), onReopenFailure, onCreatedInBackground };
+      return {
+        finish: (r: unknown) => act(async () => finish(r)),
+        onReopenFailure,
+        onCreatedInBackground,
+      };
     };
     const polls = () => vi.mocked(fetchCreateProgress).mock.calls.length;
 
     it("Reopen shows the hook output printed after the wizard closed", async () => {
-      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "running_hooks", hook: null, output: ["early"] });
+      vi.mocked(fetchCreateProgress).mockResolvedValue({
+        stage: "running_hooks",
+        hook: null,
+        output: ["early"],
+      });
       const { finish, onReopenFailure } = await launchAndBackground();
-      const late = { stage: "running_hooks" as const, hook: null, output: ["early", "npm ERR! late"] };
+      const late = {
+        stage: "running_hooks" as const,
+        hook: null,
+        output: ["early", "npm ERR! late"],
+      };
       vi.mocked(fetchCreateProgress).mockResolvedValue(late);
       const before = polls();
       await vi.advanceTimersByTimeAsync(2_000);
@@ -2915,7 +3093,11 @@ describe("SessionWizard create failures", () => {
     createSession.mockResolvedValueOnce(UNAVAILABLE);
     sandboxed();
     await launch();
-    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({ available: false, runtime: "docker", runtime_name: "Docker" });
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+      available: false,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     fireEvent.click(await screen.findByTestId("create-failure-retry_runtime"));
     await waitFor(() => expect(box().querySelector("button")?.textContent).toBe("Launch without Sandbox"));
     let answer!: (v: DockerStatusResponse) => void;
@@ -3034,7 +3216,11 @@ describe("SessionWizard initial prompt", () => {
 
   it("asks for a project for an unresolved suggestion instead of restoring the last project", async () => {
     localStorage.setItem("aoe-new-session-last-project", "/other/last");
-    const prepared = { title: "Fix it", initial_prompt: "do it", project: null } as unknown as SuggestionPrepared;
+    const prepared = {
+      title: "Fix it",
+      initial_prompt: "do it",
+      project: null,
+    } as unknown as SuggestionPrepared;
     renderWizard(toWizardPrefill(prepared, { label: "GitHub", title: "Fix it", url: "" }));
     expect(screen.getByRole("button", { name: "Project: Choose a project" })).toBe(
       screen.getByTestId("wizard-project-row"),
@@ -3046,8 +3232,19 @@ describe("SessionWizard initial prompt", () => {
     ["keeps a failed create's prompt in Terminal view", "fix it", "fix it"],
     ["shows no prompt for a failed plain Terminal view create", "", null],
   ])("a reopened form %s", async (_label, prompt, shown) => {
-    const failure = { code: "create_failed", stage: "preparing", message: "boom", reference: null } as const;
-    const data = { ...initialData, path: "/tmp/proj", tool: "claude", initialPrompt: prompt, useStructuredView: false };
+    const failure = {
+      code: "create_failed",
+      stage: "preparing",
+      message: "boom",
+      reference: null,
+    } as const;
+    const data = {
+      ...initialData,
+      path: "/tmp/proj",
+      tool: "claude",
+      initialPrompt: prompt,
+      useStructuredView: false,
+    };
     render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={{ data, failure }} />);
     await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
     await act(async () => {});
@@ -3099,7 +3296,8 @@ describe("SessionWizard First message", () => {
   ])("%s", async (_label, edit, shown, sent) => {
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("aider", { acp_capable: false })]);
     renderWizard();
-    await waitFor(() => expect(field()).not.toBeNull());
+    // Held disabled until the agent list says which view; edits go to an enabled field.
+    await waitFor(() => expect(field()?.disabled).toBe(false));
     edit();
     await waitFor(() => expect(!!field()).toBe(shown));
     if (shown) expect(field()!.value).toBe(sent ?? "");
@@ -3116,7 +3314,11 @@ describe("SessionWizard suggestion link", () => {
     rerender(
       <SessionWizard
         {...props}
-        prefill={{ path: "/tmp/other", tool: "claude", suggestion: { provider_id: "github", id: "issue-1" } }}
+        prefill={{
+          path: "/tmp/other",
+          tool: "claude",
+          suggestion: { provider_id: "github", id: "issue-1" },
+        }}
       />,
     );
     await launch();
@@ -3125,7 +3327,11 @@ describe("SessionWizard suggestion link", () => {
   });
 
   it("sends the suggestion reference, and nothing when the prefill has none", async () => {
-    renderWizard({ path: "/tmp/proj", tool: "claude", suggestion: { provider_id: "github", id: "issue-1" } });
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "claude",
+      suggestion: { provider_id: "github", id: "issue-1" },
+    });
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload()).toMatchObject({ suggestion: { provider_id: "github", id: "issue-1" } });
@@ -3193,10 +3399,21 @@ describe("SessionWizard suggestion source", () => {
   });
 
   it("keeps the preset's sandbox over the Project's override", async () => {
-    const prepared = { title: "t", initial_prompt: "p", project: null, sandbox: true } as unknown as SuggestionPrepared;
+    const prepared = {
+      title: "t",
+      initial_prompt: "p",
+      project: null,
+      sandbox: true,
+    } as unknown as SuggestionPrepared;
     expect(toWizardPrefill(prepared, { label: "G", title: "t", url: "" }).useSandbox).toBe(true);
     vi.mocked(fetchProjects).mockResolvedValue([
-      { name: "proj", path: "/tmp/proj", scope: "global", pinned: false, overrides: { sandbox_enabled: false } },
+      {
+        name: "proj",
+        path: "/tmp/proj",
+        scope: "global",
+        pinned: false,
+        overrides: { sandbox_enabled: false },
+      },
     ] as never);
     renderWizard({ path: "/tmp/proj", tool: "claude", useSandbox: true });
     await waitFor(() => expect(fetchProjects).toHaveBeenCalled());
@@ -3294,7 +3511,11 @@ describe("SessionWizard suggestion source", () => {
   });
 
   it("does not link a non-http source url, and shows no strip without a source", () => {
-    renderWizard({ path: "/tmp/proj", tool: "claude", source: { ...source, url: "javascript:alert(1)" } });
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "claude",
+      source: { ...source, url: "javascript:alert(1)" },
+    });
     expect(screen.getByTestId("wizard-source").querySelector("a")).toBeNull();
     cleanup();
     renderWizard();
@@ -3365,11 +3586,19 @@ describe("SessionWizard More options", () => {
   });
 
   it("unfolds when a create failure blames the sandbox", async () => {
-    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({ available: true, runtime: "docker", runtime_name: "Docker" });
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     createSession.mockResolvedValueOnce({
       ok: false,
       error: "Docker isn't running",
-      failure: { code: "sandbox_unavailable", stage: "starting_container", message: "Docker isn't running" },
+      failure: {
+        code: "sandbox_unavailable",
+        stage: "starting_container",
+        message: "Docker isn't running",
+      },
     });
     renderWizard();
     expect(unfolded()).toBe(false);
