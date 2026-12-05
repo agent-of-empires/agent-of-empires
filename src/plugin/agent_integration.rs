@@ -2831,7 +2831,7 @@ sandbox = "unsupported"
 id = "acme.marker"
 name = "Marker"
 version = "1.0.0"
-api_version = 36
+api_version = 37
 
 [[agent_integrations]]
 tool = "marker-helper"

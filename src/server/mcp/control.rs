@@ -738,7 +738,8 @@ impl McpServer {
     }
 
     /// Why `send` refuses a terminal session's pane, read once, without waiting: its status rules
-    /// detect a dialog or question waiting on a person, or its input box holds a person's draft.
+    /// detect a dialog or question waiting on a person, its screen matches a blocked marker its
+    /// plugin integration declares, or its input box holds a person's draft.
     /// A check that fails to run counts as waiting, as does, for an agent with a status manifest,
     /// a pane that can't be captured. `send` is explicit, so an agent without one
     /// (`NoPromptRule`) is not refused. A session with no pane to check is refused as not
@@ -765,6 +766,10 @@ impl McpServer {
             PaneReadiness::Drafted => Err(Box::new(tool_error(
                 INPUT_LINE_BUSY,
                 crate::tmux::InputLine::BUSY_MESSAGE,
+            ))),
+            PaneReadiness::DeclaredBlock => Err(Box::new(tool_error(
+                AGENT_BLOCKED,
+                TerminalPromptBlocker::DeclaredBlock.to_string(),
             ))),
             readiness if refuses_send(readiness) => Err(Box::new(tool_error(
                 "waiting",
@@ -926,12 +931,16 @@ fn readiness_in(
     (readiness, Some(pane))
 }
 
-/// MCP `send` refuses a pane whose status rules detect a dialog, one holding a draft, or one it
-/// could not read. An agent without status rules (`NoPromptRule`) gets no dialog check.
+/// MCP `send` refuses a pane whose status rules detect a dialog, one whose screen matches a
+/// declared blocked marker, one holding a draft, or one it could not read. An agent without
+/// status rules (`NoPromptRule`) gets no dialog check.
 fn refuses_send(readiness: PaneReadiness) -> bool {
     matches!(
         readiness,
-        PaneReadiness::Waiting | PaneReadiness::Drafted | PaneReadiness::Unreadable
+        PaneReadiness::Waiting
+            | PaneReadiness::DeclaredBlock
+            | PaneReadiness::Drafted
+            | PaneReadiness::Unreadable
     )
 }
 
@@ -1321,7 +1330,7 @@ mod tests {
 id = "acme.blocked-mcp"
 name = "Blocked"
 version = "1.0.0"
-api_version = 36
+api_version = 37
 
 [[agent_integrations]]
 tool = "blocked-helper"
@@ -1399,6 +1408,25 @@ blocked_markers = ["reached the concurrent session limit"]
         assert!(
             !String::from_utf8_lossy(&screen.stdout).contains("typed-by-create"),
             "nothing was typed"
+        );
+
+        // `send` refuses the same screen at its preflight, rather than falling through to the
+        // send's later capture, which may no longer hold the marker.
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let refusal = McpServer::new(state)
+            .terminal_pane_refusal(&instance.id)
+            .await
+            .expect_err("a declared dialog refuses the send");
+        assert_eq!(refusal.is_error, Some(true));
+        let content = refusal
+            .structured_content
+            .expect("the refusal is structured");
+        assert_eq!(content["code"], AGENT_BLOCKED);
+        assert!(
+            content["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("dialog of its own")),
+            "{content}"
         );
     }
 

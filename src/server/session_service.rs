@@ -7579,7 +7579,7 @@ ready_markers = ["ask anything"]
 id = "acme.blocked"
 name = "Blocked"
 version = "1.0.0"
-api_version = 36
+api_version = 37
 [[agent_integrations]]
 tool = "blocked-helper"
 command = "blocked-helper"
