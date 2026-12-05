@@ -660,9 +660,7 @@ impl Instance {
     ) -> Result<()> {
         self.recovered_fork_child = None;
         let awaited = self.conversation_state().awaits_fork_child();
-        let captured = self
-            .stop_and_flush_poller_lifecycle_locked(storage)
-            .and_then(|()| self.capture_omp_before_restart(storage));
+        let captured = self.stop_and_flush_poller_lifecycle_locked(storage);
         self.note_recovered_fork_child(awaited);
         captured
     }

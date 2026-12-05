@@ -43,7 +43,9 @@ use crate::session::{SessionStore, Storage};
 const IDENTITY_PUBLISHER_DEPENDENCY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(2);
 
-fn identity_publisher_dependencies_available(container: &containers::DockerContainer) -> bool {
+/// Whether the image carries what a shell hook publisher runs on. A shell hook is the
+/// `aoe hooks` script, so the image needs `sh` and `jq`.
+fn hook_runtime_available(container: &containers::DockerContainer) -> bool {
     let check = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -70,7 +72,7 @@ fn identity_publisher_dependencies_available(container: &containers::DockerConta
         tracing::warn!(
             target: "hooks.install",
             container = %container.name,
-            "sandbox identity hooks need sh and jq; install both in the custom image to enable native session identity publication"
+            "sandbox shell hooks need sh and jq to publish session identity; install both in the custom image"
         );
     }
     available
@@ -421,6 +423,30 @@ impl Instance {
         Ok(())
     }
 
+    /// Whether this launch's identity publisher needs the shell hook runtime in the image.
+    /// A shell hook publishes through the `aoe hooks` script, while a plugin's extension
+    /// writes the sidecar itself, so only the former needs `sh` and `jq`.
+    fn identity_publisher_needs_hook_runtime(&self) -> bool {
+        self.resolved_capture_backend()
+            .and_then(crate::agents::SessionCaptureBackend::identity_publisher)
+            .is_none()
+    }
+
+    /// What a launch records as its identity publisher: the hook directory is mounted, the
+    /// launch keeps the agent's own hooks, and the image carries the runtime a shell hook
+    /// publisher needs (`image_has_hook_runtime`, asked only when it applies).
+    fn identity_publisher_launched_from(
+        &self,
+        installed: bool,
+        mount_matches: bool,
+        image_has_hook_runtime: impl FnOnce() -> bool,
+    ) -> bool {
+        installed
+            && mount_matches
+            && self.hook_session_publisher_allowed_by_argv()
+            && (!self.identity_publisher_needs_hook_runtime() || image_has_hook_runtime())
+    }
+
     fn finish_container_reuse(
         &mut self,
         container: &containers::DockerContainer,
@@ -428,10 +454,11 @@ impl Instance {
         command: &str,
         session_config: &crate::session::config::SessionConfig,
     ) -> Result<()> {
-        self.identity_publisher_launched = config.identity_publisher_installed
-            && identity_publisher_mount_matches(container, config)?
-            && identity_publisher_dependencies_available(container)
-            && self.hook_session_publisher_allowed_by_argv();
+        self.identity_publisher_launched = self.identity_publisher_launched_from(
+            config.identity_publisher_installed,
+            identity_publisher_mount_matches(container, config)?,
+            || hook_runtime_available(container),
+        );
         self.refresh_container_id(container)?;
         let id = self
             .sandbox_info
@@ -767,9 +794,11 @@ impl Instance {
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
         let (container_id, created) = container.create(&config)?;
-        self.identity_publisher_launched = config.identity_publisher_installed
-            && identity_publisher_dependencies_available(&container)
-            && self.hook_session_publisher_allowed_by_argv();
+        self.identity_publisher_launched = self.identity_publisher_launched_from(
+            config.identity_publisher_installed,
+            true,
+            || hook_runtime_available(&container),
+        );
 
         self.sandbox_pin = container.pin(&container_id, None, Some(&config));
         if let Some(ref mut sandbox) = self.sandbox_info {
@@ -4778,5 +4807,128 @@ claude-personal = "~/.claude-global"
                 None => assert!(brought_up, "{case}"),
             }
         }
+    }
+
+    /// Installs a declaration for `sidecario` whose capture comes from the plugin's own
+    /// extension writing the hook sidecar.
+    fn install_extension_sidecar_plugin() {
+        let manifest = r#"
+id = "acme.sidecar"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "sidecario"
+command = "sidecario"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#;
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.sidecar");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "acme.sidecar".into(),
+                crate::session::PluginConfig {
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: Vec::new(),
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..crate::session::PluginConfig::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+    }
+
+    /// A plugin's extension writes the sidecar itself, so an image without `sh` and `jq`
+    /// still captures its identity; a shell hook publishes through the `aoe hooks` script
+    /// and needs them.
+    #[test]
+    #[serial_test::serial]
+    fn an_extension_publisher_launches_without_the_shell_hook_runtime() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        install_extension_sidecar_plugin();
+
+        let mut extension = sandboxed_instance("sidecario");
+        extension.command = "sidecario".into();
+        assert_eq!(
+            extension.resolved_capture_backend(),
+            Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+        );
+        assert!(!extension.identity_publisher_needs_hook_runtime());
+        assert!(
+            extension.identity_publisher_launched_from(true, true, || panic!(
+                "an extension publisher must not ask the image for sh and jq"
+            )),
+            "the mounted hook directory is the proof of the publisher"
+        );
+
+        let shell_hooks = sandboxed_instance("codex");
+        assert!(shell_hooks.identity_publisher_needs_hook_runtime());
+        assert!(!shell_hooks.identity_publisher_launched_from(true, true, || false));
+        assert!(shell_hooks.identity_publisher_launched_from(true, true, || true));
+    }
+
+    /// A launch that keeps the user's explicit pin keeps rejecting the conversation its own
+    /// publisher reports, so an extension launch on an image without `jq` still hands
+    /// ownership back to its publisher and the pin is consumed.
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_extension_launch_consumes_its_pin_without_jq() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        install_extension_sidecar_plugin();
+
+        let profile = "extension-launch-pin";
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(profile);
+        let sid = "9c2f5b1a-7d3e-4f80-9a41-2b6c8d0e5f13";
+        let mut inst = sandboxed_instance("sidecario");
+        inst.command = "sidecario".into();
+        inst.source_profile = profile.into();
+        inst.resume_intent = crate::session::ResumeIntent::Use(sid.into());
+        let expected = inst.conversation_state();
+        let storage = Storage::new_unwatched(profile).unwrap();
+        storage
+            .update(|instances, _groups| {
+                instances.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let mut live = inst.clone();
+        live.set_agent_conversation(Some(sid.into()), None, None);
+        live.identity_publisher_launched =
+            live.identity_publisher_launched_from(true, true, || false);
+        assert_eq!(
+            live.persist_session_id_with_storage(&storage, &expected),
+            crate::session::instance::SidPersistOutcome::Published
+        );
+        let row = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == inst.id)
+            .unwrap();
+        assert_eq!(row.agent_session_id.as_deref(), Some(sid));
+        assert_eq!(
+            row.resume_intent,
+            crate::session::ResumeIntent::Default,
+            "the pin is consumed once the launch publishes its own conversation"
+        );
     }
 }

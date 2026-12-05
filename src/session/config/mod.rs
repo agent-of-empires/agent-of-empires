@@ -2,6 +2,8 @@
 //! container, and settings-schema layers that derive from it.
 
 pub(crate) mod container_config;
+#[cfg(test)]
+pub(crate) mod persisted_sample;
 pub mod profile_config;
 pub mod repo_config;
 pub mod settings_schema;
@@ -5233,6 +5235,19 @@ mod tests {
             written.contains("default_profile = \"new\""),
             "symlink target should hold the saved config, got: {written}",
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn update_config_leaves_a_wrong_typed_file_untouched() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = config_path().unwrap();
+        let original = "# keep me\n\ndefault_profile   =   5\n[sound]\n  enabled=true # trailing\n";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+
+        assert!(update_config(|c| c.default_profile = "new".to_string()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
     }
 
     /// Regression: earlier schemas had `check_enabled`, `auto_update`,
