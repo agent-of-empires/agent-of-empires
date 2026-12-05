@@ -1125,3 +1125,101 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
         h.assert_screen_not_contains("DeleteWhileAttached");
     }
 }
+
+#[test]
+#[parallel]
+fn native_agent_attach_survives_daemon_stop() {
+    use crate::harness::wait_until;
+    use agent_of_empires::tmux::Session;
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("native_attach_daemon_stop");
+    h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
+    h.set_env("SHELL", "/bin/sh");
+    h.stop_daemon_on_drop();
+    let receipt = h.home_path().join("child-input.receipt");
+    let bin = h.install_path_command("fake-agent");
+    let script = format!(
+        r#"#!/bin/sh
+printf 'HANDOFF_CHILD_READY\n'
+while IFS= read -r line; do
+    case "$line" in
+        handoff-drain) printf 'HANDOFF_INPUT_DRAINED\n' ;;
+        *) printf '%s\n' "$line" >> {} ;;
+    esac
+done
+"#,
+        shell_quote_path(&receipt)
+    );
+    fs::write(bin.join("fake-agent"), script).unwrap();
+    let title = "NativeDaemonStop";
+    let project = h.project_path();
+    let id = h.add_session(&[project.to_str().unwrap(), "-t", title]);
+    h.run_cli_ok(&["session", "start", &id]);
+    h.spawn_tui();
+    h.wait_for(title);
+    h.wait_for_runtime_ready();
+
+    let target = format!("={}", Session::generate_name(&id, title));
+    let client_pid = || {
+        let output = h
+            .tmux()
+            .args(["list-clients", "-t", &target, "-F", "#{client_pid}"])
+            .output()
+            .expect("list clients on the harness socket");
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        let clients = String::from_utf8_lossy(&output.stdout);
+        clients
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("expected one native client on {target}, got {clients:?}"))
+    };
+    let resume = h.terminal_resume_sequence();
+    h.send_keys_unfenced("Enter");
+    let attached = wait_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        client_pid,
+    );
+    h.wait_for("HANDOFF_CHILD_READY");
+
+    let stopped = h.run_cli_ok(&["serve", "--stop"]);
+    assert!(
+        stopped.contains("Stopped aoe serve daemon (PID "),
+        "{stopped}"
+    );
+    assert_eq!(
+        client_pid(),
+        Ok(attached),
+        "native client changed after stop"
+    );
+    let input = "native-input-after-daemon-stop";
+    h.send_keys_unfenced(input);
+    h.send_keys_unfenced("Enter");
+    wait_for_file_contents(&receipt, Duration::from_secs(10));
+
+    h.send_keys_unfenced("C-b");
+    h.send_keys_unfenced("d");
+    h.wait_for_terminal_resume(resume);
+    h.wait_for("[ r Reconnect ]");
+    let screen = h.capture_screen();
+    assert!(
+        screen.contains("[ r Reconnect ]") && !screen.contains(title),
+        "{screen}"
+    );
+
+    // Fence the agent's read loop after detach closes the native input path.
+    let pane = format!("{target}:^");
+    h.send_session_keys(&pane, "handoff-drain");
+    h.send_session_keys(&pane, "Enter");
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        let screen = h.capture_session_screen(&pane);
+        screen
+            .contains("HANDOFF_INPUT_DRAINED")
+            .then_some(())
+            .ok_or(screen)
+    });
+    assert_eq!(fs::read_to_string(&receipt).unwrap(), format!("{input}\n"));
+}
