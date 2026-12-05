@@ -465,6 +465,7 @@ fn resolve_host_creation(
             config
                 .acp
                 .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
+                && crate::session::builder::structured::tool_acp_capable(agent, &config)
         }
     };
     if body.agent_effort.is_some() && !starts_structured {
