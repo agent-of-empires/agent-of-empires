@@ -342,7 +342,7 @@ impl ConfirmDialog {
         self.no_button_area = no;
         if rows > 0 && footer.height > 1 {
             frame.render_widget(
-                super::checkbox_hint(theme),
+                super::checkbox_hint(theme, footer.width),
                 Rect {
                     y: footer.y + 1,
                     height: 1,
@@ -575,6 +575,12 @@ mod tests {
         let mut d = ConfirmDialog::new("Quit", "Quit?", "quit").offering_dont_ask_again();
         let (screen, _buf, _theme) = render_to(&mut d, 70, 14);
         assert!(screen.contains("Tab or arrows move"), "{screen}");
+        // A narrow terminal gets a shorter hint rather than a clipped one.
+        for width in [26, 32, 40] {
+            let mut narrow = ConfirmDialog::new("Quit", "Quit?", "quit").offering_dont_ask_again();
+            let (screen, _, _) = render_to(&mut narrow, width, 14);
+            assert!(screen.contains("Space ticks"), "{width}:\n{screen}");
+        }
         let (y, line) = screen
             .lines()
             .enumerate()

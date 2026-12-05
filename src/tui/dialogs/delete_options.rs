@@ -431,7 +431,8 @@ impl UnifiedDeleteDialog {
 
         self.render_buttons(frame, chunks[chunk_idx], theme);
         if checkbox_count > 0 {
-            frame.render_widget(super::checkbox_hint(theme), chunks[chunk_idx + 2]);
+            let hint = chunks[chunk_idx + 2];
+            frame.render_widget(super::checkbox_hint(theme, hint.width), hint);
         }
 
         // Yes/No are highlighted by `render_yes_no`; a hovered checkbox

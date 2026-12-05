@@ -218,13 +218,19 @@ pub fn step_focus(current: usize, len: usize, forward: bool) -> usize {
 }
 
 /// Footer hint for a dialog with checkboxes, whose focus is otherwise invisible
-/// until reached.
-pub fn checkbox_hint(theme: &Theme) -> Paragraph<'static> {
-    Paragraph::new(Span::styled(
+/// until reached. Shortened to fit `width` on a narrow terminal.
+pub fn checkbox_hint(theme: &Theme, width: u16) -> Paragraph<'static> {
+    let text = [
         "Tab or arrows move · Space ticks the box",
-        Style::default().fg(theme.hint).italic(),
-    ))
-    .alignment(Alignment::Center)
+        "Tab/arrows · Space ticks",
+        "Space ticks the box",
+        "Space ticks",
+    ]
+    .into_iter()
+    .find(|text| text.chars().count() <= usize::from(width))
+    .unwrap_or("Space ticks");
+    Paragraph::new(Span::styled(text, Style::default().fg(theme.hint).italic()))
+        .alignment(Alignment::Center)
 }
 
 /// Move `selected` to the hovered row; returns whether it changed.
