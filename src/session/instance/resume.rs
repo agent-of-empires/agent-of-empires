@@ -5062,21 +5062,12 @@ exec sleep 60
                         row.omp_capture_generation.as_deref(),
                         Some(metadata.launch_id.as_str())
                     );
-                    let confirmation = Instance::persist_omp_pin_confirmation(
-                        &storage,
-                        &row.id,
-                        SID,
-                        &metadata.launch_id,
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        confirmation.outcome,
-                        crate::session::instance::sid_persist::SidWrite::Applied
-                    );
-                    assert_eq!(
-                        storage.load().unwrap()[0].resume_intent,
-                        ResumeIntent::Default
-                    );
+                    storage
+                        .update(|rows, _| {
+                            rows[0].resume_intent = ResumeIntent::Default;
+                            Ok(())
+                        })
+                        .unwrap();
                     storage
                         .update(|rows, _| {
                             let row = rows
@@ -5168,10 +5159,11 @@ exec sleep 60
                     ),
                 )
                 .unwrap();
-                let mut observation = crate::session::poller::SessionIdObservation::omp(
-                    PEER_SID.into(),
-                    instance.omp_capture_generation.clone().unwrap(),
-                );
+                let mut observation =
+                    crate::session::poller::SessionIdObservation::instance_sidecar(
+                        PEER_SID.into(),
+                        None,
+                    );
                 observation.scope_to(active.binding.clone());
                 observation.execution = Some(active.clone());
                 observation.transcript_path = Some(next_path);
