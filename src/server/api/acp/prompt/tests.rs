@@ -2035,7 +2035,7 @@ async fn diff_comments_take_the_default_instructions_once() {
     let state = structured_state(&id, true).await;
     let prompts = state
         .acp_supervisor
-        .test_insert_worker_prompt_recording(&id)
+        .test_insert_worker_prompt_recording(&state.instances.read().await[0])
         .await;
 
     let response = acp_prompt_diff_comments(
@@ -2096,7 +2096,7 @@ async fn diff_comments_unjournaled_consume_the_default_instructions_on_delivery(
         let state = structured_state(&id, true).await;
         let prompts = state
             .acp_supervisor
-            .test_insert_worker_prompt_recording(&id)
+            .test_insert_worker_prompt_recording(&state.instances.read().await[0])
             .await;
         state
             .acp_event_store
@@ -2166,15 +2166,9 @@ async fn diff_comments_dropped_after_publish_still_claim_the_default_instruction
     let id = "sess-diff-dropped".to_string();
     let state = structured_state(&id, true).await;
     let storage = crate::session::Storage::new_unwatched("default").unwrap();
-    storage
-        .update(|instances, _| {
-            instances.push(structured_instance(&id, true));
-            Ok(())
-        })
-        .unwrap();
     let prompts = state
         .acp_supervisor
-        .test_insert_worker_prompt_recording(&id)
+        .test_insert_worker_prompt_recording(&state.instances.read().await[0])
         .await;
     let published_gate = Arc::new(tokio::sync::Barrier::new(2));
     state
@@ -2251,7 +2245,7 @@ async fn a_dropped_prompt_keeps_admission_order_through_its_claim() {
             .unwrap();
         let prompts = state
             .acp_supervisor
-            .test_insert_worker_prompt_recording(&id)
+            .test_insert_worker_prompt_recording(&state.instances.read().await[0])
             .await;
         let published_gate = Arc::new(tokio::sync::Barrier::new(2));
         state

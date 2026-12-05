@@ -7335,11 +7335,11 @@ mod tests {
             }
             assert!(stored(&held.id)?.terminal_handoff.is_some());
             let switch = || {
-                acp_disable(
+                Box::pin(acp_disable(
                     State(state.clone()),
                     Path(held.id.clone()),
                     axum::body::Bytes::from_static(b""),
-                )
+                ))
             };
             if *tried != Tried::Never {
                 let set_command = |command: &'static str| -> anyhow::Result<()> {
@@ -7540,7 +7540,11 @@ mod tests {
                 );
             } else {
                 // So does the daemon's own recovery, which has no request to answer.
-                recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
+                Box::pin(recover_pending_terminal_handoffs(
+                    &state,
+                    HandoffRecovery::Maintenance,
+                ))
+                .await;
             }
             let ended = stored(&held.id)?;
             assert!(ended.terminal_handoff.is_none(), "the handoff ended");
@@ -7624,7 +7628,7 @@ mod tests {
         }
         let parsed =
             SessionCli::try_parse_from(["aoe-session", "set-session-id", &id_cleared.id, ""])?;
-        crate::cli::session::run("default", parsed.command).await?;
+        Box::pin(crate::cli::session::run("default", parsed.command)).await?;
         crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
         for (row, command_override, command, launched) in [
             (
@@ -7644,14 +7648,14 @@ mod tests {
             ),
         ] {
             let _ = std::fs::remove_file(&argv);
-            let response = crate::server::api::restart_session(
+            let response = Box::pin(crate::server::api::restart_session(
                 State(state.clone()),
                 Path(row.id.clone()),
                 Ok(Some(axum::Json(crate::daemon::RestartSessionBody {
                     command_override,
                     ..Default::default()
                 }))),
-            )
+            ))
             .await;
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), 8192).await?;
