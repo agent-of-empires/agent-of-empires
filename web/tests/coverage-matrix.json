@@ -934,8 +934,16 @@
       "id": "settings.telemetry-consent",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/TelemetrySettings.test.tsx"],
-      "components": ["web/src/components/settings/TelemetrySettings.tsx"]
+      "specs": [
+        "src/components/settings/__tests__/TelemetrySettings.test.tsx",
+        "src/components/__tests__/telemetryConsentSync.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/TelemetrySettings.tsx",
+        "web/src/components/UsageCountsBanner.tsx",
+        "web/src/lib/telemetryConsentEvents.ts"
+      ],
+      "notes": "A consent saved in Settings > Telemetry ends the usage-counts banner's question, and one saved from the banner updates an open Settings toggle."
     },
     {
       "id": "settings.logs-tab",

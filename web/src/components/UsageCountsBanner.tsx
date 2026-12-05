@@ -2,24 +2,30 @@ import { useEffect, useState } from "react";
 import { BarChart3 } from "lucide-react";
 import { fetchTelemetryStatus, setTelemetryConsent } from "../lib/api";
 import { BUTTON_INLINE } from "../lib/surfaces";
+import { onTelemetryConsent } from "../lib/telemetryConsentEvents";
 
 export const USAGE_COUNTS_DECLINE_LABEL = "Don't share usage counts";
 
 /** Asks for anonymous usage counts until answered, off unless accepted. DO_NOT_TRACK never asks. */
 export function UsageCountsBanner({ hidden = false }: { hidden?: boolean }) {
-  const [ask, setAsk] = useState(false);
+  // `null` until a status read answers; an unreadable one is read again when the banner shows.
+  const [ask, setAsk] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    if (hidden || ask !== null) return;
     let live = true;
     void fetchTelemetryStatus().then((s) => {
-      if (live) setAsk(!!s && !s.responded && !s.do_not_track);
+      if (live && s) setAsk(!s.responded && !s.do_not_track);
     });
     return () => {
       live = false;
     };
-  }, []);
+  }, [hidden, ask]);
+
+  // An answer saved in Settings > Telemetry, or by another banner, ends the question.
+  useEffect(() => onTelemetryConsent(() => setAsk(false)), []);
 
   if (hidden || !ask) return null;
 
