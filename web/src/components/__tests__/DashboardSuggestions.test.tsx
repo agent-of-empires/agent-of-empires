@@ -474,6 +474,15 @@ describe("DashboardSuggestions", () => {
     expect(await screen.findByRole("button", { name: "Start" })).toBeTruthy();
   });
 
+  it("stays shown when Try again after a failed first load finds nothing yet", async () => {
+    fetchSuggestions.mockResolvedValueOnce(null).mockResolvedValue(snap([]));
+    renderIt();
+    const tryAgain = await screen.findByRole("button", { name: "Try again" });
+    tryAgain.focus();
+    fireEvent.click(tryAgain);
+    expect(await screen.findByRole("heading", { name: "Suggested sessions" })).toBeTruthy();
+  });
+
   it("shows the disconnected note and disables Start while offline", async () => {
     fetchSuggestions.mockResolvedValue(snap([mk(1)]));
     renderIt();
