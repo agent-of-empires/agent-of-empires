@@ -45,6 +45,17 @@ export function useSetupStatus(enabled: boolean | null) {
     };
   }, [enabled, refresh]);
 
+  // An Agent installed in a terminal meanwhile is only seen on a new read.
+  const waitingOnAgent = !!enabled && !!status && !status.finished && !status.agent_installed;
+  useEffect(() => {
+    if (!waitingOnAgent) return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [waitingOnAgent, refresh]);
+
   return { status: enabled === false ? null : status, refresh };
 }
 
@@ -54,7 +65,11 @@ export function useSetupStatus(enabled: boolean | null) {
  */
 export function useFirstSessionOpen(opens: boolean, open: () => void, refresh: () => Promise<unknown>): boolean {
   const startedRef = useRef(false);
+  const opensRef = useRef(opens);
   const [opened, setOpened] = useState(false);
+  useEffect(() => {
+    opensRef.current = opens;
+  }, [opens]);
   // A status read, not a user event, makes first run due.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
@@ -62,12 +77,18 @@ export function useFirstSessionOpen(opens: boolean, open: () => void, refresh: (
     startedRef.current = true;
     // Off the effect body, as the tips auto-pop does, and never cancelled: the ref makes it one-shot.
     requestAnimationFrame(() => {
+      // Left the dashboard root before the frame: due again on the next visit.
+      if (!opensRef.current) {
+        startedRef.current = false;
+        return;
+      }
       setOpened(true);
       open();
-    });
-    void updateSetup({ finished: true }).then((result) => {
-      if (result.ok) void refresh();
-      else reportError(result.message ?? "Couldn't record that setup is done, so this form opens again next time.");
+      // Saved only once the form opens, which a background tab holds back.
+      void updateSetup({ finished: true }).then((result) => {
+        if (result.ok) void refresh();
+        else reportError(result.message ?? "Couldn't record that setup is done, so this form opens again next time.");
+      });
     });
   }, [opens, open, refresh]);
   return opens && !opened;
