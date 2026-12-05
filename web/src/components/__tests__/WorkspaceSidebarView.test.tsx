@@ -482,7 +482,6 @@ describe("the filter bar", () => {
   const input = () => screen.getByTestId("sidebar-filter-input") as HTMLInputElement;
   const type = (value: string) => fireEvent.change(input(), { target: { value } });
   const result = () => screen.getByTestId("sidebar-filter-result").textContent;
-  const headerCounts = () => screen.queryAllByTestId("sidebar-group-session-count").map((el) => el.textContent);
   /** One workspace whose Sessions have these statuses, each in the Group of the same index (none by default). */
   const multi = (id: string, statuses: SessionResponse["status"][], groupPaths: string[] = []) =>
     makeWorkspace(
@@ -576,41 +575,36 @@ describe("the filter bar", () => {
     expect(screen.queryByTestId("sidebar-projects-section")).toBeNull();
   });
 
-  it("counts Sessions, not rows, in the line and the headers: a row of two, and a workspace split across Groups", () => {
+  // A filter opens every header, and an open header shows no count, so only the line counts here.
+  it("counts Sessions, not rows, in the line: a row of two, and a workspace split across Groups", () => {
     renderSidebar([multi("twin", ["Waiting", "Waiting"]), ws("beta")]);
-    expect(headerCounts()).toEqual(["(3)"]);
     toggleFilter();
     expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("2");
     type("twin");
     expect(result()).toBe("2 of 3 Sessions");
-    expect(headerCounts()).toEqual(["(2)"]);
     cleanup();
     renderSidebar([multi("split", ["Idle", "Idle", "Idle"], ["a", "a", "b"]), ws("beta")]);
     toggleFilter();
     type("split");
     expect(result()).toBe("3 of 4 Sessions");
-    expect(headerCounts().sort()).toEqual(["(1)", "(2)"]);
   });
 
-  it("with Needs you on, the line and the header count only the Sessions that need you, as the chip does", () => {
+  it("with Needs you on, the line counts only the Sessions that need you, as the chip does", () => {
     renderSidebar([multi("mix", ["Waiting", "Idle"]), ws("beta")]);
     toggleFilter();
     type("mix");
     expect(result()).toBe("2 of 3 Sessions");
-    expect(headerCounts()).toEqual(["(2)"]);
     fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
     expect(result()).toBe("1 of 3 Sessions");
-    expect(headerCounts()).toEqual(["(1)"]);
     expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("1");
   });
 
-  it("with a Status picked, the line and the header count only the Sessions of that Status", () => {
+  it("with a Status picked, the line counts only the Sessions of that Status", () => {
     renderSidebar([multi("mix", ["Running", "Idle"]), ws("beta")]);
     toggleFilter();
     fireEvent.click(screen.getByTestId("sidebar-filter-menu"));
     fireEvent.click(screen.getByTestId("sidebar-filter-option-status-Running"));
     expect(result()).toBe("1 of 3 Sessions");
-    expect(headerCounts()).toEqual(["(1)"]);
   });
 
   it("counts the Sessions an expanded row lists, an archived sibling included, and no footer row", () => {
