@@ -1412,7 +1412,7 @@ mod tests {
                 .output()
                 .is_ok_and(|o| o.status.success());
             if !found {
-                eprintln!("skipping: node is not installed");
+                crate::test_require::skip_or_fail("node is not installed");
             }
             found
         }

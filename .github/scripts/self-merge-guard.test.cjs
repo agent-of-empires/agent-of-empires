@@ -166,23 +166,33 @@ test('run gathers live facts', async () => {
     { name: 'queued approval on PR head, not group sha', eventName: 'merge_group', labels: [], ...approved, fails: null },
     { name: 'unlabeled self-merger PR', labels: [], reviews: [], fails: null, info: /not in the self-merge lane/ },
     { name: 'queued non-lane by the self-merger without approval', eventName: 'merge_group', actor: 'Seluj78',
-      author: 'someone', fails: /^Waiting for code-owner approval:\n- needs a code-owner approval/ },
+      author: 'someone', waits: true, fails: /^Waiting for code-owner approval:\n- needs a code-owner approval/ },
     { name: 'workflow change waits for approval', author: 'someone',
-      files: [{ filename: '.github/workflows/ci.yml' }], fails: /^Waiting for code-owner approval:/ },
+      files: [{ filename: '.github/workflows/ci.yml' }], waits: true, fails: /^Waiting for code-owner approval:/ },
     { name: 'protected lane path waits for approval', files: [{ filename: 'Cargo.toml' }],
-      fails: /^Waiting for code-owner approval:\n- Cargo.toml belongs to the supply chain/ },
+      waits: true, fails: /^Waiting for code-owner approval:\n- Cargo.toml belongs to the supply chain/ },
     { name: 'workflow change with an unresolved thread is not only waiting',
       files: [{ filename: '.github/workflows/ci.yml' }], threads: [[{ isResolved: false }]],
       fails: /^Self-merge guard not satisfied:/ },
     { name: 'truncated non-lane file list waits for approval', author: 'someone', changedFiles: 2,
-      fails: /^Waiting for code-owner approval:\n- only 1 of 2 changed files could be listed/ },
+      waits: true, fails: /^Waiting for code-owner approval:\n- only 1 of 2 changed files could be listed/ },
     { name: 'unparseable queue ref', eventName: 'merge_group', headRef: 'refs/heads/main', fails: /Unrecognized/ },
     { name: 'other author without approval', author: 'someone', fails: null, info: /not in the self-merge lane/ },
     { name: 'other author with approval', author: 'someone', ...approved, fails: null },
+    { name: 'approved workflow change passes', author: 'someone', ...approved,
+      files: [{ filename: '.github/workflows/ci.yml' }], fails: null },
+    { name: 'dismissed approval on the same head waits', author: 'someone',
+      reviews: [review('alice', 'DISMISSED')], files: [{ filename: '.github/workflows/ci.yml' }],
+      waits: true, fails: /^Waiting for code-owner approval:/ },
+    { name: 'approval on the previous head waits', author: 'someone', ...approved,
+      reviews: [review('alice', 'APPROVED', old)], files: [{ filename: '.github/workflows/ci.yml' }],
+      waits: true, fails: /^Waiting for code-owner approval:/ },
+    { name: 'cannot verify reviewer permissions', ...approved, permissionError: true },
     { name: 'writer approval', ...approved, fails: null },
     { name: 'reader approval', ...approved, permission: 'read', fails: /coderabbitai/ },
-    { name: 'renamed out of a protected path', files: [{ filename: 'src/x.rs', previous_filename: 'Cargo.toml' }], fails: /Cargo.toml/ },
-    { name: 'file list shorter than changed_files', changedFiles: 2, fails: /only 1 of 2/ },
+    { name: 'renamed out of a protected path', files: [{ filename: 'src/x.rs', previous_filename: 'Cargo.toml' }],
+      waits: true, fails: /Cargo.toml/ },
+    { name: 'file list shorter than changed_files', changedFiles: 2, waits: true, fails: /only 1 of 2/ },
     { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
     { name: 'bot-edited coderabbit summary', reviews: [], summaries: [coderabbitNode('coderabbitai')], fails: null },
@@ -199,8 +209,10 @@ test('run gathers live facts', async () => {
   for (const { name, eventName = 'pull_request_target', actor, headRef = queueRef, author = 'Seluj78', title = 'fix: x',
     labels = ['self-merge'],
     reviews = bots, summaries = [], decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
-    files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails, info } of cases) {
+    files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails, info, waits = false,
+    permissionError = false } of cases) {
     let message = null;
+    const outputs = new Map();
     let note = '';
     const pages = [...threads];
     const github = {
@@ -211,7 +223,10 @@ test('run gathers live facts', async () => {
           listReviews: () => {},
           listFiles: () => {},
         },
-        repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission, role_name: permission } }) },
+        repos: { getCollaboratorPermissionLevel: async () => {
+          if (permissionError) throw new Error('Forbidden');
+          return { data: { permission, role_name: permission } };
+        } },
       },
       paginate: async fn => (fn === github.rest.pulls.listFiles ? files : reviews),
       graphql: async query => {
@@ -227,7 +242,12 @@ test('run gathers live facts', async () => {
     const context = { eventName, actor, repo: { owner: 'o', repo: 'r' }, payload: eventName === 'merge_group'
       ? { merge_group: { head_ref: headRef, head_sha: 'd'.repeat(40) } }
       : { pull_request: { number: 1 } } };
-    await guard({ github, context, codeowners, core: { info: m => { note += m; }, setFailed: m => { message = m; } } });
+    const result = guard({ github, context, codeowners, core: {
+      info: m => { note += m; }, setFailed: m => { message = m; }, setOutput: (key, value) => outputs.set(key, value),
+    } });
+    if (permissionError) await assert.rejects(result, /Forbidden/, name);
+    else await result;
+    assert.equal(outputs.get('approval_only'), waits ? 'true' : undefined, name);
     if (fails) assert.match(message ?? '', fails, name);
     else assert.equal(message, null, name);
     if (info) assert.match(note, info, name);

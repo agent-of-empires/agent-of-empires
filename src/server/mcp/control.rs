@@ -1244,6 +1244,7 @@ mod tests {
     async fn a_create_prompt_refused_for_a_draft_names_its_code() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
@@ -1335,6 +1336,7 @@ mod tests {
     fn readiness_without_a_looked_up_pane_is_unreadable() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
@@ -1381,6 +1383,7 @@ mod tests {
     fn readiness_reads_status_and_draft_from_one_capture() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();

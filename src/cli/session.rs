@@ -2441,7 +2441,7 @@ mod rename_tests {
     #[serial]
     async fn worktree_edit_consults_profile_status_rules() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         const PROFILE: &str = "worktree-edit-profile-rules";

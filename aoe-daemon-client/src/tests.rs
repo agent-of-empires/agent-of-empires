@@ -1049,7 +1049,8 @@ fn indeterminate_launch_never_reflects_private_probe_diagnostics() {
         truncated: false,
     };
     let public = error.to_string();
-    assert!(public.contains("preserved"));
+    assert!(public.contains("could not be verified"));
+    assert!(!public.contains("committed"));
     assert!(!public.contains("secret"));
     let committed = DaemonClientError::Committed {
         cursor: RuntimeCursor {
@@ -1058,7 +1059,9 @@ fn indeterminate_launch_never_reflects_private_probe_diagnostics() {
         },
         code: ApiErrorCode::LaunchIndeterminate,
     };
-    assert_eq!(committed.to_string(), public);
+    let committed = committed.to_string();
+    assert!(committed.contains("committed"));
+    assert!(committed.contains("preserved"));
 }
 
 #[test]

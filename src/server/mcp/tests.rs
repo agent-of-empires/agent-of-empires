@@ -1578,6 +1578,7 @@ async fn terminal_sessions_send_and_read_through_their_pane() {
     }
 
     if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let mut args: Vec<String> = [
@@ -1644,6 +1645,7 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         TmuxTestSession, INPUT_BOX_SCRIPT,
     };
     if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let _guard = crate::session::test_support::isolate_app_dir();
@@ -1816,6 +1818,7 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
 async fn an_mcp_send_without_a_checked_pane_is_refused() {
     use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
     if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let _guard = crate::session::test_support::isolate_app_dir();

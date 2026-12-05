@@ -16,6 +16,8 @@ macro_rules! native_channel_loss_sql {
 }
 mod account_limits;
 mod attachments;
+#[cfg(test)]
+mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
 mod replay;
@@ -987,5 +989,165 @@ mod tests {
             let json = serde_json::to_string(&event).unwrap();
             assert!(json.starts_with(&format!("{{\"{name}\":")), "{json}");
         }
+    }
+
+    fn pinned_event(name: &str) -> Event {
+        use crate::acp::state::{
+            AuthStatus, AuthStatusKind, BackgroundAgentStatus, SubagentRecord, WorkflowProgress,
+        };
+        let now = crate::time::Timestamp::now;
+        match name {
+            "AvailableCommandsUpdated" => Event::AvailableCommandsUpdated { commands: vec![] },
+            "ModesAvailable" => Event::ModesAvailable {
+                current_mode_id: "default".into(),
+                modes: vec![],
+            },
+            "CurrentModeChanged" => Event::CurrentModeChanged {
+                current_mode_id: "default".into(),
+            },
+            "AcpSessionAssigned" => Event::AcpSessionAssigned {
+                acp_session_id: "acp-xyz".into(),
+                connection_ready: false,
+                native_subject: None,
+            },
+            "AcpConnectionUnavailable" => Event::AcpConnectionUnavailable {
+                source: crate::acp::state::AcpConnectionSource::Control,
+                cause: crate::acp::state::AcpConnectionCause::ReadFailed,
+                phase: crate::acp::state::AcpConnectionPhase::Established,
+                native_subject: None,
+            },
+            "SessionContextReset" => Event::SessionContextReset {
+                reason: "lost".into(),
+                fork_rejection: None,
+            },
+            "SessionCleared" => Event::SessionCleared,
+            "PromptCapabilities" => Event::PromptCapabilities {
+                image: false,
+                audio: false,
+                embedded_context: false,
+                load_session: None,
+                steering: false,
+            },
+            "AuthStatusUpdated" => Event::AuthStatusUpdated {
+                status: Some(AuthStatus {
+                    kind: AuthStatusKind::ApiKey,
+                    label: "API key".into(),
+                    detail: None,
+                    account: None,
+                }),
+            },
+            "BackgroundAgentLaunched" => Event::BackgroundAgentLaunched {
+                agent_id: "a-1".into(),
+                tool_call_id: "t-1".into(),
+                description: "d".into(),
+                prompt: "p".into(),
+                model: "m".into(),
+                output_file: String::new(),
+                workflow: None,
+                started_at: now(),
+            },
+            "BackgroundAgentCompleted" => Event::BackgroundAgentCompleted {
+                agent_id: "a-1".into(),
+                status: BackgroundAgentStatus::Completed,
+                tools: vec![],
+                result: None,
+                warning: None,
+                ended_at: now(),
+            },
+            "BackgroundTaskStarted" => Event::BackgroundTaskStarted {
+                task_id: "b-1".into(),
+                tool_call_id: None,
+                description: None,
+                workflow: None,
+                started_at: None,
+            },
+            "BackgroundTaskFinished" => Event::BackgroundTaskFinished {
+                task_id: "b-1".into(),
+                ended_at: None,
+            },
+            "WorkflowRunStarted" => Event::WorkflowRunStarted {
+                run_id: "w-1".into(),
+                started_at: None,
+            },
+            "WorkflowRunFinished" => Event::WorkflowRunFinished {
+                run_id: "w-1".into(),
+            },
+            "WorkflowRunProgress" => Event::WorkflowRunProgress {
+                run_id: "w-1".into(),
+                progress: WorkflowProgress {
+                    label: None,
+                    completed: Some(1),
+                    total: Some(2),
+                },
+            },
+            "SubagentUpdated" => Event::SubagentUpdated {
+                subagent: SubagentRecord {
+                    session_id: "child".into(),
+                    parent_session_id: "parent".into(),
+                    parent_tool_call_id: None,
+                    title: None,
+                    description: None,
+                    state: Default::default(),
+                    stop_reason: None,
+                    error: None,
+                    cancel_capable: false,
+                    model: None,
+                    background: false,
+                    runs: 0,
+                },
+                at: now(),
+            },
+            other => panic!("no factory for pinned discriminant {other}"),
+        }
+    }
+
+    #[test]
+    fn every_pinned_discriminant_survives_retention() {
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            let (_tmp, store) = open_store(3);
+            let event = pinned_event(name);
+            assert_eq!(event_kind(&serde_json::to_string(&event).unwrap()), *name);
+
+            store.record("s-1", 1, &event).unwrap();
+            record_from(&store, "s-1", 2, (2..=10).map(|_| Event::ThinkingStarted));
+            let kept = seqs(&store.replay_from("s-1", 0));
+            assert!(kept.contains(&1), "{name} was pruned: {kept:?}");
+            assert!(!kept.contains(&2), "{name}: retention never ran: {kept:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_rows_without_discriminant_keep_pinned_events_through_retention() {
+        let (_tmp, store) = open_store(3);
+        let table = store.schema.events_table().to_owned();
+        let modes = serde_json::to_string(&pinned_event("ModesAvailable")).unwrap();
+        let cleared = serde_json::to_string(&Event::SessionCleared).unwrap();
+        let thinking = serde_json::to_string(&Event::ThinkingStarted).unwrap();
+        {
+            let conn = store.conn();
+            let insert = |seq: i64, json: &str| {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table} (session_id, seq, event_json, created_at, discriminant)
+                         VALUES ('s-1', ?1, ?2, 0, NULL)"
+                    ),
+                    rusqlite::params![seq, json],
+                )
+                .unwrap();
+            };
+            insert(1, &modes);
+            insert(2, &cleared);
+            for seq in 3..=10 {
+                insert(seq, &thinking);
+            }
+        }
+        store.record("s-1", 11, &Event::ThinkingStarted).unwrap();
+        let kept = seqs(&store.replay_from("s-1", 0));
+        assert!(kept.contains(&1), "ModesAvailable was pruned: {kept:?}");
+        assert!(kept.contains(&2), "SessionCleared was pruned: {kept:?}");
+        assert!(
+            !kept.contains(&3),
+            "non-pinned NULL rows survived: {kept:?}"
+        );
     }
 }

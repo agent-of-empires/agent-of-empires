@@ -1095,6 +1095,7 @@ mod tests {
     #[serial_test::serial]
     fn prime_cleanup_failure_still_tears_down_the_pane_and_retains_ownership() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -1207,7 +1208,7 @@ mod tests {
     #[serial_test::serial]
     fn retitled_session_is_still_resolved_and_torn_down() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -1241,10 +1242,10 @@ mod tests {
                 "60",
             ])
             .status();
-        if !created.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("tmux new-session failed; skipping");
-            return;
-        }
+        assert!(
+            created.map(|s| s.success()).unwrap_or(false),
+            "tmux new-session failed"
+        );
         crate::tmux::refresh_session_cache();
 
         // The rename that never reached tmux.
@@ -1643,6 +1644,7 @@ mod tests {
     fn a_failed_agent_kill_still_reaps_ancillary_sessions() {
         use std::os::unix::fs::PermissionsExt;
         let Ok(real_tmux) = which::which("tmux") else {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         };
         let _env_read = crate::session::test_support::EnvGuard::read_lock();
@@ -1714,7 +1716,7 @@ mod tests {
             .map(|o| !o.status.success())
             .unwrap_or(true)
         {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -1777,7 +1779,7 @@ mod tests {
             .map(|o| !o.status.success())
             .unwrap_or(true)
         {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
