@@ -53,6 +53,8 @@ pub enum ApiErrorCode {
     SessionNotRunning,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// The terminal agent is showing a dialog of its own instead of accepting input.
+    AgentBlocked,
     SessionArchived,
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
@@ -127,6 +129,7 @@ impl ApiErrorCode {
             Self::GroupSessionsRequired => "group_sessions_required",
             Self::SessionNotRunning => "session_not_running",
             Self::InputLineBusy => "input_line_busy",
+            Self::AgentBlocked => "agent_blocked",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
@@ -182,6 +185,7 @@ impl ApiErrorCode {
             | Self::GroupNotEmpty
             | Self::SessionNotRunning
             | Self::InputLineBusy
+            | Self::AgentBlocked
             | Self::SessionArchived
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
@@ -291,6 +295,7 @@ impl ApiErrorCode {
             b"group_sessions_required" => Self::GroupSessionsRequired,
             b"session_not_running" => Self::SessionNotRunning,
             b"input_line_busy" => Self::InputLineBusy,
+            b"agent_blocked" => Self::AgentBlocked,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
@@ -912,6 +917,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            AgentBlocked,
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
