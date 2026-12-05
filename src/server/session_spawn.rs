@@ -44,7 +44,7 @@ fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config) {
         }
     });
     if let Err(error) = saved {
-        tracing::warn!(target: "session.spawn", "could not save {agent}'s gateway model: {error}");
+        tracing::warn!(target: "session.spawn", agent = %agent, error = %error, "could not save the gateway model");
     }
     config
         .acp
