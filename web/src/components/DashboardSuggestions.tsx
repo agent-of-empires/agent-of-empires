@@ -64,7 +64,8 @@ export function DashboardSuggestions({
   );
 
   // Offline, the disconnect banner already explains a missing snapshot.
-  if (!snapshot && loadFailed && !offline)
+  if (!snapshot && loadFailed && !offline) {
+    if (!shown) setShown(true);
     return (
       <section className="mb-4 mt-3 w-full max-w-2xl" aria-label="Suggested sessions">
         <p role="alert" className="px-1 text-xs text-status-error">
@@ -75,6 +76,7 @@ export function DashboardSuggestions({
         </p>
       </section>
     );
+  }
   if (!snapshot || snapshot.providers.length === 0 || !snapshot.prefs.homepage) return null;
   // A new install has nothing to suggest yet, so the section waits for its first item, unless setup just finished
   // and its heading takes the focus, or a failure explains why the list is empty. Once shown it stays, so an
