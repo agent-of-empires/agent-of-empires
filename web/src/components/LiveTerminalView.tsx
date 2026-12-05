@@ -719,7 +719,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           typed={typedLine}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
-          onCompose={webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
           bottomEdge={!keyRowShown}
         />
       )}

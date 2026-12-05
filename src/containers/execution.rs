@@ -18,6 +18,19 @@ pub(crate) struct RuntimeExecutionSnapshot {
     pub(crate) global_arguments: Vec<String>,
 }
 
+#[cfg(test)]
+pub(crate) fn persisted_sample() -> Value {
+    serde_json::json!({
+        "kind": "docker",
+        "program": "/usr/bin/docker",
+        "cwd": "/work",
+        "endpoint": "unix:///var/run/docker.sock",
+        "local_mounts": true,
+        "routing": [["DOCKER_HOST", "unix:///var/run/docker.sock"]],
+        "global_arguments": ["--debug"],
+    })
+}
+
 const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",

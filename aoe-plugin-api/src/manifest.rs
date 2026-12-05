@@ -1323,8 +1323,8 @@ fn validate_agent_declaration(
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::{
-        AgentCaptureBackend, AgentCaptureContext, AgentKeyDeclaration, AgentResumeDeclaration,
-        AgentYoloDeclaration, SESSION_ID_TIMEOUT_MS_MAX, SESSION_ID_TIMEOUT_MS_MIN,
+        AgentCaptureContext, AgentKeyDeclaration, AgentResumeDeclaration, AgentYoloDeclaration,
+        SESSION_ID_TIMEOUT_MS_MAX, SESSION_ID_TIMEOUT_MS_MIN,
     };
     if let Some(session_id) = &integration.session_id {
         check(
@@ -1480,11 +1480,11 @@ fn validate_agent_declaration(
             );
             check(
                 launch.capture.as_ref().is_some_and(|capture| {
-                    capture.backend == AgentCaptureBackend::Omp
+                    capture.backend.captures_pane()
                         && (capture.host == AgentCaptureContext::PaneScoped
                             || capture.sandbox == AgentCaptureContext::PaneScoped)
                 }),
-                format!("agent_integrations[{i}].launch.resume requires OMP capture in a pane-scoped context"),
+                format!("agent_integrations[{i}].launch.resume requires pane-scoped capture"),
             );
         }
         if let Some(capture) = &launch.capture {
@@ -1493,7 +1493,7 @@ fn validate_agent_declaration(
                 format!("agent_integrations[{i}].launch.capture requires resume"),
             );
             check(
-                capture.backend == AgentCaptureBackend::Omp
+                capture.backend.captures_pane()
                     && matches!(
                         capture.host,
                         AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
@@ -1978,6 +1978,20 @@ impl PluginManifest {
                     format!("agent_integrations[{i}].{field} requires api_version >= 33"),
                 );
             }
+            check(
+                self.api_version >= 34
+                    || integration
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.capture.as_ref())
+                        .is_none_or(|capture| {
+                            capture.backend
+                                != crate::agent_integration::AgentCaptureBackend::ExtensionSidecar
+                        }),
+                format!(
+                    "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 34"
+                ),
+            );
             if let Some(profile) = &integration.profile {
                 check(
                     integration.command.is_some(),
@@ -2479,6 +2493,29 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
+
+    #[test]
+    fn extension_sidecar_capture_requires_api_34() {
+        let manifest = |api_version: u32| {
+            format!(
+                "id = \"acme.sidecar\"\nname = \"Sidecar\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+                 [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+                 [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--continue\"\n\
+                 [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n"
+            )
+        };
+        // Hooks and trust took 28, lazy panes 29, provider calls 30, ready
+        // markers 31, the transcript capability 32, agent display names 33 and
+        // agent profiles 35 in their own PRs, so this backend takes the unused
+        // 34 rather than a version a host may already decode for something else.
+        for version in [26, 27, 28, 29, 30, 31, 32, 33] {
+            let error = PluginManifest::from_toml_str(&manifest(version))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("requires api_version >= 34"), "{error}");
+        }
+        assert!(PluginManifest::from_toml_str(&manifest(34)).is_ok());
+    }
 
     fn object_list_toml(api_version: u32) -> String {
         format!(

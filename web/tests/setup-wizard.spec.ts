@@ -89,6 +89,20 @@ async function installSetupMocks(page: Page, opts: { finished?: boolean; readOnl
       }),
   );
   await page.route(
+    (url) => url.pathname === "/api/themes/dracula",
+    (r) =>
+      r.fulfill({
+        json: {
+          name: "dracula",
+          source: "builtin",
+          appearance: "dark",
+          web: { cssVars: {} },
+          terminal: { cssVars: {} },
+          syntax: { shikiTheme: "dracula" },
+        },
+      }),
+  );
+  await page.route(
     (url) => url.pathname === "/api/theme",
     (route) => {
       handle.themePatches.push(route.request().postDataJSON());

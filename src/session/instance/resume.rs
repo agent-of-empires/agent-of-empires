@@ -50,11 +50,41 @@ pub(crate) struct PreparedLaunchReservation {
     pub(crate) start_admission: Option<NativeStartAdmission>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("Indeterminate launch is pending durable finalization: {cause}")]
 pub(crate) struct LaunchFinalizationPending {
     pub(crate) generation: u64,
     pub(crate) cause: LaunchIndeterminateCause,
+    evidence: std::sync::Arc<(Instance, LaunchProbe, Option<LaunchSandboxSnapshot>)>,
+}
+
+impl LaunchFinalizationPending {
+    pub(crate) fn probe_birth(&self) -> Result<bool> {
+        let (_, probe, _) = self.evidence.as_ref();
+        let Some(pane) = probe.pane.as_ref() else {
+            return Ok(false);
+        };
+        Ok(crate::tmux::utils::probe_owned_pane(
+            &probe.tmux_session,
+            pane,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )?
+        .is_some_and(|observed| observed.state == crate::tmux::utils::PaneProbe::Alive))
+    }
+
+    pub(crate) fn apply(&self, row: &mut Instance, birth_proven: bool) {
+        if !row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, self.generation) {
+            return;
+        }
+        let (source, probe, sandbox_prior) = self.evidence.as_ref();
+        source.apply_indeterminate_launch(
+            row,
+            self.generation,
+            &probe.expected,
+            sandbox_prior.as_ref(),
+            birth_proven,
+        );
+    }
 }
 /// Finite launch observations safe to expose without tmux diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +209,7 @@ enum ProbeResult {
 }
 
 /// Transient proof captured at physical launch, before publication can adopt peer state.
+#[derive(Debug, Clone)]
 pub(crate) struct LaunchProbe {
     pub(super) tmux_session: String,
     pub(super) pane: Option<std::sync::Arc<LegacyToolObservation>>,
@@ -190,6 +221,7 @@ pub(super) struct LaunchFailure {
     pub(super) born: Option<(LaunchProbe, ConversationState)>,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct LaunchSandboxSnapshot {
     pub(super) container_name: String,
     pub(super) container_id: Option<String>,
@@ -760,7 +792,17 @@ impl Instance {
         }
         self.last_error_check = Some(std::time::Instant::now());
         self.release_indeterminate_launch(storage, generation, probe, sandbox_prior)
-            .map_err(|error| error.context(LaunchFinalizationPending { generation, cause }))?;
+            .map_err(|error| {
+                error.context(LaunchFinalizationPending {
+                    generation,
+                    cause,
+                    evidence: std::sync::Arc::new((
+                        self.clone(),
+                        probe.clone(),
+                        sandbox_prior.cloned(),
+                    )),
+                })
+            })?;
         Ok(StartOutcome::Indeterminate { cause })
     }
     pub(crate) fn capture_before_restart_in(
@@ -773,13 +815,11 @@ impl Instance {
     fn capture_before_restart_with_selection(
         &mut self,
         storage: &dyn crate::session::SessionStore,
-        mut selection: Option<&mut [u8; 32]>,
+        selection: Option<&mut [u8; 32]>,
     ) -> Result<()> {
         self.recovered_fork_child = None;
         let awaited = self.conversation_state().awaits_fork_child();
-        let captured = self
-            .stop_and_flush_poller_lifecycle_locked(storage, selection.as_deref_mut())
-            .and_then(|()| self.capture_omp_before_restart(storage, selection));
+        let captured = self.stop_and_flush_poller_lifecycle_locked(storage, selection);
         self.note_recovered_fork_child(awaited);
         captured
     }
@@ -1715,6 +1755,7 @@ mod tests {
     fn fresh_publication_keeps_the_durable_cas_baseline() {
         use crate::session::instance::test_helpers::write_sidecar;
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1815,6 +1856,7 @@ mod tests {
             only_pane_id, pane_field, wait_for_pane_command, TmuxTestSession,
         };
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1903,6 +1945,7 @@ mod tests {
             only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -3667,7 +3710,7 @@ mod tests {
     #[serial]
     fn resume_fallback_marks_failed_and_preserves_sid_instead_of_launching_fresh() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // (sid, fake agent): one dies on any launch; one would live, but only without the stale
@@ -3734,7 +3777,7 @@ mod tests {
     #[serial]
     fn moved_known_default_restart_probes_sid_without_rebinding_history() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let temp = tempdir().unwrap();
@@ -3808,7 +3851,7 @@ mod tests {
     #[serial]
     fn restart_policy_honors_opt_out_and_prior_probe_failure() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let temp = tempdir().unwrap();
@@ -4495,6 +4538,7 @@ exec sleep 60
     #[serial]
     fn fresh_after_failed_resume_requires_durable_conversation_publication() {
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -4613,7 +4657,7 @@ exec sleep 60
     #[serial]
     fn stale_probe_failed_sid_is_not_retried_on_next_attempt() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -4719,7 +4763,7 @@ exec sleep 60
     #[serial]
     fn resume_failed_fires_when_pane_dies_inside_post_shell_grace_window() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -5704,29 +5748,12 @@ exec sleep 60
                     let birth = crate::process::process_birth_identity(pid).unwrap().unwrap();
                     assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
                     assert!(!callback_input.exists(), "confirmation must not inject Native input");
-                    let mut selection = with_witness.then(|| row.native_preparation_selection().unwrap());
-                    let confirmation = Instance::persist_omp_pin_confirmation(
-                        &storage,
-                        &row.id,
-                        SID,
-                        &metadata.launch_id,
-                        selection.as_mut(),
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        confirmation.outcome,
-                        crate::session::instance::sid_persist::SidWrite::Applied
-                    );
-                    assert_eq!(
-                        storage.load().unwrap()[0].resume_intent,
-                        ResumeIntent::Default
-                    );
-                    let confirmed = storage.load().unwrap().remove(0);
-                    assert_eq!(confirmed.resume_binding, row.resume_binding,
-                        "confirmation consumes only the pin intent, not its durable context");
-                    if let Some(selection) = selection {
-                        assert_eq!(selection, confirmed.native_preparation_selection().unwrap());
-                    }
+                    storage
+                        .update(|rows, _| {
+                            rows[0].resume_intent = ResumeIntent::Default;
+                            Ok(())
+                        })
+                        .unwrap();
                     storage
                         .update(|rows, _| {
                             let row = rows
@@ -5832,10 +5859,11 @@ exec sleep 60
                     ),
                 )
                 .unwrap();
-                let mut observation = crate::session::poller::SessionIdObservation::omp(
-                    PEER_SID.into(),
-                    instance.omp_capture_generation.clone().unwrap(),
-                );
+                let mut observation =
+                    crate::session::poller::SessionIdObservation::instance_sidecar(
+                        PEER_SID.into(),
+                        None,
+                    );
                 observation.scope_to(active.binding.clone());
                 observation.execution = Some(active.clone());
                 observation.transcript_path = Some(next_path);

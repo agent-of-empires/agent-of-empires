@@ -60,6 +60,21 @@ pub struct PrimeRuntime {
     observation: Arc<Mutex<PrimeRuntimeState>>,
 }
 
+#[cfg(test)]
+pub(crate) fn persisted_sample() -> serde_json::Value {
+    serde_json::json!({
+        "directory": "/prime",
+        "program": "/prime/bin",
+        "agent_dir": "/prime/agent",
+        "container": {
+            "transport": crate::containers::persisted_sample(),
+            "id": "cid",
+            "cwd": "/work",
+        },
+        "proof_path": "/prime/proof",
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 struct PrimeCleanupProof {
     route: String,

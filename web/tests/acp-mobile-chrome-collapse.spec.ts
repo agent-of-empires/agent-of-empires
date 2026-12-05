@@ -105,6 +105,7 @@ test.describe("mobile conversation chrome collapse", () => {
       title: "story-collapse-hit",
       initialEvents: [agentMessageChunk("hello from the agent")],
     });
+    await page.route("**/api/app-state/dismiss-update", (r) => r.fulfill({ status: 204 }));
     await page.route("**/api/system/update-status", (r) =>
       r.fulfill({
         json: {
