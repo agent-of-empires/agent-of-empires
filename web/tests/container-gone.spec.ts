@@ -147,13 +147,6 @@ const UNOFFERED = [
     composer: null,
   },
   {
-    state: "being created",
-    fields: { status: "Creating" },
-    line: "Wait for this Session to finish being created.",
-    buttons: [NEW, "Details"],
-    composer: "Wait for this Session to finish being created.",
-  },
-  {
     state: "being deleted",
     fields: { status: "Deleting" },
     line: "Wait for this Session to finish being deleted.",
