@@ -156,6 +156,17 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
+        Some(ApiErrorCode::SessionRunning) =>
+            "Stop the session before renaming its worktree directory or branch".into(),
+        Some(ApiErrorCode::DuplicateSession) =>
+            "A session already exists with the same title and path".into(),
+        Some(ApiErrorCode::WorktreeTied) =>
+            "Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead".into(),
+        Some(ApiErrorCode::WorktreeNotManaged) =>
+            "This worktree is not managed by aoe; its workdir name cannot be edited".into(),
+        Some(ApiErrorCode::WorktreeNameUnchanged) => "The workdir name is unchanged".into(),
+        Some(ApiErrorCode::WorktreeEditConflict) if body.is_empty() =>
+            "The worktree directory or branch conflicts with the requested edit".into(),
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),

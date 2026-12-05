@@ -2745,6 +2745,12 @@ pub(crate) struct CurrentTmuxSession {
 
 /// Resolve the caller's pane on its server and retain its kind marker if AoE manages it.
 pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<CurrentTmuxSession>> {
+    current_session_for_current_pane_on(None)
+}
+
+pub(crate) fn current_session_for_current_pane_on(
+    required_socket: Option<&str>,
+) -> anyhow::Result<Option<CurrentTmuxSession>> {
     let Some(pane_id) = std::env::var_os("TMUX_PANE") else {
         if std::env::var_os("TMUX").is_some() {
             return Err(anyhow::anyhow!(
@@ -2761,6 +2767,10 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
         .map_err(|_| anyhow::anyhow!("TMUX is missing from the caller's tmux environment"))?;
     let (expected_socket, expected_pid) = tmux_server_context(&tmux_context)
         .ok_or_else(|| anyhow::anyhow!("TMUX does not contain a valid server context"))?;
+    anyhow::ensure!(
+        required_socket.is_none_or(|socket| socket == expected_socket),
+        "Current tmux server does not match the Daemon. Specify a session ID or title."
+    );
 
     let deadline = TmuxCommandDeadline::new();
     let format = "#{pane_id}|#{session_name}|#{socket_path}|#{pid}";

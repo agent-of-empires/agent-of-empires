@@ -1597,6 +1597,199 @@ fn cli_add_skip_on_create_keeps_a_session_whose_setup_fails() {
     );
 }
 
+#[test]
+#[parallel]
+fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_worktree_rename");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    let profile = app.join("profiles/work");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.toml"),
+        "[session]\ntie_workdir_to_name = false\n",
+    )
+    .unwrap();
+    let repo = h.project_path();
+    init_git_repo(&repo);
+    let repo = repo.to_str().unwrap();
+    h.add_session(&[repo, "-t", "Same title"]);
+    let default_rows = h.read_sessions();
+    h.run_cli_ok(&[
+        "--profile",
+        "work",
+        "add",
+        repo,
+        "-t",
+        "Same title",
+        "-w",
+        "original",
+        "-b",
+    ]);
+    let sessions = profile.join("sessions.json");
+    let rows: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
+    let original = Path::new(rows[0]["project_path"].as_str().unwrap());
+    let refused = h.run_cli_err(&[
+        "session",
+        "set-worktree-name",
+        "Same title",
+        "--name",
+        "refused",
+    ]);
+    assert!(refused.contains("not managed by aoe"), "{refused}");
+    let external_parent = h.home_path().join("external-parent");
+    std::fs::create_dir(&external_parent).unwrap();
+    let external_parent = external_parent.canonicalize().unwrap();
+    let external = external_parent.join("external-leaf");
+    for (action, destination) in [("unlock", None), ("move", Some(external.as_path()))] {
+        let output = Command::new("git")
+            .args(["-C", repo, "worktree", action])
+            .arg(original)
+            .args(destination)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let new_path = external_parent.join("feature-final");
+    let output = h.run_cli_ok(&[
+        "--profile",
+        "work",
+        "session",
+        "set-worktree-name",
+        "Same title",
+        "--name",
+        "feature/final",
+        "--rename-branch",
+    ]);
+    assert_eq!(
+        output.trim(),
+        format!(
+            "✓ Worktree moved to: {}\n  Branch renamed to: feature/final",
+            new_path.display()
+        ),
+    );
+    assert!(!external.exists());
+    let checkout = git2::Repository::open(&new_path).unwrap();
+    assert_eq!(
+        checkout.head().unwrap().shorthand().unwrap(),
+        "feature/final"
+    );
+    let rows: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
+    assert_eq!(rows[0]["title"], "Same title");
+    assert_eq!(rows[0]["project_path"], new_path.to_str().unwrap());
+    assert_eq!(rows[0]["worktree_info"]["branch"], "feature/final");
+    assert_eq!(h.read_sessions(), default_rows);
+
+    let refused = h.run_cli_err(&[
+        "--profile",
+        "work",
+        "session",
+        "set-worktree-name",
+        "Same title",
+        "--name",
+        "main",
+        "--rename-branch",
+    ]);
+    assert!(
+        refused.contains("conflicts with the requested edit"),
+        "{refused}"
+    );
+    assert_eq!(
+        checkout.head().unwrap().shorthand().unwrap(),
+        "feature/final"
+    );
+    assert!(!external_parent.join("main").exists());
+    let stored: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
+    assert_eq!(stored, rows);
+
+    let id = rows[0]["id"].as_str().unwrap();
+    set_cli_tmux_context(&mut h, id, "Same title");
+    let refused = h.run_cli_err(&["session", "set-worktree-name", "--name", "refused"]);
+    assert!(refused.contains("not in the selected profile"), "{refused}");
+    assert!(new_path.is_dir());
+    assert!(!external_parent.join("refused").exists());
+    let local_path = external_parent.join("local-leaf");
+    let output = h.run_cli_ok(&[
+        "--profile",
+        "work",
+        "session",
+        "set-worktree-name",
+        "--name",
+        "local-leaf",
+    ]);
+    assert_eq!(
+        output.trim(),
+        format!("✓ Worktree moved to: {}", local_path.display())
+    );
+    assert!(!new_path.exists());
+    let checkout = git2::Repository::open(local_path).unwrap();
+    assert_eq!(
+        checkout.head().unwrap().shorthand().unwrap(),
+        "feature/final"
+    );
+}
+
+#[test]
+#[parallel]
+fn cli_set_worktree_name_never_writes_without_its_daemon() {
+    let mut h = TuiTestHarness::new_in_tmp("cli_worktree_offline");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    h.append_config("[session]\ntie_workdir_to_name = false\n");
+    let repo = h.project_path();
+    init_git_repo(&repo);
+    let id = h.add_session(&[repo.to_str().unwrap(), "-w", "original", "-b"]);
+    h.run_cli_ok(&["serve", "--stop"]);
+    let before = h.read_sessions();
+    let path = Path::new(before[0]["project_path"].as_str().unwrap());
+    let command = [
+        "session",
+        "set-worktree-name",
+        &id,
+        "--name",
+        "refused",
+        "--rename-branch",
+    ];
+    let error = h.run_cli_err(&[&["--no-autostart"][..], &command].concat());
+    assert!(error.contains("autostart is disabled"), "{error}");
+    assert_eq!(h.read_sessions(), before);
+    assert!(path.is_dir());
+    assert!(!path.with_file_name("refused").exists());
+    let error = h.run_cli_err(&[
+        "--daemon-url",
+        "http://127.0.0.1:0",
+        "session",
+        "set-worktree-name",
+        "--name",
+        "refused",
+    ]);
+    assert!(
+        error.contains("Specify a session ID or title when using a remote Daemon"),
+        "{error}"
+    );
+    let error = h.run_cli_err(&[&["--daemon-url", "http://127.0.0.1:0"][..], &command].concat());
+    assert!(
+        error.contains("endpoint") || error.contains("transport"),
+        "{error}"
+    );
+    assert_eq!(h.read_sessions(), before);
+
+    h.run_cli_ok(&["serve", "--core-only", "--read-only", "--daemon"]);
+    let error = h.run_cli_err(&command);
+    assert!(error.contains("read-only"), "{error}");
+    assert_eq!(h.read_sessions(), before);
+    let checkout = git2::Repository::open(path).unwrap();
+    assert_eq!(checkout.head().unwrap().shorthand().unwrap(), "original");
+    assert!(!path.with_file_name("refused").exists());
+}
+
 /// #969: `aoe add -w <branch>` without `-b` attaches to an existing worktree
 /// rather than bailing on the path collision, and does not claim ownership.
 #[test]

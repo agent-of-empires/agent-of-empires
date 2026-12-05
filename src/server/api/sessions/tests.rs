@@ -7324,6 +7324,121 @@ async fn rename_session_distinguishes_cwd_stable_title_and_branch_changes() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Result<()> {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    const PROFILE: &str = "worktree-edit-profile";
+    const AGENT: &str = "worktree-edit-agent";
+    let home = crate::session::test_support::isolate_app_dir();
+    let _socket = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
+        .and_set("AOE_TMUX_SOCKET", home.path().join("tmux.sock"));
+    let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+    let config = crate::session::config::profile_config::get_profile_config_path(PROFILE)?;
+    let profile_config = |tied| {
+        format!(
+            "[session]\ntie_workdir_to_name = {tied}\n\
+             [[agents.{AGENT}.status_rules]]\nstatus = \"running\"\ncontains = \"agent-busy\"\n"
+        )
+    };
+    std::fs::write(&config, profile_config(false))?;
+    let paths = tempfile::tempdir()?;
+    let source = paths.path().join("old-leaf");
+    std::fs::create_dir(&source)?;
+    let mut row = Instance::new("Busy", source.to_str().unwrap());
+    row.tool = AGENT.into();
+    row.source_profile = PROFILE.into();
+    row.status = Status::Idle;
+    row.worktree_info = Some(worktree(
+        "old-leaf",
+        paths.path().join("missing-repo").to_string_lossy(),
+        None,
+    ));
+    let storage = Storage::new_unwatched(PROFILE)?;
+    storage.update(|rows, _| {
+        rows.push(row.clone());
+        Ok(())
+    })?;
+    let id = row.id.clone();
+    let name = crate::tmux::Session::generate_name(&id, &row.title);
+    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+    let mut args = [
+        "new-session",
+        "-d",
+        "-s",
+        &name,
+        "printf 'agent-busy\\n'; sleep 300",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+    let output = crate::tmux::tmux_command().args(args).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let captured = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", &format!("={name}:^.0")])
+            .output()?;
+        if String::from_utf8_lossy(&captured.stdout).contains("agent-busy") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "pane never painted");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let edit = |expected_profile: &str| {
+        set_worktree_name(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(SetWorktreeNameBody {
+                name: "new-leaf".into(),
+                rename_branch: false,
+                expected_profile: Some(expected_profile.into()),
+            })),
+        )
+    };
+    let before = std::fs::read(storage.sessions_path())?;
+    for (profile, tied, code) in [
+        (
+            "default",
+            false,
+            crate::daemon::ApiErrorCode::ProfileMismatch,
+        ),
+        (PROFILE, false, crate::daemon::ApiErrorCode::SessionRunning),
+        (PROFILE, true, crate::daemon::ApiErrorCode::WorktreeTied),
+    ] {
+        if tied {
+            std::fs::write(&config, profile_config(true))?;
+        }
+        let response = edit(profile).await.into_response();
+        let status = response.status();
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, 4096).await?;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            parts.headers[crate::daemon::ERROR_CODE_HEADER],
+            code.as_str()
+        );
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        assert!(source.is_dir());
+        assert!(!paths.path().join("new-leaf").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
     {
         // Invariant #2260: a live structured worker is pinned to its cwd, so a
@@ -7497,6 +7612,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                 Ok(Json(SetWorktreeNameBody {
                     name: case.new_name.to_string(),
                     rename_branch: false,
+                    expected_profile: None,
                 })),
             )
             .await
@@ -8247,6 +8363,7 @@ async fn session_mutations_allocate_no_prompt_lock_for_an_unknown_id() {
                 Ok(Json(SetWorktreeNameBody {
                     name: "new-dir".to_string(),
                     rename_branch: false,
+                    expected_profile: None,
                 })),
             )
             .await

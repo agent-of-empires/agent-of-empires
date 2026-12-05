@@ -2,12 +2,17 @@
 
 use super::*;
 use crate::daemon::{
-    AttachProjectBody, AttachProjectOutcome, AttachedProject, AttachedWorkerOutcome, RenameOutcome,
-    RenameSessionBody, SetWorktreeNameBody, WorktreeEditOutcome,
+    ApiErrorCode, AttachProjectBody, AttachProjectOutcome, AttachedProject, AttachedWorkerOutcome,
+    RenameOutcome, RenameSessionBody, SetWorktreeNameBody, WorktreeEditOutcome,
 };
+use crate::server::api::api_error_with_code_header;
 use crate::session::rename_transaction::{
     apply_worktree_edit, ensure_container_released, ensure_idle, ensure_unique, rekey_tmux,
     rekey_warning, RenameRefusal, WorktreeChange,
+};
+use crate::session::worktree_edit::{self, WorktreeEditError};
+use crate::session::worktree_reconcile::{
+    inspect_worktree_path, worktree_path_claimant, WorktreePathResolution,
 };
 use crate::session::SessionStore;
 
@@ -27,11 +32,13 @@ pub async fn rename_session(
         Err(error) => return error.into_response(),
     };
     match edit_session(&state, &id, SessionEdit::Rename(body)).await {
-        Ok(warnings) => {
+        Ok(result) => {
             crate::server::runtime::session_mutation_response(
                 &state,
                 &id,
-                Some(RenameOutcome { warnings }),
+                Some(RenameOutcome {
+                    warnings: result.warnings,
+                }),
             )
             .await
         }
@@ -55,11 +62,18 @@ pub async fn set_worktree_name(
         Err(error) => return error.into_response(),
     };
     match edit_session(&state, &id, SessionEdit::Worktree(body)).await {
-        Ok(warnings) => {
+        Ok(result) => {
+            let worktree = result
+                .worktree
+                .expect("standalone edit must apply a worktree change");
             crate::server::runtime::session_mutation_response(
                 &state,
                 &id,
-                Some(WorktreeEditOutcome { warnings }),
+                Some(WorktreeEditOutcome {
+                    warnings: result.warnings,
+                    new_path: Some(worktree.new_path.to_string_lossy().into_owned()),
+                    new_branch: worktree.new_branch,
+                }),
             )
             .await
         }
@@ -70,6 +84,11 @@ pub async fn set_worktree_name(
 enum SessionEdit {
     Rename(RenameSessionBody),
     Worktree(SetWorktreeNameBody),
+}
+
+struct EditOutcome {
+    warnings: Vec<String>,
+    worktree: Option<worktree_edit::WorktreeEditOutcome>,
 }
 
 fn edit_identity_matches(row: &Instance, expected: &Instance) -> bool {
@@ -108,13 +127,15 @@ async fn edit_session(
     state: &Arc<AppState>,
     id: &str,
     edit: SessionEdit,
-) -> Result<Vec<String>, axum::response::Response> {
+) -> Result<EditOutcome, axum::response::Response> {
     if state.read_only {
         return Err(crate::server::api::read_only_response());
     }
     if let Some(response) = cityhall_block_non_structured(state, id).await {
         return Err(response);
     }
+    let cli_worktree =
+        matches!(&edit, SessionEdit::Worktree(body) if body.expected_profile.is_some());
     match &edit {
         SessionEdit::Rename(body) => {
             if let Some(title) = &body.title {
@@ -179,7 +200,19 @@ async fn edit_session(
         .ok_or_else(session_not_found)?;
     let requested_profile = match &edit {
         SessionEdit::Rename(body) => body.profile.as_deref().unwrap_or(&live.source_profile),
-        SessionEdit::Worktree(_) => &live.source_profile,
+        SessionEdit::Worktree(body) => {
+            if body
+                .expected_profile
+                .as_ref()
+                .is_some_and(|profile| profile != &live.source_profile)
+            {
+                return Err(api_error_with_code_header(
+                    ApiErrorCode::ProfileMismatch,
+                    "Session no longer belongs to the selected profile",
+                ));
+            }
+            &live.source_profile
+        }
     };
     if !state
         .canonical_metadata
@@ -206,10 +239,11 @@ async fn edit_session(
             None,
         )?;
         let lifecycle = native.storage().acquire_instance_lifecycle_lock(&live.id)?;
-        let mut before = native
-            .load()?
-            .into_iter()
+        let rows = native.load()?;
+        let mut before = rows
+            .iter()
             .find(|row| row.id == live.id)
+            .cloned()
             .ok_or(crate::session::SessionGone)?;
         before.source_profile.clone_from(&live.source_profile);
         before.merge_runtime_from_reload(&live);
@@ -224,6 +258,7 @@ async fn edit_session(
                 .session
                 .tie_workdir_to_name,
         );
+        let mut moved_source = None;
         let (name, rename_branch, allow_unchanged) = match edit {
             SessionEdit::Rename(body) => {
                 let title_requested = body.title.is_some();
@@ -239,48 +274,81 @@ async fn edit_session(
             }
             SessionEdit::Worktree(body) => {
                 anyhow::ensure!(
-                    before.worktree_info.is_some(),
-                    crate::session::worktree_edit::WorktreeEditError::NotManaged
+                    before
+                        .worktree_info
+                        .as_ref()
+                        .is_some_and(|info| info.managed_by_aoe),
+                    WorktreeEditError::NotManaged
                 );
                 anyhow::ensure!(!tied, RenameRefusal::Tied);
+                if !before.status.blocks_worktree_edit()
+                    && before.status != Status::Stopped
+                    && !before.is_structured()
+                {
+                    before.last_error_check = None;
+                    before.detection = Default::default();
+                    crate::tmux::refresh_session_cache();
+                    before.update_status_once(None, None);
+                }
+                anyhow::ensure!(
+                    !before.status.blocks_worktree_edit(),
+                    RenameRefusal::Running
+                );
+
+                // A failed lookup cannot replace the recorded path. Git still
+                // validates that path after the existing worker gate.
+                match inspect_worktree_path(&before, &mut Default::default()) {
+                    Ok(WorktreePathResolution::Moved(path)) => {
+                        anyhow::ensure!(
+                            worktree_path_claimant(&rows, &before.id, &path).is_none(),
+                            WorktreeEditError::SourceMissing(before.project_path.clone().into())
+                        );
+                        moved_source = Some(path);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(target: "http.api.sessions", session = %before.id, %error, "could not locate moved worktree");
+                    }
+                }
                 (Some(body.name.trim().to_owned()), body.rename_branch, false)
             }
         };
         after.source_profile.clone_from(&target_profile);
+        let current_path = moved_source
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(&before.project_path));
         if let Some(name) = &name {
             let worktree = before
                 .worktree_info
                 .as_ref()
                 .ok_or(crate::session::worktree_edit::WorktreeEditError::NotManaged)?;
-            after.project_path = crate::session::worktree_edit::target_worktree_path(
-                std::path::Path::new(&before.project_path),
-                name,
-            )
-            .ok_or_else(|| {
-                crate::session::worktree_edit::WorktreeEditError::NoParent(
-                    before.project_path.clone().into(),
-                )
-            })?
-            .to_string_lossy()
-            .into_owned();
+            after.project_path =
+                crate::session::worktree_edit::target_worktree_path(current_path, name)
+                    .ok_or_else(|| {
+                        crate::session::worktree_edit::WorktreeEditError::NoParent(
+                            before.project_path.clone().into(),
+                        )
+                    })?
+                    .to_string_lossy()
+                    .into_owned();
             if rename_branch {
                 after.worktree_info.as_mut().expect("checked above").branch =
                     crate::session::builder::git_sanitize_branch_name(name);
             }
-            let renames = crate::session::worktree_edit::worktree_branch_rename_required(
-                worktree,
-                name,
-                rename_branch,
-            );
-            // Standalone workdir editing has always refused active sessions, even a no-op.
-            ensure_idle(
-                before.status.blocks_worktree_edit(),
-                WorktreeChange {
-                    moves_dir: after.project_path != before.project_path,
-                    renames_branch: renames,
-                },
-                !allow_unchanged,
-            )?;
+            if allow_unchanged {
+                ensure_idle(
+                    before.status.blocks_worktree_edit(),
+                    WorktreeChange {
+                        moves_dir: std::path::Path::new(&after.project_path) != current_path,
+                        renames_branch: worktree_edit::worktree_branch_rename_required(
+                            worktree,
+                            name,
+                            rename_branch,
+                        ),
+                    },
+                    false,
+                )?;
+            }
         }
         let target = if target_profile != before.source_profile {
             Some(crate::server::session_store::NativeSessionStore::open(
@@ -293,12 +361,9 @@ async fn edit_session(
         };
         // Advisory preflight before ACP quiescence. The locked commit repeats this
         // before git/container effects, including for cross-profile duplicates.
-        let rows = match &target {
-            Some(target) => target.load()?,
-            None => native.load()?,
-        };
-        ensure_unique(&rows, &before, &after)?;
-        let moves = after.project_path != before.project_path;
+        let target_rows = target.as_ref().map(SessionStore::load).transpose()?;
+        ensure_unique(target_rows.as_deref().unwrap_or(&rows), &before, &after)?;
+        let moves = std::path::Path::new(&after.project_path) != current_path;
         Ok((
             native,
             target,
@@ -308,6 +373,7 @@ async fn edit_session(
             rename_branch,
             allow_unchanged,
             moves,
+            moved_source,
             identity,
             title_lock,
             lifecycle,
@@ -323,12 +389,13 @@ async fn edit_session(
         rename_branch,
         allow_unchanged,
         moves,
+        moved_source,
         identity,
         title_lock,
         lifecycle,
     ) = match prepared {
         Ok(Ok(prepared)) => prepared,
-        Ok(Err(error)) => return Err(session_edit_error(&error, false)),
+        Ok(Err(error)) => return Err(session_edit_error(&error, false, cli_worktree)),
         Err(error) => {
             tracing::error!(target: "http.api.sessions", %error, "session edit preparation task failed");
             return Err(api_error(
@@ -344,8 +411,8 @@ async fn edit_session(
     }
     let effect_applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let effect_flag = effect_applied.clone();
-    let move_warning = Arc::new(std::sync::Mutex::new(None::<String>));
-    let move_warning_slot = move_warning.clone();
+    let worktree_outcome = Arc::new(std::sync::Mutex::new(None));
+    let worktree_outcome_slot = worktree_outcome.clone();
     let old_title = before.title.clone();
     let new_title = after.title.clone();
     let (log_before, log_after) = (before.clone(), after.clone());
@@ -354,6 +421,9 @@ async fn edit_session(
     let committed = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let changes = [(before, after)];
         let (before, after) = (&changes[0].0, &changes[0].1);
+        let current_path = moved_source
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(&before.project_path));
         let effect = |candidate: &Instance| -> anyhow::Result<()> {
             let Some(name) = name.as_deref() else {
                 return Ok(());
@@ -372,7 +442,7 @@ async fn edit_session(
                         .worktree_info
                         .as_ref()
                         .expect("validated managed worktree"),
-                    current_path: std::path::Path::new(&before.project_path),
+                    current_path,
                     new_name: name,
                     rename_branch,
                 },
@@ -381,15 +451,8 @@ async fn edit_session(
             );
             match result {
                 Ok(result) => {
-                    *move_warning_slot.lock().expect("move warning slot") = result.warning.clone();
                     effect_flag.store(
-                        result.new_path != std::path::Path::new(&before.project_path)
-                            || result.new_branch.as_deref().is_some_and(|branch| {
-                                before
-                                    .worktree_info
-                                    .as_ref()
-                                    .is_some_and(|worktree| worktree.branch != branch)
-                            }),
+                        result.new_path != current_path || result.new_branch.is_some(),
                         std::sync::atomic::Ordering::SeqCst,
                     );
                     anyhow::ensure!(
@@ -400,6 +463,7 @@ async fn edit_session(
                                 .is_some_and(|worktree| worktree.branch == branch)),
                         "git edit landed at a different path or branch than the metadata candidate"
                     );
+                    *worktree_outcome_slot.lock().expect("worktree outcome slot") = Some(result);
                     Ok(())
                 }
                 Err(crate::session::worktree_edit::WorktreeEditError::Unchanged)
@@ -449,6 +513,12 @@ async fn edit_session(
                     edit_identity_matches(row, before),
                     crate::session::LifecycleReservationError::Superseded
                 );
+                if let Some(path) = &moved_source {
+                    anyhow::ensure!(
+                        worktree_path_claimant(rows, &before.id, path).is_none(),
+                        WorktreeEditError::SourceMissing(before.project_path.clone().into())
+                    );
+                }
                 ensure_unique(rows, before, after)?;
                 effect(after)?;
                 let row = rows
@@ -484,7 +554,7 @@ async fn edit_session(
                     })
                     .await;
             }
-            return Err(session_edit_error(&error, partial));
+            return Err(session_edit_error(&error, partial, cli_worktree));
         }
         Err(error) => {
             tracing::error!(target: "http.api.sessions", %error, "session edit task failed after admission");
@@ -503,7 +573,11 @@ async fn edit_session(
     };
     log_committed_edit(id, &log_before, &log_after);
     let mut warnings = Vec::new();
-    warnings.extend(move_warning.lock().expect("move warning slot").take());
+    let mut worktree = worktree_outcome
+        .lock()
+        .expect("worktree outcome slot")
+        .take();
+    warnings.extend(worktree.as_mut().and_then(|effect| effect.warning.take()));
     if old_title != new_title && !structured {
         let rekey_id = id.to_owned();
         match tokio::task::spawn_blocking(move || rekey_tmux(&rekey_id, &old_title, &new_title))
@@ -517,10 +591,14 @@ async fn edit_session(
     drop(guard);
     drop(submission);
     drop(namespace);
-    Ok(warnings)
+    Ok(EditOutcome { warnings, worktree })
 }
 
-fn session_edit_error(error: &anyhow::Error, partial: bool) -> axum::response::Response {
+fn session_edit_error(
+    error: &anyhow::Error,
+    partial: bool,
+    cli_worktree: bool,
+) -> axum::response::Response {
     if partial {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "persist_failed",
             "Git effects occurred, but the session edit could not be committed and published; the filesystem/branch effects were not rolled back");
@@ -544,15 +622,30 @@ fn session_edit_error(error: &anyhow::Error, partial: bool) -> axum::response::R
     }
     if let Some(refusal) = error.downcast_ref::<RenameRefusal>() {
         let code = match refusal {
-            RenameRefusal::Duplicate(_) => "duplicate_session",
-            RenameRefusal::Running | RenameRefusal::ContainerHoldsWorktree => "session_running",
-            RenameRefusal::Tied => "tied",
+            RenameRefusal::Duplicate(_) => ApiErrorCode::DuplicateSession,
+            RenameRefusal::Running | RenameRefusal::ContainerHoldsWorktree => {
+                ApiErrorCode::SessionRunning
+            }
+            RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
-        return api_error(StatusCode::CONFLICT, code, refusal.to_string());
+        return if cli_worktree {
+            api_error_with_code_header(code, refusal.to_string())
+        } else {
+            api_error(code.status(), code.as_str(), refusal.to_string())
+        };
     }
-    if let Some(error) = error.downcast_ref::<crate::session::worktree_edit::WorktreeEditError>() {
+    if let Some(error) = error.downcast_ref::<WorktreeEditError>() {
         let (status, message) = worktree_edit_error_response(error);
-        return api_error(status, "worktree_edit_failed", message);
+        if !cli_worktree {
+            return api_error(status, "worktree_edit_failed", message);
+        }
+        let code = match error {
+            WorktreeEditError::NotManaged => ApiErrorCode::WorktreeNotManaged,
+            WorktreeEditError::Unchanged => ApiErrorCode::WorktreeNameUnchanged,
+            _ if status == StatusCode::CONFLICT => ApiErrorCode::WorktreeEditConflict,
+            _ => return api_error(status, "worktree_edit_failed", message),
+        };
+        return api_error_with_code_header(code, message);
     }
     tracing::error!(target: "http.api.sessions", %error, "session edit failed");
     api_error(
