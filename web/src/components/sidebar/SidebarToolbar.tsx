@@ -7,9 +7,6 @@ import type { PluginSortSpec } from "../../lib/pluginUi";
 
 type PluginSortRef = { pluginId: string; entryId: string };
 
-/** Heading above the list; the menu labels its groupings itself. */
-const HEADING: Record<SidebarGroupBy, string> = { project: "Sessions", group: "Groups" };
-
 export function SidebarToolbar({
   compact,
   groupBy,
@@ -51,7 +48,6 @@ export function SidebarToolbar({
   /** A phone's drawer titles itself with a Home button, back to the landing page. */
   onHome?: () => void;
 }) {
-  const heading = HEADING[groupBy];
   return (
     <div
       className={`${compact ? "px-1" : "pl-4 pr-2"} pt-2.5 pb-1.5 max-md:pt-3 max-md:pb-2 max-md:pr-3 max-md:sticky max-md:top-0 max-md:z-10 max-md:bg-surface-950 flex items-center`}
@@ -68,7 +64,7 @@ export function SidebarToolbar({
               onHome ? "max-md:hidden" : ""
             }`}
           >
-            {heading}
+            Sessions
           </span>
           {onHome && (
             <span className="md:hidden flex-1 flex">

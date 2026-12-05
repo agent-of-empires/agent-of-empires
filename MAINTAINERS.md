@@ -41,6 +41,8 @@ the workflow files of the merge-group commit, PR edits included, so only the
 PR-level check, which runs the default branch's workflow, cannot be rewritten
 by the PR it checks. An unlabeled PR that @Seluj78 enqueues passes at PR level,
 and the merge queue rejects it without that approval.
+When missing approval is the only blocker, the required check stays red
+without failing the Actions run.
 
 Resolving a thread fires no event, so after resolving the last one, run the
 `Self-merge guard rerun` workflow by hand on `main` (other branches skip it):

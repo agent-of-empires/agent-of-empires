@@ -1420,6 +1420,14 @@ ACP prompt responses classified as `503 worker_not_ready` carry `aoe-error-code:
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
+## Turn-conditioned cancel and stop
+
+`POST /api/sessions/{id}/acp/cancel` and `POST /api/sessions/{id}/stop` take an optional JSON body `{"if_turn_seq": n}`; `POST /api/sessions/{id}/acp/cancel/{n}` is the same conditional cancel as its own route, which the CLI uses so a daemon that predates it answers `404` instead of cancelling unconditionally. Only that route fails closed: a daemon that predates this change ignores the body on the other two routes and the query on `DELETE`, and acts unconditionally, so send a condition there only to a daemon that has this change. `DELETE /api/sessions/{id}/acp` takes it as `?if_turn_seq=n`. `n` is the seq of the `TurnStarted` event of the turn the caller saw. The action runs only while that turn is still the live one. Otherwise the answer is `409` with header `aoe-error-code: stale_target` and `{"error":"stale_target","turn_seq":null,"highest_seq":42,"message":"That turn is no longer running; nothing was changed"}` (`turn_seq` is the live turn's seq or `null`), and nothing was sent or stopped. A 409 can also mean the daemon has not yet folded an event the client already saw from the stream; retry the same target once if the turn still shows as running. Without the body the action is unconditional, as before.
+
+A cancel answers `202` with `{"disposition": "requested"}`. A conditional cancel answers `{"disposition": "cancelling"}` instead when the turn was already being cancelled or stopped and nothing more was sent; an unconditional cancel always sends.
+
+A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`. A conditional cancel is checked in the Daemon before its control write reaches the runner; a turn that ends and is replaced during that write can receive the cancel ([#6293](https://github.com/agent-of-empires/agent-of-empires/issues/6293)).
+
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 
 Stops one Claude subagent session without ending the root turn. `202` when `session/cancel` was sent to the child, `409` when the child is unknown or did not announce the `cancel` capability (`SubagentRecord.cancel_capable`). `POST /api/sessions/{id}/acp/cancel` still cancels the whole turn.

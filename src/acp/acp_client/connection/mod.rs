@@ -64,7 +64,6 @@ pub(super) type ReadyTx = Mutex<Option<oneshot::Sender<Result<(), AcpError>>>>;
 
 pub(super) struct RunnerLink {
     pub(super) control: Arc<DaemonControlClient>,
-    pub(super) state: Arc<SessionState>,
     pub(super) prompt_in_flight: Arc<AtomicBool>,
 }
 
@@ -89,6 +88,7 @@ pub(super) struct ConnectionParams {
     pub(super) mcp_servers: Vec<McpServer>,
     pub(super) claude_home: Option<PathBuf>,
     pub(super) runner: Option<RunnerLink>,
+    pub(super) state: Arc<SessionState>,
     pub(super) cancellation: tokio_util::sync::CancellationToken,
     pub(super) shutdown: tokio_util::sync::CancellationToken,
 }
@@ -160,14 +160,15 @@ pub(super) async fn run_connection_task<W, R>(
         mcp_servers,
         claude_home,
         runner,
+        state,
         cancellation,
         shutdown,
     } = params;
     let label = resources.label.clone();
     let (lifecycle_tx, lifecycle_rx) = mpsc::channel(128);
-    let (control, state, prompt_in_flight) = match runner {
-        Some(r) => (Some(r.control), r.state, r.prompt_in_flight),
-        None => (None, Arc::default(), Arc::new(AtomicBool::new(false))),
+    let (control, prompt_in_flight) = match runner {
+        Some(r) => (Some(r.control), r.prompt_in_flight),
+        None => (None, Arc::new(AtomicBool::new(false))),
     };
     let _control_shutdown = super::control::ShutdownControlOnDrop(control.clone());
     // A runner owns identity across daemons, so its ingress is the one that

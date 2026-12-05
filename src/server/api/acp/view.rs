@@ -4220,10 +4220,13 @@ mod tests {
                 .is_err());
             assert_eq!(births.load(Ordering::SeqCst), 1);
 
-            let response =
-                crate::server::api::acp::shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                    .await
-                    .into_response();
+            let response = crate::server::api::acp::shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .into_response();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             let stopped = storage.load().unwrap().remove(0);
             assert!(stopped.lifecycle_generation > working.lifecycle_generation);

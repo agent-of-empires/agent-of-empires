@@ -62,6 +62,11 @@ jobs:
       - run: python3 .github/scripts/nightly-notes.py --self-test
       - run: .github/scripts/release-pr-fresh.sh --self-test
       - run: python3 scripts/check-no-claude-in-core.py --self-test
+      # #6339: shipped migrations stay an exact prefix of the table. Lists tags with
+      # ls-remote and fetches only the newest stable and nightly tag (depth 1).
+      - run: python3 scripts/check-migration-prefix.py --self-test
+      - name: Check shipped migrations are unchanged
+        run: python3 scripts/check-migration-prefix.py --fetch-tags
       # Disabled until C25 to C29 remove Claude from core on
       # integration/claude-removal; enable there by dropping the `if`.
       - name: Check core has no Claude references

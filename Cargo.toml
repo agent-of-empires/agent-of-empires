@@ -4,7 +4,7 @@ exclude = ["vendor/crossterm", "vendor/pulldown-cmark", "vendor/unicode-width"]
 
 [package]
 name = "agent-of-empires"
-version = "1.26.0"
+version = "1.27.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]

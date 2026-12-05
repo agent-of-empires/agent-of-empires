@@ -445,6 +445,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         Ok(())
     }
+    /// A running lease for `session_id`, as a live worker would hold.
+    #[cfg(test)]
+    pub(crate) fn admit_running_for_test(&self, session_id: &str) -> Lease {
+        let mut lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle
+            .admit(session_id, crate::acp::runner_lifecycle::ResumeKind::Spawn)
+            .expect("admit a test lease");
+        lifecycle
+            .install(&lease, None)
+            .expect("install a test lease");
+        lease
+    }
+
     pub(crate) fn capture_retirement(
         &self,
         session_id: &str,

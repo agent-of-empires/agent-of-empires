@@ -2916,6 +2916,7 @@ mod tests {
             let native = crate::server::api::stop_session(
                 axum::extract::State(state.clone()),
                 axum::extract::Path(row.id.clone()),
+                axum::body::Bytes::new(),
             )
             .await
             .into_response();

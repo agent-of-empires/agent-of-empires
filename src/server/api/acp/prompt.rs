@@ -4,6 +4,7 @@
 //! before its first side effect, so a concurrent `/acp/cancel` (which claims the
 //! same guard) can never overtake the prompt it is meant to stop.
 
+use crate::acp::acp_client::CancelOutcome;
 use crate::acp::approvals::Nonce;
 use crate::acp::dispatch::{PromptDispatch, QueueReason};
 use crate::acp::elicitations::ElicitationResolution;
@@ -19,6 +20,9 @@ use crate::server::api::sessions::cityhall_block_non_structured;
 
 /// A cancel that waited this long on the submission guard is logged.
 const CANCEL_SUBMISSION_WAIT_WARN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Bound on the connection loop's reply to a cancel.
+const CANCEL_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `POST /api/sessions/{id}/acp/prompt` success body, e.g.
 /// `{"disposition":"queued","reason":"cancelling","queued_id":"..."}`.
@@ -848,9 +852,13 @@ pub async fn acp_attachment(
 /// Cancel the in-flight turn, ordered behind any prompt submission in flight.
 /// The guard can also be held by a queue drain or a rename, so a long wait is
 /// logged: the UI shows no progress meanwhile.
+///
+/// An optional body `{"if_turn_seq": n}` cancels only the turn that began at
+/// event `n`; any other turn gets a 409 `stale_target` and nothing is sent.
 pub async fn acp_cancel(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
@@ -858,6 +866,31 @@ pub async fn acp_cancel(
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
+    match TurnCondition::from_body(&body) {
+        Ok(condition) => cancel_turn(state, id, condition).await,
+        Err(resp) => resp,
+    }
+}
+
+/// `POST /acp/cancel/{if_turn_seq}`: the conditional cancel as its own route,
+/// so a Daemon that predates it answers 404 instead of cancelling unconditionally.
+pub async fn acp_cancel_turn(
+    State(state): State<Arc<AppState>>,
+    Path((id, if_turn_seq)): Path<(String, u64)>,
+) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    if let Some(resp) = read_only_block(&state) {
+        return resp;
+    }
+    let condition = TurnCondition {
+        if_turn_seq: Some(if_turn_seq),
+    };
+    cancel_turn(state, id, condition).await
+}
+
+async fn cancel_turn(state: Arc<AppState>, id: String, condition: TurnCondition) -> Response {
     let waited_from = std::time::Instant::now();
     let _submission = state
         .session_service
@@ -873,15 +906,46 @@ pub async fn acp_cancel(
              progress for that long"
         );
     }
-    match state.acp_supervisor.cancel_prompt(&id).await {
-        Ok(()) => {
+    let expect = match condition.if_turn_seq {
+        Some(seq) => match resolve_turn(&state, &id, seq).await {
+            Ok(identity) => Some(identity),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    let cancel = state.acp_supervisor.cancel_prompt(&id, expect);
+    // Only a named cancel waits for the connection's reply.
+    let cancelled = if expect.is_some() {
+        tokio::time::timeout(CANCEL_REPLY_TIMEOUT, cancel)
+            .await
+            .unwrap_or_else(|_| {
+                Err(SupervisorError::Acp(AcpError::Transport(
+                    "cancel reply timed out".into(),
+                )))
+            })
+    } else {
+        cancel.await
+    };
+    match cancelled {
+        Ok(CancelOutcome::Stale) => stale_target_response(&state, &id).await,
+        Ok(outcome) => {
             tracing::info!(
                 target: "acp.supervisor",
                 session = %id,
                 waited_ms = waited.as_millis(),
+                ?outcome,
                 "turn cancelled"
             );
-            StatusCode::ACCEPTED.into_response()
+            let disposition = if outcome == CancelOutcome::Cancelling {
+                "cancelling"
+            } else {
+                "requested"
+            };
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "disposition": disposition })),
+            )
+                .into_response()
         }
         Err(e) => {
             tracing::warn!(target: "acp.supervisor", session = %id, error = %e, "turn cancel failed");

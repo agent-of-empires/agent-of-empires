@@ -129,11 +129,6 @@ function evaluate({ author, title, labels, headSha, reviews, comments, writers, 
   return failures;
 }
 
-// Names the failure for what it is when only a code-owner approval is missing.
-const headline = failures => (failures.every(f => f.includes(NEEDS_APPROVAL))
-  ? 'Waiting for code-owner approval'
-  : `${CHECK_NAME} not satisfied`);
-
 // The ref names one PR; each queue entry gets its own merge group and run.
 function queuedPr(headRef) {
   const match = /^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-([1-9]\d*)-[0-9a-f]{40}$/.exec(headRef ?? '');
@@ -243,7 +238,10 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
   if (!lane && !failures.length) {
     core.info(`PR #${number} is not in the self-merge lane; ordinary review rules apply.`);
   } else if (failures.length) {
-    core.setFailed(`${headline(failures)}:\n- ${failures.join('\n- ')}`);
+    const waiting = failures.every(f => f.includes(NEEDS_APPROVAL));
+    if (waiting) core.setOutput('approval_only', 'true');
+    const headline = waiting ? 'Waiting for code-owner approval' : `${CHECK_NAME} not satisfied`;
+    core.setFailed(`${headline}:\n- ${failures.join('\n- ')}`);
   } else {
     core.info(`${CHECK_NAME} satisfied.`);
   }

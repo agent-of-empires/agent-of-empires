@@ -110,6 +110,8 @@ pub enum HttpError {
     Transport,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
+    #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
+    NamedCancelNotFound(String),
     #[error("approval already resolved")]
     ApprovalGone,
     #[error("daemon is read-only (started with --read-only); request refused")]
@@ -124,6 +126,14 @@ pub enum HttpError {
     PluginAlreadyInstalled,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
+    #[error(
+        "that turn is no longer running (current turn_seq: {}, highest_seq: {highest_seq}); nothing was changed",
+        turn_seq.map_or_else(|| "none".to_string(), |s| s.to_string())
+    )]
+    StaleTarget {
+        turn_seq: Option<u64>,
+        highest_seq: u64,
+    },
     #[error("reviving the session is required to accept this prompt; retry without --no-revive")]
     RevivalRequired,
     #[error("Auto-name skipped: the session changed or no title could be applied")]
@@ -614,16 +624,48 @@ impl HttpClient {
         serde_json::from_str(&text).map_err(|_| HttpError::Transport)
     }
 
-    /// `POST /api/sessions/{id}/acp/cancel`.
-    pub async fn cancel(&self, session_id: &str) -> Result<(), HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/acp/cancel",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
+    /// `POST /api/sessions/{id}/acp/cancel`. With `if_turn_seq` the cancel
+    /// applies only while that turn is live, else [`HttpError::StaleTarget`].
+    /// Returns the daemon's disposition, `requested` when it names none.
+    pub async fn cancel(
+        &self,
+        session_id: &str,
+        if_turn_seq: Option<u64>,
+    ) -> Result<String, HttpError> {
+        // A named cancel has its own route: a Daemon that predates it answers 404
+        // instead of cancelling whatever turn is live.
+        let url = match if_turn_seq {
+            Some(seq) => format!(
+                "{}/api/sessions/{}/acp/cancel/{seq}",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            ),
+            None => format!(
+                "{}/api/sessions/{}/acp/cancel",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            ),
+        };
         let res = self.execute(self.http.post(&url)).await?;
-        check_status(res, session_id)?;
-        Ok(())
+        if res.status() == StatusCode::CONFLICT
+            && crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
+                == Some(crate::daemon::ApiErrorCode::StaleTarget)
+        {
+            let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
+            return Err(HttpError::StaleTarget {
+                turn_seq: body["turn_seq"].as_u64(),
+                highest_seq: body["highest_seq"].as_u64().unwrap_or(0),
+            });
+        }
+        if if_turn_seq.is_some() && res.status() == StatusCode::NOT_FOUND {
+            return Err(HttpError::NamedCancelNotFound(session_id.to_owned()));
+        }
+        let res = check_status(res, session_id)?;
+        let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
+        Ok(body["disposition"]
+            .as_str()
+            .unwrap_or("requested")
+            .to_owned())
     }
 
     /// `POST /api/sessions/{id}/acp/spawn`: start the worker, resuming the stored conversation.
@@ -1424,6 +1466,73 @@ mod tests {
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
+    }
+
+    /// A named cancel goes to its own route, never the unconditional one, so a
+    /// Daemon without it cannot cancel the wrong turn; a stale turn maps to its
+    /// own error.
+    #[tokio::test]
+    async fn named_cancel_uses_its_own_route_and_maps_stale_target() {
+        use axum::{
+            extract::Path, http::StatusCode, response::IntoResponse, routing::post, Router,
+        };
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (plain, named) = (paths.clone(), paths.clone());
+        let app = Router::new()
+            .route(
+                "/api/sessions/{id}/acp/cancel",
+                post(move || async move {
+                    plain.lock().unwrap().push("plain".into());
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(serde_json::json!({"disposition": "cancelling"})),
+                    )
+                }),
+            )
+            .route(
+                "/api/sessions/{id}/acp/cancel/{seq}",
+                post(move |Path((_, seq)): Path<(String, u64)>| async move {
+                    named.lock().unwrap().push(format!("named {seq}"));
+                    (
+                        StatusCode::CONFLICT,
+                        [("aoe-error-code", "stale_target")],
+                        axum::Json(serde_json::json!({
+                            "error": "stale_target", "turn_seq": 9, "highest_seq": 12
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("cancel-token"))).unwrap();
+
+        assert_eq!(client.cancel("abc", None).await.unwrap(), "cancelling");
+        let stale = client.cancel("abc", Some(4)).await.unwrap_err();
+        assert!(matches!(
+            stale,
+            HttpError::StaleTarget {
+                turn_seq: Some(9),
+                highest_seq: 12
+            }
+        ));
+        assert_eq!(*paths.lock().unwrap(), ["plain", "named 4"]);
+
+        // A daemon without the named route answers 404; that is not "no such session".
+        let older = Router::new().route(
+            "/api/sessions/{id}/acp/cancel",
+            post(|| async { StatusCode::ACCEPTED }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let older_server = tokio::spawn(async move { axum::serve(listener, older).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("cancel-token"))).unwrap();
+        let missing = client.cancel("abc", Some(4)).await.unwrap_err();
+        assert!(matches!(missing, HttpError::NamedCancelNotFound(_)));
+        assert!(missing.to_string().contains("aoe serve --restart"));
+        older_server.abort();
+        server.abort();
     }
 
     #[tokio::test]

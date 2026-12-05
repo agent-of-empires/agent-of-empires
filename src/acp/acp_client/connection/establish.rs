@@ -249,6 +249,10 @@ pub(super) async fn establish(
     shared
         .adopted_turn_active
         .store(adopted_turn, Ordering::Relaxed);
+    // The adopted turn's real start is gone, so it gets a fresh identity now.
+    if adopted_turn {
+        shared.start_turn().await;
+    }
     info!(
         target: "acp.protocol",
         session = %label,

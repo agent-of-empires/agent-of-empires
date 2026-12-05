@@ -19,6 +19,8 @@ pub enum ApiErrorCode {
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
+    /// A turn-conditioned cancel or stop named a turn that is no longer the live one.
+    StaleTarget,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
@@ -99,6 +101,7 @@ impl ApiErrorCode {
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
+            Self::StaleTarget => "stale_target",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
             Self::StartFailed => "start_failed",
@@ -166,6 +169,7 @@ impl ApiErrorCode {
             Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
+            | Self::StaleTarget
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
@@ -264,6 +268,7 @@ impl ApiErrorCode {
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
+            b"stale_target" => Self::StaleTarget,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"tls_required" => Self::TlsRequired,
@@ -597,6 +602,12 @@ mod tests {
             ),
             (
                 StatusCode::CONFLICT,
+                "stale_target",
+                false,
+                Some(ApiErrorCode::StaleTarget),
+            ),
+            (
+                StatusCode::CONFLICT,
                 "session_not_running",
                 false,
                 Some(ApiErrorCode::SessionNotRunning),
@@ -886,6 +897,7 @@ mod tests {
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
+            StaleTarget,
             ProfileMismatch,
             PendingTargetGone,
             StartFailed,

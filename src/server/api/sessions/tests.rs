@@ -822,6 +822,7 @@ async fn committed_structured_purge_releases_admission_exclusion_before_retireme
 #[serial_test::serial]
 async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -909,6 +910,7 @@ async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyh
 #[serial_test::serial]
 async fn an_always_yolo_agent_records_yolo_mode_whatever_the_request_says() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -1002,6 +1004,7 @@ async fn an_always_yolo_agent_records_yolo_mode_whatever_the_request_says() -> a
 #[serial_test::serial]
 async fn a_workspace_keeps_its_launch_repo_agent_detect_as() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -1389,6 +1392,7 @@ async fn trash_preserves_idempotency_and_rejects_stale_generations_or_profiles(
 #[serial_test::serial]
 async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     for restore_first in [false, true] {
@@ -1462,6 +1466,7 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
 #[serial_test::serial]
 async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -2070,9 +2075,13 @@ async fn lifecycle_requests_reject_a_peer_reservation_without_acknowledging_it(
             "start" => start_session(State(state.clone()), Path(id.clone()), Ok(None))
                 .await
                 .into_response(),
-            "stop" => stop_session(State(state.clone()), Path(id.clone()))
-                .await
-                .into_response(),
+            "stop" => stop_session(
+                State(state.clone()),
+                Path(id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response(),
             "archive" => update_session_archive(
                 State(state.clone()),
                 Path(id.clone()),
@@ -2248,6 +2257,7 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
     use std::time::Duration;
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -2406,9 +2416,13 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
     })?;
     for stopped in [true, true, false, false] {
         let response = if stopped {
-            stop_session(State(state.clone()), Path(id.clone()))
-                .await
-                .into_response()
+            stop_session(
+                State(state.clone()),
+                Path(id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response()
         } else {
             start_session(State(state.clone()), Path(id.clone()), Ok(None))
                 .await
@@ -2874,6 +2888,7 @@ async fn access_refuses_a_trashed_row_with_its_own_code() -> anyhow::Result<()> 
 async fn archive_and_trash_receipts_discard_killed_auxiliary_observations() -> anyhow::Result<()> {
     use crate::session::{AuxiliaryTarget, PanePresence};
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     for archive in [true, false] {
@@ -7838,7 +7853,9 @@ async fn worker_stopping_handlers_wait_for_an_in_flight_submission() {
         id: String,
     ) -> axum::response::Response {
         match which {
-            "stop" => stop_session(State(state), Path(id)).await.into_response(),
+            "stop" => stop_session(State(state), Path(id), axum::body::Bytes::new())
+                .await
+                .into_response(),
             "trash" => trash_session(State(state), Path(id), None)
                 .await
                 .into_response(),
@@ -8028,7 +8045,12 @@ async fn stop_session_notifies_plugins() {
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
     let mut feed = PluginStatusFeed::attach(&state, "default").await;
 
-    stop_session(State(std::sync::Arc::clone(&state)), Path(id)).await;
+    stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id),
+        axum::body::Bytes::new(),
+    )
+    .await;
 
     assert_eq!(feed.next().await, ("Running".into(), "Stopped".into()));
 }
@@ -8175,7 +8197,12 @@ async fn stop_session_clears_a_pending_plugin_revival() {
             .expect("load profiles")
             .metadata;
 
-    stop_session(State(std::sync::Arc::clone(&state)), Path(id.clone())).await;
+    stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::new(),
+    )
+    .await;
 
     let instances = state.instances.read().await;
     let stopped = instances.iter().find(|i| i.id == id).unwrap();
@@ -8913,6 +8940,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
         .output()
         .is_ok_and(|output| output.status.success())
     {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let home = crate::session::test_support::isolate_app_dir();
@@ -9121,7 +9149,7 @@ async fn start_rechecks_the_stored_row() {
 #[serial_test::serial]
 async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
-        eprintln!("tmux not available; skipping");
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -9149,10 +9177,10 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
             "cat",
         ])
         .status();
-    if !created.map(|status| status.success()).unwrap_or(false) {
-        eprintln!("tmux new-session failed; skipping");
-        return;
-    }
+    assert!(
+        created.map(|status| status.success()).unwrap_or(false),
+        "tmux new-session failed"
+    );
     let _pane_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.clone());
     let pane_id = crate::tmux::test_helpers::only_pane_id(&pane);
     crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "cat");
@@ -9201,7 +9229,7 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
 #[serial_test::serial]
 async fn send_refuses_a_live_pane_a_peer_shelved() {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
-        eprintln!("tmux not available; skipping");
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -9223,10 +9251,10 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         let created = crate::tmux::tmux_command()
             .args(["new-session", "-d", "-s", &pane, "sleep", "60"])
             .status();
-        if !created.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("tmux new-session failed; skipping");
-            return;
-        }
+        assert!(
+            created.map(|s| s.success()).unwrap_or(false),
+            "tmux new-session failed"
+        );
         crate::tmux::refresh_session_cache();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
 
@@ -17367,6 +17395,7 @@ async fn a_newer_launch_limited_during_an_old_failover_hook_still_parks() {
     let stopped = super::stop_session(
         axum::extract::State(state.clone()),
         axum::extract::Path(row.id.clone()),
+        axum::body::Bytes::new(),
     )
     .await
     .into_response();
@@ -17446,6 +17475,7 @@ async fn a_failover_leaves_an_owner_stop_that_landed_before_its_locks() {
     let stopped = super::stop_session(
         axum::extract::State(state.clone()),
         axum::extract::Path(row.id.clone()),
+        axum::body::Bytes::new(),
     )
     .await
     .into_response();
