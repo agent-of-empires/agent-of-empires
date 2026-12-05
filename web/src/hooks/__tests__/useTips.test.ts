@@ -3,7 +3,7 @@
 import { renderHook, act, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { useTips, shouldAutoPopTips, TIPS_AUTO_POP_MIN_SESSIONS, type TipsAutoPopGate } from "../useTips";
+import { useTips, shouldAutoPopTips, type TipsAutoPopGate } from "../useTips";
 import type { TipsResponse } from "../../lib/api";
 
 vi.mock("../../lib/api", () => ({
@@ -99,7 +99,7 @@ describe("shouldAutoPopTips", () => {
   const ready: TipsAutoPopGate = {
     loaded: true,
     hasUnseen: true,
-    sessionsCreated: TIPS_AUTO_POP_MIN_SESSIONS,
+    sessionsCreated: 5,
     dashboardSettled: true,
     automated: false,
   };
@@ -113,7 +113,7 @@ describe("shouldAutoPopTips", () => {
     expect(shouldAutoPopTips({ ...ready, hasUnseen: false })).toBe(false);
     // A new user's first visits, even with a Session open, get no tip.
     expect(shouldAutoPopTips({ ...ready, sessionsCreated: 0 })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, sessionsCreated: TIPS_AUTO_POP_MIN_SESSIONS - 1 })).toBe(false);
+    expect(shouldAutoPopTips({ ...ready, sessionsCreated: 4 })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, dashboardSettled: false })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, automated: true })).toBe(false);
   });
