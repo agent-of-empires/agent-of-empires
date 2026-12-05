@@ -1760,7 +1760,6 @@ mod tests {
             },
             "SessionContextReset" => Event::SessionContextReset {
                 reason: "lost".into(),
-                fork_rejection: None,
             },
             "SessionCleared" => Event::SessionCleared,
             "PromptCapabilities" => Event::PromptCapabilities {
@@ -1836,6 +1835,7 @@ mod tests {
                     model: None,
                     background: false,
                     runs: 0,
+                    provenance: None,
                 },
                 at: now(),
             },
@@ -1850,9 +1850,11 @@ mod tests {
             let event = pinned_event(name);
             assert_eq!(event_kind(&serde_json::to_string(&event).unwrap()), *name);
 
-            store.record("s-1", 1, &event).unwrap();
+            store
+                .record("s-1", 1, &event, &EventMetadata::history())
+                .unwrap();
             record_from(&store, "s-1", 2, (2..=10).map(|_| Event::ThinkingStarted));
-            let kept = seqs(&store.replay_from("s-1", 0));
+            let kept = seqs(&store.replay_from("s-1", 0).unwrap());
             assert!(kept.contains(&1), "{name} was pruned: {kept:?}");
             assert!(!kept.contains(&2), "{name}: retention never ran: {kept:?}");
         }
@@ -1883,8 +1885,15 @@ mod tests {
                 insert(seq, &thinking);
             }
         }
-        store.record("s-1", 11, &Event::ThinkingStarted).unwrap();
-        let kept = seqs(&store.replay_from("s-1", 0));
+        store
+            .record(
+                "s-1",
+                11,
+                &Event::ThinkingStarted,
+                &EventMetadata::history(),
+            )
+            .unwrap();
+        let kept = seqs(&store.replay_from("s-1", 0).unwrap());
         assert!(kept.contains(&1), "ModesAvailable was pruned: {kept:?}");
         assert!(kept.contains(&2), "SessionCleared was pruned: {kept:?}");
         assert!(

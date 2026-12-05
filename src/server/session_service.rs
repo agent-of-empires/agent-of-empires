@@ -4805,10 +4805,6 @@ mod tests {
             |supervisor| supervisor,
         );
         let service = state.session_service.clone();
-        let prompts = service
-            .acp_supervisor
-            .test_insert_worker_prompt_recording(&state.instances.read().await[0])
-            .await;
         let live = save_agent_record(id, "claude", true);
         let mut record = crate::process::worker_registry::load_strict(id)
             .unwrap()
@@ -4817,6 +4813,10 @@ mod tests {
             Some(crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION);
         record.runner_identity = crate::process::process_birth_identity(record.pid).unwrap();
         crate::process::worker_registry::save(&record).unwrap();
+        let prompts = service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&state.instances.read().await[0])
+            .await;
         InstructionsFixture {
             _home: home,
             _live: live,
@@ -4829,7 +4829,11 @@ mod tests {
     }
 
     /// Delivers `text`; the prompt's journal seq, `None` when the append failed.
-    async fn send_text(service: &Arc<SessionService>, id: &str, text: &str) -> Option<u64> {
+    async fn send_text_result(
+        service: &Arc<SessionService>,
+        id: &str,
+        text: &str,
+    ) -> Result<Option<u64>, SendTurnError> {
         service
             .send_classified_turn(
                 &SessionCaller::User,
@@ -4849,7 +4853,12 @@ mod tests {
                 None,
             )
             .await
-            .expect("the turn is delivered")
+    }
+
+    async fn send_text(service: &Arc<SessionService>, id: &str, text: &str) -> Option<u64> {
+        send_text_result(service, id, text)
+            .await
+            .unwrap_or_else(|error| panic!("{id} {text:?}: expected delivery: {error:?}"))
     }
 
     async fn default_instructions_once_after_retention(
@@ -4876,7 +4885,22 @@ mod tests {
             }
         };
 
-        send(first).await;
+        if first == "/clear" {
+            let result = send_text_result(&service, id, first).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(SendTurnError::Send(
+                        crate::acp::supervisor::SupervisorError::Establishment(
+                            crate::acp::establishment::EstablishmentRefusal::Unconfirmed,
+                        )
+                    ))
+                ),
+                "{result:?}"
+            );
+        } else {
+            send(first).await;
+        }
         assert_eq!(store.first_user_prompt(id).as_deref(), Some(first));
         assert!(storage
             .load()

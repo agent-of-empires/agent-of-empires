@@ -3866,7 +3866,6 @@ async fn a_dropped_prompt_keeps_admission_order_through_its_claim() {
         .unwrap();
         let id = format!("sess-claim-order-{diff}");
         let state = established_prompt_state(&id).await;
-        let storage = crate::session::Storage::new_unwatched("default").unwrap();
         let prompts = state
             .acp_supervisor
             .test_insert_worker_prompt_recording(&state.instances.read().await[0])
