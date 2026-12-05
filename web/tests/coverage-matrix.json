@@ -5387,7 +5387,11 @@
       "id": "story.sidebar-keyboard-row-navigation",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-keyboard-navigation.spec.ts", "src/components/__tests__/SidebarGroupHeader.test.tsx"],
+      "specs": [
+        "tests/sidebar-keyboard-navigation.spec.ts",
+        "src/components/__tests__/SidebarGroupHeader.test.tsx",
+        "src/components/sidebar/keyboardNav.test.ts"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/SessionRow.tsx",
@@ -5395,7 +5399,7 @@
         "web/src/components/sidebar/GroupLists.tsx",
         "web/src/components/sidebar/keyboardNav.ts"
       ],
-      "notes": "Arrow keys over headers and rows under both groupings, including Repository's nested Groups, and j/k as Down/Up between session rows; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, never the toggle, and not after focus moved elsewhere. Arrowing up a scrolled list keeps the focused row clear of the pinned title row."
+      "notes": "Arrow keys over headers and rows under both groupings, including Repository's nested Groups, and j/k as Down/Up between session rows; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, or to the first live row when none is left, never the toggle, and not after focus moved elsewhere. Arrowing up a scrolled list keeps the focused row clear of the pinned title row."
     },
     {
       "id": "story.sidebar-plan-progress",
