@@ -8,7 +8,7 @@ Suggestions show up in the web dashboard (homepage section, `/suggestions`, and 
 
 ## Without a plugin
 
-Any session can suggest work. Tell an agent, for example: "Look at this project and suggest up to three sessions worth starting next." It calls the `suggest_session` tool of AoE's MCP server, or you run `aoe suggest "<title>" --prompt "<prompt>" --reason "<why>"` (`--project` names a registered Project; `--id` makes a repeat replace the earlier suggestion). The suggestion appears under the **Agent** provider, which is on from the start, and stays across reloads and daemon restarts until you start or dismiss it. There is nothing to refresh: **Refresh** asks plugins only. The homepage section and the TUI's list (`S`) show a prompt to paste into a session until something is suggested.
+Any session can suggest work. Tell an agent, for example: "Look at this project and suggest up to three sessions worth starting next." It calls the `suggest_session` tool of AoE's MCP server, or you run `aoe suggest "<title>" --prompt "<prompt>" --reason "<why>"` (`--project` names a registered Project; `--id` makes a repeat replace the earlier suggestion). The suggestion appears under the **Agent** provider, which is on from the start, and stays across reloads and daemon restarts until you start or dismiss it. There is nothing to refresh: **Refresh** asks plugins only. `/suggestions` and the TUI's list (`S`) show a prompt to paste into a session until something is suggested; the homepage section stays hidden until then.
 
 Plugins add to this list; they do not replace it.
 
