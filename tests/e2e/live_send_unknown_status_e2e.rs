@@ -264,4 +264,24 @@ agent_detect_as = { offline-probe = "omp" }"#,
         launch,
         "live input must not relaunch the agent"
     );
+
+    // Same pane ID, same live session, but no agent. Live mode must end without
+    // requiring the user to type a probe into what is now a shell.
+    let respawn = h
+        .tmux()
+        .args(["respawn-pane", "-k", "-t", agent, "sh"])
+        .output()
+        .expect("replace the pinned agent with a shell");
+    assert!(
+        respawn.status.success(),
+        "{}",
+        String::from_utf8_lossy(&respawn.stderr)
+    );
+    h.wait_for_timeout("Live mode ended", Duration::from_secs(10));
+    let screen = h.capture_screen();
+    assert!(
+        screen.contains("original pane") && !screen.contains("LIVE"),
+        "{screen}"
+    );
+    assert!(h.capture_session_screen(other).contains(OTHER));
 }
