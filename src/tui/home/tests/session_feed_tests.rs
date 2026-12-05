@@ -1518,7 +1518,7 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
             5,
             Some("restarted-agent"),
             "test",
-            false,
+            true,
         ),
     ] {
         let mut env = create_test_env_with_sessions(1);

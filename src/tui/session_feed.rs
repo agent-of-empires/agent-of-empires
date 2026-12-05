@@ -597,10 +597,11 @@ struct PendingCreation {
 /// `crate::session::instance::pane_status`), which is exactly what an agent
 /// whose status adapter has not reported yet looks like; it is not evidence the
 /// pane is gone.
+/// An agent can report an Error and keep running, so its pane decides.
 fn status_allows_attachment(status: &str) -> bool {
     matches!(
         status,
-        "Running" | "Waiting" | "Idle" | "Starting" | "Unknown"
+        "Running" | "Waiting" | "Idle" | "Starting" | "Unknown" | "Error"
     )
 }
 
@@ -5187,10 +5188,9 @@ mod tests {
         assert!(prepared.result.try_recv().unwrap().is_ok());
     }
 
-    /// An agent whose screen the detector cannot classify keeps its pane alive
-    /// and alive-pane identity is what the receipt confirms, so the row must
-    /// attach instead of failing as a stale target. A stopped or failed row is
-    /// still refused.
+    /// An unclassified or failed agent can keep its pane alive, and alive-pane
+    /// identity is what the receipt confirms, so the row attaches instead of
+    /// failing as a stale target. A stopped row is still refused.
     #[test]
     fn ensure_agent_accepts_an_unclassified_status_only_with_the_same_live_pane() {
         use crate::session::PanePresence;
@@ -5198,7 +5198,9 @@ mod tests {
             ("Unknown", PanePresence::Alive, Some("agent-4"), 4, true),
             ("Idle", PanePresence::Alive, Some("agent-4"), 4, true),
             ("Stopped", PanePresence::Alive, Some("agent-4"), 4, false),
-            ("Error", PanePresence::Alive, Some("agent-4"), 4, false),
+            ("Error", PanePresence::Alive, Some("agent-4"), 4, true),
+            ("Error", PanePresence::Dead, Some("agent-4"), 4, false),
+            ("Error", PanePresence::Absent, Some("agent-4"), 4, false),
             ("Deleting", PanePresence::Alive, Some("agent-4"), 4, false),
             (
                 "Unknown",
