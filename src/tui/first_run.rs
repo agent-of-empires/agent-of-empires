@@ -65,12 +65,14 @@ where
 
 /// The setup record's answer for a handoff: the dashboard's first-run New Session form
 /// opens in `project_path`, unless that is the home folder, where it keeps its own default.
+/// A blank path clears an earlier answer.
 fn handoff_patch(project_path: &str, home: Option<&Path>) -> serde_json::Value {
-    let mut patch = serde_json::json!({ "welcome_seen": true });
-    if home != Some(Path::new(project_path)) {
-        patch["project_path"] = project_path.into();
-    }
-    patch
+    let sent = if home == Some(Path::new(project_path)) {
+        ""
+    } else {
+        project_path
+    };
+    serde_json::json!({ "welcome_seen": true, "project_path": sent })
 }
 
 /// The side effects of the browser handoff, so tests can stand in for the Daemon, the
@@ -215,12 +217,12 @@ mod tests {
     }
 
     #[test]
-    fn handoff_leaves_the_home_folder_out() {
+    fn handoff_clears_the_folder_for_the_home_folder() {
         let home = Path::new("/home/me");
-        for (folder, sent) in [("/home/me", None), ("/home/me/app", Some("/home/me/app"))] {
+        for (folder, sent) in [("/home/me", ""), ("/home/me/app", "/home/me/app")] {
             let patch = handoff_patch(folder, Some(home));
             assert_eq!(patch["welcome_seen"], true);
-            assert_eq!(patch.get("project_path").and_then(|p| p.as_str()), sent);
+            assert_eq!(patch["project_path"], sent);
         }
     }
 
