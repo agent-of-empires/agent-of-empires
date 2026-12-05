@@ -24,6 +24,7 @@ function field(
   widget: SettingsWidget,
   web_write: SettingsWebWritePolicy,
   profile_overridable = true,
+  web_tab?: string,
 ): SettingsFieldDescriptor {
   return {
     section,
@@ -36,17 +37,22 @@ function field(
     profile_overridable,
     validation: { rule: "none" },
     advanced: false,
+    web_tab,
   };
 }
 
 const SCHEMA: SettingsFieldDescriptor[] = [
   field("session", "live_send", { kind: "toggle" }, { policy: "allow" }, true),
   field("worktree", "auto_cleanup", { kind: "toggle" }, { policy: "allow" }, false),
-  field("security", "danger", { kind: "toggle" }, { policy: "requires_elevation", reason: "x" }),
+  field("skills", "auto_propagate", { kind: "toggle" }, { policy: "requires_elevation", reason: "x" }),
   field("acp", "replay", { kind: "select", options: [] }, { policy: "allow" }),
   field("session", "secret", { kind: "toggle" }, { policy: "local_only", reason: "x" }),
   field("telemetry", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
-  field("web", "auto_open_diff_pane", { kind: "toggle" }, { policy: "allow" }, false),
+  field("web", "auto_open_diff_pane", { kind: "toggle" }, { policy: "allow" }, false, "panels"),
+  field("web", "mobile_key_bar", { kind: "select", options: [] }, { policy: "allow" }, false, "terminal"),
+  field("serve", "funnel_port", { kind: "text" }, { policy: "allow" }),
+  field("plugin:demo", "api_url", { kind: "text" }, { policy: "allow" }),
+  field("status_hooks", "on_idle", { kind: "text" }, { policy: "allow" }),
 ];
 
 beforeEach(() => {
@@ -65,7 +71,7 @@ async function render(overrides: Partial<Parameters<typeof useSettingsCommands>[
   const hook = renderHook((args: Parameters<typeof useSettingsCommands>[0]) => useSettingsCommands(args), {
     initialProps: { open: true, readOnly: false, onOpenSettingsTab, ...overrides },
   });
-  await waitFor(() => expect(hook.result.current.length).toBe(6));
+  await waitFor(() => expect(hook.result.current.length).toBe(9));
   const action = (id: string) => hook.result.current.find((a) => a.id === id);
   await waitFor(() =>
     expect(action("setting:worktree.auto_cleanup")?.subtitle).toBe(
@@ -98,12 +104,25 @@ describe("useSettingsCommands", () => {
     await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ worktree: { auto_cleanup: false } }));
   });
 
+  it("keeps direct toggles for sections without a tab and skips their other fields", async () => {
+    vi.mocked(getSettingsSchema).mockResolvedValue([
+      field("status_hooks", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
+      field("status_hooks", "on_idle", { kind: "text" }, { policy: "allow" }),
+    ]);
+    vi.mocked(fetchSettings).mockResolvedValue({ status_hooks: { enabled: true } } as never);
+    const { result } = renderHook(() =>
+      useSettingsCommands({ open: true, readOnly: false, onOpenSettingsTab: vi.fn() }),
+    );
+    await waitFor(() => expect(result.current.map((a) => a.id)).toEqual(["setting:status_hooks.enabled"]));
+    expect(result.current[0].subtitle).toBe("On · Global");
+  });
+
   it("generates one Settings entry per writable field, omitting local_only", async () => {
     const { result } = await render();
     const ids = result.current.map((a) => a.id);
     expect(ids).toContain("setting:session.live_send");
     expect(ids).toContain("setting:worktree.auto_cleanup");
-    expect(ids).toContain("setting:security.danger");
+    expect(ids).toContain("setting:skills.auto_propagate");
     expect(ids).toContain("setting:acp.replay");
     expect(ids).not.toContain("setting:session.secret");
     expect(result.current.every((a) => a.group === "Settings")).toBe(true);
@@ -149,10 +168,17 @@ describe("useSettingsCommands", () => {
     const { onOpenSettingsTab, action } = await render();
     action("setting:acp.replay")?.perform();
     expect(onOpenSettingsTab).toHaveBeenCalledWith("structured-view");
-    action("setting:security.danger")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("security");
+    action("setting:web.mobile_key_bar")?.perform();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("terminal");
+    action("setting:skills.auto_propagate")?.perform();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("skills");
     action("setting:telemetry.enabled")?.perform();
     expect(onOpenSettingsTab).toHaveBeenCalledWith("telemetry");
+    action("setting:serve.funnel_port")?.perform();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("updates");
+    action("setting:plugin:demo.api_url")?.perform();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("plugins");
+    expect(action("setting:status_hooks.on_idle")).toBeUndefined();
     expect(updateSettings).not.toHaveBeenCalled();
   });
 

@@ -247,6 +247,7 @@ impl Session {
         let super::super::commands::PromptInput {
             blocks,
             attachments,
+            ..
         } = input;
         let shared = self.shared.clone();
         let native = self.control.is_some();

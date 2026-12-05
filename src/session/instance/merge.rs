@@ -19,6 +19,7 @@ impl Instance {
         self.ever_confirmed_present = prior.ever_confirmed_present;
         self.unknown_since = prior.unknown_since;
         self.detection = prior.detection;
+        self.settle_mode(prior.agent_mode.take(), ModeEvidence::Kept { pane: None });
         // The evidence describes the prior status; a skipped capture would keep this row's.
         if self.status != prior.status {
             self.detection.captured_at = None;
@@ -199,6 +200,10 @@ impl Instance {
         self.ever_confirmed_present = previous.ever_confirmed_present;
         self.unknown_since = previous.unknown_since;
         self.detection = previous.detection;
+        self.settle_mode(
+            previous.agent_mode.clone(),
+            ModeEvidence::Kept { pane: None },
+        );
         self.last_error = previous.last_error.clone();
         self.last_error_check = previous.last_error_check;
         self.last_error_evidence = previous.last_error_evidence.filter(|evidence| {
@@ -1173,6 +1178,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let launch_2_poller = running_poller(&before.id, "claude", Some(launch_2.clone()));
         let mut relaunched = restarted.clone();
@@ -1233,6 +1239,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         });
         let mut live = before.clone();
         live.agent_session_id = Some("peer-sid".to_string());
@@ -1859,6 +1866,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut poller = SessionPoller::new(
             format!("test-tmux-{}", inst.id),
@@ -1933,6 +1941,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut before = Instance::new("swapped-tool", "/tmp/swapped-tool");
         before.tool = "claude".to_string();

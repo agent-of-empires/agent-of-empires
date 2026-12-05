@@ -492,6 +492,7 @@ impl NativeSessionStore {
     pub(crate) fn retire_trash_reservation(&self, id: &str, generation: u64) -> Result<()> {
         self.settle_lifecycle_reservation(id, None, |row| {
             row.retire_trash_reservation_if_owned(generation, crate::time::Timestamp::now());
+            Ok(())
         })
     }
 
@@ -499,7 +500,7 @@ impl NativeSessionStore {
         &self,
         id: &str,
         lifecycle: Option<crate::session::StorageFlock>,
-        settle: impl FnOnce(&mut Instance),
+        settle: impl FnOnce(&mut Instance) -> Result<()>,
     ) -> Result<()> {
         // Cleanup must not depend on canonical adoption health.
         crate::migrations::ensure_schema_supported()?;
@@ -519,7 +520,7 @@ impl NativeSessionStore {
             transition.update_with_snapshot(&self.storage, |rows, _| {
                 if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
                     let previous = row.status;
-                    settle(row);
+                    settle(row)?;
                     status_changed = row.status != previous;
                 }
                 Ok(())
@@ -565,8 +566,10 @@ impl SessionStore for NativeSessionStore {
         generation: u64,
         lifecycle: Option<crate::session::StorageFlock>,
     ) -> Result<()> {
+        let birth_proven = release.probe_birth()?;
         self.settle_lifecycle_reservation(id, lifecycle, |row| {
-            release.apply(row, generation);
+            release.apply(row, generation, birth_proven);
+            Ok(())
         })
     }
 
@@ -595,6 +598,8 @@ impl SessionStore for NativeSessionStore {
                 };
                 let namespace = namespace.take();
                 let attempt = Arc::clone(&source);
+                let retry = matches!(release, crate::session::LifecycleRelease::IndeterminateLaunch(_));
+                let release = release.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let _namespace = (namespace, fresh_namespace);
                     attempt.0.release_lifecycle_reservation(&attempt.1, release, generation, None)
@@ -603,7 +608,7 @@ impl SessionStore for NativeSessionStore {
                     Ok(Ok(())) => break,
                     Ok(Err(error)) => {
                         tracing::warn!(target: "session.lifecycle", %error, "native reservation release failed");
-                        if !matches!(release, crate::session::LifecycleRelease::IndeterminateLaunch) {
+                        if !retry {
                             break;
                         }
                     }

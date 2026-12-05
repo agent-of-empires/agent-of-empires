@@ -1,7 +1,7 @@
 // Sidebar chrome: resize handle and compact rail, empty state, project headers, new-session tooltips, and row chips and actions.
 
 import type { Page } from "@playwright/test";
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, installDefaultMocks } from "./helpers/mockedTest";
 import { installSidebarMocks, threeSessionsInOneRepo, type MockSessionInput } from "./helpers/sidebarMocks";
 import { dragSidebarHandle, openMobileSidebar } from "./helpers/sidebar";
 import { iPhone13 } from "./helpers/viewports";
@@ -269,6 +269,7 @@ test("empty sidebar shows a hint that opens the wizard, and hides it once a sess
   await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
 
   await page.unrouteAll({ behavior: "ignoreErrors" });
+  await installDefaultMocks(page);
   await openSidebar(page, [{ id: "s-a", title: "alpha", project_path: "/tmp/repo", branch: "feature/a" }]);
   await expect(page.locator(ROW)).toHaveCount(1);
   await expect(page.getByTestId("sidebar-empty-state")).toHaveCount(0);

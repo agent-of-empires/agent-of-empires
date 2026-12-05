@@ -615,7 +615,13 @@ removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
-detection manifest from `tool`, then from `detect_as`.
+detection manifest from `tool`, then from `detect_as`. Rows may also carry `agent_mode`, the
+agent's mode as its detection manifest reads it from the mode line under the input box (for
+example `"auto mode on"`); it is omitted when the agent has no mode line, none is on screen, or the
+screen is not read for the session: a plugin reports its status, it is stopped, archived or
+structured, its container isn't running, or the agent has exited to a shell or its pane has died. A
+poll that skips an unchanged screen keeps the previous mode, unless the pane has died or is back at
+a shell. A command-override session keeps its mode at a shell while its pane lives.
 
 **Example**
 
@@ -1082,6 +1088,16 @@ epoch, with matching lifecycle generation, profile, and live terminal identity.
 A successful terminal restart can still have canonical status `Starting`.
 Clients must not wait for `Idle` as an additional attachment grant.
 
+An unproved terminal launch or readiness check can return HTTP `409` with
+`aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
+`observation_failed`, `stabilization_expired`, or `ownership_unproven`. This is
+not a ready target or a confirmed Agent exit. The response retains a mutation
+receipt when launch state was committed; no wake message or pending send is
+delivered. Clients validate any committed receipt before classifying this refusal,
+without requiring a response body. See
+[Native Session Resume](guides/session-resume.md#pinning-or-resetting-a-conversation)
+for preservation and inspection guidance.
+
 ## GET and PUT /api/sessions/{id}/file
 
 GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
@@ -1099,18 +1115,6 @@ Read-only and CityHall modes return 403. Escaping paths, binary files, and unver
 ## GET /api/sessions/{id}/diff/files and /diff/file
 
 Both take `?scope=` for what the working tree is compared against: `branch` (the default) is the merge-base with the session's diff base branch, and `uncommitted` is HEAD. Any other value is a `400`. `/diff/file` also takes `?path=` and, for a workspace session, `?repo=`.
-
-## Indeterminate terminal launch and readiness
-
-An unproved terminal launch or readiness check can return HTTP `409` with
-`aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
-`observation_failed`, `stabilization_expired`, or `ownership_unproven`. This is
-not a ready target or a confirmed Agent exit. The response retains a mutation
-receipt when launch state was committed; no wake message or pending send is
-delivered. Clients validate any committed receipt before classifying this refusal,
-without requiring a response body. See
-[Native Session Resume](guides/session-resume.md#pinning-or-resetting-a-conversation)
-for preservation and inspection guidance.
 
 A terminal resume or fresh-pinned readiness probe can return HTTP `409` with
 `aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
@@ -1401,6 +1405,36 @@ Set or clear the diff base override of a session or one of its workspace repos. 
 | `expected_generation` | omitted | Require the target's `diff_base_generation`; a mismatch returns `409 diff_base_superseded` without mutation. Omitted writes unconditionally. |
 
 Read the override and its generation as `base_branch_override` and `diff_base_generation` in the session response, and in each `workspace_repos` entry. `aoe session show --json` returns the same fields. The generation belongs to the target: the top-level value for a session without workspace repos, the repo's value for a workspace session. It starts at 0 and increases on every accepted write, including a clear and a repeat of the current value, so a client holding a token cannot overwrite a change that was made and reverted. `aoe session set-base --expected-generation <n>` applies the same rule, and both paths bump the same counter. A session in trash refuses the write with `409 session_trashed`.
+
+`GET /api/runtime/set-base-selection` resolves the original `identifier` within
+`profile` (the Daemon default if omitted) and selects the optional `repo`. The
+request requires the runtime epoch. The response's epoch and revision headers
+identify the snapshot used; its body contains only `profile`, `session_id`, `repo`,
+and `generation`. An unresolved session or profile returns `422 set_base_selection_refused`.
+
+`aoe session set-base` uses `POST /api/sessions/{id}/diff-base`. This route requires the
+runtime epoch, the selected `profile`, the original session `identifier`, and explicit
+`selected_repo` and `base_branch` fields. The identifier must still resolve to `{id}`.
+Set `selected_repo` to the resolved repo name, or `null` for the session-level
+override. A non-null `base_branch` must resolve on the Daemon's target checkout.
+Explicit `null` clears without consulting Git.
+In a multi-repo workspace, `repo` selects the member and `selected_repo` confirms
+the member selected in the snapshot. For example:
+
+```json
+{"profile":"main","identifier":"My session","repo":"api","selected_repo":"api","base_branch":"upstream/main","expected_generation":3}
+```
+
+Omit `repo` for implicit selection of a single member or a session without a workspace.
+
+The Daemon advertises support as `cli_set_base_selection` in its runtime info. The successful
+response carries an epoch and revision plus the committed session ID, title, repo,
+override and target generation. Repo selection refusals return `400 set_base_repo_refused`;
+an identity mismatch, a selected session that moved to another profile, an implicit
+selection that became ambiguous, or a stale generation returns `409 diff_base_superseded`.
+Both codes include a typed `reason`. The PATCH route does not validate Git refs.
+The POST rejects unknown fields. Its receipt must advance the selected target's
+generation, even when `expected_generation` is omitted.
 
 ## Explicit structured worker stop
 

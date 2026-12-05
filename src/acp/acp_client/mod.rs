@@ -874,11 +874,26 @@ impl AcpClient {
     pub fn fake_for_test_cmd_recording(
         session_id: AcpSessionId,
     ) -> (Self, EventSender, Arc<std::sync::Mutex<Vec<&'static str>>>) {
+        Self::fake_for_test_cmd_recording_with_prompts(session_id, Arc::default())
+    }
+
+    /// [`Self::fake_for_test_cmd_recording`] that also appends each prompt's text to `prompts`.
+    #[cfg(test)]
+    pub fn fake_for_test_cmd_recording_with_prompts(
+        session_id: AcpSessionId,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (Self, EventSender, Arc<std::sync::Mutex<Vec<&'static str>>>) {
         let cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = cmds.clone();
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
             let name = match cmd {
-                ClientCmd::Prompt(_) => "prompt",
+                ClientCmd::Prompt(input) => {
+                    prompts
+                        .lock()
+                        .expect("prompt record mutex")
+                        .push(steer::first_text_block(&input.blocks));
+                    "prompt"
+                }
                 ClientCmd::InitialPromptIntent(_) => "initial_prompt_intent",
                 ClientCmd::Cancel => "cancel",
                 ClientCmd::CancelInitialPrompt { .. } => "cancel_initial_prompt",
@@ -1623,6 +1638,39 @@ impl AcpClient {
         Ok(())
     }
 
+    /// Attachments follow the text block, which an attachment-only prompt
+    /// omits. Callers gate kinds on the agent's prompt capabilities (#1000).
+    pub async fn send_prompt(
+        &self,
+        text: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<(), AcpError> {
+        self.send_prompt_as(text, text, attachments).await
+    }
+
+    /// Sends the augmented text while keeping the original for retry.
+    pub async fn send_prompt_as(
+        &self,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<(), AcpError> {
+        self.ensure_established()?;
+        if self.cmd_tx.is_none() {
+            return Err(AcpError::NotRunning);
+        }
+        self.send_cmd(
+            ClientCmd::Prompt(PromptInput {
+                blocks: Self::prompt_blocks(text, attachments),
+                attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+                original: (original != text).then(|| original.to_string()),
+            }),
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
     fn prompt_blocks(text: &str, attachments: &[AttachmentBlob]) -> Vec<ContentBlock> {
         use base64::Engine as _;
         let mut blocks = Vec::with_capacity(1 + attachments.len());
@@ -1702,6 +1750,7 @@ impl AcpClient {
                 input: PromptInput {
                     blocks: Self::prompt_blocks(text, attachments),
                     attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+                    original: None,
                 },
             }),
             scope: None,
@@ -1794,30 +1843,6 @@ impl AcpClient {
         self.send_cmd(ClientCmd::CancelInitialPrompt { id, expected }, None)
             .await?;
         Ok(InitialPromptCancellation::Issued)
-    }
-
-    /// Attachments follow the text block, which an attachment-only prompt
-    /// omits. Callers gate kinds on the agent's prompt capabilities (#1000).
-    pub async fn send_prompt(
-        &self,
-        text: &str,
-        attachments: &[AttachmentBlob],
-    ) -> Result<(), AcpError> {
-        self.ensure_established()?;
-        if self.cmd_tx.is_none() {
-            return Err(AcpError::NotRunning);
-        }
-        let blocks = Self::prompt_blocks(text, attachments);
-
-        self.send_cmd(
-            ClientCmd::Prompt(PromptInput {
-                blocks,
-                attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
-            }),
-            None,
-        )
-        .await
-        .map(|_| ())
     }
 
     /// Best-effort `session/cancel`; Ok even with no turn in flight.

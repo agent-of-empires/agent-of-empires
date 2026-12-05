@@ -1131,6 +1131,71 @@ pub struct UpdateDiffBaseBody {
     pub expected_generation: Option<u64>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetBaseBody {
+    pub profile: String,
+    pub identifier: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub selected_repo: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub base_branch: Option<String>,
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct SetBaseSelectionQuery {
+    #[serde(default)]
+    pub profile: String,
+    pub identifier: String,
+    pub repo: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SetBaseSelection {
+    pub profile: String,
+    pub session_id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub repo: Option<String>,
+    pub generation: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum SetBaseRefusal {
+    RepoNotApplicable,
+    UnknownRepo { available: Vec<String> },
+    RepoRequired { available: Vec<String> },
+    TargetChanged,
+    GenerationMismatch { expected: u64, actual: u64 },
+}
+
+impl SetBaseRefusal {
+    pub fn code(&self) -> crate::ApiErrorCode {
+        match self {
+            Self::RepoNotApplicable | Self::UnknownRepo { .. } | Self::RepoRequired { .. } => {
+                crate::ApiErrorCode::SetBaseRepoRefused
+            }
+            Self::TargetChanged | Self::GenerationMismatch { .. } => {
+                crate::ApiErrorCode::DiffBaseSuperseded
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SetBaseOutcome {
+    pub session_id: String,
+    pub title: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub repo: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub base_branch: Option<String>,
+    pub generation: u64,
+}
+
 /// Missing fields preserve overrides; null restores inherited defaults.
 #[derive(Serialize, Deserialize, Default)]
 pub struct UpdateNotificationsBody {
@@ -1422,6 +1487,10 @@ pub struct SessionResponse {
     /// session has no alias of its own.
     #[serde(default)]
     pub detect_as: String,
+    /// The agent's mode as its detection manifest reads it off the screen, such as Claude
+    /// Code's "auto mode on". Absent when the agent has no mode line or it isn't on screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_mode: Option<String>,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -1866,9 +1935,10 @@ mod tests {
         assert_eq!(row.view, crate::View::Terminal);
         assert_eq!(row.acp_worker_state, AcpWorkerState::Absent);
         assert_eq!(row.acp_worker_start, None);
-        assert!(!serde_json::to_string(&row)
-            .unwrap()
-            .contains("acp_worker_start"));
+        assert_eq!(row.agent_mode, None);
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(!json.contains("acp_worker_start"));
+        assert!(!json.contains("agent_mode"));
         assert!(!row.cleanup_defaults.delete_to_trash);
         assert!(row.workspace_repos.is_empty());
         assert_eq!(row.context_resume, None);

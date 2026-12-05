@@ -328,7 +328,7 @@ mod migrated_tui_identity_tests {
 
     fn skip_if_no_tmux() -> bool {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return true;
         }
         false
@@ -930,6 +930,7 @@ mod tests {
                 },
                 capture: None,
                 container: None,
+                container_cwd: None,
             })
         };
         let mut live = Instance::new("swapped", "/tmp/swapped");

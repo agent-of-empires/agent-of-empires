@@ -1049,6 +1049,7 @@ async fn committed_structured_purge_releases_admission_exclusion_before_retireme
 #[serial_test::serial]
 async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -1136,6 +1137,7 @@ async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyh
 #[serial_test::serial]
 async fn an_always_yolo_agent_records_yolo_mode_whatever_the_request_says() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -1229,6 +1231,7 @@ async fn an_always_yolo_agent_records_yolo_mode_whatever_the_request_says() -> a
 #[serial_test::serial]
 async fn a_workspace_keeps_its_launch_repo_agent_detect_as() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -1617,6 +1620,7 @@ async fn trash_preserves_idempotency_and_rejects_stale_generations_or_profiles(
 #[serial_test::serial]
 async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     for restore_first in [false, true] {
@@ -1690,6 +1694,7 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
 #[serial_test::serial]
 async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -2476,6 +2481,7 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
     use std::time::Duration;
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -3104,6 +3110,7 @@ async fn access_refuses_a_trashed_row_with_its_own_code() -> anyhow::Result<()> 
 async fn archive_and_trash_receipts_discard_killed_auxiliary_observations() -> anyhow::Result<()> {
     use crate::session::{AuxiliaryTarget, PanePresence};
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     for archive in [true, false] {
@@ -5729,7 +5736,7 @@ async fn list_sessions_advertises_the_running_agents_reset_command() {
         c.session
             .agent_clear_alias
             .insert("bridge".into(), "/new".into());
-        c.acp.default_agent = "bridge".into();
+        c.acp.default_agent = Some("bridge".into());
         c.session
             .agent_acp_cmd
             .insert("cursor".into(), "cursor-bridge acp".into());
@@ -7225,35 +7232,67 @@ fn session_response_flags_a_working_directory_outside_any_repository() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn diff_base_patch_is_conditional_on_the_generation_shared_with_the_cli() -> anyhow::Result<()>
-{
+async fn diff_base_patch_is_conditional_on_the_generation_shared_with_post() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, SetBaseRefusal, RUNTIME_EPOCH_HEADER};
+    use tower::ServiceExt;
+
     let _guard = crate::session::test_support::isolate_app_dir();
     crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
     crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
     let mut row = Instance::new("diff base", "/tmp/diff-base");
     row.source_profile = "receipt".into();
     let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
     let storage = Storage::new("receipt", state.file_watch.clone())?;
     storage.update(|rows, _| {
         rows.push(row);
         Ok(())
     })?;
+    let moved = Storage::new("moved-receipt", state.file_watch.clone())?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
 
+    let snapshot = state.runtime.publish(&state).await?;
+    let epoch = &snapshot.value.cursor.epoch;
+    let app = crate::server::test_support::build_router_for_test(state);
+    let request = |method: &str, path: String, body: serde_json::Value| {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header(RUNTIME_EPOCH_HEADER, epoch)
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ))
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
+    };
     let patch = |id: String, base: Option<&str>, expected: Option<u64>| {
-        let state = state.clone();
-        let body = UpdateDiffBaseBody {
-            base_branch: base.map(str::to_string),
-            repo: None,
-            expected_generation: expected,
-        };
-        async move {
-            update_session_diff_base(State(state), Path(id), Ok(Json(body)))
-                .await
-                .into_response()
-        }
+        request(
+            "PATCH",
+            format!("/api/sessions/{id}/diff-base"),
+            serde_json::json!({"base_branch": base, "expected_generation": expected}),
+        )
+    };
+    let post = |base: Option<&str>, expected: u64| {
+        request(
+            "POST",
+            format!("/api/sessions/{id}/diff-base"),
+            serde_json::json!({
+                "profile": "receipt", "identifier": id, "selected_repo": null,
+                "base_branch": base, "expected_generation": expected,
+            }),
+        )
     };
     let stored = || -> anyhow::Result<(Option<String>, u64)> {
         let rows = storage.load()?;
@@ -7275,11 +7314,23 @@ async fn diff_base_patch_is_conditional_on_the_generation_shared_with_the_cli() 
     assert_eq!(body["diff_base_generation"], 2);
     assert_eq!(stored()?, (Some("develop".into()), 2));
 
-    // The CLI path writes through the same function, so a pending token goes stale.
-    storage.update(|rows, _| {
-        crate::session::diff_base::apply_diff_base_update(rows, &id, None, None, Some(2))?;
-        Ok(())
-    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let stale_post = post(None, 1).await;
+    assert_eq!(stale_post.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale_post.headers()[crate::daemon::ERROR_CODE_HEADER],
+        ApiErrorCode::DiffBaseSuperseded.as_str()
+    );
+    let refusal = axum::body::to_bytes(stale_post.into_body(), 8192).await?;
+    assert_eq!(
+        serde_json::from_slice::<SetBaseRefusal>(&refusal)?,
+        SetBaseRefusal::GenerationMismatch {
+            expected: 1,
+            actual: 2
+        }
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(post(None, 2).await.status(), StatusCode::OK);
     let before = std::fs::read(storage.sessions_path())?;
     let response = patch(id.clone(), Some("release"), Some(2)).await;
     let response = assert_response_status(response, StatusCode::CONFLICT, "stale token").await;
@@ -7303,18 +7354,42 @@ async fn diff_base_patch_is_conditional_on_the_generation_shared_with_the_cli() 
     let response = patch("missing".into(), Some("x"), None).await;
     assert_response_status(response, StatusCode::NOT_FOUND, "missing session").await;
 
-    storage.update(|rows, _| {
+    let response = request(
+        "PATCH",
+        format!("/api/sessions/{id}"),
+        serde_json::json!({"profile": "moved-receipt"}),
+    )
+    .await;
+    assert_response_status(response, StatusCode::OK, "profile move").await;
+    assert!(storage.load()?.is_empty());
+    assert_eq!(moved.load()?[0].id, id);
+    let before = std::fs::read(moved.sessions_path())?;
+    for base in [None, Some("HEAD")] {
+        let response = post(base, 4).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::DiffBaseSuperseded.as_str()
+        );
+        let refusal = axum::body::to_bytes(response.into_body(), 8192).await?;
+        assert_eq!(
+            serde_json::from_slice::<SetBaseRefusal>(&refusal)?,
+            SetBaseRefusal::TargetChanged
+        );
+    }
+    assert_eq!(std::fs::read(moved.sessions_path())?, before);
+    moved.update(|rows, _| {
         rows[0].trash();
         Ok(())
     })?;
-    let before = std::fs::read(storage.sessions_path())?;
+    let before = std::fs::read(moved.sessions_path())?;
     let response = patch(id.clone(), Some("x"), None).await;
     let response = assert_response_status(response, StatusCode::CONFLICT, "trashed").await;
     assert_eq!(
         response.headers()[crate::daemon::ERROR_CODE_HEADER],
         crate::daemon::ApiErrorCode::SessionTrashed.as_str()
     );
-    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(std::fs::read(moved.sessions_path())?, before);
     Ok(())
 }
 
@@ -10041,6 +10116,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
         .output()
         .is_ok_and(|output| output.status.success())
     {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let home = crate::session::test_support::isolate_app_dir();
@@ -10257,7 +10333,7 @@ async fn start_rechecks_the_stored_row() {
 #[serial_test::serial]
 async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
-        eprintln!("tmux not available; skipping");
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -10285,10 +10361,10 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
             "cat",
         ])
         .status();
-    if !created.map(|status| status.success()).unwrap_or(false) {
-        eprintln!("tmux new-session failed; skipping");
-        return;
-    }
+    assert!(
+        created.map(|status| status.success()).unwrap_or(false),
+        "tmux new-session failed"
+    );
     let _pane_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.clone());
     let pane_id = crate::tmux::test_helpers::only_pane_id(&pane);
     crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "cat");
@@ -10426,7 +10502,7 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
 #[serial_test::serial]
 async fn send_refuses_a_live_pane_a_peer_shelved() {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
-        eprintln!("tmux not available; skipping");
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -10448,10 +10524,10 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         let created = crate::tmux::tmux_command()
             .args(["new-session", "-d", "-s", &pane, "sleep", "60"])
             .status();
-        if !created.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("tmux new-session failed; skipping");
-            return;
-        }
+        assert!(
+            created.map(|s| s.success()).unwrap_or(false),
+            "tmux new-session failed"
+        );
         crate::tmux::refresh_session_cache();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
 

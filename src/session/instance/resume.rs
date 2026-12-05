@@ -48,11 +48,41 @@ pub(crate) struct PreparedLaunchReservation {
     pub(crate) start_admission: Option<NativeStartAdmission>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("Indeterminate launch is pending durable finalization: {cause}")]
 pub(crate) struct LaunchFinalizationPending {
     pub(crate) generation: u64,
     pub(crate) cause: LaunchIndeterminateCause,
+    evidence: std::sync::Arc<(Instance, LaunchProbe, Option<LaunchSandboxSnapshot>)>,
+}
+
+impl LaunchFinalizationPending {
+    pub(crate) fn probe_birth(&self) -> Result<bool> {
+        let (_, probe, _) = self.evidence.as_ref();
+        let Some(pane) = probe.pane.as_ref() else {
+            return Ok(false);
+        };
+        Ok(crate::tmux::utils::probe_owned_pane(
+            &probe.tmux_session,
+            pane,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )?
+        .is_some_and(|observed| observed.state == crate::tmux::utils::PaneProbe::Alive))
+    }
+
+    pub(crate) fn apply(&self, row: &mut Instance, birth_proven: bool) {
+        if !row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, self.generation) {
+            return;
+        }
+        let (source, probe, sandbox_prior) = self.evidence.as_ref();
+        source.apply_indeterminate_launch(
+            row,
+            self.generation,
+            &probe.expected,
+            sandbox_prior.as_ref(),
+            birth_proven,
+        );
+    }
 }
 /// Finite launch observations safe to expose without tmux diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +207,7 @@ enum ProbeResult {
 }
 
 /// Transient proof captured at physical launch, before publication can adopt peer state.
+#[derive(Debug, Clone)]
 pub(crate) struct LaunchProbe {
     pub(super) tmux_session: String,
     pub(super) pane: Option<std::sync::Arc<LegacyToolObservation>>,
@@ -188,6 +219,7 @@ pub(super) struct LaunchFailure {
     pub(super) born: Option<(LaunchProbe, ConversationState)>,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct LaunchSandboxSnapshot {
     pub(super) container_name: String,
     pub(super) container_id: Option<String>,
@@ -214,6 +246,11 @@ const RESUME_PROBE_POLL: std::time::Duration = std::time::Duration::from_millis(
 /// fully attachable for the duration so the cost is purely in the synchronous
 /// restart path's latency, not in agent responsiveness afterward.
 const RESUME_PROBE_POST_SHELL_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// How long a sandboxed resume is watched for its agent dying, when its screen can read idle. Its
+/// pane runs `docker exec`, never a shell, so the post-shell grace would start with the pane,
+/// before the agent in the container has read its session id.
+const RESUME_PROBE_CONTAINER_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Instance {
     pub(crate) fn observe_native_pane(
@@ -342,7 +379,11 @@ impl Instance {
         let session = crate::tmux::Session::from_name(&probe.tmux_session);
         #[cfg(test)]
         let max = tests::probe_max(max);
-        let deadline = std::time::Instant::now() + max;
+        let started_at = std::time::Instant::now();
+        let mut deadline = started_at + max;
+        let mut watch_screen = self.is_sandboxed();
+        #[cfg(test)]
+        let mut past_host_grace = false;
         let mut first_post_shell = None;
         if let Err(cause) = self.fence_launch_probe(storage, generation, probe) {
             return ProbeResult::Indeterminate(cause);
@@ -373,7 +414,49 @@ impl Instance {
                 PaneProbe::Alive => {}
             }
             let now = std::time::Instant::now();
-            if !shell {
+            if watch_screen {
+                match self.screen_reads_idle(&session, &pane.identity.pane_id) {
+                    Some(idle) => {
+                        deadline = started_at + RESUME_PROBE_CONTAINER_MAX;
+                        #[cfg(test)]
+                        if !past_host_grace
+                            && now.duration_since(started_at) >= RESUME_PROBE_POST_SHELL_GRACE
+                        {
+                            past_host_grace = true;
+                            tests::container_probe_past_host_grace(&session);
+                        }
+                        if idle && !shell {
+                            match crate::tmux::utils::probe_owned_pane(
+                                session.name(),
+                                pane,
+                                &command_deadline,
+                            ) {
+                                Ok(Some(observation))
+                                    if observation.state == PaneProbe::Alive
+                                        && !observation.shell =>
+                                {
+                                    #[cfg(test)]
+                                    tests::container_probe_read_idle();
+                                    return match self.fence_launch_probe(storage, generation, probe)
+                                    {
+                                        Ok(()) => ProbeResult::Alive,
+                                        Err(cause) => ProbeResult::Indeterminate(cause),
+                                    };
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
+                                    return ProbeResult::Indeterminate(
+                                        LaunchIndeterminateCause::OwnershipUnproven,
+                                    )
+                                }
+                                Err(error) => return self.indeterminate_probe(error),
+                            }
+                        }
+                    }
+                    None => watch_screen = false,
+                }
+            }
+            if !watch_screen && !shell {
                 #[cfg(test)]
                 let entered_post_shell = first_post_shell.is_none();
                 let started = *first_post_shell.get_or_insert(now);
@@ -393,7 +476,7 @@ impl Instance {
             if now >= deadline {
                 return ProbeResult::Indeterminate(LaunchIndeterminateCause::StabilizationExpired);
             }
-            std::thread::sleep(poll.min(deadline.saturating_duration_since(now)));
+            std::thread::sleep(poll);
         }
     }
 
@@ -684,7 +767,17 @@ impl Instance {
         }
         self.last_error_check = Some(std::time::Instant::now());
         self.release_indeterminate_launch(storage, generation, probe, sandbox_prior)
-            .map_err(|error| error.context(LaunchFinalizationPending { generation, cause }))?;
+            .map_err(|error| {
+                error.context(LaunchFinalizationPending {
+                    generation,
+                    cause,
+                    evidence: std::sync::Arc::new((
+                        self.clone(),
+                        probe.clone(),
+                        sandbox_prior.cloned(),
+                    )),
+                })
+            })?;
         Ok(StartOutcome::Indeterminate { cause })
     }
     pub(crate) fn capture_before_restart_in(
@@ -697,13 +790,11 @@ impl Instance {
     fn capture_before_restart_with_selection(
         &mut self,
         storage: &dyn crate::session::SessionStore,
-        mut selection: Option<&mut [u8; 32]>,
+        selection: Option<&mut [u8; 32]>,
     ) -> Result<()> {
         self.recovered_fork_child = None;
         let awaited = self.conversation_state().awaits_fork_child();
-        let captured = self
-            .stop_and_flush_poller_lifecycle_locked(storage, selection.as_deref_mut())
-            .and_then(|()| self.capture_omp_before_restart(storage, selection));
+        let captured = self.stop_and_flush_poller_lifecycle_locked(storage, selection);
         self.note_recovered_fork_child(awaited);
         captured
     }
@@ -1639,6 +1730,7 @@ mod tests {
     fn fresh_publication_keeps_the_durable_cas_baseline() {
         use crate::session::instance::test_helpers::write_sidecar;
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1667,6 +1759,7 @@ mod tests {
             binding,
             capture: Some(CaptureContext::Hooks(directory.join(leaf.as_ref()))),
             container: None,
+            container_cwd: None,
         });
         let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
         storage
@@ -1738,6 +1831,7 @@ mod tests {
             only_pane_id, pane_field, wait_for_pane_command, TmuxTestSession,
         };
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1826,6 +1920,7 @@ mod tests {
             only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2122,9 +2217,221 @@ mod tests {
             "account swap must consume target store"
         );
     }
+    /// A sandboxed resume is watched past the host's 2 s grace until its agent's screen reads
+    /// idle. Each fake lives until the test ends it, so rows assert order, not timing: the
+    /// sandboxed agent dies only once the probe has watched past the host's grace.
+    #[test]
+    #[serial]
+    fn a_sandboxed_resume_is_watched_until_its_screen_reads_idle() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        const LIVES: &str = "exec cat";
+        const PROMPT: &str = "printf '%s\\n%s\\n%s\\n' ──────── '❯ ' ────────; exec cat";
+        // (script, sandboxed, end the agent once the probe is past the host grace, want, whether the
+        // probe accepted an idle screen rather than waiting out its deadline, a pinned fresh launch)
+        for (script, sandboxed, end_past_grace, want, read_idle, pinned) in [
+            (LIVES, true, true, ProbeResult::Dead, false, false),
+            (LIVES, false, false, ProbeResult::Alive, false, false),
+            (PROMPT, true, false, ProbeResult::Alive, true, false),
+            (LIVES, true, true, ProbeResult::Dead, false, true),
+        ] {
+            READ_IDLE.with(|seen| seen.set(false));
+            let mut inst = Instance::new("probe-idle", "/tmp");
+            inst.tool = "claude".to_string();
+            if sandboxed {
+                inst.sandbox_info = Some(crate::session::SandboxInfo {
+                    provider: None,
+                    enabled: true,
+                    container_id: None,
+                    image: "alpine".to_string(),
+                    container_name: "probe-idle".to_string(),
+                    extra_env: None,
+                    custom_instruction: None,
+                    before_start_env: Vec::new(),
+                    before_start_hook_env: Vec::new(),
+                    container_workdir: None,
+                });
+            }
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+            let storage = crate::session::Storage::new_unwatched("default").unwrap();
+            inst.source_profile = "default".into();
+            storage
+                .update(|rows, _| {
+                    rows.push(inst.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let generation = inst
+                .acquire_lifecycle_reservation(
+                    &storage,
+                    LifecycleOperation::Launch,
+                    Some(Status::Starting),
+                )
+                .unwrap();
+            let pane = crate::tmux::Session::from_name(&name)
+                .create_with_size_env_and_container_env(
+                    "/tmp",
+                    Some(script),
+                    Some((80, 24)),
+                    "default",
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .expect("capture the launched pane");
+            let probe = LaunchProbe {
+                tmux_session: name,
+                pane: Some(pane.into()),
+                expected: inst.conversation_state(),
+            };
+            let ended = std::rc::Rc::new(std::cell::Cell::new(false));
+            if end_past_grace {
+                let ended = ended.clone();
+                let observer: PostShellCallback = Box::new(move |session| {
+                    // EOF on the tty ends `cat`, so the pane dies.
+                    assert!(crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", session.name(), "C-d"])
+                        .status()
+                        .unwrap()
+                        .success());
+                    ended.set(true);
+                });
+                PAST_GRACE_OBSERVER.with(|slot| *slot.borrow_mut() = Some(observer));
+            }
+            let probed = if pinned {
+                match inst.probe_pinned_fresh_launch(
+                    "11111111-2222-3333-8444-555555555555",
+                    &storage,
+                    generation,
+                    &probe,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        assert!(
+                            error.to_string().contains("exited immediately"),
+                            "{error:#}"
+                        );
+                        ProbeResult::Dead
+                    }
+                }
+            } else {
+                inst.probe_settle(
+                    &storage,
+                    generation,
+                    &probe,
+                    RESUME_PROBE_MAX,
+                    RESUME_PROBE_POLL,
+                )
+            };
+            assert_eq!(
+                probed, want,
+                "{script} sandboxed={sandboxed} pinned={pinned}"
+            );
+            assert_eq!(
+                ended.get(),
+                end_past_grace,
+                "{script} sandboxed={sandboxed}"
+            );
+            assert_eq!(
+                READ_IDLE.with(std::cell::Cell::get),
+                read_idle,
+                "{script} sandboxed={sandboxed}: idle accepted"
+            );
+            PAST_GRACE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    /// The container watch runs only for an agent whose screen can read idle; for any other it
+    /// could end only at its deadline. Deadline zero, so a watch polls once and nothing is timed.
+    #[test]
+    #[serial]
+    fn a_sandboxed_resume_is_watched_only_where_its_screen_can_read_idle() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        const CONFIGURED: &str = "configured-rules-probe";
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take(CONFIGURED);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Running,
+            contains: Some("never-on-screen".to_string()),
+            regex: None,
+        }];
+        crate::tmux::status_rules::install_from_config(CONFIGURED, &config);
+        // (tool, profile, watched)
+        let rows = [
+            ("antigravity", "", false),
+            ("copilot", "", false),
+            ("droid", "", false),
+            ("gemini", "", false),
+            ("omp", "", false),
+            ("opencode", "", false),
+            ("pi", "", false),
+            ("qwen", "", false),
+            ("vibe", "", false),
+            ("claude", CONFIGURED, false),
+            ("claude", "", true),
+            ("codex", "", true),
+            ("cursor", "", true),
+            ("hermes", "", true),
+        ];
+        let mut wrong = Vec::new();
+        for (tool, profile, watched) in rows {
+            READ_IDLE.with(|seen| seen.set(false));
+            let mut inst = Instance::new("probe-idle", "/tmp");
+            inst.tool = tool.to_string();
+            inst.source_profile = profile.to_string();
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+            let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"]
+                .map(String::from)
+                .into();
+            args.extend(["sh".to_string(), "-c".to_string(), "exec cat".to_string()]);
+            crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+            crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
+            assert!(crate::tmux::tmux_command()
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+            crate::tmux::refresh_session_cache();
+            let pane = crate::tmux::first_pane_id(&name).unwrap();
+            let probe = inst.screen_reads_idle(&crate::tmux::Session::from_name(&name), &pane);
+            let read_idle = READ_IDLE.with(std::cell::Cell::get);
+            if probe.is_some() != watched || read_idle {
+                wrong.push(format!(
+                    "{tool} {profile:?}: {probe:?}, read idle {read_idle}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "wrongly watched: {wrong:#?}");
+    }
+
     type PostShellCallback = Box<dyn FnOnce(&crate::tmux::Session)>;
     thread_local! {
         static POST_SHELL_OBSERVER: std::cell::RefCell<Option<PostShellCallback>> = const { std::cell::RefCell::new(None) };
+        static PAST_GRACE_OBSERVER: std::cell::RefCell<Option<PostShellCallback>> = const { std::cell::RefCell::new(None) };
+        static READ_IDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn container_probe_read_idle() {
+        READ_IDLE.with(|seen| seen.set(true));
+    }
+
+    pub(super) fn container_probe_past_host_grace(session: &crate::tmux::Session) {
+        let observer = PAST_GRACE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        if let Some(observer) = observer {
+            observer(session);
+        }
     }
 
     thread_local! {
@@ -3373,7 +3680,7 @@ mod tests {
     #[serial]
     fn resume_fallback_marks_failed_and_preserves_sid_instead_of_launching_fresh() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // (sid, fake agent): one dies on any launch; one would live, but only without the stale
@@ -3447,7 +3754,7 @@ mod tests {
     #[serial]
     fn moved_known_default_restart_probes_sid_without_rebinding_history() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let temp = tempdir().unwrap();
@@ -3521,6 +3828,7 @@ mod tests {
     #[serial]
     fn restart_policy_honors_opt_out_and_prior_probe_failure() {
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let temp = tempdir().unwrap();
@@ -4285,6 +4593,7 @@ exec sleep 60
     #[serial]
     fn explicit_fresh_after_failed_resume_requires_durable_conversation_publication() {
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -4403,7 +4712,7 @@ exec sleep 60
     #[serial]
     fn stale_probe_failed_sid_is_not_retried_on_next_attempt() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -4500,7 +4809,7 @@ exec sleep 60
     #[serial]
     fn resume_failed_fires_when_pane_dies_inside_post_shell_grace_window() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -5502,29 +5811,12 @@ exec sleep 60
                     let birth = crate::process::process_birth_identity(pid).unwrap().unwrap();
                     assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
                     assert!(!callback_input.exists(), "confirmation must not inject Native input");
-                    let mut selection = with_witness.then(|| row.native_preparation_selection().unwrap());
-                    let confirmation = Instance::persist_omp_pin_confirmation(
-                        &storage,
-                        &row.id,
-                        SID,
-                        &metadata.launch_id,
-                        selection.as_mut(),
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        confirmation.outcome,
-                        crate::session::instance::sid_persist::SidWrite::Applied
-                    );
-                    assert_eq!(
-                        storage.load().unwrap()[0].resume_intent,
-                        ResumeIntent::Default
-                    );
-                    let confirmed = storage.load().unwrap().remove(0);
-                    assert_eq!(confirmed.resume_binding, row.resume_binding,
-                        "confirmation consumes only the pin intent, not its durable context");
-                    if let Some(selection) = selection {
-                        assert_eq!(selection, confirmed.native_preparation_selection().unwrap());
-                    }
+                    storage
+                        .update(|rows, _| {
+                            rows[0].resume_intent = ResumeIntent::Default;
+                            Ok(())
+                        })
+                        .unwrap();
                     storage
                         .update(|rows, _| {
                             let row = rows
@@ -5630,10 +5922,11 @@ exec sleep 60
                     ),
                 )
                 .unwrap();
-                let mut observation = crate::session::poller::SessionIdObservation::omp(
-                    PEER_SID.into(),
-                    instance.omp_capture_generation.clone().unwrap(),
-                );
+                let mut observation =
+                    crate::session::poller::SessionIdObservation::instance_sidecar(
+                        PEER_SID.into(),
+                        None,
+                    );
                 observation.scope_to(active.binding.clone());
                 observation.execution = Some(active.clone());
                 observation.transcript_path = Some(next_path);
@@ -5754,6 +6047,7 @@ exec sleep 60
                 binding: inst.resolve_native_execution(None).unwrap().binding,
                 capture: Some(CaptureContext::Hooks(dir.join(leaf.as_ref()))),
                 container: None,
+                container_cwd: None,
             });
             dir
         });

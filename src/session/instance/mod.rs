@@ -26,13 +26,11 @@ use crate::session::poller::SessionPoller;
 use crate::tmux;
 
 use crate::session::capture::{
-    capture_omp_session_id, codex_poll_fn_sandboxed_store, gemini_poll_fn_sandboxed_store,
-    generate_session_uuid, hermes_poll_fn_sandboxed_store, is_valid_session_id,
-    kimi_poll_fn_sandboxed_store, omp_host_routing_environment, omp_poll_fn, omp_poll_fn_sandboxed,
-    omp_sandbox_launch_marker, prime_agent_poll_fn_sandboxed, reject_omp_secret_args,
-    resolve_omp_store_layout, try_capture_omp_session_id_in_container,
-    validate_omp_capture_metadata, validated_session_id, OmpCaptureMetadata, OmpCapturePlan,
-    OmpCliCaptureOptions, OmpStoreKind, PrimeRootPublication,
+    codex_poll_fn_sandboxed_store, gemini_poll_fn_sandboxed_store, generate_session_uuid,
+    hermes_poll_fn_sandboxed_store, is_valid_session_id, kimi_poll_fn_sandboxed_store,
+    omp_host_routing_environment, omp_sandbox_launch_marker, prime_agent_poll_fn_sandboxed,
+    reject_omp_secret_args, validated_session_id, OmpCaptureMetadata, OmpCapturePlan,
+    OmpCliCaptureOptions, PrimeRootPublication,
 };
 mod accessors;
 pub(crate) use accessors::generate_id;
@@ -55,11 +53,13 @@ pub use execution::{
 mod flags;
 mod hooks;
 pub(crate) use hooks::HostHookApprovalRequired;
-pub(crate) use status_update::CAPTURE_FAILED_RULE;
+pub(crate) use status_update::{ModeEvidence, CAPTURE_FAILED_RULE};
 mod identity_sidecar;
 mod kill;
 mod last_error;
 mod launch_command;
+#[cfg(test)]
+pub(crate) mod persisted_sample;
 mod prime_capture;
 
 /// Identity extension shared by supported agents. AoE writes it to the app
@@ -564,6 +564,11 @@ pub struct Instance {
     /// as its own session name and clears this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_launch_names_agent: bool,
+    /// The session's first prompt of any kind has decided whether it gets
+    /// `session.default_instructions`; never reset, so event retention cannot
+    /// make a later prompt look first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_instructions_sent: bool,
     /// Set once a terminal (non-ACP) smart-rename one-shot has produced output
     /// for this session, so the poller-driven trigger never respawns a title
     /// generator on every later turn. Set only after the one-shot returns
@@ -971,8 +976,9 @@ pub struct Instance {
     pub agent_name: Option<String>,
     /// Optional model id, injected at spawn as `AOE_AGENT_MODEL` (e.g.,
     /// "claude-opus-4-7", "gpt-5", "gemini-2.5-pro"). Only `aoe-agent` reads
-    /// it, and it routes Anthropic, OpenAI and Google ids only, by bare
-    /// prefix or an explicit `anthropic:`/`openai:`/`google:` prefix.
+    /// it: it routes Anthropic, OpenAI and Google ids by bare prefix or an
+    /// explicit `anthropic:`/`openai:`/`google:` prefix, and
+    /// `openai-compatible:<vendor>/<model>` to an OpenAI-compatible gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model: Option<String>,
     /// LLM backend this session is pinned to, one of
@@ -1080,6 +1086,10 @@ pub struct Instance {
     /// arrives (#3642).
     #[serde(skip)]
     pub detection: DetectionState,
+    /// The agent's mode as the last capture read it from the mode line under its input box. Carried
+    /// with `detection`, but outside it, so a change reaches the projection fingerprint.
+    #[serde(skip)]
+    pub agent_mode: Option<String>,
 
     /// Runtime-only `KEY=VALUE` pairs minted by
     /// `host_hooks.before_session` for the host launch currently being
@@ -1157,6 +1167,20 @@ pub struct Instance {
     /// constructions remain functional without an explicit injection.
     #[serde(skip, default)]
     pub(crate) file_watch: Option<std::sync::Arc<crate::file_watch::FileWatchService>>,
+}
+
+impl aoe_daemon_client::SessionRef for Instance {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn project_path(&self) -> &str {
+        &self.project_path
+    }
 }
 
 impl Instance {

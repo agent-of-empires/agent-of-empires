@@ -1,0 +1,10 @@
+lock_version = 2
+
+[plugins."example.notes"]
+source = "https://example.invalid/aoe-plugin-notes.git"
+requested_ref = "v0.3.0"
+resolved_commit = "0123456789abcdef0123456789abcdef01234567"
+version = "0.3.0"
+manifest_hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+tree_hash = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+trust = "trusted"

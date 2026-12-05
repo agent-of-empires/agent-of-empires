@@ -131,7 +131,7 @@ async fn update_pin_by_selector(
             {
                 return Err(pin_selection_refused(SessionLookupError::NotFound));
             }
-            let (index, _) = crate::cli::lookup_session(
+            let (index, _) = aoe_daemon_client::lookup_session(
                 &selector,
                 rows.iter()
                     .enumerate()
@@ -163,7 +163,14 @@ async fn update_pin_by_selector(
     }
 }
 
-fn pin_selection_refused(mut error: crate::daemon::SessionLookupError) -> axum::response::Response {
+fn pin_selection_refused(error: crate::daemon::SessionLookupError) -> axum::response::Response {
+    session_selection_refused(error, crate::daemon::ApiErrorCode::PinSelectionRefused)
+}
+
+pub(super) fn session_selection_refused(
+    mut error: crate::daemon::SessionLookupError,
+    code: crate::daemon::ApiErrorCode,
+) -> axum::response::Response {
     if let crate::daemon::SessionLookupError::Ambiguous { candidates, .. } = &mut error {
         candidates.sort_unstable();
         // Budget for worst-case JSON escaping within the client's error response limit.
@@ -188,7 +195,6 @@ fn pin_selection_refused(mut error: crate::daemon::SessionLookupError) -> axum::
             name.push('…');
         }
     }
-    let code = crate::daemon::ApiErrorCode::PinSelectionRefused;
     (code.status(), code.header(), Json(error)).into_response()
 }
 
@@ -5157,11 +5163,10 @@ async fn prepare_agent_session_inner(
                 tokio::runtime::Handle::current().block_on(
                     durable_stop_tests::pause_before_adoption(&started.id),
                 );
-                let pending_release = outcome
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.is::<crate::session::LaunchFinalizationPending>())
-                    .then(|| started.id.clone());
+                let pending_release = outcome.as_ref().err().and_then(|error| {
+                    error.downcast_ref::<crate::session::LaunchFinalizationPending>()
+                        .map(|pending| (started.id.clone(), pending.clone()))
+                });
                 let adoption = (|| -> anyhow::Result<_> {
                 let _title = crate::session::acquire_session_title_lock(&started.id)?;
                 let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
@@ -5209,10 +5214,10 @@ async fn prepare_agent_session_inner(
                 adoption_state.runtime.request_publish();
                     Ok(profile)
                 })();
-                if let Some(id) = pending_release {
+                if let Some((id, pending)) = pending_release {
                     native.defer_lifecycle_release(
                         id,
-                        crate::session::LifecycleRelease::IndeterminateLaunch,
+                        crate::session::LifecycleRelease::IndeterminateLaunch(pending),
                         generation,
                         None,
                     );
@@ -6072,6 +6077,7 @@ mod durable_stop_tests {
             only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir_in("/tmp").unwrap();

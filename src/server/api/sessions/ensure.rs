@@ -219,6 +219,10 @@ fn observe_agent_target(
     instance: &Instance,
     trust_hook_status: bool,
 ) -> anyhow::Result<Option<(String, Arc<crate::session::LegacyToolObservation>, bool)>> {
+    anyhow::ensure!(
+        instance.terminal_handoff.is_none(),
+        crate::session::LaunchIndeterminateCause::OwnershipUnproven
+    );
     let panes = crate::tmux::batch_pane_metadata()?;
     let Some((name, pane)) =
         crate::tmux::agent_pane_metadata_in(&panes, &instance.id, &instance.title)?

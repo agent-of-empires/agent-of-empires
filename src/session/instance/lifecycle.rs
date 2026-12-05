@@ -320,47 +320,62 @@ impl Instance {
                 row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                 LifecycleReservationError::Superseded
             );
-            if probe.expected.matches_launch_observation(row) {
-                if probe.pane.is_some() && row.unproven_native_birth_generation == Some(generation)
-                {
-                    row.unproven_native_birth_generation = None;
-                }
-                row.capture_started_at = self.capture_started_at;
-                row.launch_executable.clone_from(&self.launch_executable);
-                if let (Some(prior), Some(current), Some(stored)) = (
-                    sandbox_prior,
-                    self.sandbox_info.as_ref(),
-                    row.sandbox_info.as_mut(),
-                ) {
-                    if stored.enabled
-                        && current.enabled
-                        && stored.container_name == prior.container_name
-                        && stored.container_id == prior.container_id
-                        && stored.container_workdir == prior.workdir
-                        && current.container_name == prior.container_name
-                        && (prior.container_id.is_none()
-                            || current.container_id == prior.container_id)
-                    {
-                        stored
-                            .container_workdir
-                            .clone_from(&current.container_workdir);
-                        if probe.pane.is_some() {
-                            row.active_execution.clone_from(&self.active_execution);
-                            row.sandbox_launch.clone_from(&self.sandbox_launch);
-                        }
-                    }
-                }
-            }
-            if row.status == Status::Creating {
-                row.status = Status::Starting;
-            }
-            row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
+            self.apply_indeterminate_launch(
+                row,
+                generation,
+                &probe.expected,
+                sandbox_prior,
+                probe.pane.is_some(),
+            );
             Ok((row.status, row.unproven_native_birth_generation))
         })?;
         self.lifecycle_reservation = None;
         self.unproven_native_birth_generation = unproven_birth;
         self.status = status;
         Ok(())
+    }
+
+    pub(super) fn apply_indeterminate_launch(
+        &self,
+        row: &mut Instance,
+        generation: u64,
+        expected: &ConversationState,
+        sandbox_prior: Option<&resume::LaunchSandboxSnapshot>,
+        birth_proven: bool,
+    ) {
+        if expected.matches_launch_observation(row) {
+            if birth_proven && row.unproven_native_birth_generation == Some(generation) {
+                row.unproven_native_birth_generation = None;
+            }
+            row.capture_started_at = self.capture_started_at;
+            row.launch_executable.clone_from(&self.launch_executable);
+            if let (Some(prior), Some(current), Some(stored)) = (
+                sandbox_prior,
+                self.sandbox_info.as_ref(),
+                row.sandbox_info.as_mut(),
+            ) {
+                if stored.enabled
+                    && current.enabled
+                    && stored.container_name == prior.container_name
+                    && stored.container_id == prior.container_id
+                    && stored.container_workdir == prior.workdir
+                    && current.container_name == prior.container_name
+                    && (prior.container_id.is_none() || current.container_id == prior.container_id)
+                {
+                    stored
+                        .container_workdir
+                        .clone_from(&current.container_workdir);
+                    if birth_proven {
+                        row.active_execution.clone_from(&self.active_execution);
+                        row.sandbox_launch.clone_from(&self.sandbox_launch);
+                    }
+                }
+            }
+        }
+        if row.status == Status::Creating {
+            row.status = Status::Starting;
+        }
+        row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
     }
 
     /// Settle a created launch only while its generation remains current.

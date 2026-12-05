@@ -1,5 +1,5 @@
 import { passkeysSupported } from "../../lib/passkeySupport";
-import type { TabId } from "../SettingsView";
+import type { TabId } from "./settingsTabs";
 
 /** A hand-written settings row search can reach. Its component renders `label` as the row's heading and marks it
  *  with `data-settings-anchor={id}`, so the heading and the hit cannot drift apart. */

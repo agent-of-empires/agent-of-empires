@@ -58,6 +58,7 @@ const SCHEMA = [
 }));
 
 async function installMocks(page: Page) {
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
   await mockSettingsApis(page, { schema: SCHEMA, settings: () => ({ sandbox: {}, acp: {} }) });
   await page.route(
     (url) => /^\/api\/profiles\/[^/]+\/settings$/.test(url.pathname),

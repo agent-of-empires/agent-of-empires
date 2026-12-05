@@ -205,6 +205,33 @@ impl<S: BroadcastSink> Supervisor<S> {
         cmds
     }
 
+    /// Parks a prompt publish, journaled or not, on the gate's two waits.
+    pub(super) async fn pass_prompt_publish_gate(&self) {
+        let gate = self.prompt_publish_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+    }
+
+    /// A fake worker that records the text of every prompt it receives.
+    pub(crate) async fn test_insert_worker_prompt_recording(
+        &self,
+        row: &crate::session::Instance,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let prompts = Arc::default();
+        let (client, _tx, _cmds) = AcpClient::fake_for_test_cmd_recording_with_prompts(
+            AcpSessionId(format!("acp-{}", row.id)),
+            Arc::clone(&prompts),
+        );
+        client.test_observe_native_ready();
+        let lease = self
+            .test_install_handle(&row.id, client, WorkerKind::Stdio, None)
+            .await;
+        self.test_bind_native_scope(&lease, row);
+        prompts
+    }
+
     pub(crate) async fn test_install_attached(&self, session_id: &str, identity: RunnerIdentity) {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
         self.test_install_handle(session_id, client, WorkerKind::Attached, Some(identity))
