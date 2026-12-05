@@ -64,8 +64,8 @@ function renderBanner({
   onSwitchToTerminal = vi.fn(),
   switchable = true,
   acpWorkerState = "absent",
-  sentStopped = false,
   retriedError = null,
+  restartFailed = false,
   restartEpoch = 0,
   onRetryStarted,
   onRetryFailed,
@@ -74,8 +74,8 @@ function renderBanner({
   onSwitchToTerminal?: () => void;
   switchable?: boolean;
   acpWorkerState?: AcpWorkerState;
-  sentStopped?: boolean;
   retriedError?: string | null;
+  restartFailed?: boolean;
   restartEpoch?: number;
   onRetryStarted?: (epoch: number, message: string) => void;
   onRetryFailed?: (epoch: number, detail: string) => void;
@@ -85,8 +85,8 @@ function renderBanner({
       sessionId="s-1"
       message={message}
       acpWorkerState={acpWorkerState}
-      sentStopped={sentStopped}
       retriedError={retriedError}
+      restartFailed={restartFailed}
       restartEpoch={restartEpoch}
       onRetryStarted={onRetryStarted}
       onRetryFailed={onRetryFailed}
@@ -276,11 +276,11 @@ describe("StartupErrorBanner layout", () => {
   });
 
   it.each([
-    [true, "The message you sent was stopped. Send it again once Claude is ready."],
+    [true, "Any message you sent was stopped. Send it again once Claude is ready."],
     [false, null],
-  ])("with a restart's stopped message %s, says to send it again", async (sentStopped, caption) => {
+  ])("with a failed restart %s, says to send it again", async (restartFailed, caption) => {
     stubApi({ info: json(claude()) });
-    const { findByText, queryByTestId } = renderBanner({ sentStopped });
+    const { findByText, queryByTestId } = renderBanner({ restartFailed });
     await findByText("Claude couldn't start in Structured view");
     expect(queryByTestId("startup-error-banner-sent-stopped")?.textContent ?? null).toBe(caption);
   });

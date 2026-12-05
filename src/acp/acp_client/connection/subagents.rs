@@ -478,6 +478,7 @@ mod tests {
     use super::super::notifications::now_ms;
     use super::*;
     use crate::acp::acp_client::lifecycle::LifecycleSignal;
+    use crate::acp::acp_client::pre_assignment::PreAssignment;
     use crate::acp::acp_client::session_identity::SessionIngress;
     use crate::acp::acp_client::SessionState;
     use crate::acp::agent_profiles::CLAUDE;
@@ -548,6 +549,7 @@ mod tests {
             None,
             ingress.clone(),
             None,
+            Arc::new(PreAssignment::new(false)),
         );
         (ingress, shared, events)
     }
@@ -629,6 +631,7 @@ mod tests {
             None,
             ingress.clone(),
             None,
+            Arc::new(PreAssignment::new(false)),
         );
         shared.prompt_epoch.store(1, Ordering::Relaxed);
         shared
@@ -873,6 +876,7 @@ mod tests {
             None,
             ingress.clone(),
             None,
+            Arc::new(PreAssignment::new(false)),
         );
         let update = |capabilities: serde_json::Value| {
             serde_json::json!({
@@ -998,6 +1002,7 @@ mod tests {
                 None,
                 ingress.clone(),
                 None,
+                Arc::new(PreAssignment::new(false)),
             );
             shared.prompt_epoch.store(1, Ordering::Relaxed);
             feed(
@@ -1145,6 +1150,7 @@ mod tests {
                 None,
                 ingress.clone(),
                 None,
+                Arc::new(PreAssignment::new(false)),
             ));
             shared.prompt_epoch.store(1, Ordering::Relaxed);
             for frame in setup {

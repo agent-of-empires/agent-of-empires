@@ -48,6 +48,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             next_seqs: Arc::clone(&self.next_seqs),
             incompatible_binaries: Arc::clone(&self.incompatible_binaries),
             lifecycle: Arc::clone(&self.lifecycle),
+            orphan_stops: Arc::clone(&self.orphan_stops),
             process_control: Arc::clone(&self.process_control),
             launcher: Arc::clone(&self.launcher),
             notify: Arc::clone(&self.worker_notify),
@@ -57,6 +58,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             context_reset,
             respawned_in_place: Arc::clone(&self.respawned_in_place),
             recovery: None,
+            #[cfg(test)]
+            respawn_published_gate: None,
+            #[cfg(test)]
+            respawn_lease_hook: None,
         };
         crate::task_util::spawn_supervised(
             "supervisor.drain",
@@ -73,6 +78,7 @@ struct Drain<S> {
     next_seqs: Arc<SeqMap>,
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
+    orphan_stops: Arc<std::sync::Mutex<HashMap<String, bool>>>,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
     notify: Arc<tokio::sync::Notify>,
@@ -82,6 +88,10 @@ struct Drain<S> {
     context_reset: Option<PendingContextReset>,
     respawned_in_place: SharedSet,
     recovery: Option<Recovery>,
+    #[cfg(test)]
+    respawn_published_gate: Option<Arc<tokio::sync::Barrier>>,
+    #[cfg(test)]
+    respawn_lease_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<S> Drain<S> {
@@ -159,6 +169,11 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "rate-limited; dropping worker handle without respawn"
                 );
+                // The drained rate_limited stop already closes their turns; another
+                // Stopped would supersede the park.
+                if let Some(carried) = lease.carried_prompts() {
+                    carried.clear();
+                }
                 self.drop_handle(&lease, None).await;
                 self.rate_limit_wake.notify_one();
                 return;
@@ -181,7 +196,12 @@ impl<S: BroadcastSink> Drain<S> {
             }
             // Recovery belongs to this connection and cannot carry into a new lease.
             self.recovery = None;
+            // Without a replacement the prompts end silently: the stop already closed the turn.
+            let carried = lease.carried_prompts();
             let Some(config) = self.approve_respawn(&lease).await else {
+                if let Some(carried) = carried {
+                    carried.clear();
+                }
                 return;
             };
             match self.respawn(&lease, config).await {
@@ -189,7 +209,12 @@ impl<S: BroadcastSink> Drain<S> {
                     lease = next_lease;
                     inbound = next_inbound;
                 }
-                None => return,
+                None => {
+                    if let Some(carried) = carried {
+                        carried.clear();
+                    }
+                    return;
+                }
             }
         }
     }
@@ -516,7 +541,7 @@ impl<S: BroadcastSink> Drain<S> {
                 (recovery.loss, recovery.attempts)
             }
             Some(recovery) => {
-                self.report_control_loss(&client, recovery.loss);
+                self.report_control_loss(lease, &client, recovery.loss);
                 return None;
             }
             None => (observed?, 0),
@@ -530,13 +555,13 @@ impl<S: BroadcastSink> Drain<S> {
                 Some(inbound)
             }
             None => {
-                self.report_control_loss(&client, loss);
+                self.report_control_loss(lease, &client, loss);
                 None
             }
         }
     }
 
-    fn report_control_loss(&self, client: &AcpClient, loss: ControlLoss) {
+    fn report_control_loss(&self, lease: &Lease, client: &AcpClient, loss: ControlLoss) {
         if worker_registry::stop_requested(&self.session_id) {
             return;
         }
@@ -545,6 +570,27 @@ impl<S: BroadcastSink> Drain<S> {
             self.publish(Event::Stopped {
                 reason: "runner_control_lost".into(),
             });
+        }
+        // No reattach is left to run the carried prompts, so they end here.
+        if let Some(carried) = lease.carried_prompts() {
+            let mut unwritten = false;
+            carried.end_turns(|| {
+                unwritten = !publish_next_persisted(
+                    self.sink.as_ref(),
+                    &self.next_seqs,
+                    &self.session_id,
+                    &Event::Stopped {
+                        reason: "user_stopped".into(),
+                    },
+                )
+                .1;
+            });
+            // The lease's debt would not survive a respawn or release.
+            if unwritten {
+                lock_recover(&self.orphan_stops)
+                    .entry(self.session_id.clone())
+                    .or_insert(false);
+            }
         }
         // Nothing continues unproxied: the next respawn relaunches the proxy.
         if loss.proxied && !self.restart_intended() {
@@ -796,7 +842,38 @@ impl<S: BroadcastSink> Drain<S> {
             {
                 return None;
             }
-            let begun = lock_recover(&self.lifecycle).begin_respawn(lease);
+            // The respawn replaces the lease's Construction; an owed Stopped lands first.
+            if !super::teardown::settle_orphan_entry(
+                &self.orphan_stops,
+                self.sink.as_ref(),
+                &self.next_seqs,
+                session_id,
+            ) {
+                drop(workers);
+                info!(
+                    target: "acp.supervisor",
+                    session = %session_id,
+                    "the owed Stopped is not written; leaving the fresh spawn to the reconciler"
+                );
+                lock_recover(&self.startup_failures).insert(session_id.clone());
+                self.drop_handle(lease, None).await;
+                return None;
+            }
+            // One guard publishes the lease and its carrier: a lifecycle reader sees both or neither.
+            let begun = {
+                let mut lifecycle_guard = lock_recover(&self.lifecycle);
+                let begun = lifecycle_guard.begin_respawn(lease);
+                if let Ok((next, _)) = &begun {
+                    #[cfg(test)]
+                    if let Some(hook) = &self.respawn_lease_hook {
+                        hook();
+                    }
+                    if let Some(carried) = lease.carried_prompts() {
+                        next.set_carried_prompts(carried);
+                    }
+                }
+                begun
+            };
             if let Ok((next, _)) = &begun {
                 workers
                     .get_mut(session_id)
@@ -813,6 +890,11 @@ impl<S: BroadcastSink> Drain<S> {
             );
             return None;
         };
+        #[cfg(test)]
+        if let Some(gate) = &self.respawn_published_gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
         let reservation = self.reservation_for_lease(respawn_lease.clone());
         config.generation = respawn_lease.epoch();
         config.launch_lease = Some(respawn_lease.clone());
@@ -1897,7 +1979,14 @@ mod tests {
             let (client, _client_tx) = crate::acp::acp_client::AcpClient::fake_for_test(
                 crate::acp::state::AcpSessionId(id.into()),
             );
+            let lease = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let client = Arc::clone(&sup.workers.lock().await[id].client);
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+            lease.set_carried_prompts(carried.clone());
             recovery_test_drain(&sup, id).report_control_loss(
+                &lease,
                 &client,
                 ControlLoss {
                     io_error: None,
@@ -1918,7 +2007,504 @@ mod tests {
                 .iter()
                 .any(|(_, _, ev)| matches!(ev, Event::AgentStartupError { .. }));
             assert_eq!((lost, startup), (proxy_exited, !proxy_exited), "{name}");
+            // The carried prompt ends once, ahead of the loss report.
+            let kinds: Vec<_> = frames
+                .iter()
+                .filter_map(|(_, _, ev)| match ev {
+                    Event::Stopped { reason } => Some(reason.as_str()),
+                    Event::IntegrationLost { .. } => Some("lost"),
+                    Event::AgentStartupError { .. } => Some("startup"),
+                    _ => None,
+                })
+                .collect();
+            let want: &[&str] = if proxy_exited {
+                &["user_stopped", "lost"]
+            } else {
+                &["user_stopped", "startup"]
+            };
+            assert_eq!(kinds, want, "{name}");
+            assert!(carried.is_empty(), "{name}");
         }
+    }
+
+    /// Carried prompts that end for good with the `Stopped` write failing keep
+    /// the debt past the lease: a replacement is refused until it lands, then
+    /// exactly one `Stopped` precedes the replacement's first event.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_stopped_write_on_control_loss_survives_the_lease() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-loss-stopped-debt";
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let fail_next: Box<dyn FnOnce() + Send> = Box::new(|| {});
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(fail_next)),
+            fail_hooked_write: true,
+        });
+        let sup = Supervisor::new(sink.clone());
+        let (client, _client_tx) = crate::acp::acp_client::AcpClient::fake_for_test(
+            crate::acp::state::AcpSessionId(id.into()),
+        );
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let client = Arc::clone(&sup.workers.lock().await[id].client);
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
+            "queued",
+        ]));
+        recovery_test_drain(&sup, id).report_control_loss(
+            &lease,
+            &client,
+            ControlLoss {
+                io_error: None,
+                turn_in_flight: false,
+                proxied: false,
+            },
+        );
+        let stopped = || {
+            store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .count()
+        };
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(stopped(), 0);
+        sup.test_remove_worker(id).await;
+        let admit = || {
+            sup.begin_resume(
+                id,
+                super::super::ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+        };
+        // The write fails again at admission.
+        *sink.hook.lock().unwrap() = Some(Box::new(|| {}));
+        assert!(matches!(
+            admit().await,
+            Err(SupervisorError::TeardownPending(_))
+        ));
+        assert_eq!(stopped(), 0);
+        assert!(matches!(
+            admit().await,
+            Ok(super::super::ResumeReservationOutcome::Reserved(_))
+        ));
+        sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+        sup.retry_pending_teardowns().await;
+        let kinds: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .map(|(_, event)| match event {
+                Event::Stopped { .. } => "stopped",
+                Event::AgentStartupError { .. } => "loss report",
+                _ => "replacement",
+            })
+            .collect();
+        assert_eq!(kinds, ["loss report", "stopped", "replacement"]);
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// A supervisor whose launcher succeeds, and the config of its runner worker.
+    async fn respawn_fixture<S: BroadcastSink>(
+        sink: Arc<S>,
+        id: &str,
+    ) -> (Supervisor<S>, SpawnConfig) {
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4343);
+        let launcher: Launcher = Arc::new(move |config: SpawnConfig, session_id: AcpSessionId| {
+            Box::pin(async move {
+                let lease = config.launch_lease.clone().expect("respawn lease");
+                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
+                save_attested_test_record(&session_id.0, 4343, config.generation);
+                let (client, _tx) = AcpClient::fake_for_test(session_id);
+                Ok(client.with_runner_pid(4343))
+            })
+        });
+        let sup = Supervisor::new(sink)
+            .with_process_control(control)
+            .with_launcher(launcher);
+        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        (sup, config)
+    }
+
+    async fn install_respawn_lease<S: BroadcastSink>(
+        sup: &Supervisor<S>,
+        config: &SpawnConfig,
+        id: &str,
+    ) -> Lease {
+        save_attested_test_record(id, 4343, 0);
+        sup.test_install_runner(id, config.clone(), Some(attested_test_identity(4343, 0)))
+            .await
+    }
+
+    fn stopped_count(store: &crate::acp::event_store::EventStore, id: &str) -> usize {
+        store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count()
+    }
+
+    /// An in-place respawn replaces the lease's Construction, so it waits for
+    /// the owed `Stopped`: deferred while the write fails, then one `Stopped`
+    /// precedes the replacement's first event.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_in_place_respawn_settles_the_owed_stopped_first() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-respawn-owed";
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let noop: Box<dyn FnOnce() + Send> = Box::new(|| {});
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(noop)),
+            fail_hooked_write: true,
+        });
+        let (sup, config) = respawn_fixture(sink.clone(), id).await;
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        let client = Arc::clone(&sup.workers.lock().await[id].client);
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
+            "queued",
+        ]));
+        let driver = recovery_test_drain(&sup, id);
+        driver.report_control_loss(
+            &lease,
+            &client,
+            ControlLoss {
+                io_error: None,
+                turn_in_flight: false,
+                proxied: false,
+            },
+        );
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        // The write fails again: the respawn is deferred and the entry stays owed.
+        *sink.hook.lock().unwrap() = Some(Box::new(|| {}));
+        assert!(driver.respawn(&lease, config.clone()).await.is_none());
+        assert!(sup.take_startup_failures().contains(&id.to_string()));
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(stopped_count(&store, id), 0);
+        // After recovery the respawn goes ahead.
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        let replacement = recovery_test_drain(&sup, id).respawn(&lease, config).await;
+        assert!(replacement.is_some());
+        sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+        sup.retry_pending_teardowns().await;
+        let kinds: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .map(|(_, event)| match event {
+                Event::Stopped { .. } => "stopped",
+                Event::AgentStartupError { .. } => "loss report",
+                _ => "replacement",
+            })
+            .collect();
+        assert_eq!(kinds, ["loss report", "stopped", "replacement"]);
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// A respawn after an unresponsive end hands the old lease's carried prompts
+    /// to the replacement, and writes no `Stopped` of its own.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unresponsive_end_carries_prompts_to_the_respawn() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-unresponsive-carried";
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let (sup, config) = respawn_fixture(sink, id).await;
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+        lease.set_carried_prompts(carried.clone());
+        let (replacement, _inbound) = recovery_test_drain(&sup, id)
+            .respawn(&lease, config)
+            .await
+            .expect("respawn installs a replacement");
+        let moved = replacement.carried_prompts().expect("carrier moved");
+        assert!(!moved.is_empty());
+        assert_eq!(moved.take().len(), 1);
+        assert!(carried.is_empty(), "same shared list");
+        assert_eq!(stopped_count(&store, id), 0);
+    }
+
+    /// A Restart that cancels a respawn during its backoff takes the carried
+    /// prompts synchronously; a plain Stop there leaves the restart nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restart_during_the_respawn_backoff_takes_the_carried_prompts() {
+        let (_home, _tmp) = isolate_home();
+        for restart_stop in [true, false] {
+            let id = if restart_stop {
+                "s-restart-backoff"
+            } else {
+                "s-stop-backoff"
+            };
+            let (sink, _store, _rx, _store_tmp) = channel_sink();
+            let control =
+                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+            control.alive(4343);
+            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let sup = Arc::new(
+                Supervisor::new(sink)
+                    .with_process_control(control)
+                    .with_launcher(launcher),
+            );
+            let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+            let lease = install_respawn_lease(&sup, &config, id).await;
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+            lease.set_carried_prompts(carried.clone());
+            let respawn = {
+                let sup = Arc::clone(&sup);
+                let lease = lease.clone();
+                tokio::spawn(async move {
+                    recovery_test_drain(&sup, id)
+                        .respawn(&lease, config)
+                        .await
+                        .is_none()
+                })
+            };
+            // The respawn lease owns the shared carrier once it is Respawning.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !lock_recover(&sup.lifecycle)
+                .current_lease(id)
+                .is_some_and(|current| current != lease && current.carried_prompts().is_some())
+            {
+                assert!(std::time::Instant::now() < deadline, "respawn never began");
+                tokio::task::yield_now().await;
+            }
+            let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
+            let _stop = if restart_stop {
+                sup.begin_restart_stop_request(id, &restart).await
+            } else {
+                sup.begin_stop_request(id, "user_stopped", None, false)
+                    .await
+            };
+            let expected: &[&str] = if restart_stop { &["queued"] } else { &[] };
+            // The take is synchronous with the cancel, so it is visible at once.
+            assert_eq!(!restart.carried().is_empty(), restart_stop);
+            assert!(respawn.await.unwrap());
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(restart.carried().take_texts_for_test(), expected);
+            if restart_stop {
+                assert!(carried.is_empty());
+            }
+        }
+    }
+
+    /// A Restart that moves the carried prompts leaves their Stopped to the
+    /// replacement or to the abandon: one in the store, never two.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restart_cancelling_a_respawn_picks_the_stop_terminal_with_the_transfer() {
+        let (_home, _tmp) = isolate_home();
+        // (queued prompts, the worker drains them mid-restart, replacement
+        // refused, Stopped events in the store)
+        let cases: [(&str, &[&str], bool, bool, usize); 4] = [
+            ("s-terminal-success", &["queued"], false, false, 0),
+            ("s-terminal-refused", &["queued"], false, true, 1),
+            ("s-terminal-empty", &[], false, false, 1),
+            ("s-terminal-drained", &["queued"], true, false, 1),
+        ];
+        for (id, queued, drained, refused, stopped) in cases {
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let control =
+                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+            control.alive(4343);
+            let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+            let sup = Arc::new(
+                Supervisor::new(sink)
+                    .with_process_control(control)
+                    .with_launcher(launcher),
+            );
+            let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+            let lease = install_respawn_lease(&sup, &config, id).await;
+            lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(queued));
+            let respawn = {
+                let sup = Arc::clone(&sup);
+                let lease = lease.clone();
+                tokio::spawn(async move {
+                    recovery_test_drain(&sup, id)
+                        .respawn(&lease, config)
+                        .await
+                        .is_none()
+                })
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !lock_recover(&sup.lifecycle)
+                .current_lease(id)
+                .is_some_and(|current| current != lease && current.carried_prompts().is_some())
+            {
+                assert!(std::time::Instant::now() < deadline, "respawn never began");
+                tokio::task::yield_now().await;
+            }
+            let carried_after: &[&str] = if drained { &[] } else { queued };
+            if drained {
+                // The command loop pops the carrier without the lifecycle lock.
+                let carrier = lease.carried_prompts().unwrap();
+                *sup.carrier_snapshot_hook.lock().unwrap() = Some(Box::new(move || {
+                    carrier.pop_front();
+                }));
+            }
+            let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
+            let _stop = sup.begin_restart_stop_request(id, &restart).await;
+            // The cancelled constructor has finished its teardown.
+            assert!(respawn.await.unwrap());
+            assert_eq!(
+                restart.carried().texts_for_test(),
+                carried_after,
+                "{id}: carried to the restart"
+            );
+            assert_eq!(
+                stopped_count(&store, id),
+                if carried_after.is_empty() { 1 } else { 0 },
+                "{id}: before the replacement"
+            );
+            if refused {
+                sup.abandon_carried_prompts(id, restart.carried());
+            }
+            sup.retry_pending_teardowns().await;
+            assert_eq!(stopped_count(&store, id), stopped, "{id}");
+        }
+    }
+
+    /// A Restart landing right after the respawn lease is published still
+    /// takes the carried prompts: the carrier is attached under the gate.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restart_cannot_take_the_new_lease_before_its_carrier_is_attached() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-restart-published";
+        let (sink, _store, _rx, _store_tmp) = channel_sink();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4343);
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let sup = Arc::new(
+            Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher),
+        );
+        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+        lease.set_carried_prompts(carried);
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let respawn = {
+            let sup = Arc::clone(&sup);
+            let lease = lease.clone();
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move {
+                let mut drain = recovery_test_drain(&sup, id);
+                drain.respawn_published_gate = Some(gate);
+                drain.respawn(&lease, config).await.is_none()
+            })
+        };
+        // The new lease is published and the gate is free again.
+        gate.wait().await;
+        let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
+        let _stop = sup.begin_restart_stop_request(id, &restart).await;
+        assert!(!restart.carried().is_empty());
+        gate.wait().await;
+        assert!(respawn.await.unwrap());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(restart.carried().take_texts_for_test(), ["queued"]);
+    }
+
+    /// A lifecycle reader (Restart or Force End take the carrier under the
+    /// lifecycle mutex) never sees the respawn lease with an empty carrier.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_lifecycle_reader_cannot_see_the_respawn_lease_before_its_carrier() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-respawn-one-guard";
+        let (sink, _store, _rx, _store_tmp) = channel_sink();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4343);
+        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+        let sup = Arc::new(
+            Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher),
+        );
+        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
+            "queued",
+        ]));
+        // None: the reader would block on the mutex; Some: what it saw once it got in.
+        let seen = Arc::new(std::sync::Mutex::new(None::<Option<bool>>));
+        let mut drain = recovery_test_drain(&sup, id);
+        drain.respawn_lease_hook = Some({
+            let lifecycle = Arc::clone(&sup.lifecycle);
+            let seen = Arc::clone(&seen);
+            Box::new(move || {
+                let carrier = lifecycle.try_lock().ok().map(|table| {
+                    table
+                        .current_lease(id)
+                        .is_some_and(|current| current.carried_prompts().is_some())
+                });
+                *seen.lock().unwrap() = Some(carrier);
+            })
+        });
+        assert!(drain.respawn(&lease, config).await.is_none());
+        let seen = seen.lock().unwrap().take().expect("hook ran");
+        assert_ne!(
+            seen,
+            Some(false),
+            "reader saw the new lease with no carrier"
+        );
+    }
+
+    /// The teardown pass, before the respawn or during its append, neither
+    /// drops the entry nor publishes a second `Stopped`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn the_teardown_pass_cannot_take_the_owed_stopped_from_an_in_place_respawn() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-respawn-race";
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))),
+            fail_hooked_write: false,
+        });
+        let (sup, config) = respawn_fixture(sink, id).await;
+        let sup = Arc::new(sup);
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        // Before the respawn: the live lease keeps the entry.
+        sup.retry_pending_teardowns().await;
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        let respawn = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move {
+                recovery_test_drain(&sup, id)
+                    .respawn(&lease, config)
+                    .await
+                    .is_some()
+            })
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // During the append: the pass waits for the worker gate, then finds nothing.
+        let pass = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move { sup.retry_pending_teardowns().await })
+        };
+        tokio::task::yield_now().await;
+        release_tx.send(()).unwrap();
+        assert!(respawn.await.unwrap());
+        pass.await.unwrap();
+        assert_eq!(stopped_count(&store, id), 1);
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
     }
 
     /// A worker that goes away with no respawn behind it takes its
@@ -2087,6 +2673,56 @@ mod tests {
                 .count();
             assert_eq!(crash_messages, usize::from(expect_crash_message), "{id}");
         }
+    }
+
+    /// A rate-limited end clears the carried prompts without a second `Stopped`,
+    /// which would supersede the rate-limit park.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_rate_limited_end_keeps_the_park_with_carried_prompts() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-rl-carried";
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        sink.publish(id, 1, &crate::acp::state::test_support::prompt("a"));
+        sink.publish(id, 2, &crate::acp::state::test_support::prompt("b"));
+        sink.publish(
+            id,
+            3,
+            &Event::RateLimit {
+                info: crate::acp::state::RateLimitInfo::undated(),
+            },
+        );
+        let sup = Supervisor::new(sink);
+        sup.hydrate_seqs(store.all_session_seqs());
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a", "b"]);
+        let lease = sup.test_install_stdio(id).await;
+        lease.set_carried_prompts(carried.clone());
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        inbound_tx
+            .send(Event::Stopped {
+                reason: "rate_limited".into(),
+            })
+            .await
+            .unwrap();
+        drop(inbound_tx);
+        tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .expect("drain task should exit within 2s of inbound close")
+            .unwrap();
+        let reasons: Vec<String> = store
+            .replay_from(id, 1)
+            .into_iter()
+            .filter_map(|(_, ev)| match ev {
+                Event::Stopped { reason } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, ["rate_limited"]);
+        assert!(carried.is_empty());
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+        assert!(store.rate_limit_park(id).is_some());
+        assert!(!store.has_in_flight_turn(id));
     }
 
     /// A runner drops its control channel when a frame write takes over 2 s,
@@ -3689,7 +4325,7 @@ mod tests {
         drop(runner);
     }
 
-    fn recovery_test_drain(supervisor: &Supervisor<VecSink>, id: &str) -> Drain<VecSink> {
+    fn recovery_test_drain<S: BroadcastSink>(supervisor: &Supervisor<S>, id: &str) -> Drain<S> {
         Drain {
             session_id: id.into(),
             sink: Arc::clone(&supervisor.sink),
@@ -3697,6 +4333,7 @@ mod tests {
             next_seqs: Arc::clone(&supervisor.next_seqs),
             incompatible_binaries: Arc::clone(&supervisor.incompatible_binaries),
             lifecycle: Arc::clone(&supervisor.lifecycle),
+            orphan_stops: Arc::clone(&supervisor.orphan_stops),
             process_control: Arc::clone(&supervisor.process_control),
             launcher: Arc::clone(&supervisor.launcher),
             notify: Arc::clone(&supervisor.worker_notify),
@@ -3706,6 +4343,9 @@ mod tests {
             context_reset: None,
             respawned_in_place: Arc::clone(&supervisor.respawned_in_place),
             recovery: None,
+            #[cfg(test)]
+            respawn_published_gate: None,
+            respawn_lease_hook: None,
         }
     }
 
@@ -4056,6 +4696,8 @@ mod tests {
             }),
         };
         let accepts = Arc::new(AtomicUsize::new(0));
+        // Carried prompts the runner received, by control connection.
+        let carried_sent = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         let (started_tx, started_rx) = oneshot::channel();
         let (sever_tx, sever_rx) = oneshot::channel::<()>();
         let (withheld_tx, withheld_rx) = oneshot::channel();
@@ -4064,6 +4706,7 @@ mod tests {
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let peer = tokio::spawn({
             let accepts = Arc::clone(&accepts);
+            let carried_sent = Arc::clone(&carried_sent);
             async move {
                 let mut started_tx = Some(started_tx);
                 let mut sever_rx = Some(sever_rx);
@@ -4154,11 +4797,19 @@ mod tests {
                                 };
                                 stream.write_all(&write(barrier)).await.unwrap();
                             }
+                            // The adopted turn is still running, so the carried prompt
+                            // is held; this connection is severed once confirmed.
                             (ControlBody::ServerError { call_id: 1, error }, 2) => {
                                 assert_eq!(error.code, -32602);
                                 stream.write_all(&write(ready())).await.unwrap();
                                 sever_again_rx.take().unwrap().await.unwrap();
                                 break;
+                            }
+                            (ControlBody::Prompt { .. }, 2) => {
+                                carried_sent[0].fetch_add(1, Ordering::SeqCst);
+                            }
+                            (ControlBody::Prompt { .. }, 3) => {
+                                carried_sent[1].fetch_add(1, Ordering::SeqCst);
                             }
                             (ControlBody::ResumeSession, 3) => {
                                 stream.write_all(&write(ready())).await.unwrap();
@@ -4229,6 +4880,8 @@ mod tests {
         let lease = sup
             .test_install_handle(id, client, kind, Some(identity))
             .await;
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+        lease.set_carried_prompts(carried.clone());
         let first = Arc::clone(&sup.workers.lock().await[id].client);
         // Launches register their client for retirement, as here.
         lease.retirement().record_client(&first, false);
@@ -4296,6 +4949,16 @@ mod tests {
                     .map(|n| format!("progress {n}"))
                     .collect::<Vec<_>>()
             );
+            let deadline = std::time::Instant::now() + within;
+            while events()
+                .iter()
+                .filter(|event| matches!(event, Event::AcpSessionAssigned { .. }))
+                .count()
+                < 2
+            {
+                assert!(std::time::Instant::now() < deadline, "{}", progress());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             sever_again_tx.send(()).unwrap();
             tokio::time::timeout(within, resumed_rx)
                 .await
@@ -4313,6 +4976,11 @@ mod tests {
             }
             // Observe silence beyond the idle grace after resume is committed.
             tokio::time::sleep(Duration::from_millis(400)).await;
+            // The adopted turn is still running: the carried prompt stays held.
+            assert!(!carried.is_empty());
+            assert_eq!(carried_sent[0].load(Ordering::SeqCst), 0);
+            assert_eq!(carried_sent[1].load(Ordering::SeqCst), 0);
+            assert!(stopped_reasons(&sink, id).is_empty());
             release_tx.send(()).unwrap();
             let deadline = std::time::Instant::now() + within;
             // Only the reattached runner's real completion carries this chunk.
@@ -4328,6 +4996,19 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // The carried prompt runs once, after the adopted turn settled.
+            let deadline = std::time::Instant::now() + within;
+            while carried_sent[1].load(Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the carried prompt never ran: {}",
+                    progress()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(carried.is_empty());
+            assert_eq!(carried_sent[0].load(Ordering::SeqCst), 0);
+            assert_eq!(carried_sent[1].load(Ordering::SeqCst), 1);
             assert_eq!(launches.load(Ordering::SeqCst), 0, "no replacement");
             assert_eq!(accepts.load(Ordering::SeqCst), 4);
             assert!(control.signals().is_empty(), "{:?}", control.signals());
@@ -4352,7 +5033,11 @@ mod tests {
                 1,
                 "fallback after recovery exhaustion"
             );
-            assert_eq!(stopped_reasons(&sink, id), ["runner_control_lost"]);
+            assert_eq!(
+                stopped_reasons(&sink, id),
+                ["runner_control_lost", "user_stopped"]
+            );
+            assert!(carried.is_empty());
             assert!(
                 sup.take_startup_failures().is_empty(),
                 "recovery owns the retry"
