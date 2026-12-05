@@ -18,9 +18,32 @@ pub struct FeaturedEntry {
     pub suggestions: bool,
 }
 
+/// Why a fetched candidate is not a release this build vouches for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinMismatch {
+    /// The candidate's version has no vetted tree in this build's index.
+    Unpinned,
+    /// The version is vetted, but the fetched tree is a different one.
+    TreeHash,
+}
+
 impl FeaturedEntry {
     pub fn verifies(&self, tree_hash: &str) -> bool {
         self.versions.values().any(|v| v == tree_hash)
+    }
+
+    pub fn is_pinned_version(&self, version: &str) -> bool {
+        self.versions.contains_key(version)
+    }
+
+    /// `None` only when `version` is pinned at exactly `tree_hash`: the version
+    /// that shipped the tree is part of the attestation.
+    pub fn pin_mismatch(&self, version: &str, tree_hash: &str) -> Option<PinMismatch> {
+        match self.versions.get(version) {
+            None => Some(PinMismatch::Unpinned),
+            Some(pinned) if pinned != tree_hash => Some(PinMismatch::TreeHash),
+            Some(_) => None,
+        }
     }
 }
 
@@ -116,6 +139,19 @@ versions = { "1.0" = "sha256:aaa", "1.1" = "sha256:bbb" }
         assert!(entry.verifies("sha256:aaa"));
         assert!(entry.verifies("sha256:bbb"));
         assert!(!entry.verifies("sha256:ccc"));
+
+        assert!(entry.is_pinned_version("1.0"));
+        assert!(!entry.is_pinned_version("1.2"));
+        assert_eq!(entry.pin_mismatch("1.0", "sha256:aaa"), None);
+        assert_eq!(
+            entry.pin_mismatch("1.0", "sha256:bbb"),
+            Some(PinMismatch::TreeHash),
+            "a tree vetted at another version does not vouch for this one"
+        );
+        assert_eq!(
+            entry.pin_mismatch("1.2", "sha256:ccc"),
+            Some(PinMismatch::Unpinned)
+        );
     }
 
     /// The shipped index is a maintainer attestation, so the ids and the sources they
