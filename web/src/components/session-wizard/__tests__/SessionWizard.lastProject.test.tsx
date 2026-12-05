@@ -363,6 +363,24 @@ describe("SessionWizard last-project memory", () => {
       expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "newer"]]);
     });
 
+    it("a create that finishes after its form was closed by hand leaves a newer form's draft", async () => {
+      let finish!: (r: unknown) => void;
+      createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
+      const first = renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "first" } });
+      await clickLaunch(first.getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      first.unmount();
+
+      renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "newer" } });
+      cleanup();
+      await act(async () => finish({ ok: true, session: { id: "s1" } }));
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "newer"]]);
+    });
+
     it("keeps a drafted sandbox image over the profile's", async () => {
       localStorage.setItem(
         DRAFT_KEY,
