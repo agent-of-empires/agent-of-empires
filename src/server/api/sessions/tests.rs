@@ -17275,6 +17275,39 @@ fn a_required_account_swap_refuses_what_would_start_a_fresh_conversation() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn a_start_refused_for_unapproved_hooks_names_the_command_not_the_create_button() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = false)
+        .unwrap();
+    let mut inst = Instance::new("hooks-start", "/tmp/hooks-start");
+    inst.id = "hooks-start".to_string();
+    inst.source_profile = "default".into();
+    inst.tool = "claude".into();
+    inst.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let response = lifecycle::prepare_agent_session(
+        state,
+        "hooks-start".to_string(),
+        Ok(None),
+        lifecycle::AgentPreparation::Start,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "agent_hooks_not_approved");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("aoe hooks approve"), "{message}");
+    assert!(!message.contains("Allow and launch"), "{message}");
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn a_refused_account_swap_leaves_every_kind_of_session_untouched() {
     for (label, status, dormant) in [
         ("idle", Status::Idle, false),
