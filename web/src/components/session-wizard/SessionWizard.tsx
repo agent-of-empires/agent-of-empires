@@ -417,6 +417,7 @@ export function SessionWizard({
   // Set once the user leaves a create running, so its outcome is reported, not navigated to.
   const backgroundRef = useRef(false);
   const unmountedRef = useRef(false);
+  const approvingRef = useRef(false);
   const { keyboardHeight } = useMobileKeyboard();
 
   // Launch-command preview maps, derived from the settings already fetched.
@@ -1064,10 +1065,27 @@ export function SessionWizard({
         await handleSubmit();
         return;
       case "allow_hooks": {
+        // A ref, since a second click can land before `rechecking` disables the box.
+        if (approvingRef.current) return;
+        approvingRef.current = true;
+        setRechecking(true);
+        let error: string | null;
+        try {
+          error = await approveAgentHooks();
+        } finally {
+          approvingRef.current = false;
+        }
+        // Closed during the request: the user dismissed this create.
+        if (unmountedRef.current) return;
+        setRechecking(false);
         // The box stays for a retry, such as after the passphrase prompt.
-        const error = await approveAgentHooks();
-        if (error === null) await handleSubmit();
-        else toastBus.handler?.error(error);
+        if (error !== null) {
+          toastBus.handler?.error(error);
+          return;
+        }
+        // Launch may be blocked now, or an edit made this closure's form stale.
+        if (!canResendRef.current || dataRef.current !== state.data) return;
+        await handleSubmit();
         return;
       }
       case "create_without_setup":
