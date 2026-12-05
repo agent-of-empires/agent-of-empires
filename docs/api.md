@@ -1004,6 +1004,9 @@ ends, for at most 10s; an answer without `session_id` means ask again. The key i
 soon as the request holds it, but a progress request that arrives first still gets `404`.
 A key whose row is still `Creating` with no create behind it, as a Daemon restart leaves an
 unfinished create, answers `409` with `aoe-error-code: create_outcome_unknown`.
+`GET /api/sessions/{id}/creation` answers the same `409` by Session id, for a create sent
+without a key, and `204` otherwise. `DELETE /api/sessions/{id}` on such a row frees the
+unfinished create's Launch reservation, so the delete need not wait out its TTL.
 
 **Query parameters**
 

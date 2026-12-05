@@ -42,6 +42,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/creation-trust",
             post(api::review_creation_trust).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/creation", get(api::creation_outcome))
         .route(
             "/api/sessions/{id}/creation/cancel",
             post(api::cancel_creation).layer(read_only.clone()),

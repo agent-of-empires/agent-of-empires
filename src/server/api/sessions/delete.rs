@@ -818,10 +818,38 @@ pub async fn delete_session(
         let instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             use crate::session::SessionStore;
             let store = crate::server::session_store::NativeSessionStore::open(
-                worker_state,
+                worker_state.clone(),
                 &profile,
                 Some(worker_id.clone()),
             )?;
+            let row = store.load()?.into_iter().find(|row| row.id == worker_id);
+            if !row
+                .as_ref()
+                .is_some_and(|row| row.status == Status::Creating)
+            {
+                return Ok(row);
+            }
+            // A row left Creating by a create the Daemon no longer runs, as a restart leaves it,
+            // keeps that create's Launch reservation for its whole TTL; free it so this delete runs.
+            // Checked under the store lock: a live create holds its registration until its row
+            // leaves Creating.
+            let _lifecycle = store
+                .storage()
+                .acquire_instance_lifecycle_lock(&worker_id)?;
+            (&store as &dyn SessionStore).update(|rows, _| {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
+                    if row.status == Status::Creating
+                        && !worker_state.session_service.has_active_creation(&worker_id)
+                    {
+                        let generation = row.lifecycle_generation;
+                        row.release_lifecycle_reservation_if_owned(
+                            crate::session::LifecycleOperation::Launch,
+                            generation,
+                        );
+                    }
+                }
+                Ok(())
+            })?;
             Ok(store.load()?.into_iter().find(|row| row.id == worker_id))
         })
         .await
