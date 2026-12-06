@@ -420,7 +420,6 @@ fn start_daemon(h: &TuiTestHarness) -> u16 {
     let port = pick_free_port();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port.to_string(),
         "--no-auth",

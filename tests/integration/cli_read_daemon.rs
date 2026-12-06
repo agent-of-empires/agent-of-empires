@@ -127,7 +127,7 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
     assert!(!pinned(&main));
     fixture.assert_not_started();
 
-    let start = fixture.run(&["serve", "--core-only", "--daemon", "--read-only"]);
+    let start = fixture.run(&["serve", "--core-only", "--read-only"]);
     assert!(start.status.success(), "{start:?}");
     assert_refused(&run("pin", "daemon-only-row"), "read-only");
     assert_refused(&run("unpin", "marked-row"), "read-only");
@@ -141,7 +141,7 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
     let stop = fixture.run(&["serve", "--stop"]);
     assert!(stop.status.success(), "{stop:?}");
 
-    let start = fixture.run(&["serve", "--core-only", "--daemon"]);
+    let start = fixture.run(&["serve", "--core-only"]);
     assert!(start.status.success(), "{start:?}");
     #[cfg(unix)]
     {
