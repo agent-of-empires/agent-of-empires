@@ -4015,6 +4015,98 @@ exec sleep 60
         }
     }
 
+    #[test]
+    #[serial]
+    fn startup_replays_only_the_matching_durable_native_birth() {
+        crate::tmux::test_helpers::require_tmux!();
+        let root = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        for (published, matches) in [(false, true), (true, true), (false, false)] {
+            let mut row = Instance::new(
+                &format!("recover-{published}-{matches}"),
+                root.path().to_str().unwrap(),
+            );
+            storage
+                .update(|rows, _| {
+                    rows.push(row.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let generation = row
+                .acquire_lifecycle_reservation(
+                    &storage,
+                    LifecycleOperation::Launch,
+                    Some(Status::Starting),
+                )
+                .unwrap();
+            let session = row.tmux_session().unwrap();
+            let _guard = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+            let receipt = session
+                .create_with_size_env_and_container_env(
+                    root.path().to_str().unwrap(),
+                    Some("exec sleep 120"),
+                    None,
+                    "default",
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let prior = row.conversation_state();
+            let mut launched = prior.clone();
+            launched.session_id = Some("recovered-id".into());
+            storage
+                .update(|rows, _| {
+                    let stored = rows.iter_mut().find(|stored| stored.id == row.id).unwrap();
+                    if published {
+                        stored.adopt_conversation_state(launched.clone());
+                    }
+                    stored.unproven_native_birth_generation = Some(generation);
+                    stored.native_birth_checkpoint = Some(Box::new(NativeBirthCheckpoint {
+                        generation,
+                        session_name: if matches {
+                            session.name().to_owned()
+                        } else {
+                            "different-session".into()
+                        },
+                        receipt: std::sync::Arc::new(receipt.clone()),
+                        prior: prior.clone(),
+                        launched: launched.clone(),
+                        capture_started_at: None,
+                        launch_executable: None,
+                        omp_capture_metadata: None,
+                    }));
+                    Ok(())
+                })
+                .unwrap();
+            row.recover_native_birth_in(&storage).unwrap();
+            let stored = storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|stored| stored.id == row.id)
+                .unwrap();
+            assert_eq!(stored.lifecycle_generation, generation);
+            assert_eq!(
+                stored.unproven_native_birth_generation,
+                (!matches).then_some(generation)
+            );
+            assert_eq!(stored.native_birth_checkpoint.is_none(), matches);
+            assert_eq!(
+                stored.agent_session_id,
+                if matches {
+                    launched.session_id
+                } else {
+                    prior.session_id
+                }
+            );
+            let current = row.capture_revival_target().unwrap().unwrap();
+            assert_eq!(current.pane.identity, receipt.identity);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial]

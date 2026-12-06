@@ -115,6 +115,7 @@ impl Instance {
             terminal_destination_preflight: false,
             capture_started_at: None,
             unproven_native_birth_generation: None,
+            native_birth_checkpoint: None,
             launch_executable: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,

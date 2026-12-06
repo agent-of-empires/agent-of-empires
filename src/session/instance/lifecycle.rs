@@ -292,12 +292,14 @@ impl Instance {
             }
             stored.first_launch_names_agent = false;
             stored.unproven_native_birth_generation = None;
+            stored.native_birth_checkpoint = None;
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
             Ok(true)
         })?;
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
         self.lifecycle_reservation = None;
         self.unproven_native_birth_generation = None;
+        self.native_birth_checkpoint = None;
         self.first_launch_names_agent = false;
         Ok(())
     }
@@ -345,6 +347,7 @@ impl Instance {
         if expected.matches_launch_observation(row) {
             if birth_proven && row.unproven_native_birth_generation == Some(generation) {
                 row.unproven_native_birth_generation = None;
+                row.native_birth_checkpoint = None;
             }
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);

@@ -380,6 +380,18 @@ pub(crate) struct TerminalHandoffLaunch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct NativeBirthCheckpoint {
+    generation: u64,
+    session_name: String,
+    receipt: std::sync::Arc<LegacyToolObservation>,
+    prior: ConversationState,
+    launched: ConversationState,
+    capture_started_at: Option<SystemTime>,
+    launch_executable: Option<std::path::PathBuf>,
+    omp_capture_metadata: Option<OmpCaptureMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TerminalHandoffUnbornFence {
     pub(crate) producer_epoch: u64,
     pub(crate) producer_id: uuid::Uuid,
@@ -1123,6 +1135,9 @@ pub struct Instance {
     /// A pane launch was dispatched but its birth has not been proved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unproven_native_birth_generation: Option<u64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_birth_checkpoint: Option<Box<NativeBirthCheckpoint>>,
 
     /// Set when this pane's launch line carried the Pi session-id extension.
     /// After reload, the recorded Pi capture context admits its scoped publisher.

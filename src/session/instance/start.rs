@@ -972,6 +972,7 @@ impl Instance {
                 }
                 if handoff_key.is_none() {
                     row.unproven_native_birth_generation = Some(generation);
+                    row.native_birth_checkpoint = None;
                 }
                 if let Some(resolved) = resolved_scopes.as_ref() {
                     if row.terminal_scopes == recorded_scopes {
@@ -1077,6 +1078,35 @@ impl Instance {
                     None,
                 )?;
             }
+            if handoff_key.is_none() {
+                let checkpoint = NativeBirthCheckpoint {
+                    generation,
+                    session_name: session.name().to_owned(),
+                    receipt: born
+                        .as_ref()
+                        .and_then(|probe| probe.pane.clone())
+                        .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?,
+                    prior: prepared.expected_conversation.clone(),
+                    launched: self.published_launch_conversation(),
+                    capture_started_at: self.capture_started_at,
+                    launch_executable: self.launch_executable.clone(),
+                    omp_capture_metadata: omp_capture_metadata.clone(),
+                };
+                storage.update(|rows, _| {
+                    let row = rows
+                        .iter_mut()
+                        .find(|row| row.id == self.id)
+                        .ok_or(LifecycleReservationError::Superseded)?;
+                    anyhow::ensure!(
+                        row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+                            && row.unproven_native_birth_generation == Some(generation)
+                            && checkpoint.prior.matches(row),
+                        LifecycleReservationError::Superseded
+                    );
+                    row.native_birth_checkpoint = Some(Box::new(checkpoint));
+                    Ok(())
+                })?;
+            }
             #[cfg(test)]
             test_support::observe(self, test_support::FinalizePhase::Before);
 
@@ -1114,6 +1144,54 @@ impl Instance {
             };
             Box::new(resume::LaunchFailure { error, born })
         })
+    }
+
+    pub(crate) fn recover_native_birth_in(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+    ) -> Result<()> {
+        let _title = crate::session::acquire_session_title_lock(&self.id)?;
+        let _lifecycle = storage
+            .storage()
+            .acquire_instance_lifecycle_lock(&self.id)?;
+        let Some(row) = storage.load()?.into_iter().find(|row| row.id == self.id) else {
+            return Ok(());
+        };
+        *self = row;
+        let Some(checkpoint) = self.native_birth_checkpoint.take() else {
+            return Ok(());
+        };
+        let generation = checkpoint.generation;
+        if self.is_structured()
+            || self.terminal_handoff.is_some()
+            || self.ensure_startable().is_err()
+            || self.unproven_native_birth_generation != Some(generation)
+            || !self.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+            || !(checkpoint.prior.matches(self) || checkpoint.launched.matches(self))
+        {
+            return Ok(());
+        }
+        let probe = resume::LaunchProbe {
+            tmux_session: checkpoint.session_name.clone(),
+            pane: Some(checkpoint.receipt),
+            expected: checkpoint.launched.clone(),
+        };
+        if !probe.probe_birth()? {
+            return Ok(());
+        }
+        self.capture_started_at = checkpoint.capture_started_at;
+        self.launch_executable = checkpoint.launch_executable;
+        if !checkpoint.launched.matches(self) {
+            self.adopt_conversation_state(checkpoint.launched);
+            self.finalize_launch_with_store(
+                &checkpoint.session_name,
+                storage,
+                &checkpoint.prior,
+                checkpoint.omp_capture_metadata,
+                true,
+            )?;
+        }
+        self.release_indeterminate_launch(storage, generation, &probe, None)
     }
 
     fn published_launch_conversation(&self) -> ConversationState {

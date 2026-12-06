@@ -245,6 +245,16 @@ pub(crate) fn instance() -> Value {
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
         "unproven_native_birth_generation": 5_000_000_000_u64,
+        "native_birth_checkpoint": {
+            "generation": 5_000_000_000_u64,
+            "session_name": "agent",
+            "receipt": {"identity": pane, "server": server},
+            "prior": state,
+            "launched": state,
+            "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
+            "launch_executable": "/bin/claude",
+            "omp_capture_metadata": omp,
+        },
         "prior_tool_session_ids": {"claude": {
             "agent_session_id": "sid",
             "agent_session_binding": conversation,
