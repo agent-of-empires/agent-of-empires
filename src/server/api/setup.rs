@@ -1,6 +1,7 @@
-//! Web setup wizard state. Step progress is derived from real configuration on
-//! every read; `state.toml` only records which steps were skipped or confirmed
-//! and whether the wizard was finished, deferred, or its banner dismissed.
+//! First-run setup state for the web wizard. Step progress is derived from real
+//! configuration on every read; `state.toml` only records which steps were skipped or
+//! confirmed, the first session's folder, and whether setup was finished, deferred, or its
+//! banner dismissed. Finishing or deferring the wizard also marks the TUI welcome seen.
 
 use std::sync::Arc;
 
@@ -11,13 +12,14 @@ use super::{api_error, AppState};
 use crate::session::config::AppStateConfig;
 
 /// The closed step catalog, in wizard order: `(key, required)`.
-const STEPS: [(&str, bool); 6] = [
+const STEPS: [(&str, bool); 7] = [
     ("theme_telemetry", false),
     ("agents", true),
     ("project", false),
     ("worktrees", false),
     ("sandbox", false),
     ("notifications", false),
+    ("first_session", false),
 ];
 
 /// Global `config.toml` keys that configure a step. Every config write saves
@@ -56,6 +58,11 @@ struct SetupInputs {
     telemetry_answered: bool,
     agent_installed: bool,
     project_exists: bool,
+    /// A registered Project or the first session's folder is a git repository; either
+    /// can be a plain folder.
+    repo_exists: bool,
+    session_exists: bool,
+    container_runtime: bool,
     config: toml::Table,
     defaults: toml::Table,
 }
@@ -65,6 +72,7 @@ fn step_configured(key: &str, inputs: &SetupInputs) -> bool {
         "theme_telemetry" => inputs.telemetry_answered,
         "agents" => inputs.agent_installed,
         "project" => inputs.project_exists,
+        "first_session" => inputs.session_exists,
         _ => CONFIG_KEYS
             .iter()
             .find(|(step, _, _)| *step == key)
@@ -88,7 +96,7 @@ pub struct SetupStep {
     pub required: bool,
     /// Set up, from config or by keeping the defaults in the wizard.
     pub configured: bool,
-    /// The user kept this optional step's defaults in the wizard.
+    /// Configured only because the user kept this optional step's defaults in the wizard.
     pub confirmed: bool,
     pub skipped: bool,
 }
@@ -106,6 +114,11 @@ pub struct SetupStatus {
     pub deferred: bool,
     pub banner_dismissed: bool,
     pub steps: Vec<SetupStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    /// Host sessions of most agents need this approval, which is only granted on the
+    /// Daemon host (`aoe hooks approve` or the TUI), never through this route.
+    pub agent_hooks_acknowledged: bool,
     pub tmux: bool,
     pub git: bool,
     pub access: SetupAccess,
@@ -116,18 +129,31 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
     let confirmed = known_steps(&app.setup_confirmed_steps);
     STEPS
         .iter()
+        .filter(|(key, _)| step_applies(key, inputs))
         .map(|(key, required)| {
             // A required step is only ever done by being configured.
-            let confirmed = !required && confirmed.contains(key);
+            let from_config = step_configured(key, inputs);
+            let confirmed = !required && !from_config && confirmed.contains(key);
             SetupStep {
                 key: key.to_string(),
                 required: *required,
-                configured: confirmed || step_configured(key, inputs),
+                configured: confirmed || from_config,
                 confirmed,
                 skipped: skipped.contains(key),
             }
         })
         .collect()
+}
+
+/// Worktrees need a repo and Sandbox a container runtime; a step whose settings
+/// were already changed stays so they can be changed back.
+fn step_applies(key: &str, inputs: &SetupInputs) -> bool {
+    let usable = match key {
+        "worktrees" => inputs.repo_exists,
+        "sandbox" => inputs.container_runtime,
+        _ => true,
+    };
+    usable || step_configured(key, inputs)
 }
 
 /// Stored skip keys a newer or older build no longer knows are dropped.
@@ -156,20 +182,46 @@ fn open_required_step(inputs: &SetupInputs) -> Option<&'static str> {
         .map(|(key, _)| *key)
 }
 
-fn load_inputs(profile: &str, project_exists: bool) -> SetupInputs {
+/// What the setup record knows before it reads configuration.
+struct Existing {
+    project_paths: Vec<String>,
+    sessions: bool,
+}
+
+fn load_inputs(profile: &str, existing: Existing, first_session: Option<&str>) -> SetupInputs {
     // Typed, so a value `Config` rejects counts as unset rather than configured.
     let config = crate::session::Config::load_or_warn();
     SetupInputs {
         telemetry_answered: config.app_state.has_responded_to_telemetry
             || crate::telemetry::do_not_track(),
         agent_installed: !detect_agents(profile).available_list().is_empty(),
-        project_exists,
+        project_exists: !existing.project_paths.is_empty(),
+        repo_exists: existing
+            .project_paths
+            .iter()
+            .map(String::as_str)
+            .chain(first_session)
+            .any(|path| {
+                let path = std::path::PathBuf::from(path);
+                crate::git::GitWorktree::is_git_repo(&path.canonicalize().unwrap_or(path))
+            }),
+        session_exists: existing.sessions,
+        container_runtime: container_runtime_on_path(),
         config: toml::Table::try_from(&config).unwrap_or_default(),
         defaults: toml::from_str::<crate::session::Config>("")
             .ok()
             .and_then(|c| toml::Table::try_from(c).ok())
             .unwrap_or_default(),
     }
+}
+
+/// A PATH lookup, since `/api/setup` is polled; the Sandbox step probes each runtime.
+fn container_runtime_on_path() -> bool {
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker, Podman};
+    [Docker, Podman, AppleContainer]
+        .into_iter()
+        .filter(|runtime| *runtime != AppleContainer || cfg!(target_os = "macos"))
+        .any(|runtime| which::which(runtime.binary()).is_ok())
 }
 
 /// The Agents step lists the served Profile's Agents, so detect the same set.
@@ -179,9 +231,18 @@ fn detect_agents(profile: &str) -> crate::tmux::AvailableTools {
     )
 }
 
-async fn project_exists(state: &AppState) -> bool {
+async fn existing(state: &AppState) -> Existing {
+    let sessions = !state.instances.read().await.is_empty();
     let metadata = state.canonical_metadata.read().await;
-    !metadata.global_projects.is_empty() || metadata.profiles.iter().any(|p| !p.projects.is_empty())
+    Existing {
+        project_paths: metadata
+            .global_projects
+            .iter()
+            .chain(metadata.profiles.iter().flat_map(|p| &p.projects))
+            .map(|p| p.path.clone())
+            .collect(),
+        sessions,
+    }
 }
 
 /// The public tunnel URL from `serve.url`, without its token.
@@ -206,17 +267,19 @@ fn internal_error(e: impl std::fmt::Display) -> axum::response::Response {
 }
 
 pub async fn get_setup(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let projects = project_exists(&state).await;
+    let existing = existing(&state).await;
     let serve_mode = state.serve_mode;
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<SetupStatus> {
         let app = AppStateConfig::load()?;
-        let inputs = load_inputs(&profile, projects);
+        let inputs = load_inputs(&profile, existing, app.setup_project_path.as_deref());
         Ok(SetupStatus {
             finished: app.setup_finished,
             deferred: app.setup_deferred,
             banner_dismissed: app.setup_banner_dismissed,
             steps: build_steps(&inputs, &app),
+            project_path: app.setup_project_path.clone(),
+            agent_hooks_acknowledged: app.has_acknowledged_agent_hooks,
             tmux: crate::tmux::is_tmux_available(),
             git: which::which("git").is_ok(),
             access: SetupAccess {
@@ -241,6 +304,11 @@ pub struct SetupPatch {
     finished: Option<bool>,
     deferred: Option<bool>,
     banner_dismissed: Option<bool>,
+    /// An empty string clears it.
+    project_path: Option<String>,
+    /// The TUI welcome was answered without finishing setup, as when it hands off to the
+    /// web wizard.
+    welcome_seen: Option<bool>,
 }
 
 pub async fn patch_setup(
@@ -271,11 +339,11 @@ pub async fn patch_setup(
             return api_error(StatusCode::BAD_REQUEST, "validation_failed", message)
         }
     };
-    let projects = project_exists(&state).await;
+    let existing = existing(&state).await;
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<(), String>> {
         if patch.finished == Some(true) {
-            if let Some(key) = open_required_step(&load_inputs(&profile, projects)) {
+            if let Some(key) = open_required_step(&load_inputs(&profile, existing, None)) {
                 return Ok(Err(format!("setup step '{key}' is required")));
             }
         }
@@ -302,6 +370,16 @@ pub async fn patch_setup(
             }
             if let Some(dismissed) = patch.banner_dismissed {
                 app.setup_banner_dismissed = dismissed;
+            }
+            if let Some(path) = patch.project_path {
+                app.setup_project_path = (!path.is_empty()).then_some(path);
+            }
+            if app.setup_finished || app.setup_deferred || patch.welcome_seen == Some(true) {
+                app.has_seen_welcome = true;
+                // Otherwise the TUI's first launch opens the changelog of every release.
+                if app.last_seen_version.is_none() {
+                    app.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+                }
             }
         })?;
         Ok(Ok(()))
@@ -375,8 +453,41 @@ mod tests {
             config: config.parse().unwrap(),
             defaults: toml::Table::try_from(toml::from_str::<crate::session::Config>("").unwrap())
                 .unwrap(),
+            container_runtime: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn worktrees_need_a_repo_and_sandbox_a_runtime_unless_already_changed() {
+        let keys = |inputs: &SetupInputs, app: &AppStateConfig| -> Vec<String> {
+            build_steps(inputs, app)
+                .into_iter()
+                .map(|s| s.key)
+                .filter(|k| k == "worktrees" || k == "sandbox")
+                .collect()
+        };
+        let none = AppStateConfig::default();
+        let bare = SetupInputs {
+            container_runtime: false,
+            ..inputs("")
+        };
+        assert!(keys(&bare, &none).is_empty());
+        let with_folder = SetupInputs {
+            project_exists: true,
+            ..inputs("")
+        };
+        assert_eq!(keys(&with_folder, &none), ["sandbox"]);
+        let with_repo = SetupInputs {
+            repo_exists: true,
+            ..with_folder
+        };
+        assert_eq!(keys(&with_repo, &none), ["worktrees", "sandbox"]);
+        let changed = SetupInputs {
+            container_runtime: false,
+            ..inputs("[worktree]\nenabled = true\n[sandbox]\nenabled_by_default = true\n")
+        };
+        assert_eq!(keys(&changed, &none), ["worktrees", "sandbox"]);
     }
 
     #[test]
@@ -428,6 +539,24 @@ mod tests {
             .map(|s| s.key)
             .collect();
         assert_eq!(configured, ["sandbox"]);
+
+        // A Project registered after Next on an empty Project step is not a kept default.
+        let app = AppStateConfig {
+            setup_confirmed_steps: vec!["project".into()],
+            ..Default::default()
+        };
+        let project = |inputs: &SetupInputs| {
+            let step = build_steps(inputs, &app)
+                .into_iter()
+                .find(|s| s.key == "project");
+            step.map(|s| (s.configured, s.confirmed))
+        };
+        assert_eq!(project(&inputs("")), Some((true, true)));
+        let with_repo = SetupInputs {
+            project_exists: true,
+            ..inputs("")
+        };
+        assert_eq!(project(&with_repo), Some((true, false)));
     }
 
     #[test]
@@ -444,7 +573,7 @@ mod tests {
             setup_skipped_steps: vec!["retired".into(), "sandbox".into()],
             ..Default::default()
         };
-        let skipped: Vec<_> = build_steps(&SetupInputs::default(), &app)
+        let skipped: Vec<_> = build_steps(&inputs(""), &app)
             .into_iter()
             .filter(|s| s.skipped)
             .map(|s| s.key)
@@ -479,6 +608,14 @@ mod tests {
         let app = AppStateConfig::load().unwrap();
         assert_eq!(app.setup_skipped_steps, ["sandbox"]);
         assert!(app.setup_deferred && app.setup_banner_dismissed && !app.setup_finished);
+        assert!(
+            app.has_seen_welcome,
+            "leaving web setup ends the TUI welcome too"
+        );
+        assert_eq!(
+            app.last_seen_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
 
         crate::session::update_app_state(|app| app.setup_finished = true).unwrap();
         assert_eq!(
@@ -519,6 +656,44 @@ mod tests {
             AppStateConfig::load().unwrap().setup_skipped_steps,
             ["worktrees"]
         );
+
+        // The first session's folder is kept verbatim, across unrelated patches, until an empty
+        // string clears it.
+        for (body, path) in [
+            (
+                serde_json::json!({ "project_path": "/tmp/demo " }),
+                Some("/tmp/demo "),
+            ),
+            (
+                serde_json::json!({ "banner_dismissed": false }),
+                Some("/tmp/demo "),
+            ),
+            (serde_json::json!({ "project_path": "" }), None),
+        ] {
+            assert_eq!(send(body.clone()).await, StatusCode::NO_CONTENT);
+            let path_now = AppStateConfig::load().unwrap().setup_project_path;
+            assert_eq!(path_now.as_deref(), path, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn handing_off_to_the_web_ends_only_the_tui_welcome() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let status = patch_setup(
+            State(state),
+            Ok(Json(
+                serde_json::from_value(serde_json::json!({ "welcome_seen": true })).unwrap(),
+            )),
+        )
+        .await
+        .into_response()
+        .status();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let app = AppStateConfig::load().unwrap();
+        assert!(app.has_seen_welcome);
+        assert!(!app.setup_finished && !app.setup_deferred);
     }
 
     #[test]
