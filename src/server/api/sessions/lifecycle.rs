@@ -4045,21 +4045,15 @@ async fn prepare_agent_session_inner(
         started.file_watch = Some(worker_state.file_watch.clone());
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
         let store: &dyn crate::session::SessionStore = &native;
-        if worker_restart.as_ref().is_some_and(|body| {
+        let discard_sandbox_container = worker_restart.as_ref().is_some_and(|body| {
             body.discard_sandbox_container
                 || body
                     .tool
                     .as_ref()
                     .is_some_and(|tool| *tool != instance.tool)
-        }) {
+        });
+        if discard_sandbox_container && started.is_structured() {
             started.discard_reserved_restart_container(store, started.lifecycle_generation)?;
-            if !started.is_structured() {
-                revival = started.refresh_revival_after_discard(
-                    store,
-                    started.lifecycle_generation,
-                    revival.as_ref(),
-                )?;
-            }
         }
         let reservation = started.prepare_reserved_launch_hooks(
             store,
@@ -4076,7 +4070,7 @@ async fn prepare_agent_session_inner(
             reservation,
             started,
             native,
-            (account_swap, conversation_carry),
+            (account_swap, conversation_carry, discard_sandbox_container),
         )))
     })
     .await;
@@ -4157,6 +4151,7 @@ async fn prepare_agent_session_inner(
                             crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting
                         },
                         restart: true,
+                        discard_sandbox_container: conversation_carry.2,
                         conversation_carry: conversation_carry.1,
                     },
                     reservation,

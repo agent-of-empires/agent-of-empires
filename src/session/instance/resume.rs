@@ -150,6 +150,7 @@ pub(super) struct LaunchSandboxSnapshot {
 pub(crate) struct ResumeLaunchOptions {
     pub(crate) resume_policy: ResumeAttemptPolicy,
     pub(crate) restart: bool,
+    pub(crate) discard_sandbox_container: bool,
     pub(crate) conversation_carry: Option<ConversationCarry>,
 }
 
@@ -201,10 +202,10 @@ impl Instance {
         self.orchestrate_resume_launch(
             size,
             skip_on_launch,
-            false,
             ResumeLaunchOptions {
                 resume_policy,
                 restart: true,
+                discard_sandbox_container: false,
                 conversation_carry: None,
             },
         )
@@ -225,10 +226,10 @@ impl Instance {
         self.orchestrate_resume_launch(
             size,
             skip_on_launch,
-            discard_sandbox_container,
             ResumeLaunchOptions {
                 resume_policy: ResumeAttemptPolicy::HonorAutoResumeSetting,
                 restart: true,
+                discard_sandbox_container,
                 conversation_carry,
             },
         )
@@ -442,10 +443,10 @@ impl Instance {
         self.orchestrate_resume_launch(
             size,
             skip_on_launch,
-            false,
             ResumeLaunchOptions {
                 resume_policy,
                 restart: false,
+                discard_sandbox_container: false,
                 conversation_carry: None,
             },
         )
@@ -455,19 +456,12 @@ impl Instance {
         &mut self,
         size: Option<(u16, u16)>,
         skip_on_launch: bool,
-        discard_sandbox_container: bool,
         options: ResumeLaunchOptions,
     ) -> Result<StartOutcome> {
         let profile = self.effective_profile();
         let storage = crate::session::storage::Storage::new(&profile, self.resolve_file_watch())
             .context("failed to open lifecycle lock storage")?;
-        self.orchestrate_resume_launch_in(
-            &storage,
-            size,
-            skip_on_launch,
-            discard_sandbox_container,
-            options,
-        )
+        self.orchestrate_resume_launch_in(&storage, size, skip_on_launch, options)
     }
 
     pub(crate) fn orchestrate_resume_launch_in(
@@ -475,7 +469,6 @@ impl Instance {
         storage: &dyn crate::session::SessionStore,
         size: Option<(u16, u16)>,
         skip_on_launch: bool,
-        discard_sandbox_container: bool,
         mut options: ResumeLaunchOptions,
     ) -> Result<StartOutcome> {
         crate::session::validate_instance_id(&self.id)
@@ -503,7 +496,7 @@ impl Instance {
             return Ok(StartOutcome::Fresh);
         }
         self.ensure_startable()?;
-        let mut revival = match self.capture_revival_target() {
+        let revival = match self.capture_revival_target() {
             Ok(revival) => revival,
             Err(error) => {
                 return match error.downcast_ref::<LaunchIndeterminateCause>() {
@@ -564,13 +557,6 @@ impl Instance {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
                 return Err(error);
             }
-        }
-        if discard_sandbox_container {
-            if let Err(error) = self.discard_stale_sandbox_container() {
-                self.fail_reserved_launch(storage, generation, &error, None, None);
-                return Err(error);
-            }
-            revival = self.refresh_revival_after_discard(storage, generation, revival.as_ref())?;
         }
         self.resume_reserved_launch(
             storage,
@@ -673,30 +659,6 @@ impl Instance {
         if awaited && self.agent_session_id.is_some() {
             self.recovered_fork_child.clone_from(&self.agent_session_id);
         }
-    }
-
-    pub(crate) fn refresh_revival_after_discard(
-        &mut self,
-        storage: &dyn crate::session::SessionStore,
-        generation: u64,
-        prior: Option<&RevivalTarget>,
-    ) -> Result<Option<RevivalTarget>> {
-        let result = self.capture_revival_target().and_then(|target| {
-            anyhow::ensure!(
-                target
-                    .as_ref()
-                    .is_none_or(|current| prior.is_some_and(|prior| {
-                        current.pane.identity == prior.pane.identity
-                            && current.pane.server == prior.pane.server
-                    })),
-                "the pane changed after the sandbox container was discarded"
-            );
-            Ok(target)
-        });
-        if let Err(error) = &result {
-            self.fail_reserved_launch(storage, generation, error, None, None);
-        }
-        result.context("sandbox container was discarded before the pane could be rechecked")
     }
 
     pub(crate) fn discard_reserved_restart_container(
@@ -810,6 +772,7 @@ impl Instance {
         let ResumeLaunchOptions {
             resume_policy,
             restart,
+            discard_sandbox_container,
             conversation_carry,
         } = options;
         // Capture may refresh memory, but publication must compare against durable prior state.
@@ -841,6 +804,7 @@ impl Instance {
                     conversation_carry,
                     prior,
                     revival.as_ref(),
+                    discard_sandbox_container,
                 )
                 .map_err(|error| Box::new(LaunchFailure { error, born: None }))?;
             prepared.require_conversation_publication |= skipped_failed_resume_sid.is_some();
@@ -936,6 +900,7 @@ impl Instance {
         conversation_carry: Option<ConversationCarry>,
         expected: ConversationState,
         revival: Option<&RevivalTarget>,
+        discard_sandbox_container: bool,
     ) -> Result<PreparedLaunch> {
         let publication = if restart {
             self.prime_root_publication(true)
@@ -963,6 +928,9 @@ impl Instance {
                     == crate::tmux::SessionExistence::Absent,
                 LaunchIndeterminateCause::OwnershipUnproven
             );
+        }
+        if discard_sandbox_container {
+            self.discard_stale_sandbox_container()?;
         }
         if let Some(carry) = conversation_carry {
             self.absorb_published_prime_session(publication);
@@ -1050,6 +1018,7 @@ impl Instance {
             conversation_carry,
             expected,
             revival.as_ref(),
+            false,
         )
     }
 
@@ -1444,6 +1413,7 @@ mod tests {
                 ResumeLaunchOptions {
                     resume_policy: ResumeAttemptPolicy::Allow,
                     restart: true,
+                    discard_sandbox_container: false,
                     conversation_carry: None,
                 },
                 PreparedLaunchReservation {
@@ -4842,6 +4812,36 @@ exec sleep 60
             assert_eq!(instance.resume_probe_failed_sid, None);
             assert_eq!(releases.get(), 0);
         }
+    }
+
+    #[test]
+    #[serial]
+    fn sandbox_restart_does_not_discard_when_the_pane_teardown_is_refused() {
+        crate::tmux::test_helpers::require_tmux!();
+        let root = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = isolate_resume_environment(root.path());
+        let (_runtime, calls) =
+            crate::session::test_support::existing_container_runtime(root.path(), "claude", true);
+        let mut instance = Instance::new("discard-refused", root.path().to_str().unwrap());
+        crate::session::test_support::sandbox_needing_login(root.path(), &mut instance);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let (_pane, observation) = observed_dead_resume_fixture(&instance);
+        let target = instance.capture_revival_target().unwrap().unwrap();
+        let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
+        let expected = instance.conversation_state();
+        let result =
+            instance.stop_carry_and_prepare_in(&storage, true, None, expected, Some(&target), true);
+        assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
+        assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
+        assert_eq!(
+            crate::tmux::test_helpers::pane_field(&peer, "#{pane_dead}"),
+            "0"
+        );
+        assert!(!std::fs::read_to_string(calls)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.starts_with("rm ")));
     }
 
     #[test]

@@ -864,6 +864,7 @@ pub(crate) async fn spawn_structured_session(
                     crate::session::ResumeLaunchOptions {
                         resume_policy: crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting,
                         restart: false,
+                        discard_sandbox_container: false,
                         conversation_carry: None,
                     },
                     launch_reservation,
