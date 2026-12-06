@@ -70,7 +70,6 @@ fn direct_serve_upgrades_legacy_policy_under_its_existing_transaction() {
         let foreground = if detached {
             h.run_cli_ok(&[
                 "serve",
-                "--daemon",
                 "--port",
                 &port_arg,
                 "--no-auth",
@@ -83,6 +82,7 @@ fn direct_serve_upgrades_legacy_policy_under_its_existing_transaction() {
             Some(Foreground(h.spawn_cli(&[
                 "serve",
                 "--no-open",
+                "--foreground",
                 "--port",
                 &port_arg,
                 "--no-auth",
@@ -149,14 +149,13 @@ fn explicit_profile_serve_preserves_bootstrap_and_config_recovery() {
             }
             std::fs::write(app.join("config.toml"), config).unwrap();
             if core_only {
-                h.run_cli_ok(&["-p", "main", "serve", "--daemon", "--core-only"]);
+                h.run_cli_ok(&["-p", "main", "serve", "--core-only"]);
             } else {
                 let port = crate::harness::pick_free_port().to_string();
                 h.run_cli_ok(&[
                     "-p",
                     "main",
                     "serve",
-                    "--daemon",
                     "--port",
                     &port,
                     "--no-auth",
@@ -191,7 +190,7 @@ fn managed_controls_migrate_historical_launch_before_replay() {
         h.stop_daemon_on_drop();
         let port = crate::harness::pick_free_port();
         let port_text = port.to_string();
-        let mut args = vec!["serve", "--daemon", "--port", &port_text];
+        let mut args = vec!["serve", "--port", &port_text];
         if protected {
             args.extend(["--passphrase", "legacy-auth"]);
         } else {
@@ -250,11 +249,10 @@ fn managed_controls_refuse_future_launch_schema_without_stopping_predecessor() {
         h.stop_daemon_on_drop();
         let port = crate::harness::pick_free_port();
         if control == "promotion" {
-            h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+            h.run_cli_ok(&["serve", "--core-only"]);
         } else {
             h.run_cli_ok(&[
                 "serve",
-                "--daemon",
                 "--port",
                 &port.to_string(),
                 "--no-auth",
@@ -292,7 +290,6 @@ fn managed_controls_refuse_future_launch_schema_without_stopping_predecessor() {
             "rollback" => h.run_cli(&["serve", "--rollback"]),
             _ => h.run_cli(&[
                 "serve",
-                "--daemon",
                 "--port",
                 &port.to_string(),
                 "--no-auth",
@@ -338,7 +335,7 @@ fn managed_controls_refuse_future_launch_schema_without_stopping_predecessor() {
 fn managed_core_promotion_migrates_historical_launch_before_replay() {
     let mut h = TuiTestHarness::new("legacy_core_promotion");
     h.stop_daemon_on_drop();
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     let app = app_dir_in(h.home_path());
     let mut launch: serde_json::Value =
         serde_json::from_slice(&std::fs::read(app.join("serve.launch")).unwrap()).unwrap();
@@ -354,7 +351,6 @@ fn managed_core_promotion_migrates_historical_launch_before_replay() {
     let port = crate::harness::pick_free_port();
     h.run_cli_ok(&[
         "serve",
-        "--daemon",
         "--port",
         &port.to_string(),
         "--no-auth",
@@ -396,7 +392,6 @@ fn tui_restart_failure_retains_predecessor_credential_for_rotation_and_removal()
         let predecessor_secret = "predecessor-secret-only-for-this-fixture";
         h.run_cli_ok(&[
             "serve",
-            "--daemon",
             "--port",
             &port_text,
             "--passphrase",
@@ -459,7 +454,7 @@ fn tui_restart_failure_retains_predecessor_credential_for_rotation_and_removal()
 fn pending_schema_startup_gates_cli_tui_and_explicit_migrate_before_daemon_writes() {
     let mut h = TuiTestHarness::new("pending_schema_active_writer");
     h.stop_daemon_on_drop();
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     let app = app_dir_in(h.home_path());
     let marker = app.join(VERSION_FILE);
     std::fs::write(

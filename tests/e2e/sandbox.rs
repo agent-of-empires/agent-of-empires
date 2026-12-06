@@ -498,7 +498,7 @@ async fn native_purge_never_starts_the_managed_container() {
     sandbox.container_workdir = Some("/work".into());
     let session_id = row.id.clone();
     fs::write(&rows_path, serde_json::to_vec(&rows).unwrap()).unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
