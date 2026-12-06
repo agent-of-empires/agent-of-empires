@@ -623,6 +623,7 @@ function AppContent({
     applySession,
     applySessionMutation,
     observedById,
+    recoveryCurrentIds,
     runtimeEpoch,
     refresh: refreshSessions,
     applyPushedStatus,
@@ -2558,6 +2559,7 @@ function AppContent({
                           active={active}
                           selected={selected}
                           sessionId={session.id}
+                          readOnly={serverAbout?.read_only}
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
                           rateLimitFailoverTo={session.rate_limit_failover_to}
@@ -2599,6 +2601,7 @@ function AppContent({
                   ) : (
                     <TerminalSessionStack
                       readOnly={caps.readOnly}
+                      recoveryCurrentIds={recoveryCurrentIds}
                       activeSessionId={activeSessionId!}
                       sessions={sessions.filter((session) => session.view !== "structured")}
                       persistent={webSettings.persistentTerminals}
@@ -2879,6 +2882,7 @@ function AppContent({
           onStartSession={(id) => void handleStartSession(id)}
           onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
           readOnly={caps.readOnly}
+          recoveryCurrentIds={recoveryCurrentIds}
           view={rightPanelView}
           pluginPanes={pluginPanes}
           onBackToAgent={() => handlePickView("agent")}

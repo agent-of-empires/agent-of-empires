@@ -45,6 +45,7 @@
 {"kind":"canonical","variant":"UserDiffCommentsPrompt","event":{"UserDiffCommentsPrompt":{"intro":"i","outro":"o","isMultiRepo":true,"comments":[{"id":"c1","repoName":"r","filePath":"a.rs","side":"new","startLine":1,"endLine":2,"body":"b","capturedSnippet":"s","language":"rust","createdAt":"2026-01-02T03:04:05Z","updatedAt":"2026-01-02T03:04:05Z"}],"assembledMarkdown":"m"}}}
 {"kind":"canonical","variant":"PromptRejected","event":{"PromptRejected":{"reason":"r","text":"t","attachments":[{"id":"a1","kind":"image","mime_type":"image/png","name":"n.png","size":3}]}}}
 {"kind":"canonical","variant":"AcpSessionAssigned","event":{"AcpSessionAssigned":{"acp_session_id":"a"}}}
+{"kind":"canonical","variant":"AcpConnectionUnavailable","event":{"AcpConnectionUnavailable":{"source":"control","cause":"read_failed","phase":"established"}}}
 {"kind":"canonical","variant":"SessionContextReset","event":{"SessionContextReset":{"reason":"r"}}}
 {"kind":"canonical","variant":"WakeupScheduled","event":{"WakeupScheduled":{"at":"2026-01-02T03:04:05Z","reason":"r"}}}
 {"kind":"canonical","variant":"MonitorArmed","event":{"MonitorArmed":{"description":"d"}}}

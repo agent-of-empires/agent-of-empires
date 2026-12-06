@@ -142,6 +142,9 @@ fn committed_failure_message(code: ApiErrorCode) -> &'static str {
     }
     match code {
         ApiErrorCode::ManagedResumeRefused(cause) => cause.message(),
+        ApiErrorCode::LaunchIndeterminate => {
+            "Launch committed but readiness is unconfirmed; runtime preserved"
+        }
         ApiErrorCode::PurgeFailed => "Purge failed; apply its committed state before retrying",
         ApiErrorCode::ResumeFailed => {
             "Resume failed after start committed; the conversation is preserved for explicit retry"
@@ -173,6 +176,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
+        Some(ApiErrorCode::LaunchIndeterminate) =>
+            "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -311,7 +316,24 @@ impl DaemonClient {
         &self,
         state: Option<SessionScope>,
     ) -> Result<SessionsEnvelope, DaemonClientError> {
-        let query = ListSessionsQuery { state };
+        let query = ListSessionsQuery {
+            state,
+            profile: None,
+        };
+        self.request_json(self.http.get(self.sessions_url.clone()).query(&query))
+            .await
+    }
+
+    /// Resolve profile aliases on the daemon's physical namespace, never the client's filesystem.
+    pub async fn list_sessions_for_profile(
+        &self,
+        profile: &str,
+        state: Option<SessionScope>,
+    ) -> Result<SessionsEnvelope, DaemonClientError> {
+        let query = ListSessionsQuery {
+            state,
+            profile: Some(profile.to_owned()),
+        };
         self.request_json(self.http.get(self.sessions_url.clone()).query(&query))
             .await
     }
@@ -758,6 +780,7 @@ impl DaemonClient {
             SessionMutation::StopAuxiliary(target) => self.http.post(url).json(target),
             SessionMutation::Stop => self.http.post(url),
             SessionMutation::Access => self.http.patch(url),
+            SessionMutation::InputRecency(body) => self.http.patch(url).json(body),
             _ => self.http.patch(url).json(mutation),
         })
     }
@@ -1228,6 +1251,7 @@ impl DaemonClient {
                         | ApiErrorCode::SandboxMigrationDeferred
                         | ApiErrorCode::SandboxMigrationFailed
                         | ApiErrorCode::ResumeFailed
+                        | ApiErrorCode::LaunchIndeterminate
                         | ApiErrorCode::ManagedResumeRefused(_)
                         | ApiErrorCode::PurgeFailed
                 )
@@ -1257,6 +1281,7 @@ impl DaemonClient {
                     ApiErrorCode::LifecycleLocked
                         | ApiErrorCode::TrashIncomplete
                         | ApiErrorCode::LifecycleSuperseded
+                        | ApiErrorCode::LaunchIndeterminate
                         | ApiErrorCode::ManagedResumeRefused(_)
                         | ApiErrorCode::SandboxMigrationDeferred
                         | ApiErrorCode::SandboxMigrationFailed
