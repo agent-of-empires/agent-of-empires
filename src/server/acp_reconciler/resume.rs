@@ -57,15 +57,7 @@ impl ResumeTarget {
     }
 
     fn spawn_kind(&self) -> ResumeKind {
-        spawn_kind(self.stored_acp_session_id.is_some())
-    }
-}
-
-fn spawn_kind(has_stored_id: bool) -> ResumeKind {
-    if has_stored_id {
-        ResumeKind::Spawn
-    } else {
-        ResumeKind::SpawnFirst
+        ResumeKind::spawn(self.stored_acp_session_id.is_some())
     }
 }
 
@@ -672,7 +664,12 @@ pub(crate) async fn trigger_resume_observing(
         .any(|i| i.id == id && i.acp_session_id.is_some());
     let reservation = match service
         .acp_supervisor
-        .begin_resume_observing(id, spawn_kind(has_stored_id), authority, observed_stop)
+        .begin_resume_observing(
+            id,
+            ResumeKind::spawn(has_stored_id),
+            authority,
+            observed_stop,
+        )
         .await?
     {
         ResumeReservationOutcome::Reserved(r) => r,
