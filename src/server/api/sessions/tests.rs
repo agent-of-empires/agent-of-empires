@@ -11462,6 +11462,155 @@ fn a_create_cancelled_during_its_container_setup_pull_reads_as_cancelled() {
     }
 }
 
+/// A `Creating` row whose key no create holds, as a restart leaves it, reads as an
+/// unknown outcome; a live create, even one the caller may not read, stays `404`.
+#[tokio::test]
+async fn creation_progress_reports_an_orphaned_creating_row_as_an_unknown_outcome() {
+    use crate::server::create_progress::CreateProgressVisibility;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut orphan = Instance::new("orphan", "/tmp/orphan");
+    orphan.status = Status::Creating;
+    orphan.idempotency_key = Some("orphan-key".into());
+    let mut done = Instance::new("done", "/tmp/done");
+    done.idempotency_key = Some("done-key".into());
+    let state = crate::server::test_support::build_test_app_state(vec![orphan, done]);
+    let progress = |key: &str| {
+        super::create::create_session_progress(
+            State(state.clone()),
+            Path(key.to_string()),
+            axum::extract::Query(super::create::CreateSessionQuery { wait: None }),
+            None,
+        )
+    };
+    for (key, status, code) in [
+        (
+            "orphan-key",
+            StatusCode::CONFLICT,
+            Some("create_outcome_unknown"),
+        ),
+        ("done-key", StatusCode::NOT_FOUND, None),
+        ("no-row-key", StatusCode::NOT_FOUND, None),
+    ] {
+        let response = progress(key).await.into_response();
+        assert_eq!(response.status(), status, "{key}");
+        assert_eq!(
+            response
+                .headers()
+                .get("aoe-error-code")
+                .and_then(|value| value.to_str().ok()),
+            code,
+            "{key}"
+        );
+    }
+    // CityHall hides a terminal row, so its orphan answers like an unknown key.
+    let mut hidden = Instance::new("hidden", "/tmp/hidden");
+    hidden.status = Status::Creating;
+    hidden.idempotency_key = Some("hidden-key".into());
+    let cityhall = crate::server::test_support::build_test_app_state_cityhall(vec![hidden]);
+    let response = super::create::create_session_progress(
+        State(cityhall),
+        Path("hidden-key".into()),
+        axum::extract::Query(super::create::CreateSessionQuery { wait: None }),
+        None,
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let _live = state
+        .create_progress
+        .register("orphan-key", CreateProgressVisibility::UnixOwnerOnly);
+    assert_eq!(
+        progress("orphan-key").await.into_response().status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_keyless_creating_row_left_by_a_restart_reports_an_unknown_outcome_and_clears(
+) -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    let project = tempfile::tempdir()?;
+    // A plugin create sends no idempotency key; the restart ended it under its Launch reservation.
+    let mut orphan = Instance::new("orphan", project.path().to_str().unwrap());
+    orphan.source_profile = "receipt".into();
+    orphan.status = Status::Creating;
+    orphan.try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Launch,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now(),
+    )?;
+    let mut done = Instance::new("done", project.path().to_str().unwrap());
+    done.source_profile = "receipt".into();
+    let mut running = orphan.clone();
+    running.id = "still-creating".into();
+    let mut to_trash = orphan.clone();
+    to_trash.id = "orphan-to-trash".into();
+    let id = orphan.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![
+        orphan.clone(),
+        done.clone(),
+        running.clone(),
+        to_trash.clone(),
+    ]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.extend([
+            orphan.clone(),
+            done.clone(),
+            running.clone(),
+            to_trash.clone(),
+        ]);
+        Ok(())
+    })?;
+    let _live = state
+        .session_service
+        .register_creation(&running.id, "running", "receipt", None)?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    for (session, status, code) in [
+        (
+            id.as_str(),
+            StatusCode::CONFLICT,
+            Some("create_outcome_unknown"),
+        ),
+        (done.id.as_str(), StatusCode::NO_CONTENT, None),
+        (running.id.as_str(), StatusCode::NO_CONTENT, None),
+        ("no-such-session", StatusCode::NOT_FOUND, None),
+    ] {
+        let response = super::create::creation_outcome(State(state.clone()), Path(session.into()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), status, "{session}");
+        if let Some(code) = code {
+            assert_eq!(response.headers()[crate::daemon::ERROR_CODE_HEADER], code);
+        }
+    }
+    // A create still running keeps its reservation, so its delete is refused.
+    let response = delete_session(State(state.clone()), Path(running.id.clone()), None)
+        .await
+        .into_response();
+    assert_ne!(response.status(), StatusCode::OK);
+    assert!(storage.load()?.iter().any(|row| row.id == running.id));
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!storage.load()?.iter().any(|row| row.id == id));
+    // Trash, a Profile's default for Delete, frees the dead create's reservation too.
+    let response = trash_session(State(state), Path(to_trash.id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(storage
+        .load()?
+        .iter()
+        .any(|row| row.id == to_trash.id && row.is_trashed()));
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn creation_progress_http_preserves_web_access_and_hides_unix_owner_entries(
@@ -13401,6 +13550,7 @@ async fn a_dropped_create_finishes_and_its_retry_returns_the_same_session() {
             let response = super::create::create_session_progress(
                 State(state.clone()),
                 Path(public_key.clone()),
+                axum::extract::Query(super::create::CreateSessionQuery { wait: None }),
                 owner.then_some(axum::Extension(
                     crate::server::principal::Principal::LocalPeer {
                         uid: nix::unistd::geteuid().as_raw(),

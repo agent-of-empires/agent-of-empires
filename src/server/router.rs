@@ -42,6 +42,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/creation-trust",
             post(api::review_creation_trust).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/creation", get(api::creation_outcome))
         .route(
             "/api/sessions/{id}/creation/cancel",
             post(api::cancel_creation).layer(read_only.clone()),
@@ -293,10 +294,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/git/branches", get(api::list_branches))
         .route("/api/git/worktrees", get(api::list_worktrees))
         .route("/api/git/is-repo", get(api::is_git_repo))
-        .route(
-            "/api/git/clone",
-            post(api::clone_repo).layer(read_only.clone()),
-        )
         .route(
             "/api/groups",
             get(api::list_groups)

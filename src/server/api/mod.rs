@@ -46,7 +46,7 @@ pub(crate) use acp::{
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
 pub use client_log::post_client_log;
-pub use git::{clone_repo, is_git_repo, list_branches, list_worktrees};
+pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
@@ -79,7 +79,7 @@ pub use sandbox_login::{
 };
 pub use sessions::{
     abandon_purge, attach_session_project, cancel_creation, create_session,
-    create_session_progress, delete_session, delete_workspace, empty_trash,
+    create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
     read_output, reclaim_session_ownership, recreate_container, rename_session, restart_session,
@@ -453,16 +453,7 @@ pub(super) fn validate_no_shell_injection(value: &str, field_name: &str) -> Resu
     Ok(())
 }
 
-/// Unicode bidirectional-format characters (category Cf): `char::is_control()`
-/// only covers Cc, so these pass through unblocked otherwise. Left in a
-/// display label, they let the rendered text reorder relative to what's
-/// stored (Trojan-Source-style spoofing, e.g. CVE-2021-42574) in shared UI
-/// surfaces. This is the same set rustc's own bidi lint blocks in source
-/// literals.
-const BIDI_CONTROL_CHARS: &[char] = &[
-    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', // LRE RLE PDF LRO RLO
-    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', // LRI RLI FSI PDI
-];
+use crate::session::BIDI_CONTROL_CHARS;
 
 /// Validate a pure display label (session title, group path): these are
 /// never passed to a shell or interpreted as a path (#2624), so unlike
@@ -621,7 +612,6 @@ mod tests {
             include_str!("sessions/list.rs"),
             &["update_sidebar_view", "update_workspace_ordering"],
         ),
-        ("git.rs", include_str!("git.rs"), &["clone_repo"]),
         (
             "mcp.rs",
             include_str!("mcp.rs"),
@@ -2040,7 +2030,6 @@ mod tests {
             ("PATCH", "/api/profiles/work/settings"),
             ("PATCH", "/api/profiles/work/rename"),
             ("PATCH", "/api/default-profile"),
-            ("POST", "/api/git/clone"),
             ("POST", "/api/projects"),
             ("PATCH", "/api/projects/work"),
             ("PATCH", "/api/settings"),

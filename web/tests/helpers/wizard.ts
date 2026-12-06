@@ -1,5 +1,6 @@
-// New-session wizard DSL, shared by mocked and live specs: one-line rows whose details open in
-// sub-panels. Queries scope to the modal because the app shell behind it owns colliding labels.
+// New-session wizard DSL, shared by mocked and live specs: Project and Agent rows (over a
+// First message in Structured view or a suggestion's prompt), then one-line rows, whose details open in sub-panels. Queries scope to the modal because the app
+// shell behind it owns colliding labels.
 
 import { expect, type Locator, type Page, type Route } from "@playwright/test";
 import { sessionResponse } from "./sessions";
@@ -26,7 +27,7 @@ export async function openWizard(page: Page) {
   await expect(page.getByTestId("session-wizard")).toBeVisible();
 }
 
-/** Pick a recent or saved project by a substring of its path or name; opens the picker if needed. */
+/** Pick a recent or saved project by a substring of its path or name; opens the picker from its row if needed. */
 export async function selectProject(page: Page, pathText: string) {
   const w = wizard(page);
   if (!(await w.getByRole("button", { name: "Done" }).isVisible())) await w.getByTestId("wizard-project-row").click();
@@ -35,12 +36,27 @@ export async function selectProject(page: Page, pathText: string) {
   await recent.click();
 }
 
+/** Opens every wizard with More options unfolded, as for a user who has opened it before. */
+export async function keepMoreOptionsOpen(page: Page) {
+  await page.addInitScript(() => localStorage.setItem("aoe-new-session-more-options", "1"));
+}
+
+/** Unfolds More options in the open wizard, where Title, View, Yolo, Worktree, Sandbox and Group live. */
+export async function showMoreOptions(page: Page) {
+  const toggle = wizard(page).getByTestId("wizard-more-options");
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+}
+
 export type WizardPanel = "Profile" | "Project" | "Extra repos" | "Agent" | "Worktree" | "Sandbox";
 
 /** Open a row's sub-panel; Worktree and Sandbox open from their switch row's summary. */
 export async function openPanel(page: Page, panel: WizardPanel) {
   const w = wizard(page);
-  if (panel === "Worktree" || panel === "Sandbox") {
+  if (panel !== "Project" && panel !== "Agent") await showMoreOptions(page);
+  if (panel === "Project" || panel === "Agent") {
+    await w.getByTestId(`wizard-${panel.toLowerCase()}-row`).click();
+  } else if (panel === "Worktree" || panel === "Sandbox") {
     await w.getByRole("button", { name: `Configure ${panel.toLowerCase()}` }).click();
   } else {
     await w
@@ -63,7 +79,8 @@ export async function selectAgent(page: Page, name: string | RegExp) {
 }
 
 export async function setTitle(page: Page, title: string) {
-  await wizard(page).getByPlaceholder("Auto-generated if empty").fill(title);
+  await showMoreOptions(page);
+  await wizard(page).locator("#wizard-title").fill(title);
 }
 
 export async function launch(page: Page) {

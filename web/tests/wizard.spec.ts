@@ -4,6 +4,7 @@ import { test, expect } from "./helpers/mockedTest";
 import {
   CLAUDE_AGENT,
   closePanel,
+  keepMoreOptionsOpen,
   launch,
   mockWizardApis,
   openPanel,
@@ -19,14 +20,17 @@ import {
 const WORKTREE_ON = { settings: { worktree: { enabled: true } } };
 const BRANCH_PLACEHOLDER = "Uses session title if empty";
 const GROUP_LABEL = "Group";
+// These cases drive the rows under More options; its folding is covered in Vitest.
+test.beforeEach(({ page }) => keepMoreOptionsOpen(page));
+
 const switchNamed = (page: import("@playwright/test").Page, name: string) => wizard(page).getByRole("switch", { name });
 
 test.describe("essentials", () => {
   test("the form shows one row per field; worktree details open in a panel", async ({ page }) => {
     await startWizard(page, WORKTREE_ON);
     const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toContainText("/tmp/example");
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toHaveValue("");
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
+    await expect(w.locator("#wizard-title")).toHaveValue("");
     await expect(w.getByTestId("wizard-agent-row")).toContainText("claude");
     await expect(wizard(page).getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
     await expect(switchNamed(page, "Yolo mode")).toHaveAttribute("aria-checked", "false");
@@ -94,10 +98,10 @@ test.describe("essentials", () => {
     await groupHeader.getByRole("button", { name: /New session in /i }).click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     // Scoped: the sidebar row behind the modal shows the same path.
-    await expect(wizard(page).getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(wizard(page).getByRole("button", { name: /Launch session/ })).toBeEnabled();
-    // Like the TUI, a known project skips straight to the title.
-    await expect(wizard(page).getByPlaceholder("Auto-generated if empty")).toBeFocused();
+    // A Structured session with its project chosen starts on the First message.
+    await expect(wizard(page).getByLabel("First message")).toBeFocused();
   });
 
   test("wizard overlay outranks the z-50 tooltip layer on mobile", async ({ page }) => {
@@ -136,7 +140,7 @@ test.describe("modal focus", () => {
       .getByRole("button", { name: /New session in /i });
     await opener.click();
     const w = wizard(page);
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toBeFocused();
+    await expect(w.getByLabel("First message")).toBeFocused();
     const insideWizard = () => page.evaluate(() => !!document.activeElement?.closest('[data-testid="session-wizard"]'));
 
     // Focus left behind the overlay enters the wizard on Tab.
@@ -216,33 +220,52 @@ test.describe("panels focus their first field", () => {
 });
 
 test.describe("create progress", () => {
-  test("a slow create shows the running hook and its output, and can continue in the background", async ({ page }) => {
+  test("a slow create opens its Session once the Daemon names it, with the running hook there", async ({ page }) => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     const polledKeys: string[] = [];
     await page.route("**/api/sessions/create-progress/**", (r) => {
       polledKeys.push(decodeURIComponent(new URL(r.request().url()).pathname.split("/").pop()!));
       return r.fulfill({
-        json: { stage: "running_hooks", hook: "npm install", output: ["resolving deps", "added 12 packages"] },
+        json: {
+          stage: "running_hooks",
+          hook: "npm install",
+          output: ["resolving deps", "added 12 packages"],
+          session_id: "slow-session",
+        },
       });
     });
+    // The Daemon lists the row once the create answers, as it would have all along.
+    const sessions = [sessionStub()];
     const created = await startWizard(page, {
+      sessions,
       onCreate: async (_body, route) => {
         await held;
-        await route.fulfill({ json: sessionStub({ id: "slow-session", title: "slow-one" }) });
+        const session = sessionStub({ id: "slow-session", title: "slow-one" });
+        sessions.push(session);
+        await route.fulfill({ json: session });
         return true;
       },
     });
     await launch(page);
-    const w = wizard(page);
-    await expect(w.getByTestId("create-progress-hook")).toContainText("npm install");
-    await expect(w.getByTestId("create-progress-output")).toContainText("added 12 packages");
+    await expect(wizard(page)).toHaveCount(0);
+    await expect(page).toHaveURL(/\/session\/slow-session$/);
+    const creating = page.getByTestId("creating-session");
+    await expect(creating.getByTestId("create-progress-hook")).toContainText("npm install");
+    await expect(creating.getByTestId("create-progress-output")).toContainText("added 12 packages");
     expect(polledKeys[0]).toBe(created[0]?.idempotency_key);
 
-    await w.getByRole("button", { name: "Continue in background" }).click();
-    await expect(w).toHaveCount(0);
     release();
-    await expect(page.getByText('"slow-one" is ready')).toBeVisible();
+    await expect(creating).toHaveCount(0);
+    await expect(page.getByText('"slow-one" is ready')).toHaveCount(0);
+    // Still on the Session once the next list read reconciles it, not back on the dashboard.
+    await page.waitForResponse(/\/api\/sessions(\?.*)?$/);
+    await expect(page).toHaveURL(/\/session\/slow-session$/);
+    await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "slow-one" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(page.getByTestId("dashboard-new-session")).toHaveCount(0);
   });
 });
 
@@ -258,6 +281,8 @@ test.describe("mobile", () => {
   });
 
   test("the wizard is a bottom sheet sized to its rows, with Launch right under them", async ({ page }) => {
+    // A first visit's sheet, with More options folded.
+    await page.addInitScript(() => localStorage.removeItem("aoe-new-session-more-options"));
     await mockWizardApis(page);
     await page.goto("/");
     // The `n` shortcut is live once the dashboard has loaded its sessions.
@@ -273,7 +298,7 @@ test.describe("mobile", () => {
     await expect(launchBtn).toBeInViewport();
     await expect(launchBtn).not.toContainText("Enter");
     // No dead band between the last row and Launch.
-    const lastRow = (await w.getByLabel("Prompt", { exact: true }).boundingBox())!;
+    const lastRow = (await w.getByTestId("wizard-more-options").boundingBox())!;
     const launch = (await launchBtn.boundingBox())!;
     expect(launch.y - (lastRow.y + lastRow.height)).toBeLessThan(80);
   });
@@ -285,6 +310,7 @@ test.describe("mobile", () => {
     await page.goto("/");
     await expect(page.getByTestId("sidebar-session-row").first()).toBeAttached();
     await openWizard(page);
+    await openPanel(page, "Project");
     const box = (await wizard(page).boundingBox())!;
     expect(box.y).toBeGreaterThanOrEqual(0);
     await expect(wizard(page).getByRole("button", { name: "Done" })).toBeInViewport();
@@ -363,7 +389,7 @@ test.describe("agents and presets", () => {
     await page.reload();
     await openWizard(page);
     // The launched project is remembered too, so the form opens directly.
-    await expect(wizard(page).getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(wizard(page).getByTestId("wizard-agent-row")).toContainText("codex");
   });
 
@@ -956,12 +982,14 @@ test.describe("Sandbox row", () => {
       const w = wizard(page);
       const box = w.getByRole("checkbox", { name: "Pull latest image first" });
       await expect(box).toBeChecked();
+      // More options can push it below a phone's fold; it only has to be reachable.
+      await box.scrollIntoViewIfNeeded();
       await expect(box).toBeInViewport();
       await launch(page);
 
-      await expect(w.getByTestId("create-progress")).toContainText("Pulling latest image");
-      await expect(w.getByText("A large image can take a few minutes to download.")).toBeVisible();
-      expect(created[0]!.pull_latest_image).toBe(true);
+      await expect(w.getByText("Creating session...")).toBeVisible();
+      // The button changes as the request starts, before it reaches the route that records it.
+      await expect.poll(() => created[0]?.pull_latest_image).toBe(true);
       release();
 
       const failure = w.getByRole("alert").filter({ hasText: "Couldn't pull the latest image" });
@@ -1184,9 +1212,12 @@ test.describe("create failure", () => {
         return true;
       },
     });
+    // The Daemon names the Session, so the wizard opens it and the refusal arrives after it closed.
+    await page.route("**/api/sessions/create-progress/**", (r) =>
+      r.fulfill({ json: { stage: "running_hooks", hook: null, output: [], session_id: "held-session" } }),
+    );
     await page.setViewportSize({ width: 375, height: 600 });
     await launch(page);
-    await wizard(page).getByRole("button", { name: "Continue in background" }).click();
     await expect(wizard(page)).toHaveCount(0);
     await page.evaluate(() => {
       for (let i = 1; i <= 15; i++) {

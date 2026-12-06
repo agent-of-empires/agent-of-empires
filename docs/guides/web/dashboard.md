@@ -44,21 +44,30 @@ Editing is off by default. Enable **Settings > Panels > Edit project text files*
 
 ## Creating a session
 
-The **New session** wizard is one screen of one-line rows, like the TUI dialog; a row with a chevron opens its details in a panel:
+The **New session** wizard asks where and with what the session runs. Two labelled rows, **Project** and **Agent**, lead the form; each opens its details in a panel, and **Cmd/Ctrl+Enter** launches:
 
-- **Project**: pick the working directory from the Recent tab, browse for one, clone a URL, or start a scratch session with no path. The Recent tab lists your registered Projects under a "Projects" section above the directories of your recent sessions. The recent list keeps a project around after its last session is deleted, so you can quickly start there again; entries whose directory no longer exists are dropped.
-- **Title**: auto-slugifies into a worktree branch name unless you edit the branch.
-- **Group**: search existing groups, including empty groups, or select the create row for a new name; surrounding spaces are trimmed on selection and `/` nests groups. Counts show sessions directly in the group, excluding archived and trashed sessions. Escape closes the suggestions without closing the wizard.
+- **Project**: pick the working directory from the Recent tab or browse for one. **Scratch** starts in a new folder that is deleted with the session, in one click. The Recent tab lists your registered Projects under a "Projects" section above the directories of your recent sessions. The recent list keeps a project around after its last session is deleted, so you can quickly start there again; entries whose directory no longer exists are dropped.
 - **Agent**: the tool, plus instructions, command override, and extra args. The bundled `aoe-agent` is listed once it can run and the Profile doesn't turn Structured view off; it runs only in Structured view.
-- **Structured**, **Yolo mode**, **Worktree**, and **Sandbox** switches; the Worktree and Sandbox rows open their branch, base, image, and env options.
 
-Choosing a profile (the **Profile** row, shown when there is more than one) seeds these defaults; switching profiles after you have edited a field asks first. A create that runs `on_create` hooks shows their output while it runs, and **Continue in background** closes the wizard and reports the result when it finishes.
-If the daemon refuses the create, the wizard stays open and says what failed and at which step. For a Sandbox or Project failure, it outlines the row that caused it. It offers the fixes that apply, such as **Retry** once the container runtime is running or **Launch without Sandbox**. Its reference finds the failure in `debug.log`. A create the daemon refuses after **Continue in background** shows a notice whose **Reopen** brings the wizard back with the same form, unless the connection dropped while it was sent.
+A session that opens in the Structured view also offers an optional **First message** under those rows, sent as its first turn; leave it empty to start idle. **Enter** adds a line. A Terminal view session has no First message, since an agent's startup prompts can swallow typed text: you type the first task once it starts. Switching to Terminal view, or to an agent without a Structured view, hides the field and sends nothing; switching back restores what you typed. With a project chosen, the First message has focus; otherwise the **Project** row does.
+
+**More options** holds the rest, at their defaults until you change them. While it is folded, the settings in it that are on are listed beside it, and they are still used. Once you open it, it stays open on later visits in this browser. It opens by itself when something in it needs you: a failure that blames the Sandbox, a Sandbox or Worktree that is on but can't be used, a deleted Profile, or a prefill (a suggestion, a Group's New session) that turns on one of its settings.
+
+- **Title**: auto-slugifies into a worktree branch name unless you edit the branch. Left empty, the session is named after the first line of the First message (up to 50 characters), and its worktree branch after that; with no message it gets a generated name.
+- **View** (Structured or Terminal), **Yolo mode**, **Worktree**, and **Sandbox**; the Worktree and Sandbox rows open their branch, base, image, and env options.
+- **Group**: search existing groups, including empty groups, or select the create row for a new name; surrounding spaces are trimmed on selection and `/` nests groups. Counts show sessions directly in the group, excluding archived and trashed sessions. Escape closes the suggestions without closing the wizard.
+
+Choosing a profile (the **Profile** row under More options, shown when there is more than one) seeds these defaults; switching profiles after you have edited a field asks first. Once the daemon accepts the create, the wizard closes at once and the session opens on its own starting state, with the running `on_create` hook and its output, until it is ready. A session left creating by a daemon restart says its outcome is unknown and offers **Delete**.
+If the daemon refuses the create, the wizard stays open and says what failed and at which step. For a Sandbox or Project failure, it outlines the Sandbox or Project row that caused it. It offers the fixes that apply, such as **Retry** once the container runtime is running or **Launch without Sandbox**. Its reference finds the failure in `debug.log`. A create the daemon refuses after the wizard closed shows a notice whose **Reopen** brings the wizard back with the same form, unless the connection dropped while it was sent.
 Renaming a profile in either Settings surface refreshes the served-profile
 authority before an implicit wizard reads profile settings or projects. Failed
 refreshes keep Launch disabled and offer Retry server profile without discarding edits.
 
-A plain New session opens on the project you launched last; pick another from Recent or Browse to change it.
+Closing a plain New session without launching keeps what you entered (the First message, project, agent, and any More options you changed) as a draft in this browser; the next plain New session opens with it, and launching clears it. A suggestion's form, or one reopened from a failure, neither uses nor replaces the draft.
+
+A plain New session opens on the project you last launched from this browser, or on Scratch if that session was a scratch one. With nothing to remember it picks your only registered Project, if there is just one; otherwise the Project row reads **Choose a project**, and Launch opens the Project panel instead of creating the session.
+
+A suggestion's **Start with changes** fills the **First message** with its editable prompt, shown in either view and focused; it is sent to the agent once it is ready. In the Terminal view a custom agent, or one with a command override, never receives it, so the form says so under it. See [Suggested sessions](../suggested-sessions.md).
 
 ## Command palette
 

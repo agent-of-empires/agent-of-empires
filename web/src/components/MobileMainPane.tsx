@@ -1,4 +1,5 @@
 import { StructuredSessionStack } from "./StructuredSessionStack";
+import { CreatingSessionView } from "./CreatingSessionView";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
 import { shellLabel } from "../lib/pairedShells";
@@ -38,6 +39,8 @@ const StructuredView = lazyView(() => import("./acp/StructuredView").then((m) =>
 interface Props {
   /** Start a Session, for a queued row's "Start and send". */
   onStartSession?: (sessionId: string) => void;
+  /** Opens the delete confirmation, for a Session whose create's outcome is unknown. */
+  onDeleteSession?: (sessionIds: string[]) => void;
   onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
   readOnly: boolean;
   view: RightPanelView;
@@ -102,6 +105,7 @@ function layerClass(active: boolean): string {
  *  surface owns keyboard input. */
 export function MobileMainPane({
   onStartSession,
+  onDeleteSession,
   onRestoreTrashed,
   readOnly,
   view,
@@ -172,7 +176,13 @@ export function MobileMainPane({
       )}
       <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden">
         <div className={layerClass(view === "agent")} inert={view !== "agent"}>
-          {activeSession?.view === "structured" ? (
+          {activeSession?.status === "Creating" ? (
+            <CreatingSessionView
+              sessionId={activeSession.id}
+              idempotencyKey={activeSession.idempotency_key}
+              onDelete={onDeleteSession}
+            />
+          ) : activeSession?.view === "structured" ? (
             <StructuredSessionStack
               active={view === "agent"}
               activeSessionId={activeSessionId!}

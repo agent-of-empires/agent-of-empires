@@ -1641,6 +1641,69 @@ pub mod structured {
     }
 }
 
+const PROMPT_TITLE_MAX_CHARS: usize = 50;
+
+/// The title an untitled session takes from its first message. A name the
+/// create already has wins: a generated one, or an explicit worktree branch,
+/// which `resolve_title` uses as the title.
+pub(crate) fn untitled_prompt_title(
+    params: &InstanceParams,
+    prompt: &str,
+    existing_titles: &[&str],
+) -> Option<String> {
+    let branch_named = params.worktree_enabled
+        && params
+            .worktree_branch
+            .as_deref()
+            .is_some_and(|branch| !branch.trim().is_empty());
+    if !params.title.trim().is_empty() || params.generated_name || branch_named {
+        return None;
+    }
+    title_from_prompt(prompt, existing_titles)
+}
+
+/// A title for an untitled session from the first line of its first message:
+/// whitespace collapsed, cut at a word boundary within the cap, and suffixed
+/// when another session already has it. `None` for a blank message.
+pub(crate) fn title_from_prompt(prompt: &str, existing_titles: &[&str]) -> Option<String> {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    // A title is a display label, so control and bidi characters split words like spaces.
+    let line: String = line
+        .chars()
+        .map(|c| {
+            if c.is_control() || super::BIDI_CONTROL_CHARS.contains(&c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut title = String::new();
+    for word in words {
+        let sep = usize::from(!title.is_empty());
+        if title.chars().count() + sep + word.chars().count() > PROMPT_TITLE_MAX_CHARS {
+            if title.is_empty() {
+                title = word.chars().take(PROMPT_TITLE_MAX_CHARS).collect();
+            }
+            break;
+        }
+        if sep == 1 {
+            title.push(' ');
+        }
+        title.push_str(word);
+    }
+    if !existing_titles.contains(&title.as_str()) {
+        return Some(title);
+    }
+    (2..)
+        .map(|n| format!("{title} {n}"))
+        .find(|candidate| !existing_titles.contains(&candidate.as_str()))
+}
+
 /// Resolve the session title: use the provided title, then an explicit worktree
 /// branch name, then fall back to a random civilization name.
 pub(crate) fn resolve_title(
@@ -2349,6 +2412,94 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn an_untitled_session_takes_its_first_message_unless_already_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = custom_agent_params(dir.path(), "claude");
+        let untitled = InstanceParams {
+            title: " ".into(),
+            ..base.clone()
+        };
+        let branch = |enabled: bool, name: &str| InstanceParams {
+            worktree_enabled: enabled,
+            worktree_branch: Some(name.into()),
+            ..untitled.clone()
+        };
+        for (label, params, expected) in [
+            ("untitled", untitled.clone(), Some("Fix it")),
+            ("typed title", base.clone(), None),
+            (
+                "generated name",
+                InstanceParams {
+                    generated_name: true,
+                    ..untitled.clone()
+                },
+                None,
+            ),
+            ("explicit worktree branch", branch(true, "feat/x"), None),
+            ("blank worktree branch", branch(true, " "), Some("Fix it")),
+            (
+                "branch without a worktree",
+                branch(false, "feat/x"),
+                Some("Fix it"),
+            ),
+        ] {
+            assert_eq!(
+                untitled_prompt_title(&params, "Fix it", &[]).as_deref(),
+                expected,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn title_from_prompt_uses_the_first_line_within_the_cap() {
+        let long =
+            "Refactor the session wizard so the first message names the session and its branch";
+        for (label, prompt, existing, expected) in [
+            (
+                "first non-blank line",
+                "\n  Fix the  login bug \nmore detail",
+                &[][..],
+                Some("Fix the login bug"),
+            ),
+            ("blank message", " \n\t", &[], None),
+            (
+                "cut at a word boundary",
+                long,
+                &[],
+                Some("Refactor the session wizard so the first message"),
+            ),
+            (
+                "control and bidi characters",
+                "Fix \u{1b}[31mred\u{202e} text",
+                &[],
+                Some("Fix [31mred text"),
+            ),
+            (
+                "taken title gets a suffix",
+                "Fix it",
+                &["Fix it", "Fix it 2"],
+                Some("Fix it 3"),
+            ),
+        ] {
+            assert_eq!(
+                title_from_prompt(prompt, existing).as_deref(),
+                expected,
+                "{label}"
+            );
+        }
+        assert_eq!(
+            title_from_prompt(&"x".repeat(80), &[]),
+            Some("x".repeat(50)),
+            "one long word"
+        );
+        assert_eq!(
+            branch_name_from_title(&title_from_prompt("Fix the login bug!", &[]).unwrap()),
+            "fix-the-login-bug"
+        );
     }
 
     #[test]

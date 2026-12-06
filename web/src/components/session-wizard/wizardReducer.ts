@@ -116,7 +116,13 @@ export type Action =
   | { type: "SUBMIT_SUCCESS" }
   | { type: "SUBMIT_CANCEL" }
   /** `resetTool` replaces a remembered tool the list no longer offers; it is not a user edit, so profileDirty stays. */
-  | { type: "SET_AGENTS"; agents: AgentInfo[]; agentsFor: string; agentsProject: string; resetTool?: string }
+  | {
+      type: "SET_AGENTS";
+      agents: AgentInfo[];
+      agentsFor: string;
+      agentsProject: string;
+      resetTool?: string;
+    }
   | { type: "AGENTS_FAILED"; agentsFor: string; missing: boolean }
   | { type: "SET_GROUPS"; groups: GroupInfo[]; groupsFor: string }
   | { type: "SET_PROFILES"; profiles: ProfileInfo[] }
@@ -299,6 +305,11 @@ function defaultStructuredView(
     data.structuredViewOffered &&
     (data.structuredViewAgents.some((agent) => agent.trim() === tool) || data.profileStructuredDefault)
   );
+}
+
+/** Replays field edits as direct ones, dirty flags included. */
+export function applyEdits(data: WizardData, edits: Array<[string, unknown]>): WizardData {
+  return edits.reduce((d, [field, value]) => setField(d, field, value), data);
 }
 
 /** An import (structured on disk) outranks everything; `off` outranks a hand-set view. */

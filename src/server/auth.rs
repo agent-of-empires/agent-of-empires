@@ -1549,7 +1549,6 @@ mod tests {
             (Method::POST, "/api/sessions/abc/ensure"),
             (Method::PATCH, "/api/sessions/abc/notifications"),
             (Method::DELETE, "/api/workspaces"),
-            (Method::POST, "/api/git/clone"),
             (Method::POST, "/api/projects"),
             (Method::DELETE, "/api/projects/myproj"),
             (Method::PATCH, "/api/projects/myproj"),
