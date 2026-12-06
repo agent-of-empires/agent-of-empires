@@ -159,9 +159,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const seen = terminalFocused && (keyboardSeen || keyboardOpen);
   if (seen !== keyboardSeen) setKeyboardSeen(seen);
   const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
-  // With no keys the toolbar renders nothing, so the bar keeps the bottom edge.
-  const keyRowShown =
-    !readOnly && coarse && live.state.connected && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
+  // Mounted before the socket opens, like the typing bar, so the first resize counts it. With no keys the toolbar
+  // renders nothing, so the bar keeps the bottom edge.
+  const keyRowShown = !readOnly && coarse && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
   // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
   // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
   // Always the row is part of the layout and counts.
@@ -727,6 +727,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       {keyRowShown && (
         <MobileTerminalToolbar
           keys={webSettings.mobileToolbarKeys}
+          disabled={!live.state.connected}
           captureWriteAdmission={captureWriteAdmission}
           sendData={sendToolbarKeys}
           sendPaste={sendToolbarPaste}

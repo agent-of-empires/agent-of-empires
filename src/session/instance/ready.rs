@@ -314,9 +314,6 @@ impl Instance {
             else {
                 return Err(LaunchIndeterminateCause::OwnershipUnproven);
             };
-            if pane.pane_dead {
-                return Err(LaunchIndeterminateCause::OwnershipUnproven);
-            }
             let ready = self
                 .pane_is_ready_before(pane, true, &tmux_deadline)
                 .map_err(|error| self.probe_failure_cause(error))?;
