@@ -1005,7 +1005,13 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
 fn the_new_session_dialog_leaves_out_a_bundle_the_allowlist_refuses() {
     let bundle = crate::acp::quickstart::BUNDLED_AGENT;
     for (allowed, offered) in [("\"claude\"", false), ("\"aoe-agent\"", true)] {
-        let CreationTestEnv { mut view, .. } = setup_creation_test_env();
+        // Bind the guard: `..` would drop it here and the write below would hit the real app dir.
+        let CreationTestEnv {
+            mut view,
+            _guard,
+            _temp,
+            ..
+        } = setup_creation_test_env();
         view.bundled_ready = true;
         let app_dir = crate::session::get_app_dir().unwrap();
         std::fs::write(
