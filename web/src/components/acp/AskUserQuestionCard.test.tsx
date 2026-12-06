@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import type { Elicitation, ElicitationQuestion, ElicitationResolution } from "../../lib/acpTypes";
+import type { FormElicitation, ElicitationQuestion, ElicitationResolution } from "../../lib/acpTypes";
 import { isElicitationAnswersPayload } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
@@ -17,9 +17,10 @@ function q(overrides: Partial<ElicitationQuestion> & { field_key: string }): Eli
   return { title: null, description: null, required: false, kind: "free_text", options: [], ...overrides };
 }
 
-function renderCard(questions: ElicitationQuestion[], overrides: Partial<Elicitation> = {}) {
+function renderCard(questions: ElicitationQuestion[], overrides: Partial<FormElicitation> = {}) {
   const onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue(undefined);
-  const elicitation: Elicitation = {
+  const elicitation: FormElicitation = {
+    mode: "form",
     nonce: "nonce-1",
     message: "Please answer the question",
     tool_call_id: null,
