@@ -5007,14 +5007,15 @@ mod tests {
                         if matches!(frame.event.as_ref(), Event::Stopped { reason } if reason == "prompt_rejected") { break frame; }
                     }
                 }).await.expect("the real replacement Native request produces its own durable failure and terminal");
-                assert_eq!(terminal.seq, prefix + 5, "only the replacement turn allocates frames after the prefix");
+                assert_eq!(terminal.seq, prefix + 6, "only the replacement turn allocates frames after the prefix");
                 assert_eq!(terminal.worker_generation, Some(replacement.epoch()));
                 let state = cache.get_or_hydrate(&id, || panic!("the same fold remains warm")).unwrap();
                 assert_eq!(state.sidebar_status(), Status::Error);
                 assert!(!state.turn_active);
                 assert_eq!(state.operation_error.unwrap().generation, Some(ErrorEvidenceGeneration::AcpWorker(replacement.epoch())));
                 let suffix = store.replay_from(&id, prefix).unwrap();
-                assert_eq!(suffix.len(), 5);
+                assert_eq!(suffix.len(), 6);
+                assert_eq!(suffix.iter().filter(|stored| matches!(stored.event.as_ref(), Event::TurnStarted { .. })).count(), 1);
                 assert!(suffix.iter().any(|stored| matches!(stored.event.as_ref(), Event::PromptRejected { text, .. } if text == "distinct actual replacement input")));
                 assert!(suffix.iter().any(|stored| matches!(stored.event.as_ref(), Event::PromptRuntimeError { message, .. } if message == "operation failed")
                     && stored.metadata.native_prompt_id == request["id"].as_i64() && stored.metadata.native_origin.is_some()));

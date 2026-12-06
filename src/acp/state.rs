@@ -3599,14 +3599,14 @@ mod tests {
             ordinal,
         };
 
-        let s = applied([prompt("hi"), turn_started(1)]);
+        let s = applied_current_session([prompt("hi"), turn_started(1)]);
         assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
 
         // A steered prompt joins the running turn, so the token stays.
-        let s = applied([caps(true), turn_started(1), prompt("steered")]);
+        let s = applied_current_session([caps(true), turn_started(1), prompt("steered")]);
         assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
 
-        let s = applied([turn_started(1), prompt("hi"), turn_started(2)]);
+        let s = applied_current_session([turn_started(1), prompt("hi"), turn_started(2)]);
         assert_eq!((s.turn_seq, s.turn_identity), (Some(3), Some(identity(2))));
 
         for end in [
@@ -3616,7 +3616,10 @@ mod tests {
                 reason: IntegrationLostReason::HoldOverflow,
             },
         ] {
-            let s = applied([turn_started(1), end.clone()]);
+            let mut s = applied_current_session([turn_started(1)]);
+            assert_eq!(s.turn_seq, Some(1));
+            s.apply_scoped_event(2, &end, &current_session_metadata())
+                .unwrap();
             assert_eq!((s.turn_seq, s.turn_identity), (None, None), "{end:?}");
         }
     }
