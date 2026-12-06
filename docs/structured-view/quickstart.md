@@ -9,13 +9,17 @@ aoe setup
 ```
 
 `aoe setup` prints every setting it wrote, how to undo it, and the session command that fits
-this machine; it starts nothing itself. Where it installed the bundled adapter, that command
-is:
+this machine; it starts nothing itself. Where it installed the bundled adapter and finds no
+other provider key, that command is:
 
 ```bash
 aoe add . --agent aoe-agent --structured-view \
   --model openai-compatible:anthropic/claude-fable-5
 ```
+
+With `ANTHROPIC_API_KEY` set and no gateway key it leaves out `--model`, since the adapter's
+Anthropic default runs on that key, and an `OPENAI_BASE_URL` gateway gets an
+`openai-compatible:<vendor>/<model>` placeholder to fill in.
 
 Two things have to be in place first. The model id is what routes the turn through Otari, so
 a session needs `OTARI_API_KEY` ([Create an Otari account](#create-an-otari-account)
@@ -35,7 +39,7 @@ default the supervisor would refuse.
 | Detect | Reads what `aoe agents` and `aoe acp doctor` already report: which agents resolve on this machine, and whether the bundled adapter is installed. |
 | Default the agent | Writes `acp.default_agent = "aoe-agent"`, the one adapter AoE ships and maintains, while nothing is saved there. A saved value is kept, and `--agent` is how you change it. An agent `acp.allowed_agents` does not permit is never suggested, saved, or installed. |
 | Default the view | Writes `acp.structured_view = "structured"` while it is still `auto`. `terminal` and `off` are left alone. |
-| Pick the model | Unless a detected `OPENAI_BASE_URL` gateway supplies its own model ids, writes `acp.acp_defaults.aoe-agent.model = "openai-compatible:anthropic/claude-fable-5"` while that agent has no model. Without it the adapter's own default is an Anthropic id your Otari key cannot authenticate. The model is written before a key exists, so exporting `OTARI_API_KEY` afterwards is enough. A model you set for `aoe-agent` is kept. |
+| Pick the model | Unless a detected `OPENAI_BASE_URL` gateway supplies its own model ids or `ANTHROPIC_API_KEY` is set with no gateway key, writes `acp.acp_defaults.aoe-agent.model = "openai-compatible:anthropic/claude-fable-5"` while that agent has no model. Without it the adapter's own default is an Anthropic id your Otari key cannot authenticate. The model is written before a key exists, so exporting `OTARI_API_KEY` afterwards is enough. A model you set for `aoe-agent` is kept, and so is a `pin_model` with no model. |
 | Install the adapter | Offers the bundled `aoe-agent` adapter with consent. It installs into the data dir with bundled Node's npm, exactly as `aoe acp doctor --fix --adapter aoe-agent` does. |
 | Otari guidance | With no gateway credential present, prints the account steps below. Setup never blocks on it. |
 
