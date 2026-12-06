@@ -1160,6 +1160,7 @@ pub(super) async fn claim_suggestion_link(
     origin: Option<&crate::session::SuggestionOrigin>,
     session_id: &str,
     via: crate::plugin::suggestions::StartedVia,
+    auto_criterion: Option<&str>,
 ) -> Result<Option<SuggestionLink>, axum::response::Response> {
     use crate::plugin::suggestions::Claim;
     let (Some(origin), Some(host)) = (origin, state.plugin_host.clone()) else {
@@ -1172,6 +1173,7 @@ pub(super) async fn claim_suggestion_link(
     let cityhall = state.cityhall_mode;
     let starting = crate::plugin::suggestions::mark_starting(session_id);
     let (item, claim_id) = (origin.clone(), session_id.to_owned());
+    let auto_criterion = auto_criterion.map(str::to_owned);
     let claimed = tokio::task::spawn_blocking(move || {
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
@@ -1182,8 +1184,11 @@ pub(super) async fn claim_suggestion_link(
                 &profile,
                 &item.provider_id,
                 &item.id,
-                &claim_id,
-                via,
+                crate::plugin::suggestions::Start {
+                    session_id: &claim_id,
+                    via,
+                    auto_criterion: auto_criterion.as_deref(),
+                },
                 &|id| rows.iter().any(|i| i.id == id && !i.is_trashed()),
             )
         })?;
@@ -1342,6 +1347,9 @@ pub(crate) struct CreateOrigin {
     /// Attributes the body's own `initial_prompt` when no `initial_turn` is given.
     pub(crate) prompt_origin: crate::daemon::PromptOrigin,
     pub(crate) via: crate::plugin::suggestions::StartedVia,
+    /// The kind whose auto start asked for this create, recorded on the link so
+    /// the kind's in-flight limit counts the Session it makes.
+    pub(crate) auto_criterion: Option<String>,
 }
 
 impl CreateOrigin {
@@ -1351,6 +1359,7 @@ impl CreateOrigin {
             initial_turn: None,
             prompt_origin,
             via: crate::plugin::suggestions::StartedVia::Wizard,
+            auto_criterion: None,
         }
     }
 }
@@ -1370,6 +1379,7 @@ pub(crate) async fn create_session_with(
         initial_turn,
         prompt_origin: body_prompt_origin,
         via,
+        auto_criterion,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -2127,6 +2137,7 @@ pub(crate) async fn create_session_with(
         spec.suggestion.as_ref(),
         spec.session_id.as_deref().unwrap_or_default(),
         via,
+        auto_criterion.as_deref(),
     )
     .await
     {

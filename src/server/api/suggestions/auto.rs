@@ -5,7 +5,7 @@
 //! An item is started only when the Start button would need nothing from the
 //! user: one linked project, no hooks review, no YOLO preset. Anything else stays a suggestion
 //! with a note. Each item is attempted at most once; see `plugin::suggestions::auto`.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -65,13 +65,14 @@ impl Allowance {
     }
 }
 
-/// What Start would need from the user, as the note saying so; `Ok` when nothing.
+/// What Start would need from the user, as the note saying so; `Ok` with the
+/// Project's path when nothing.
 fn needs_nothing(
     host: &crate::plugin::host::PluginHost,
     provider: &Provider,
     id: &str,
     profile: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let prefill = match prefill_for(host, provider, id) {
         Ok(Some(Ok(prefill))) => prefill,
         Ok(Some(Err(PrepareRefusal::Stale))) | Ok(None) => {
@@ -105,7 +106,31 @@ fn needs_nothing(
     if review.hooks_need_trust || review.mcp_need_trust {
         return Err("the project's hooks need a review first".into());
     }
-    Ok(())
+    Ok(path.to_string())
+}
+
+/// The Sessions in `sessions` that are in flight, counted per Project: a
+/// worktree Session under the repo it was started from, any other under its own
+/// path. A Session the daemon no longer runs, or one parked by the user, holds
+/// no slot.
+fn in_flight_per_project(
+    sessions: &HashSet<String>,
+    instances: &[crate::session::Instance],
+) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for instance in instances {
+        if !sessions.contains(&instance.id) || !instance.counts_toward_plugin_session_cap() {
+            continue;
+        }
+        let project = instance
+            .worktree_info
+            .as_ref()
+            .map_or(instance.project_path.as_str(), |worktree| {
+                worktree.main_repo_path.as_str()
+            });
+        *counts.entry(project.to_string()).or_insert(0) += 1;
+    }
+    counts
 }
 
 /// The error code and message of a refused or failed start.
@@ -180,27 +205,27 @@ async fn sweep_pass(
         if provider.id == suggestions::AGENT_PROVIDER_ID {
             continue;
         }
-        let mut criteria: Vec<(String, u32)> = enabled
+        let mut criteria: Vec<(String, suggestions::AutoStart)> = enabled
             .iter()
             .filter(|((provider_id, _), _)| *provider_id == provider.id)
-            .map(|((_, criterion), cap)| (criterion.clone(), *cap))
+            .map(|((_, criterion), start)| (criterion.clone(), *start))
             .filter(|(criterion, _)| {
                 only.as_ref()
                     .is_none_or(|(_, only_criterion)| only_criterion == criterion)
             })
             .collect();
-        criteria.sort();
+        criteria.sort_by(|(left, _), (right, _)| left.cmp(right));
         if criteria.is_empty() {
             continue;
         }
         let mut skips: Vec<(String, String)> = Vec::new();
-        for (criterion, cap) in &criteria {
+        for (criterion, start) in &criteria {
             sweep_criterion(
                 state,
                 &host,
                 &provider,
                 &profile,
-                (criterion, *cap),
+                (criterion, *start),
                 allowance,
                 &mut skips,
             )
@@ -220,10 +245,14 @@ async fn sweep_criterion(
     host: &Arc<crate::plugin::host::PluginHost>,
     provider: &Provider,
     profile: &str,
-    (criterion, cap): (&str, u32),
+    (criterion, start): (&str, suggestions::AutoStart),
     allowance: &mut Allowance,
     skips: &mut Vec<(String, String)>,
 ) {
+    let suggestions::AutoStart {
+        cap,
+        in_flight: in_flight_limit,
+    } = start;
     let candidates = {
         let (provider_id, criterion) = (provider.id.clone(), criterion.to_string());
         run(host, move |conn, profile| {
@@ -233,6 +262,19 @@ async fn sweep_criterion(
         .await
         .flatten()
         .unwrap_or_default()
+    };
+    // What this kind already has running in each Project, plus what this pass
+    // starts, since a publish is not due before these creates land.
+    let mut running = {
+        let (provider_id, criterion) = (provider.id.clone(), criterion.to_string());
+        let started = run(host, move |conn, profile| {
+            suggestions::auto_started_sessions(conn, profile, &provider_id, &criterion).ok()
+        })
+        .await
+        .flatten()
+        .unwrap_or_default();
+        let instances = state.instances.read().await;
+        in_flight_per_project(&started, &instances)
     };
     let remaining = allowance.left((provider.id.clone(), criterion.to_string()), cap);
     for item in candidates {
@@ -249,11 +291,21 @@ async fn sweep_criterion(
             })
             .await
         };
+        let mut project = None;
         let skip = match checked {
-            Ok(Ok(())) if *remaining == 0 => {
-                Some(format!("the limit of {cap} per refresh was reached"))
+            Ok(Ok(path)) => {
+                let count = running.entry(path.clone()).or_insert(0);
+                if *remaining == 0 {
+                    Some(format!("the limit of {cap} per refresh was reached"))
+                } else if *count >= in_flight_limit as usize {
+                    Some(format!(
+                        "the limit of {in_flight_limit} in flight in that Project was reached"
+                    ))
+                } else {
+                    project = Some(path);
+                    None
+                }
             }
-            Ok(Ok(())) => None,
             Ok(Err(reason)) => Some(reason),
             Err(error) => Some(error.to_string()),
         };
@@ -276,8 +328,8 @@ async fn sweep_criterion(
             continue;
         }
         *remaining -= 1;
-        let response = start_suggestion(
-            State(state.clone()),
+        let response = super::start_suggestion_with(
+            state,
             Ok(Json(StartBody {
                 expected_profile: None,
                 provider_id: provider.id.clone(),
@@ -286,9 +338,13 @@ async fn sweep_criterion(
                 approve_hooks: false,
                 review_fingerprint: None,
             })),
+            Some(criterion.to_string()),
         )
         .await;
         if response.status() == StatusCode::CREATED {
+            if let Some(path) = project {
+                *running.entry(path).or_insert(0) += 1;
+            }
             tracing::debug!(
                 target: "plugin.suggestions",
                 provider = %provider.id, item = %item.id, "auto started"

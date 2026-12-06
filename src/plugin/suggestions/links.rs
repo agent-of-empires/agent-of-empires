@@ -73,31 +73,48 @@ pub(crate) enum Claim {
     Starting(String),
 }
 
-/// Claims the primary link of an item for the Session `session_id`, named before it
-/// is created. A link is taken over when its Session is not `is_live` (trashed or
-/// gone; asked inside the claim, so the answer is not older than the row) and its
-/// claim is no longer in flight.
+/// The Session a create claims a link for, and how it came to exist.
+pub(crate) struct Start<'a> {
+    /// Named before the Session is created.
+    pub session_id: &'a str,
+    pub via: StartedVia,
+    /// The kind whose auto start asked for this Session, so its in-flight limit
+    /// keeps counting it after the link's item stops being published; `None` for
+    /// a Session a user started.
+    pub auto_criterion: Option<&'a str>,
+}
+
+/// Claims the primary link of an item for `start`'s Session. A link is taken
+/// over when its Session is not `is_live` (trashed or gone; asked inside the
+/// claim, so the answer is not older than the row) and its claim is no longer in
+/// flight.
 pub(crate) fn claim_link(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     item_id: &str,
-    session_id: &str,
-    via: StartedVia,
+    start: Start<'_>,
     is_live: &dyn Fn(&str) -> bool,
 ) -> rusqlite::Result<Claim> {
+    let Start {
+        session_id,
+        via,
+        auto_criterion,
+    } = start;
     let tx = conn.unchecked_transaction()?;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO suggestion_links
-             (profile, provider_id, item_id, holder, pending, started_via, started_prompt)
-         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+             (profile, provider_id, item_id, holder, pending, started_via, started_prompt,
+              auto_criterion)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
         params![
             profile,
             provider_id,
             item_id,
             session_id,
             via.as_str(),
-            via.prompt()
+            via.prompt(),
+            auto_criterion
         ],
     )?;
     if inserted == 1 {
@@ -126,7 +143,8 @@ pub(crate) fn claim_link(
     }
     tx.execute(
         "UPDATE suggestion_links
-         SET holder = ?4, pending = 1, started_via = ?5, started_prompt = ?6
+         SET holder = ?4, pending = 1, started_via = ?5, started_prompt = ?6,
+             auto_criterion = ?7
          WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
         params![
             profile,
@@ -134,7 +152,8 @@ pub(crate) fn claim_link(
             item_id,
             session_id,
             via.as_str(),
-            via.prompt()
+            via.prompt(),
+            auto_criterion
         ],
     )?;
     tx.commit()?;
@@ -219,8 +238,11 @@ mod tests {
                 "p",
                 "acme.github",
                 "a",
-                session,
-                StartedVia::Start(None),
+                Start {
+                    session_id: session,
+                    via: StartedVia::Start(None),
+                    auto_criterion: None,
+                },
                 live,
             )
             .unwrap()
@@ -239,8 +261,11 @@ mod tests {
                 "p",
                 "acme.github",
                 "b",
-                "s4",
-                StartedVia::Start(None),
+                Start {
+                    session_id: "s4",
+                    via: StartedVia::Start(None),
+                    auto_criterion: None,
+                },
                 &live
             )
             .unwrap(),
@@ -252,8 +277,11 @@ mod tests {
                 "q",
                 "acme.github",
                 "a",
-                "s5",
-                StartedVia::Start(None),
+                Start {
+                    session_id: "s5",
+                    via: StartedVia::Start(None),
+                    auto_criterion: None,
+                },
                 &live
             )
             .unwrap(),
@@ -279,8 +307,11 @@ mod tests {
                 "p",
                 "acme.github",
                 "a",
-                session,
-                StartedVia::Start(None),
+                Start {
+                    session_id: session,
+                    via: StartedVia::Start(None),
+                    auto_criterion: None,
+                },
                 &|_| false,
             )
             .unwrap()
@@ -304,8 +335,11 @@ mod tests {
                 "p",
                 "acme.github",
                 "a",
-                session,
-                StartedVia::Wizard,
+                Start {
+                    session_id: session,
+                    via: StartedVia::Wizard,
+                    auto_criterion: None,
+                },
                 &live,
             )
             .unwrap()
@@ -329,36 +363,57 @@ mod tests {
     #[test]
     fn a_link_remembers_how_it_was_started_and_a_takeover_replaces_it() {
         let conn = store();
-        let via = || links(&conn, "p").unwrap()[0].started_via.clone();
+        let link = || {
+            let started_via = links(&conn, "p").unwrap()[0].started_via.clone();
+            let auto_criterion: Option<String> = conn
+                .query_row("SELECT auto_criterion FROM suggestion_links", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            (started_via, auto_criterion)
+        };
         assert_eq!(
             claim_link(
                 &conn,
                 "p",
                 "acme.github",
                 "a",
-                "s1",
+                Start {
+                    session_id: "s1",
+                    via: StartedVia::Start(Some("fix it".to_string())),
+                    auto_criterion: Some("assigned"),
+                },
+                &|_| false
+            )
+            .unwrap(),
+            Claim::Won
+        );
+        assert_eq!(
+            link(),
+            (
                 StartedVia::Start(Some("fix it".to_string())),
-                &|_| false
+                Some("assigned".to_string())
             )
-            .unwrap(),
-            Claim::Won
         );
-        assert_eq!(via(), StartedVia::Start(Some("fix it".to_string())));
-        // The holder is gone: the next claim takes the row over and its own way.
+        // The holder is gone: the next claim takes the row over and its own way,
+        // and a user's start is no longer charged to the auto start limit.
         assert_eq!(
             claim_link(
                 &conn,
                 "p",
                 "acme.github",
                 "a",
-                "s2",
-                StartedVia::Wizard,
+                Start {
+                    session_id: "s2",
+                    via: StartedVia::Wizard,
+                    auto_criterion: None,
+                },
                 &|_| false
             )
             .unwrap(),
             Claim::Won
         );
-        assert_eq!(via(), StartedVia::Wizard);
-        assert_eq!(via().prompt(), None, "the takeover drops the old prompt");
+        assert_eq!(link(), (StartedVia::Wizard, None));
+        assert_eq!(link().0.prompt(), None, "the takeover drops the old prompt");
     }
 }

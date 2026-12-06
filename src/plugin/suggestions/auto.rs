@@ -7,8 +7,18 @@ use super::*;
 
 pub(crate) const DEFAULT_CAP: u32 = 3;
 pub(crate) const MAX_CAP: u32 = 10;
+pub(crate) const DEFAULT_IN_FLIGHT: u32 = 3;
+pub(crate) const MAX_IN_FLIGHT: u32 = 10;
 
-/// `Some(cap)` turns auto start on for the criterion, `None` off. `true` only
+/// How far one criterion's auto start may go: `cap` items per refresh, and
+/// `in_flight` Sessions running at once in any one Project the kind resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoStart {
+    pub cap: u32,
+    pub in_flight: u32,
+}
+
+/// `Some(start)` turns auto start on for the criterion, `None` off. `true` only
 /// when this turned it on from off: a cap change or a repeated request leaves
 /// the refresh's allowance alone, so it must not wake the sweep.
 pub(crate) fn set_auto_start(
@@ -16,7 +26,7 @@ pub(crate) fn set_auto_start(
     profile: &str,
     provider_id: &str,
     criterion: &str,
-    cap: Option<u32>,
+    start: Option<AutoStart>,
 ) -> rusqlite::Result<bool> {
     let was_on = conn
         .query_row(
@@ -27,12 +37,13 @@ pub(crate) fn set_auto_start(
         )
         .optional()?
         .is_some();
-    match cap {
-        Some(cap) => conn.execute(
-            "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (profile, provider_id, criterion) DO UPDATE SET cap = ?4",
-            params![profile, provider_id, criterion, cap],
+    match start {
+        Some(start) => conn.execute(
+            "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap, in_flight)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (profile, provider_id, criterion)
+             DO UPDATE SET cap = ?4, in_flight = ?5",
+            params![profile, provider_id, criterion, start.cap, start.in_flight],
         )?,
         None => conn.execute(
             "DELETE FROM suggestion_auto_start
@@ -40,19 +51,27 @@ pub(crate) fn set_auto_start(
             params![profile, provider_id, criterion],
         )?,
     };
-    Ok(cap.is_some() && !was_on)
+    Ok(start.is_some() && !was_on)
 }
 
-/// The per-refresh cap of each criterion with auto start on, by `(provider, criterion)`.
+/// The cap and in-flight limit of each criterion with auto start on, by
+/// `(provider, criterion)`.
 pub(crate) fn auto_starts(
     conn: &Connection,
     profile: &str,
-) -> rusqlite::Result<HashMap<(String, String), u32>> {
+) -> rusqlite::Result<HashMap<(String, String), AutoStart>> {
     conn.prepare(
-        "SELECT provider_id, criterion, cap FROM suggestion_auto_start WHERE profile = ?1",
+        "SELECT provider_id, criterion, cap, in_flight
+         FROM suggestion_auto_start WHERE profile = ?1",
     )?
     .query_map([profile], |row| {
-        Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+        Ok((
+            (row.get(0)?, row.get(1)?),
+            AutoStart {
+                cap: row.get(2)?,
+                in_flight: row.get(3)?,
+            },
+        ))
     })?
     .collect()
 }
@@ -151,6 +170,23 @@ pub(crate) fn auto_candidates(
         .collect())
 }
 
+/// The Sessions auto start created for `criterion`, by Session id. The link
+/// carries the attribution, so one whose item stopped being published still
+/// counts, and one a user started by hand is never among them.
+pub(crate) fn auto_started_sessions(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    criterion: &str,
+) -> rusqlite::Result<HashSet<String>> {
+    conn.prepare(
+        "SELECT holder FROM suggestion_links
+         WHERE profile = ?1 AND provider_id = ?2 AND auto_criterion = ?3",
+    )?
+    .query_map(params![profile, provider_id, criterion], |row| row.get(0))?
+    .collect()
+}
+
 /// Adds each source's `auto_start` (`null` when off) and, to items auto start
 /// left alone or failed to start while it was on, `auto_note`.
 pub(crate) fn attach_auto(
@@ -164,7 +200,7 @@ pub(crate) fn attach_auto(
         for source in provider["sources"].as_array_mut().into_iter().flatten() {
             let criterion = source["criterion"].as_str().unwrap_or_default().to_string();
             source["auto_start"] = match starts.get(&(provider_id.clone(), criterion)) {
-                Some(cap) => json!({ "cap": cap }),
+                Some(start) => json!({ "cap": start.cap, "in_flight": start.in_flight }),
                 None => Value::Null,
             };
         }
@@ -207,6 +243,10 @@ mod tests {
 
     const P: &str = "acme.github";
 
+    fn on(cap: u32, in_flight: u32) -> Option<AutoStart> {
+        Some(AutoStart { cap, in_flight })
+    }
+
     fn candidates(conn: &Connection) -> Vec<String> {
         auto_candidates(conn, "p", &provider(), "assigned")
             .unwrap()
@@ -219,9 +259,15 @@ mod tests {
     fn auto_start_is_off_until_a_row_exists_and_is_profile_scoped() {
         let conn = store();
         assert!(auto_starts(&conn, "p").unwrap().is_empty());
-        set_auto_start(&conn, "p", P, "assigned", Some(5)).unwrap();
+        set_auto_start(&conn, "p", P, "assigned", on(5, 2)).unwrap();
         let key = (P.to_string(), "assigned".to_string());
-        assert_eq!(auto_starts(&conn, "p").unwrap().get(&key), Some(&5));
+        assert_eq!(
+            auto_starts(&conn, "p").unwrap().get(&key),
+            Some(&AutoStart {
+                cap: 5,
+                in_flight: 2
+            })
+        );
         assert!(auto_starts(&conn, "other").unwrap().is_empty());
         set_auto_start(&conn, "p", P, "assigned", None).unwrap();
         assert!(auto_starts(&conn, "p").unwrap().is_empty());
@@ -232,12 +278,12 @@ mod tests {
     #[test]
     fn only_a_switch_turned_on_from_off_reports_activation() {
         let conn = store();
-        assert!(set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap());
-        assert!(!set_auto_start(&conn, "p", P, "assigned", Some(5)).unwrap());
-        assert!(!set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap());
+        assert!(set_auto_start(&conn, "p", P, "assigned", on(3, 3)).unwrap());
+        assert!(!set_auto_start(&conn, "p", P, "assigned", on(5, 3)).unwrap());
+        assert!(!set_auto_start(&conn, "p", P, "assigned", on(3, 1)).unwrap());
         set_auto_start(&conn, "p", P, "assigned", None).unwrap();
         assert!(!set_auto_start(&conn, "p", P, "assigned", None).unwrap());
-        assert!(set_auto_start(&conn, "p", P, "assigned", Some(1)).unwrap());
+        assert!(set_auto_start(&conn, "p", P, "assigned", on(1, 1)).unwrap());
     }
 
     #[test]
@@ -280,6 +326,52 @@ mod tests {
         assert_eq!(candidates(&conn), ["open"]);
     }
 
+    /// What the sweep counts: the Sessions auto start created for the criterion.
+    /// A Session started by hand is not one, and a counted one survives its item
+    /// leaving the publication.
+    #[test]
+    fn only_sessions_auto_start_created_hold_a_slot() {
+        let conn = store();
+        publish(
+            &conn,
+            "p",
+            &[
+                item("auto", "assigned"),
+                item("by-hand", "assigned"),
+                item("other-kind", "quiet"),
+            ],
+        );
+        let link = |id: &str, session: &str, criterion: Option<&str>| {
+            claim_link(
+                &conn,
+                "p",
+                P,
+                id,
+                Start {
+                    session_id: session,
+                    via: StartedVia::Start(None),
+                    auto_criterion: criterion,
+                },
+                &|_| false,
+            )
+            .unwrap();
+        };
+        link("auto", "s-auto", Some("assigned"));
+        link("other-kind", "s-quiet", Some("quiet"));
+        // A failure keeps its attempt, and the Session the user then starts by
+        // hand is no auto start of this kind.
+        claim_auto(&conn, "p", P, "by-hand").unwrap();
+        link("by-hand", "s-hand", None);
+        let sessions = auto_started_sessions(&conn, "p", P, "assigned").unwrap();
+        assert_eq!(sessions, HashSet::from(["s-auto".to_string()]));
+        // The provider stops publishing the item; its Session keeps the slot.
+        publish(&conn, "p", &[]);
+        assert_eq!(
+            auto_started_sessions(&conn, "p", P, "assigned").unwrap(),
+            sessions
+        );
+    }
+
     #[test]
     fn a_failure_and_skips_surface_as_item_notes() {
         let conn = store();
@@ -293,7 +385,7 @@ mod tests {
         )
         .unwrap();
         set_auto_skips(&conn, "p", P, &[("b".into(), "ambiguous".into())], true).unwrap();
-        set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap();
+        set_auto_start(&conn, "p", P, "assigned", on(3, 3)).unwrap();
         let read = |conn: &Connection| {
             let mut snapshot = json!({
                 "providers": [],

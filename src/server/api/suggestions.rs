@@ -101,6 +101,9 @@ pub struct AutoStartBody {
     enabled: bool,
     /// Items one refresh may start; the default when omitted.
     cap: Option<u32>,
+    /// Sessions this kind may have running in one Project at once; the default
+    /// when omitted.
+    in_flight: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -570,6 +573,17 @@ pub async fn put_suggestion_auto_start(
             format!("cap must be between 1 and {}", suggestions::MAX_CAP),
         );
     }
+    let in_flight = body.in_flight.unwrap_or(suggestions::DEFAULT_IN_FLIGHT);
+    if !(1..=suggestions::MAX_IN_FLIGHT).contains(&in_flight) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!(
+                "in_flight must be between 1 and {}",
+                suggestions::MAX_IN_FLIGHT
+            ),
+        );
+    }
     let stored = {
         let (host, provider_id, criterion) = (
             host.clone(),
@@ -583,7 +597,8 @@ pub async fn put_suggestion_auto_start(
                     profile,
                     &provider_id,
                     &criterion,
-                    body.enabled.then_some(cap),
+                    body.enabled
+                        .then_some(suggestions::AutoStart { cap, in_flight }),
                 )
             })
         })
@@ -600,7 +615,9 @@ pub async fn put_suggestion_auto_start(
             Json(json!({
                 "provider_id": body.provider_id,
                 "criterion": body.criterion,
-                "auto_start": body.enabled.then(|| json!({ "cap": cap })),
+                "auto_start": body
+                    .enabled
+                    .then(|| json!({ "cap": cap, "in_flight": in_flight })),
             }))
             .into_response()
         }
@@ -973,6 +990,17 @@ pub async fn start_suggestion(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
+    start_suggestion_with(&state, body, None).await
+}
+
+/// `POST /api/suggestions/start`. `auto_criterion` names the kind whose auto
+/// start asked for it, and the link records it so the kind's limit keeps
+/// counting the Session after its item stops being published.
+pub(super) async fn start_suggestion_with(
+    state: &Arc<AppState>,
+    body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
+    auto_criterion: Option<String>,
+) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
     }
@@ -1084,7 +1112,7 @@ pub async fn start_suggestion(
     };
     let reference = uuid::Uuid::new_v4().to_string();
     let response = super::sessions::create_session_with(
-        state,
+        state.clone(),
         false,
         &reference,
         false,
@@ -1093,6 +1121,7 @@ pub async fn start_suggestion(
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
+            auto_criterion,
         },
     )
     .await;
