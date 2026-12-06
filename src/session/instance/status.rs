@@ -128,8 +128,7 @@ impl Instance {
             || crate::tmux::status_rules::has_rules(&self.source_profile, &tool)
             || crate::agents::get_agent(&tool).is_some()
             || crate::plugin::bundled_agents::definition(&tool).is_some()
-            || crate::plugin::agent_integration::configured(self)
-            || (tool != self.tool && crate::plugin::agent_integration::claims_alias(self, &tool));
+            || crate::plugin::agent_integration::owns_status(self, &tool);
         !detected
     }
 }
