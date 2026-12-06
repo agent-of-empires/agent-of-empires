@@ -647,7 +647,7 @@ consuming both surfaces must not compare the two directly.
 | Value | Meaning |
 | --- | --- |
 | `Starting` | Session was just created or restarted; activity detection may lag an already-live agent pane. |
-| `Running` | Agent is actively working. |
+| `Running` | Agent is actively working, or its pane is live but its agent cannot report status (a shell, or a custom agent without detection). |
 | `Waiting` | Agent has stopped and is waiting for user input. This is the signal a dispatcher should treat as "needs a prompt". |
 | `Idle` | The agent's turn has finished with no pending question. This is the signal a dispatcher should treat as "task complete". |
 | `Error` | The agent's pane reported an error. |

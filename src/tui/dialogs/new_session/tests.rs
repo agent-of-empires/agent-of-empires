@@ -26,6 +26,12 @@ fn sandboxed_dialog() -> NewSessionDialog {
     dialog
 }
 
+/// Unfolds More options and focuses the row `field` picks.
+fn focus(dialog: &mut NewSessionDialog, field: impl Fn(&FieldIndices) -> usize) {
+    dialog.more_options = true;
+    dialog.focused_field = field(&dialog.field_indices());
+}
+
 fn type_str(dialog: &mut NewSessionDialog, text: &str) {
     for c in text.chars() {
         dialog.handle_key(key(KeyCode::Char(c)));
@@ -43,7 +49,7 @@ fn submitted(result: DialogResult<NewSessionData>) -> NewSessionData {
 /// completion computed.
 fn ghosting(dir: &std::path::Path, prefix: &str) -> NewSessionDialog {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0;
+    dialog.focused_field = dialog.field_indices().path;
     dialog.path = Input::new(format!("{}/{prefix}", dir.display()));
     dialog.recompute_path_ghost();
     dialog
@@ -98,6 +104,15 @@ fn a_profile_default_tool_beats_the_global_one() {
     assert_eq!(dialog.available_tools[dialog.tool_index], "opencode");
 }
 
+/// A suggestion with an empty prompt and no source text: just the Prompt row.
+fn suggested_dialog() -> NewSessionDialog {
+    let mut dialog = single_tool_dialog();
+    let mut origin = github_origin();
+    origin.source_text = None;
+    dialog.set_suggestion(String::new(), origin);
+    dialog
+}
+
 fn github_origin() -> super::PromptOrigin {
     super::PromptOrigin {
         provider: "GitHub".to_string(),
@@ -121,11 +136,8 @@ fn a_suggested_prompt_is_one_attributed_line_edited_with_ctrl_o() {
     ] {
         assert!(screen.contains(expected), "missing {expected:?}");
     }
-    assert!(!screen.contains("Prompt:"), "no Prompt row");
-    assert!(
-        !screen.contains("Review PR 4562."),
-        "the text is not on the form"
-    );
+    assert!(screen.contains("Prompt: "), "{screen}");
+    assert!(screen.contains("Review PR 4562. Review"), "{screen}");
 
     dialog.handle_key(ctrl_key(KeyCode::Char('o')));
     assert!(dialog.prompt_editor);
@@ -138,53 +150,188 @@ fn a_suggested_prompt_is_one_attributed_line_edited_with_ctrl_o() {
         submitted(dialog.handle_key(key(KeyCode::Enter))).initial_prompt,
         Some(format!("{prompt}!\n?"))
     );
+
+    dialog.prompt = Input::default();
+    let screen = screen_of(&mut dialog, 100, 40);
+    assert!(
+        screen.contains("Prompt: none \u{b7} Ctrl+O view source"),
+        "{screen}"
+    );
 }
 
+/// A plain session opens on Path with no Prompt row; its ask comes once it runs.
 #[test]
-fn a_typed_prompt_is_submitted_without_a_suggestion_and_has_no_source() {
+fn a_plain_dialog_has_no_prompt_row() {
     let mut dialog = single_tool_dialog();
+    assert_eq!(dialog.field_indices().prompt, FieldIndices::ABSENT);
+    assert_eq!(dialog.focused_field, dialog.field_indices().path);
+    let screen = screen_of(&mut dialog, 100, 40);
+    for absent in ["From ", "Prompt", "Ctrl+O"] {
+        assert!(!screen.contains(absent), "{absent:?}: {screen}");
+    }
+    dialog.handle_key(ctrl_key(KeyCode::Char('o')));
+    assert!(!dialog.prompt_editor);
+    assert_eq!(
+        submitted(dialog.handle_key(key(KeyCode::Enter))).initial_prompt,
+        None
+    );
+
+    dialog.handle_key(key(KeyCode::Char('?')));
+    assert!(dialog.show_help);
+    assert!(!screen_of(&mut dialog, 100, 40).contains("Prompt"));
+}
+
+/// A suggestion's Prompt row has focus on open and edits the same text as the Ctrl+O editor.
+#[test]
+fn the_prompt_row_and_the_ctrl_o_editor_edit_one_prompt() {
+    let mut dialog = suggested_dialog();
+    assert_eq!(dialog.focused_field, dialog.field_indices().prompt);
     assert_eq!(
         submitted(dialog.handle_key(key(KeyCode::Enter))).initial_prompt,
         None,
         "an empty prompt is omitted"
     );
+    assert!(screen_of(&mut dialog, 100, 40).contains("Ctrl+O long prompt"));
 
-    let mut dialog = single_tool_dialog();
-    let screen = screen_of(&mut dialog, 100, 40);
-    assert!(
-        !screen.contains("Prompt"),
-        "a blank session shows no prompt line: {screen}"
-    );
-    assert!(!screen.contains("Ctrl+O"), "{screen}");
-
+    type_str(&mut dialog, "fix the build?");
+    assert!(!dialog.show_help, "? is text on the Prompt row");
     dialog.handle_key(ctrl_key(KeyCode::Char('o')));
-    let screen = screen_of(&mut dialog, 100, 40);
-    assert!(
-        !screen.contains("From "),
-        "no source without a suggestion: {screen}"
-    );
-    type_str(&mut dialog, "  fix the build ");
+    assert!(dialog.prompt_editor);
+    dialog.handle_key(key(KeyCode::Enter));
+    type_str(&mut dialog, "then test");
     dialog.handle_key(ctrl_key(KeyCode::Char('o')));
     assert!(!dialog.prompt_editor);
+    type_str(&mut dialog, "s");
+    assert!(
+        screen_of(&mut dialog, 100, 40).contains("Prompt: fix the build?\u{23ce}then tests"),
+        "the editor's newline shows as one cell on the row"
+    );
     assert_eq!(
         submitted(dialog.handle_key(key(KeyCode::Enter))).initial_prompt,
-        Some("  fix the build ".to_string())
+        Some("fix the build?\nthen tests".to_string())
     );
 }
 
+/// The Agent row warns when the Daemon would not type the prompt into what launches.
 #[test]
-fn pasting_into_the_prompt_editor_keeps_newlines_but_other_fields_stay_single_line() {
-    let mut dialog = single_tool_dialog();
-    dialog.handle_key(ctrl_key(KeyCode::Char('o')));
-    dialog.handle_paste("line one\nline two\r\nline three\rline four");
-    dialog.handle_key(key(KeyCode::Esc));
-    assert_eq!(
-        submitted(dialog.handle_key(key(KeyCode::Enter))).initial_prompt,
-        Some("line one\nline two\nline three\nline four".to_string())
-    );
+fn the_agent_row_warns_when_the_prompt_would_go_unsent() {
+    // (command, prompt, warns)
+    for (command, prompt, warns) in [
+        ("", "fix it", false),
+        ("claude", "fix it", false),
+        ("bash", "fix it", true),
+        ("my-wrapper --flag", "fix it", true),
+        ("bash", "", false),
+    ] {
+        let mut dialog = suggested_dialog();
+        dialog.command_override = Input::new(command.to_string());
+        type_str(&mut dialog, prompt);
+        let screen = screen_of(&mut dialog, 120, 40);
+        assert_eq!(
+            screen.contains("won't receive the prompt"),
+            warns,
+            "{command:?} {prompt:?}\n{screen}"
+        );
+    }
+    // Issue text on is a prompt too, and an empty field launches the configured override.
+    for (issue_on, config_override, warns) in [
+        (true, None, true),
+        (false, None, false),
+        (false, Some("my-claude"), true),
+    ] {
+        let mut dialog = multi_tool_dialog();
+        dialog.set_suggestion(String::new(), github_origin());
+        dialog.issue_text_enabled = issue_on;
+        if let Some(command) = config_override {
+            dialog.prompt = Input::new("fix it".to_string());
+            dialog
+                .agent_command_override
+                .insert("claude".to_string(), command.to_string());
+        } else {
+            dialog.command_override = Input::new("bash".to_string());
+        }
+        assert_eq!(
+            dialog.prompt_undeliverable(),
+            warns,
+            "issue={issue_on} override={config_override:?}"
+        );
+    }
+    // The focused Agent row's hints never crowd it out.
+    let mut dialog = multi_tool_dialog();
+    dialog.set_suggestion("fix it".to_string(), github_origin());
+    dialog.command_override = Input::new("bash".to_string());
+    focus(&mut dialog, |f| f.tool);
+    let screen = screen_of(&mut dialog, 120, 40);
+    assert!(screen.contains("won't receive the prompt"), "{screen}");
+}
+
+/// A plugin agent's prompt warning follows the dialog's config, which a selected profile
+/// or project can change: an override there means its command is no longer plugin-owned.
+#[test]
+#[serial_test::serial]
+fn the_prompt_warning_reads_the_dialogs_config_for_a_plugin_agent() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+    let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        r#"
+id = "acme.owner"
+name = "Owner"
+version = "1.0.0"
+api_version = 31
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "owner"
+command = "owner-cli"
+provider_versions = ["^18"]
+"#,
+    )
+    .unwrap();
+    let _registry =
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+    for (override_in_config, warns) in [(false, false), (true, true)] {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["owner"], TEST_PATH.to_string());
+        dialog.command_override = Input::new("owner-cli".to_string());
+        dialog.prompt = Input::new("fix it".to_string());
+        if override_in_config {
+            dialog
+                .agent_command_override
+                .insert("owner".to_string(), "my-owner".to_string());
+        }
+        assert_eq!(
+            dialog.prompt_undeliverable(),
+            warns,
+            "override={override_in_config}"
+        );
+    }
+}
+
+#[test]
+fn a_pasted_prompt_keeps_its_newlines_but_other_fields_stay_single_line() {
+    for editor in [false, true] {
+        let mut dialog = suggested_dialog();
+        if editor {
+            dialog.handle_key(ctrl_key(KeyCode::Char('o')));
+        }
+        dialog.handle_paste("line one\nline two\r\nline three\rline four");
+        dialog.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            submitted(dialog.handle_key(key(KeyCode::Enter))).initial_prompt,
+            Some("line one\nline two\nline three\nline four".to_string()),
+            "editor open: {editor}"
+        );
+    }
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = dialog.field_indices().title;
+    focus(&mut dialog, |f| f.title);
     dialog.handle_paste("one\ntwo");
     assert_eq!(dialog.title.value(), "onetwo");
 }
@@ -239,7 +386,7 @@ fn ctrl_o_shows_the_source_text_above_the_prompt_and_ctrl_p_keeps_its_pickers() 
 
     // Ctrl+P on the group row still opens its picker, never the editor.
     dialog.existing_groups = vec!["work".to_string()];
-    dialog.focused_field = dialog.field_indices().group;
+    focus(&mut dialog, |f| f.group);
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(!dialog.prompt_editor);
     assert!(dialog.group_picker.is_active());
@@ -325,66 +472,237 @@ fn enter_submits_the_form_and_esc_cancels() {
     ));
 }
 
+/// The name of the focused row, for asserting focus order.
+fn focused_row(dialog: &NewSessionDialog) -> &'static str {
+    let f = dialog.field_indices();
+    [
+        ("prompt", f.prompt),
+        ("path", f.path),
+        ("tool", f.tool),
+        ("issue", f.issue_text),
+        ("more", f.more),
+        ("title", f.title),
+        ("profile", f.profile),
+        ("structured", f.structured),
+        ("yolo", f.yolo),
+        ("worktree", f.worktree),
+        ("sandbox", f.sandbox),
+        ("group", f.group),
+    ]
+    .into_iter()
+    .find(|(_, index)| *index == dialog.focused_field)
+    .map_or("none", |(name, _)| name)
+}
+
+/// Path and Agent lead, after a suggestion's Prompt, and More options folds the rest.
+/// Sub-options live in Ctrl+P overlays, so turning worktree or sandbox on adds no stop.
 #[test]
-fn tab_walks_the_visible_fields_in_both_directions() {
-    // The worktree sub-options live in a Ctrl+P overlay, so enabling it adds
-    // no tab stop; nor do the sandbox sub-options.
-    let mut worktree_on = single_tool_dialog();
-    worktree_on.worktree_enabled = true;
-    for mut dialog in [single_tool_dialog(), worktree_on] {
-        for expected in [1, 2, 3, 4, 0] {
+fn tab_walks_the_visible_rows_in_both_directions() {
+    // (tools, suggested, container runtime, worktree on, unfolded, Tab order from the first row)
+    type Case<'a> = (&'a [&'a str], bool, bool, bool, bool, &'a [&'a str]);
+    let cases: &[Case] = &[
+        (&["claude"], false, false, false, false, &["path", "more"]),
+        (
+            &["claude"],
+            false,
+            false,
+            true,
+            true,
+            &["path", "more", "title", "yolo", "worktree", "group"],
+        ),
+        (
+            &["claude", "opencode"],
+            false,
+            false,
+            false,
+            false,
+            &["path", "tool", "more"],
+        ),
+        (
+            &["claude", "opencode"],
+            false,
+            true,
+            false,
+            true,
+            &[
+                "path", "tool", "more", "title", "yolo", "worktree", "sandbox", "group",
+            ],
+        ),
+        (
+            &["claude", "opencode"],
+            true,
+            false,
+            false,
+            false,
+            &["prompt", "path", "tool", "issue", "more"],
+        ),
+    ];
+    for (tools, suggested, docker, worktree, unfolded, order) in cases {
+        let fresh = || {
+            let mut dialog = NewSessionDialog::new_with_tools(tools.to_vec(), TEST_PATH.into());
+            if *suggested {
+                dialog.set_suggestion("Review".to_string(), github_origin());
+            }
+            dialog.docker_available = *docker;
+            dialog.worktree_enabled = *worktree;
+            dialog.more_options = *unfolded;
+            dialog
+        };
+        let mut dialog = fresh();
+        assert_eq!(focused_row(&dialog), order[0]);
+        for expected in order.iter().skip(1).chain(&order[..1]) {
             dialog.handle_key(key(KeyCode::Tab));
-            assert_eq!(dialog.focused_field, expected);
+            assert_eq!(
+                focused_row(&dialog),
+                *expected,
+                "{tools:?} unfolded {unfolded}"
+            );
+        }
+        let mut dialog = fresh();
+        for expected in order.iter().rev() {
+            dialog.handle_key(shift_key(KeyCode::BackTab));
+            assert_eq!(
+                focused_row(&dialog),
+                *expected,
+                "{tools:?} unfolded {unfolded}"
+            );
         }
     }
+}
 
-    let mut dialog = multi_tool_dialog();
-    for expected in [1, 2, 3, 4, 5, 0] {
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, expected);
+/// Space, Enter, Left and Right on More options fold it as the user asks, which the next
+/// dialog opens with; an error that unfolds it is not a choice.
+#[test]
+fn more_options_folds_on_its_keys_and_only_a_users_fold_is_remembered() {
+    // (key, starts unfolded, unfolded after)
+    let cases = [
+        (KeyCode::Char(' '), false, true),
+        (KeyCode::Char(' '), true, false),
+        (KeyCode::Enter, false, true),
+        (KeyCode::Enter, true, false),
+        (KeyCode::Right, false, true),
+        (KeyCode::Right, true, true),
+        (KeyCode::Left, true, false),
+        (KeyCode::Left, false, false),
+    ];
+    for (code, open, want) in cases {
+        let mut dialog = single_tool_dialog();
+        dialog.more_options = open;
+        focus_more(&mut dialog);
+        assert!(matches!(
+            dialog.handle_key(key(code)),
+            DialogResult::Continue
+        ));
+        assert_eq!(dialog.more_options, want, "{code:?} from unfolded {open}");
+        assert_eq!(dialog.more_options_choice, Some(want));
+        assert_eq!(focused_row(&dialog), "more");
     }
 
     let mut dialog = single_tool_dialog();
-    for expected in [4, 3, 2, 1, 0] {
-        dialog.handle_key(shift_key(KeyCode::BackTab));
-        assert_eq!(dialog.focused_field, expected);
-    }
+    dialog.reveal(|f| f.worktree);
+    assert!(dialog.more_options);
+    assert_eq!(focused_row(&dialog), "worktree");
+    assert_eq!(dialog.more_options_choice, None);
 
-    // A sandbox row appears with a runtime, enabled or not, and never grows
-    // sub-stops of its own.
-    for enabled in [true, false] {
-        let mut dialog = multi_tool_dialog();
-        dialog.docker_available = true;
-        dialog.sandbox_enabled = enabled;
-        for _ in 0..5 {
-            dialog.handle_key(key(KeyCode::Tab));
-        }
-        assert_eq!(dialog.focused_field, 5, "sandbox row");
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 6, "group row");
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 0);
+    // A click on the row folds it like Space.
+    let mut dialog = single_tool_dialog();
+    let screen = screen_of(&mut dialog, 100, 40);
+    assert!(screen.contains("\u{25b8} More options"), "{screen}");
+    let more = dialog.field_indices().more;
+    let rect = dialog
+        .focusable_rects
+        .iter()
+        .find(|(field, _)| *field == more)
+        .map(|(_, rect)| *rect)
+        .expect("More options row");
+    dialog.handle_click(rect.x, rect.y);
+    assert!(dialog.more_options);
+    assert!(screen_of(&mut dialog, 100, 40).contains("\u{25be} More options"));
+}
+
+fn focus_more(dialog: &mut NewSessionDialog) {
+    dialog.focused_field = dialog.field_indices().more;
+}
+
+/// Folded, the More options row names what its rows would launch with beyond the defaults.
+#[test]
+fn the_folded_summary_names_what_differs_from_a_plain_session() {
+    type Setup = fn(&mut NewSessionDialog);
+    let cases: &[(Setup, &str)] = &[
+        (|_| {}, ""),
+        (|d| d.worktree_enabled = true, "worktree on"),
+        (
+            |d| {
+                d.worktree_enabled = true;
+                d.scratch = true;
+            },
+            "",
+        ),
+        (
+            |d| {
+                d.title = Input::new("plan".into());
+                d.yolo_mode = true;
+                d.sandbox_enabled = true;
+                d.group = Input::new("work".into());
+            },
+            "title plan, yolo on, sandbox on, group work",
+        ),
+        (
+            |d| {
+                d.available_profiles = vec!["default".into(), "work".into()];
+                d.profile_descriptions = vec![None, None];
+                d.profile_index = 1;
+            },
+            "profile work",
+        ),
+        (
+            |d| {
+                d.set_structured_capable(true);
+                d.structured_enabled = true;
+            },
+            "structured view",
+        ),
+        (
+            |d| {
+                d.set_structured_capable(true);
+                d.structured_default = true;
+            },
+            "terminal view",
+        ),
+    ];
+    for (setup, want) in cases {
+        let mut dialog = single_tool_dialog();
+        setup(&mut dialog);
+        assert_eq!(dialog.folded_summary(), *want);
+        let screen = screen_of(&mut dialog, 100, 40);
+        let row = if want.is_empty() {
+            "\u{25b8} More options ".to_string()
+        } else {
+            format!("\u{25b8} More options \u{b7} {want}")
+        };
+        assert!(screen.contains(&row), "{screen}");
     }
 }
 
 #[test]
 fn text_keys_edit_the_focused_field() {
-    // (focused field, typed text, what it should read back)
+    // (focused row, typed text, what it should read back)
+    type Pick = fn(&FieldIndices) -> usize;
     type Read = fn(&NewSessionDialog) -> String;
-    let cases: &[(usize, &str, &str, Read)] = &[
-        (1, "Hi", "Hi", |d| d.title.value().to_string()),
-        (0, "/a", "./a", |d| d.path.value().to_string()),
-        (4, "work", "work", |d| d.group.value().to_string()),
+    let cases: &[(Pick, &str, &str, Read)] = &[
+        (|f| f.title, "Hi", "Hi", |d| d.title.value().to_string()),
+        (|f| f.path, "/a", "./a", |d| d.path.value().to_string()),
+        (|f| f.group, "work", "work", |d| d.group.value().to_string()),
     ];
     for (field, typed, want, read) in cases {
         let mut dialog = single_tool_dialog();
-        dialog.focused_field = *field;
+        focus(&mut dialog, field);
         type_str(&mut dialog, typed);
         assert_eq!(read(&dialog), *want);
     }
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 1;
+    focus(&mut dialog, |f| f.title);
     dialog.handle_key(key(KeyCode::Backspace));
     assert_eq!(dialog.title.value(), "", "backspace on empty is inert");
     dialog.title = Input::new("Hello".to_string());
@@ -423,7 +741,7 @@ fn path_field_takes_readline_style_cursor_jumps() {
     ];
     for (move_cursor, want) in cases {
         let mut dialog = single_tool_dialog();
-        dialog.focused_field = 0;
+        dialog.focused_field = dialog.field_indices().path;
         dialog.path = Input::new("/tmp/alpha/beta".to_string());
         move_cursor(&mut dialog);
         dialog.handle_key(key(KeyCode::Char('X')));
@@ -432,7 +750,7 @@ fn path_field_takes_readline_style_cursor_jumps() {
 
     // Away from the end of the input, Right is an ordinary cursor move.
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0;
+    dialog.focused_field = dialog.field_indices().path;
     dialog.path = Input::new("/tmp/alpha/beta".to_string());
     dialog.handle_key(ctrl_key(KeyCode::Char('a')));
     let before = dialog.path.visual_cursor();
@@ -473,12 +791,12 @@ fn path_ghost_completes_the_typed_prefix() {
     let mut dialog = ghosting(at, "pro");
     assert!(dialog.ghost_text().is_some());
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 1);
+    assert_eq!(focused_row(&dialog), "more");
     assert_eq!(dialog.ghost_text(), None);
 
     // A cursor away from the end has nothing to complete.
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0;
+    dialog.focused_field = dialog.field_indices().path;
     dialog.path = Input::new(format!("{}/alp", at.display()));
     dialog.handle_key(ctrl_key(KeyCode::Char('a')));
     dialog.recompute_path_ghost();
@@ -501,7 +819,7 @@ fn the_tool_row_cycles_and_submits_the_picked_tool() {
         vec!["claude", "opencode", "codex"],
         TEST_PATH.to_string(),
     );
-    dialog.focused_field = 2;
+    focus(&mut dialog, |f| f.tool);
     for (code, expected) in [
         (KeyCode::Right, 1),
         (KeyCode::Right, 2),
@@ -524,7 +842,7 @@ fn the_tool_row_cycles_and_submits_the_picked_tool() {
     );
 
     let mut dialog = multi_tool_dialog();
-    dialog.focused_field = 2;
+    focus(&mut dialog, |f| f.tool);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert_eq!(dialog.tool_index, 1);
     assert_eq!(
@@ -534,14 +852,14 @@ fn the_tool_row_cycles_and_submits_the_picked_tool() {
 
     // Space and digits are ordinary text on a text field, and a lone tool never cycles.
     let mut dialog = multi_tool_dialog();
-    dialog.focused_field = 1;
+    focus(&mut dialog, |f| f.title);
     dialog.handle_key(key(KeyCode::Char(' ')));
     dialog.handle_key(key(KeyCode::Char('2')));
     assert_eq!(dialog.title.value(), " 2");
     assert_eq!(dialog.tool_index, 0);
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 2;
+    focus(&mut dialog, |f| f.yolo);
     dialog.handle_key(key(KeyCode::Left));
     assert_eq!(dialog.tool_index, 0);
 }
@@ -553,7 +871,7 @@ fn reselecting_the_current_tool_keeps_its_edits() {
         vec!["claude", "opencode", "codex"],
         TEST_PATH.to_string(),
     );
-    dialog.focused_field = 2;
+    focus(&mut dialog, |f| f.tool);
     dialog.handle_key(key(KeyCode::Char('2')));
     dialog.extra_args = Input::new("--model fast".to_string());
     dialog.command_override = Input::new("wrapper".to_string());
@@ -579,7 +897,7 @@ fn the_deprecated_tool_badge_survives_every_tool_row_layout() {
     let mut configured =
         NewSessionDialog::new_with_tools(vec!["claude", "codex", "gemini"], TEST_PATH.to_string());
     configured.tool_index = 2;
-    configured.focused_field = 2;
+    focus(&mut configured, |f| f.tool);
     configured.command_override = Input::new("custom-wrapper".to_string());
     configured.extra_args = Input::new("--model long --verbose".to_string());
 
@@ -595,7 +913,7 @@ fn the_deprecated_tool_badge_survives_every_tool_row_layout() {
 #[test]
 fn yolo_toggles_on_its_own_row_independently_of_the_sandbox() {
     let mut dialog = sandboxed_dialog();
-    dialog.focused_field = 3;
+    focus(&mut dialog, |f| f.yolo);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.yolo_mode);
     dialog.handle_key(key(KeyCode::Char(' ')));
@@ -615,7 +933,7 @@ fn yolo_toggles_on_its_own_row_independently_of_the_sandbox() {
     // Turning the sandbox off leaves yolo alone.
     let mut dialog = sandboxed_dialog();
     dialog.yolo_mode = true;
-    dialog.focused_field = 5;
+    focus(&mut dialog, |f| f.sandbox);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(!dialog.sandbox_enabled);
     assert!(dialog.yolo_mode);
@@ -654,7 +972,7 @@ fn the_sandbox_image_always_submits_whatever_the_field_holds() {
 #[serial_test::serial]
 fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
     let mut dialog = sandboxed_dialog();
-    dialog.focused_field = 5;
+    focus(&mut dialog, |f| f.sandbox);
     assert!(matches!(
         dialog.handle_key(ctrl_key(KeyCode::Char('p'))),
         DialogResult::Continue
@@ -694,7 +1012,7 @@ fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
     // On the main form the sandbox row submits on Enter, and Ctrl+P is inert
     // while the sandbox is off.
     let mut dialog = sandboxed_dialog();
-    dialog.focused_field = 6;
+    focus(&mut dialog, |f| f.sandbox);
     assert!(matches!(
         dialog.handle_key(key(KeyCode::Enter)),
         DialogResult::Submit(_)
@@ -703,7 +1021,7 @@ fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
 
     let mut dialog = sandboxed_dialog();
     dialog.sandbox_enabled = false;
-    dialog.focused_field = 6;
+    focus(&mut dialog, |f| f.sandbox);
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(!dialog.sandbox_config_mode);
 }
@@ -712,7 +1030,7 @@ fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
 fn the_worktree_row_toggles_and_its_overlay_carries_name_and_branch() {
     // Toggling the row alone submits a worktree with no name.
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 3;
+    focus(&mut dialog, |f| f.worktree);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.worktree_enabled);
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
@@ -723,7 +1041,7 @@ fn the_worktree_row_toggles_and_its_overlay_carries_name_and_branch() {
     // The overlay's name field becomes the branch override.
     let mut dialog = single_tool_dialog();
     dialog.worktree_enabled = true;
-    dialog.focused_field = 3;
+    focus(&mut dialog, |f| f.worktree);
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(dialog.worktree_config_mode);
     assert_eq!(dialog.worktree_config_focused_field, 0);
@@ -737,7 +1055,7 @@ fn the_worktree_row_toggles_and_its_overlay_carries_name_and_branch() {
     let mut dialog = single_tool_dialog();
     dialog.worktree_enabled = true;
     dialog.worktree_branch = Input::new("feature-branch".to_string());
-    dialog.focused_field = 3;
+    focus(&mut dialog, |f| f.worktree);
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     dialog.handle_key(key(KeyCode::Tab));
     assert_eq!(dialog.worktree_config_focused_field, 1);
@@ -788,14 +1106,16 @@ fn scratch_sessions_exclude_worktrees_and_skip_the_path_check() {
     // must agree.
     let mut by_key = single_tool_dialog();
     by_key.handle_key(ctrl_key(KeyCode::Char('t')));
-    by_key.focused_field = 3;
+    focus(&mut by_key, |f| f.worktree);
     by_key.handle_key(key(KeyCode::Char(' ')));
 
     let mut by_click = single_tool_dialog();
     by_click.handle_key(ctrl_key(KeyCode::Char('t')));
+    by_click.more_options = true;
+    let worktree = by_click.field_indices().worktree;
     by_click
         .focusable_rects
-        .push((3, ratatui::layout::Rect::new(0, 7, 30, 1)));
+        .push((worktree, ratatui::layout::Rect::new(0, 7, 30, 1)));
     by_click.error_message = None;
     by_click.handle_click(10, 7);
 
@@ -896,7 +1216,7 @@ fn the_profile_row_cycles_and_rides_along_on_submit() {
         dialog.available_profiles = names.iter().map(|s| s.to_string()).collect();
         dialog.profile_descriptions = names.iter().map(|_| None).collect();
         dialog.profile_index = 0;
-        dialog.focused_field = 0;
+        focus(&mut dialog, |f| f.profile);
         dialog
     };
 
@@ -978,7 +1298,7 @@ fn inherited_sandbox_env_is_shown_but_never_submitted_as_a_session_override() {
     dialog.docker_available = true;
     dialog.reload_config_defaults();
     assert_eq!(dialog.extra_env, vec!["THING=$OLD_THING".to_string()]);
-    dialog.focused_field = 0;
+    focus(&mut dialog, |f| f.profile);
     dialog.handle_key(key(KeyCode::Right));
     assert_eq!(dialog.selected_profile(), "aoe");
     assert!(dialog.sandbox_enabled);
@@ -996,9 +1316,7 @@ fn inherited_sandbox_env_is_shown_but_never_submitted_as_a_session_override() {
         |d, path| d.set_path(path.to_string_lossy().to_string()),
         |d, path| {
             d.path = Input::new(path.to_string_lossy().to_string());
-            // path 0, title 1, then Structured when the tool is ACP-capable,
-            // then yolo, worktree, sandbox.
-            d.focused_field = 4 + usize::from(d.structured_capable);
+            focus(d, |f| f.sandbox);
             assert!(matches!(
                 d.handle_key(ctrl_key(KeyCode::Char('p'))),
                 DialogResult::Continue
@@ -1075,7 +1393,7 @@ fn hook_env_does_not_survive_a_profile_switch() {
     dialog.sandbox_enabled = true;
     dialog.hook_env.entries = vec!["TOKEN=from-default".to_string()];
 
-    dialog.focused_field = 0;
+    focus(&mut dialog, |f| f.profile);
     dialog.handle_key(key(KeyCode::Right));
     assert_eq!(dialog.selected_profile(), "other");
 
@@ -1124,18 +1442,18 @@ fn structured_view_setting_gates_the_offer_and_sets_the_default() {
 
 #[test]
 fn the_structured_row_appears_only_for_an_acp_capable_tool() {
-    // Without the row, index 2 is YOLO.
+    // Without the row, the one after Title is YOLO.
     let mut dialog = single_tool_dialog();
     assert!(!dialog.structured_capable);
-    dialog.focused_field = 2;
+    focus(&mut dialog, |f| f.title + 1);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.yolo_mode);
     assert!(!dialog.structured_enabled);
 
-    // With it, index 2 is Structured and it rides along on submit.
+    // With it, that row is Structured and it rides along on submit.
     let mut dialog = single_tool_dialog();
     dialog.set_structured_capable(true);
-    dialog.focused_field = 2;
+    focus(&mut dialog, |f| f.title + 1);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.structured_enabled);
     assert!(!dialog.yolo_mode);
@@ -1160,6 +1478,7 @@ fn a_custom_agent_locks_yolo_only_in_the_views_that_run_an_always_yolo_base() {
         ("my-claude", (false, false)),
     ] {
         let mut dialog = NewSessionDialog::new_with_tools(vec![name], TEST_PATH.to_string());
+        dialog.more_options = true;
         let base = name.trim_start_matches("my-").trim_start_matches("own-");
         dialog
             .agent_detect_as
@@ -1225,6 +1544,7 @@ kind = "always"
     .unwrap();
     crate::plugin::reload_registry();
     let mut dialog = NewSessionDialog::new_with_tools(vec!["yolo-helper"], TEST_PATH.to_string());
+    dialog.more_options = true;
     dialog.yolo_mode_default = false;
     dialog.reset_yolo();
     assert_eq!(dialog.field_indices().yolo, FieldIndices::ABSENT);
@@ -1300,6 +1620,7 @@ fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_vi
     for (from, to, to_locked) in [(&pi, &claude, false), (&claude, &pi, true)] {
         for (name, arrive) in arrivals {
             let mut dialog = NewSessionDialog::new_with_tools(vec!["wrap"], TEST_PATH.to_string());
+            dialog.more_options = true;
             dialog.set_path(from.path().to_string_lossy().to_string());
             assert!(dialog.structured_capable, "{name}");
             assert_eq!(locked(&dialog), !to_locked, "{name}");
@@ -1325,6 +1646,7 @@ fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_vi
 
     // A clicked row the move hides activates nothing in its place.
     let mut dialog = NewSessionDialog::new_with_tools(vec!["wrap"], TEST_PATH.to_string());
+    dialog.more_options = true;
     dialog.set_path(claude.path().to_string_lossy().to_string());
     dialog.focused_field = dialog.path_field();
     dialog.path = Input::new(pi.path().to_string_lossy().to_string());
@@ -1343,16 +1665,18 @@ fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_vi
 fn clicks_focus_and_act_on_a_row_while_hover_only_tints_it() {
     assert!(single_tool_dialog().handle_click(5, 5).is_none());
 
-    // (dialog, clicked field): a checkbox toggles, a text row only takes
-    // focus, a cycler advances.
-    let cases: [(fn() -> NewSessionDialog, usize); 3] = [
-        (single_tool_dialog, 2),
-        (single_tool_dialog, 0),
-        (multi_tool_dialog, 2),
+    // (dialog, clicked row, toggles yolo, cycles the tool): a checkbox toggles, a text row only
+    // takes focus, a cycler advances.
+    type Pick = fn(&FieldIndices) -> usize;
+    let cases: [(fn() -> NewSessionDialog, Pick, bool, bool); 3] = [
+        (single_tool_dialog, |f| f.yolo, true, false),
+        (single_tool_dialog, |f| f.path, false, false),
+        (multi_tool_dialog, |f| f.tool, false, true),
     ];
-    for (make, field) in cases {
+    for (make, pick, toggled, cycles) in cases {
         let mut dialog = make();
-        dialog.focused_field = 1;
+        focus(&mut dialog, |f| f.title);
+        let field = pick(&dialog.field_indices());
         let rect = ratatui::layout::Rect::new(0, 5, 30, 1);
         dialog.focusable_rects.push((field, rect));
         let (yolo, tool, path) = (
@@ -1366,11 +1690,9 @@ fn clicks_focus_and_act_on_a_row_while_hover_only_tints_it() {
         ));
         assert_eq!(dialog.focused_field, field);
         assert_eq!(dialog.path.value(), path);
-        let tools = dialog.available_tools.len();
-        let toggled = field == 2 && tools == 1;
         assert_eq!(dialog.yolo_mode, yolo != toggled);
-        let cycled = if field == 2 && tools > 1 {
-            (tool + 1) % tools
+        let cycled = if cycles {
+            (tool + 1) % dialog.available_tools.len()
         } else {
             tool
         };
@@ -1380,6 +1702,7 @@ fn clicks_focus_and_act_on_a_row_while_hover_only_tints_it() {
     // Hover tints the row but never steals focus from the field being typed
     // into, nor toggles anything.
     let mut dialog = single_tool_dialog();
+    dialog.more_options = true;
     let yolo = dialog.yolo_mode;
     let (col, row) = find(&draw(&mut dialog), "YOLO Mode:");
     assert!(dialog.handle_hover(col, row));
@@ -1390,7 +1713,7 @@ fn clicks_focus_and_act_on_a_row_while_hover_only_tints_it() {
     assert_ne!(
         buffer[(col, row + 1)].bg,
         theme.selection,
-        "spacer untinted"
+        "the next row untinted"
     );
     assert_eq!(dialog.focused_field, 0);
     assert_eq!(dialog.yolo_mode, yolo);
@@ -1407,7 +1730,7 @@ fn the_create_directory_prompt_choices_are_clickable() {
         let path = tmp.path().join("new/project");
         let mut dialog =
             NewSessionDialog::new_with_tools(vec!["claude"], path.to_string_lossy().to_string());
-        dialog.focused_field = 1;
+        dialog.focused_field = dialog.field_indices().path;
         dialog.confirm_create_dir = Some(false);
         let (col, row) = find(&draw(&mut dialog), choice);
         let result = dialog.handle_click(col, row);
@@ -1492,6 +1815,7 @@ fn the_directory_browser_takes_clicks_in_both_of_its_hosts() {
     // From the path field: navigate into a row, then pick it with `./`.
     let mut dialog = single_tool_dialog();
     dialog.path = Input::new(base.to_string_lossy().to_string());
+    dialog.focused_field = dialog.field_indices().path;
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     let (col, row) = find(&draw(&mut dialog), "alpha/");
     assert!(dialog.handle_hover(col, row));
@@ -1546,7 +1870,7 @@ fn structured_default_reseeds_only_until_the_user_decides() {
         dialog.set_structured_capable(true);
         dialog.structured_enabled = structured_default;
         if user_toggled {
-            dialog.focused_field = 2;
+            focus(&mut dialog, |f| f.structured);
             dialog.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         }
         // A tool change away from and back to an ACP-capable agent.
@@ -1645,7 +1969,7 @@ fn branch_picker_repo_in(parent: &std::path::Path) -> std::path::PathBuf {
 fn worktree_config_dialog(path: String) -> NewSessionDialog {
     let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], path);
     dialog.worktree_enabled = true;
-    dialog.focused_field = 3;
+    focus(&mut dialog, |f| f.worktree);
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(dialog.worktree_config_mode);
     dialog
@@ -1882,25 +2206,28 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
     // A hand-picked tool owns the choice; only an automatic one follows the path.
     dialog.pick_tool(1);
     dialog.yolo_mode = true;
-    dialog.focused_field = 0;
+    dialog.focused_field = dialog.field_indices().path;
     dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    // The registered project makes Ctrl+P list recent projects; Tab browses.
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    dialog.handle_key(key(KeyCode::Tab));
     dialog.handle_key(key(KeyCode::Enter));
     assert!(!dialog.dir_picker.is_active());
     assert!(dialog.worktree_enabled);
     assert_eq!((dialog.tool_index, dialog.yolo_mode), (1, true));
 
     let pick = |dialog: &mut NewSessionDialog, path: &std::path::Path| {
-        dialog.focused_field = 0;
+        dialog.focused_field = dialog.field_indices().path;
         dialog.path = Input::new(path.to_string_lossy().to_string());
         dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+        dialog.handle_key(key(KeyCode::Tab));
         dialog.handle_key(key(KeyCode::Enter));
     };
     // Leaving the project drops its override; a direct toggle then survives picks.
     let unregistered = tempfile::tempdir().expect("unregistered dir");
     pick(&mut dialog, unregistered.path());
     assert!(!dialog.worktree_enabled);
-    dialog.focused_field = dialog.field_indices().worktree;
+    focus(&mut dialog, |f| f.worktree);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.worktree_enabled);
     pick(&mut dialog, unregistered.path());
@@ -1909,6 +2236,7 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
     // A typed path applies the override once focus leaves the field.
     let mut dialog = single_tool_dialog();
     dialog.path = Input::default();
+    dialog.focused_field = dialog.field_indices().path;
     type_str(&mut dialog, &repo.path().to_string_lossy());
     dialog.handle_key(key(KeyCode::Tab));
     assert!(dialog.worktree_enabled);
@@ -1916,6 +2244,7 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
     // Submitting straight from the path field applies it too.
     let mut dialog = single_tool_dialog();
     dialog.path = Input::default();
+    dialog.focused_field = dialog.field_indices().path;
     type_str(&mut dialog, &repo.path().to_string_lossy());
     assert!(submitted(dialog.handle_key(key(KeyCode::Enter))).worktree_enabled);
 }
@@ -1960,6 +2289,7 @@ fn test_project_sandbox_override_seeds_and_keeps_direct_toggle() {
     let mut dialog = single_tool_dialog();
     dialog.docker_available = true;
     dialog.path = Input::default();
+    dialog.focused_field = dialog.field_indices().path;
     type_str(&mut dialog, &repo.path().to_string_lossy());
     dialog.handle_key(key(KeyCode::Tab));
     assert!(dialog.sandbox_enabled);
@@ -1968,6 +2298,7 @@ fn test_project_sandbox_override_seeds_and_keeps_direct_toggle() {
     let mut dialog = single_tool_dialog();
     dialog.docker_available = false;
     dialog.path = Input::default();
+    dialog.focused_field = dialog.field_indices().path;
     type_str(&mut dialog, &repo.path().to_string_lossy());
     dialog.handle_key(key(KeyCode::Tab));
     assert!(!dialog.sandbox_enabled);
@@ -1976,12 +2307,13 @@ fn test_project_sandbox_override_seeds_and_keeps_direct_toggle() {
     let mut dialog = single_tool_dialog();
     dialog.docker_available = true;
     dialog.path = Input::default();
+    dialog.focused_field = dialog.field_indices().path;
     type_str(&mut dialog, &repo.path().to_string_lossy());
     dialog.handle_key(key(KeyCode::Tab));
-    dialog.focused_field = dialog.field_indices().sandbox;
+    focus(&mut dialog, |f| f.sandbox);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(!dialog.sandbox_enabled);
-    dialog.focused_field = 0;
+    dialog.focused_field = dialog.field_indices().path;
     dialog.handle_key(key(KeyCode::Tab));
     assert!(!dialog.sandbox_enabled);
 }
@@ -2267,6 +2599,7 @@ fn test_unreadable_registry_blocks_submission_until_the_path_resolves() {
     let mut dialog = single_tool_dialog();
     dialog.docker_available = true;
     dialog.path = Input::default();
+    dialog.focused_field = dialog.field_indices().path;
     type_str(&mut dialog, &repo.path().to_string_lossy());
     let result = dialog.handle_key(key(KeyCode::Enter));
     assert!(
@@ -2317,6 +2650,7 @@ fn test_typed_tilde_path_finds_the_registered_projects_overrides() {
     let mut dialog = single_tool_dialog();
     dialog.docker_available = true;
     dialog.path = Input::default();
+    dialog.focused_field = dialog.field_indices().path;
     type_str(&mut dialog, "~/repo");
     dialog.handle_key(key(KeyCode::Tab));
 
@@ -2421,7 +2755,7 @@ fn only_a_title_the_user_typed_is_marked_typed() {
     let mut dialog = single_tool_dialog();
     assert!(!submitted(dialog.build_submit_result()).title_typed);
 
-    dialog.focused_field = dialog.title_field();
+    focus(&mut dialog, |f| f.title);
     type_str(&mut dialog, "night shift");
     let data = submitted(dialog.build_submit_result());
     assert_eq!(data.title, "night shift");
@@ -2433,7 +2767,7 @@ fn only_a_title_the_user_typed_is_marked_typed() {
         !submitted(fork.build_submit_result()).title_typed,
         "a suggested title left as it is"
     );
-    fork.focused_field = fork.title_field();
+    focus(&mut fork, |f| f.title);
     type_str(&mut fork, " b");
     let data = submitted(fork.build_submit_result());
     assert_eq!(data.title, "plan (fork) b");
@@ -2443,7 +2777,7 @@ fn only_a_title_the_user_typed_is_marked_typed() {
 #[test]
 fn an_unfocused_long_title_shows_its_start() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0;
+    dialog.more_options = true;
     dialog.set_title(format!("Review: the start {}the end", "x".repeat(200)));
     let screen = screen_of(&mut dialog, 100, 40);
     assert!(screen.contains("Title: Review: the start"), "{screen}");
@@ -2724,7 +3058,7 @@ fn tilde_path_completes_and_submits_under_home() {
     std::fs::create_dir_all(temp_home.path().join("code/projects")).unwrap();
     for typed in ["~/code", "~//code", "~///code"] {
         let mut dialog = single_tool_dialog();
-        dialog.focused_field = 0;
+        dialog.focused_field = dialog.field_indices().path;
         dialog.path = Input::new(format!("{typed}/pro"));
         dialog.recompute_path_ghost();
         assert_eq!(dialog.ghost_text(), Some("jects/"), "{typed}");
@@ -2763,12 +3097,41 @@ fn the_prompt_wraps_by_word_and_line_and_places_the_cursor_by_display_cells() {
     );
 }
 
+/// Opened outside a repo with nothing remembered, a suggestion that names its project lands on
+/// Prompt, so Enter launches its preset instead of reseeding the path's defaults.
+#[test]
+fn a_suggestion_with_a_project_keeps_its_preset_worktree() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let project = tempfile::tempdir().expect("project");
+    let mut dialog = single_tool_dialog();
+    dialog.path_required = true;
+    dialog.set_path(project.path().to_string_lossy().to_string());
+    dialog.set_preset(None, true, false, false);
+    dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
+    assert_eq!(dialog.focused_field, dialog.field_indices().prompt);
+    let _ = dialog.handle_key(key(KeyCode::Enter));
+    assert!(
+        dialog.worktree_enabled,
+        "Enter reseeded the preset Worktree"
+    );
+}
+
 #[test]
 fn an_unresolved_project_waits_for_a_path_before_submitting() {
     let mut dialog = single_tool_dialog();
-    dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
+    // The order `pollers.rs` uses: a pasted folder must land in Path, not the Prompt.
     dialog.require_path();
+    dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
     assert_eq!(dialog.focused_field, dialog.field_indices().path);
+    dialog.handle_paste("/tmp");
+    assert_eq!(dialog.path.value(), "/tmp");
+    dialog.path = Input::new(String::new());
+    let screen = screen_of(&mut dialog, 100, 40);
+    assert!(
+        screen.contains("(type or paste a folder; Ctrl+P to browse, Ctrl+T for scratch)"),
+        "{screen}"
+    );
     assert!(matches!(
         dialog.handle_key(key(KeyCode::Enter)),
         DialogResult::Continue
@@ -2847,6 +3210,7 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
     dialog.docker_available = true;
     dialog.structured_capable = true;
     dialog.available_profiles = vec!["default".to_string(), "work".to_string()];
+    dialog.more_options = true;
     dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
     dialog.error_message = Some(format!("{} end-of-error", "word ".repeat(36)));
     let screen = screen_of(&mut dialog, 80, 24);
@@ -2860,8 +3224,9 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
     for label in [
         "From GitHub",
         "Profile",
+        "Prompt:",
         "Title:",
-        "Tool:",
+        "Agent:",
         "Structured",
         "YOLO",
         "Worktree",
@@ -2926,6 +3291,7 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
     // The test constructors don't read the config, so set its Yolo default by hand.
     let with_yolo_default = |tools: Vec<&str>, path: String| {
         let mut dialog = NewSessionDialog::new_with_tools(tools, path);
+        dialog.more_options = true;
         dialog.yolo_mode_default = true;
         dialog.reset_yolo();
         dialog
@@ -2979,4 +3345,235 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
     structured(&mut dialog);
     structured(&mut dialog);
     assert_eq!(yolo(&dialog), (false, false), "a reselected agent");
+}
+
+/// The project's own agent wins, then the profile's own `default_tool`, then the one last
+/// launched here, then the inherited `default_tool`; an agent that is no longer installed is
+/// skipped.
+#[test]
+fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_the_config() {
+    // (project's agent, profile's own, last launched, default_tool, preselected)
+    let cases = [
+        (None, None, None, None, "claude"),
+        (None, None, None, Some("codex"), "codex"),
+        (None, None, Some("opencode"), Some("codex"), "opencode"),
+        (Some("codex"), None, Some("opencode"), None, "codex"),
+        (None, None, Some("uninstalled"), Some("codex"), "codex"),
+        (
+            None,
+            Some("codex"),
+            Some("opencode"),
+            Some("codex"),
+            "codex",
+        ),
+        (Some("opencode"), Some("codex"), None, None, "opencode"),
+        (
+            None,
+            Some("uninstalled"),
+            Some("opencode"),
+            None,
+            "opencode",
+        ),
+    ];
+    for (project, profile, last, configured, want) in cases {
+        let mut dialog = NewSessionDialog::new_with_tools(
+            vec!["claude", "codex", "opencode"],
+            TEST_PATH.to_string(),
+        );
+        dialog.last_tool = last.map(str::to_string);
+        let mut config = Config::default();
+        config.session.default_tool = configured.map(str::to_string);
+        let index = dialog.default_tool_index(project, profile, &config);
+        assert_eq!(
+            dialog.available_tools[index], want,
+            "{project:?} {profile:?} {last:?} {configured:?}"
+        );
+    }
+}
+
+/// What a dialog launched with and the fold the user picked come back in the next one.
+#[test]
+#[serial_test::serial]
+fn the_next_dialog_opens_on_the_last_launched_agent_and_the_chosen_fold() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let open = || {
+        NewSessionDialog::new(
+            AvailableTools::with_tools(&["claude", "codex"]),
+            Vec::new(),
+            "default",
+            vec!["default".to_string()],
+        )
+    };
+    let mut dialog = open();
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert!(!dialog.more_options);
+    // An error's unfold is not the user's choice.
+    dialog.reveal(|f| f.title);
+    dialog.remember_choices();
+    assert!(!open().more_options);
+
+    focus_more(&mut dialog);
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(!dialog.more_options);
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    let project = temp_home.path().to_string_lossy().to_string();
+    dialog.remember_choices();
+    remember_launch("codex", &project);
+    let next = open();
+    assert_eq!(next.selected_tool(), "codex");
+    assert!(next.more_options);
+    assert_eq!(next.focused_field, next.field_indices().path);
+    let state = load_config().unwrap().unwrap().app_state;
+    assert_eq!(state.new_session_last_path, Some(temp_home.path().into()));
+
+    // A scratch launch sends no path and keeps the last project.
+    remember_launch("codex", "");
+    let state = load_config().unwrap().unwrap().app_state;
+    assert_eq!(state.new_session_last_path, Some(temp_home.path().into()));
+}
+
+#[test]
+fn path_seeds_from_a_repo_working_directory_else_the_last_project_else_nothing() {
+    let cases = [
+        (true, Some("/last"), Some("/cwd")),
+        (false, Some("/last"), Some("/last")),
+        (false, None, None),
+        (true, None, Some("/cwd")),
+    ];
+    for (in_repo, last, want) in cases {
+        let got = seed_path("/cwd".into(), in_repo, last.map(str::to_string));
+        assert_eq!(got.as_deref(), want, "{in_repo} {last:?}");
+    }
+}
+
+#[test]
+fn recent_projects_list_sessions_by_last_use_then_registered_projects() {
+    use crate::session::{Project, ProjectScope};
+    use crate::time::{Duration, Timestamp};
+    let now = Timestamp::now();
+    let session = |path: &str, minutes_ago: i64, accessed: bool| {
+        let mut inst = Instance::new("s", path);
+        inst.created_at = now - Duration::minutes(minutes_ago);
+        if accessed {
+            inst.last_accessed_at = Some(now);
+            inst.created_at = now - Duration::days(1);
+        }
+        inst
+    };
+    let mut worktree = session("/repo-wt", 5, false);
+    worktree.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "b".into(),
+        main_repo_path: "/repo".into(),
+        managed_by_aoe: true,
+        created_at: now,
+        base_branch: None,
+    });
+    let mut scratch = session("/scratch", 0, false);
+    scratch.scratch = true;
+    // A workspace lists its repos, not its non-git wrapper.
+    let mut workspace = session("/ws-wrapper", 45, false);
+    workspace.workspace_info = Some(crate::session::WorkspaceInfo {
+        branch: "b".into(),
+        workspace_dir: "/ws-wrapper".into(),
+        repos: vec![crate::session::WorkspaceRepo {
+            name: "api".into(),
+            source_path: "/api".into(),
+            branch: "b".into(),
+            worktree_path: "/ws-wrapper/api".into(),
+            main_repo_path: "/api".into(),
+            managed_by_aoe: true,
+            branch_preexisting: false,
+            base_branch: None,
+            base_branch_override: None,
+            diff_base_generation: 0,
+        }],
+        created_at: now,
+        cleanup_on_delete: true,
+    });
+    let sessions = [
+        session("/old", 60, false),
+        workspace,
+        worktree,
+        session("/touched", 600, true),
+        session("/repo", 30, false),
+        scratch,
+    ];
+    let projects = [
+        Project::new("old", "/old", ProjectScope::Global),
+        Project::new("reg", "/registered", ProjectScope::Profile),
+    ];
+
+    let cases: [(&[Instance], &[Project], &[&str]); 3] = [
+        (
+            &sessions,
+            &projects,
+            &["/touched", "/repo", "/api", "/old", "/registered"],
+        ),
+        (&[], &projects, &["/old", "/registered"]),
+        (&sessions, &[], &["/touched", "/repo", "/api", "/old"]),
+    ];
+    for (sessions, projects, want) in cases {
+        let got = recent_projects(&recent_session_paths(sessions), projects);
+        assert_eq!(got, want);
+    }
+}
+
+/// Ctrl+P on Path lists recent projects first; Tab falls through to the directory browser.
+#[test]
+#[serial_test::serial]
+fn ctrl_p_on_path_offers_recent_projects_then_the_browser() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let open = |sessions: &[Instance]| {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], TEST_PATH.to_string());
+        dialog.set_recent_sessions(sessions);
+        dialog.focused_field = dialog.path_field();
+        dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+        dialog
+    };
+
+    let picked = temp_home.path().to_string_lossy().to_string();
+    let mut dialog = open(&[Instance::new("s", &picked)]);
+    assert!(dialog.recent_picker.is_active());
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(!dialog.recent_picker.is_active());
+    assert_eq!(dialog.path.value(), picked);
+
+    for by_click in [true, false] {
+        let mut dialog = open(&[Instance::new("s", &picked)]);
+        if by_click {
+            let (col, row) = find(&draw(&mut dialog), "Tab browse");
+            dialog.handle_click(col, row);
+        } else {
+            dialog.handle_key(key(KeyCode::Tab));
+        }
+        assert!(!dialog.recent_picker.is_active(), "click={by_click}");
+        assert!(dialog.dir_picker.is_active(), "click={by_click}");
+        // Esc steps back one level at a time: browser, Recent projects, dialog.
+        dialog.handle_key(key(KeyCode::Esc));
+        assert!(!dialog.dir_picker.is_active(), "click={by_click}");
+        assert!(dialog.recent_picker.is_active(), "click={by_click}");
+        dialog.handle_key(key(KeyCode::Esc));
+        assert!(!dialog.recent_picker.is_active(), "click={by_click}");
+        assert!(!dialog.dir_picker.is_active(), "click={by_click}");
+    }
+
+    // A paste filters the list and leaves Path alone.
+    let mut dialog = open(&[Instance::new("a", "/alpha"), Instance::new("b", &picked)]);
+    let path_before = dialog.path.value().to_string();
+    dialog.handle_paste("alph");
+    assert_eq!(dialog.path.value(), path_before);
+    assert_eq!(
+        dialog.recent_picker.filtered_items(),
+        [&"/alpha".to_string()]
+    );
+
+    // Nothing recent: straight to the browser, and Esc returns to the dialog.
+    let mut dialog = open(&[]);
+    assert!(!dialog.recent_picker.is_active());
+    assert!(dialog.dir_picker.is_active());
+    dialog.handle_key(key(KeyCode::Esc));
+    assert!(!dialog.dir_picker.is_active());
+    assert!(!dialog.recent_picker.is_active());
 }

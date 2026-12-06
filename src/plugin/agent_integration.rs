@@ -883,6 +883,26 @@ fn eligible(instance: &Instance) -> bool {
         )
 }
 
+/// Whether a plugin owns this session's status the way `owned_status` decides, including
+/// while its configuration or report is unavailable. `alias` is the detection alias.
+pub(crate) fn owns_status(instance: &Instance, alias: &str) -> bool {
+    if !eligible(instance) {
+        return false;
+    }
+    let registry = super::registry();
+    match provider(&registry, &instance.tool) {
+        Ok(None) if alias == instance.tool => false,
+        Ok(None) => match provider(&registry, alias) {
+            Ok(None) => false,
+            Ok(Some(_)) => true,
+            // Two claims on a custom wrapper's alias leave nothing to read.
+            Err(_) => custom_ownership(instance, &instance.tool) != CustomOwnership::Custom,
+        },
+        // A custom wrapper under the plugin's name is a different program, so the pane decides.
+        _ => custom_ownership(instance, &instance.tool) != CustomOwnership::Custom,
+    }
+}
+
 pub fn configured(instance: &Instance) -> bool {
     configured_for(instance, false)
 }
@@ -2967,6 +2987,7 @@ oneshot_flag = "-p"
             CustomOwnership::Custom
         );
         assert_eq!(owned_status(&instance, false), None);
+        assert!(!owns_status(&instance, "shadow-agent"));
         assert!(!replies_configured(&instance));
 
         // An ambiguity on the detection alias alone leaves a readable wrapper
@@ -2988,6 +3009,7 @@ oneshot_flag = "-p"
             CustomOwnership::Custom
         );
         assert_eq!(owned_status(&wrapper, false), None);
+        assert!(!owns_status(&wrapper, "shadow-agent"));
     }
 
     /// Repo config cannot select a custom command, so a malformed one must not
@@ -3195,6 +3217,29 @@ oneshot_flag = "-p"
             owned_status(&instance, false),
             Some((crate::session::Status::Unknown, false))
         );
+    }
+
+    /// An own-name claim with an unreadable config is owned but unavailable, so Clients keep
+    /// seeing Unknown rather than the detector-less Running fallback.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn unreadable_config_keeps_an_own_name_claim_unknown_for_clients() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_test_integration("acme.own-unreadable", "own-unreadable");
+        super::super::reload_registry();
+        std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
+
+        let mut instance = Instance::new("unreadable-own", "/tmp");
+        instance.tool = "own-unreadable".into();
+        instance.status = crate::session::Status::Unknown;
+        assert_eq!(
+            owned_status(&instance, false),
+            Some((crate::session::Status::Unknown, false))
+        );
+        assert_eq!(instance.shown_status(), crate::session::Status::Unknown);
     }
 
     /// A metadata-only change (`chmod`) must invalidate a warm entry for a
