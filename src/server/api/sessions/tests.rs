@@ -12482,8 +12482,9 @@ async fn create_persists_initial_prompt_as_pending_turn() {
 }
 
 /// App state with a plugin host holding suggestion "42" of `acme.gh`, and the
-/// guards that keep its isolated app dir and provider registered.
-async fn suggestion_state() -> (
+/// guards that keep its isolated app dir and provider registered. Its creates
+/// succeed, so a start that reaches one ends in 201.
+pub(crate) async fn suggestion_state() -> (
     (
         crate::session::test_support::AppDirGuard,
         tempfile::TempDir,

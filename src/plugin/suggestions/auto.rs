@@ -170,34 +170,50 @@ pub(crate) fn auto_candidates(
         .collect())
 }
 
-/// The Sessions auto start created for `criterion` that a link still holds, so
-/// the caller can count what is in flight in each Project.
-pub(crate) fn auto_started_sessions(
+/// Records the Session an auto start created, with the Project it was admitted
+/// for. The row stands alone: it survives the item leaving the publication, and
+/// a Session started by hand is never one of these.
+pub(crate) fn record_auto_session(
     conn: &Connection,
     profile: &str,
-    provider: &Provider,
+    provider_id: &str,
     criterion: &str,
-) -> anyhow::Result<HashSet<String>> {
-    let attempted: HashSet<String> = conn
-        .prepare(
-            "SELECT item_id FROM suggestion_auto_started WHERE profile = ?1 AND provider_id = ?2",
-        )?
-        .query_map(params![profile, provider.id], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    let items: HashSet<String> = load_items(conn, profile, provider)?
-        .into_iter()
-        .filter(|item| item.criterion == criterion)
-        .map(|item| item.id)
-        .collect();
-    Ok(links(conn, profile)?
-        .into_iter()
-        .filter(|link| {
-            link.provider_id == provider.id
-                && items.contains(&link.item_id)
-                && attempted.contains(&link.item_id)
-        })
-        .map(|link| link.session_id)
-        .collect())
+    item_id: &str,
+    session_id: &str,
+    project_path: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO suggestion_auto_sessions
+             (profile, provider_id, criterion, item_id, session_id, project_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            profile,
+            provider_id,
+            criterion,
+            item_id,
+            session_id,
+            project_path
+        ],
+    )?;
+    Ok(())
+}
+
+/// The Sessions auto start created for `criterion`, by Session id, with the
+/// Project each was admitted for, so the caller can count what is in flight.
+pub(crate) fn auto_sessions(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    criterion: &str,
+) -> rusqlite::Result<HashMap<String, String>> {
+    conn.prepare(
+        "SELECT session_id, project_path FROM suggestion_auto_sessions
+         WHERE profile = ?1 AND provider_id = ?2 AND criterion = ?3",
+    )?
+    .query_map(params![profile, provider_id, criterion], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?
+    .collect()
 }
 
 /// Adds each source's `auto_start` (`null` when off) and, to items auto start
@@ -339,10 +355,11 @@ mod tests {
         assert_eq!(candidates(&conn), ["open"]);
     }
 
-    /// What the sweep counts per Project: auto-started items of the criterion,
-    /// with a link still holding their Session.
+    /// What the sweep counts per Project: the Sessions auto start created for the
+    /// criterion, with the Project each was admitted for. A Session started by
+    /// hand is not one, and a recorded one still counts after its item is gone.
     #[test]
-    fn only_auto_started_items_of_the_criterion_hold_a_counted_session() {
+    fn only_sessions_auto_start_created_hold_a_slot() {
         let conn = store();
         publish(
             &conn,
@@ -353,23 +370,29 @@ mod tests {
                 item("other-kind", "quiet"),
             ],
         );
-        for id in ["auto", "other-kind"] {
-            claim_auto(&conn, "p", P, id).unwrap();
-        }
-        for (id, session) in [
-            ("auto", "s-auto"),
-            ("by-hand", "s-hand"),
-            ("other-kind", "s-quiet"),
+        for (id, criterion, session) in [
+            ("auto", "assigned", "s-auto"),
+            ("other-kind", "quiet", "s-quiet"),
         ] {
-            conn.execute(
-                "INSERT INTO suggestion_links (profile, provider_id, item_id, holder, pending)
-                 VALUES ('p', ?1, ?2, ?3, 0)",
-                params![P, id, session],
-            )
-            .unwrap();
+            record_auto_session(&conn, "p", P, criterion, id, session, "/repo").unwrap();
         }
-        let sessions = auto_started_sessions(&conn, "p", &provider(), "assigned").unwrap();
-        assert_eq!(sessions, HashSet::from(["s-auto".to_string()]));
+        // A failure keeps its attempt, and the Session the user then starts by
+        // hand is no auto start of this kind.
+        claim_auto(&conn, "p", P, "by-hand").unwrap();
+        conn.execute(
+            "INSERT INTO suggestion_links (profile, provider_id, item_id, holder, pending)
+             VALUES ('p', ?1, 'by-hand', 's-hand', 0)",
+            [P],
+        )
+        .unwrap();
+        let sessions = auto_sessions(&conn, "p", P, "assigned").unwrap();
+        assert_eq!(
+            sessions,
+            HashMap::from([("s-auto".to_string(), "/repo".to_string())])
+        );
+        // The provider stops publishing the item; its Session keeps the slot.
+        publish(&conn, "p", &[]);
+        assert_eq!(auto_sessions(&conn, "p", P, "assigned").unwrap(), sessions);
     }
 
     #[test]

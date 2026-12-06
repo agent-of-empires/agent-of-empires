@@ -53,7 +53,7 @@ Tick the checkbox on each row (or **Select all shown**), then **Start N** in the
 
 ### Auto start
 
-Off by default. In **Settings › Suggestions**, a plugin kind's preset has an **Auto start** switch (the Agent kind has none: sessions can push more suggestions, so no cap would hold), and its kind row says `Auto start · up to N per refresh, M in flight per Project` while it is on. Turning it on asks first: auto start launches an agent on text written by others (issue and PR content) with no human check, and says so again when the preset has Yolo on, since such a kind is never auto started. Pick a per-refresh cap from 1 to 10 (default 3), and how many of the kind's Sessions may run at once in any one Project (1 to 10, default 3).
+Off by default. In **Settings › Suggestions**, a plugin kind's preset has an **Auto start** switch (the Agent kind has none: sessions can push more suggestions, so no cap would hold), and its kind row says `Auto start · up to N per refresh, M in flight per Project` while it is on. Turning it on asks first: auto start launches an agent on text written by others (issue and PR content) with no human check, and says so again when the preset has Yolo on, since such a kind is never auto started. Pick a per-refresh cap from 1 to 10 (default 3), and how many Sessions auto start may have running at once in any one Project (1 to 10, default 3). Only the Sessions it started count; ones you start by hand never take a slot.
 
 The switch is per kind, not per repo: turning it on covers every source key that kind publishes, so every repo for the GitHub plugin, every mapped Linear team or project, and the Reminders plugin's Start project. Which item starts is still decided per suggestion by the second rule below.
 
@@ -61,10 +61,10 @@ AoE sweeps the kind as soon as you turn the switch on and again after each provi
 
 - are not stale or dismissed and have no Session linked yet,
 - resolve to exactly one Start project (a linked repo, a mapped Linear team or project, the Reminders plugin's Start project), need no hooks or MCP review, and use a preset with Yolo off,
-- land in a Project still under its in-flight limit: the kind's Sessions there that are creating, starting or running (including one waiting on you) count, and an idle, stopped or archived Session frees its slot,
+- land in a Project still under its in-flight limit: the Sessions auto start started there that are creating, starting or running (including one waiting on you) count, and an idle, stopped or archived Session frees its slot,
 - were never auto started before (each item is tried once, even if the start fails).
 
-Turning the switch on spends the current refresh's cap: a kind that has already started its cap since the last publish starts nothing more until the next one. Changing a cap of a kind that is already on does not sweep. A refresh does not raise the in-flight limit: a Project stays at its limit until one of that kind's Sessions there finishes, stops or is archived.
+Turning the switch on spends the current refresh's cap: a kind that has already started its cap since the last publish starts nothing more until the next one. Changing a cap of a kind that is already on does not sweep. A refresh does not raise the in-flight limit: a Project stays at its limit until one of those Sessions finishes, stops or is archived.
 
 Nothing starts for a provider that is switched off, and nothing starts when the daemon does not accept changes (not on a read-only dashboard or in CityHall mode). Items left alone show a "Not auto started: <reason>" note while the switch is on; turning it off clears it. A failed start keeps "Auto start failed: <reason>. Start it by hand." on the row until you turn the switch off, and is not retried.
 

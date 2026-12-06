@@ -1721,49 +1721,208 @@ async fn auto_start_attempts_each_item_once_and_stops_at_the_cap() {
     assert_eq!(attempted, 3);
 }
 
-/// A kind's per-refresh cap bounds one refresh; the in-flight limit bounds how
-/// many of its Sessions run in one Project at a time, across refreshes.
+/// A start that succeeds takes the Project's slot before the next refresh: the
+/// candidate behind it is held in the same sweep and on the refresh after, and
+/// archiving its Session frees the slot.
 #[tokio::test]
 #[serial_test::serial]
-async fn auto_start_stops_at_the_in_flight_limit_of_a_project() {
-    let f = fixture();
-    for id in ["a", "b", "running"] {
-        f.seed_item(id, Some("acme/web"), "42");
-    }
-    let repo = f.repo.to_string_lossy().into_owned();
-    f.call(
-        Method::PUT,
-        "/api/suggestions/mappings",
-        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+async fn auto_start_counts_the_session_it_starts_and_holds_the_next_candidate() {
+    use crate::plugin::suggestions as store;
+    use rusqlite::OptionalExtension;
+    let ((_home, _adapter, _registry), state) =
+        crate::server::api::sessions::tests::suggestion_state().await;
+    let host = state.plugin_host.clone().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let repo_path = repo.path().to_string_lossy().into_owned();
+    projects::add(
+        "default",
+        ProjectScope::Global,
+        Project::new("repo", &repo_path, ProjectScope::Global),
+        false,
     )
-    .await;
-    // An agent that does not exist makes every create fail the same way.
-    f.host.with_suggestions_db(|conn, profile| {
-        let mut preset = crate::plugin::suggestions::default_preset(
+    .unwrap();
+    for id in ["first", "second"] {
+        seed_item_on(&host, id, Some("acme/web"), "42");
+    }
+    host.with_suggestions_db(|conn, profile| {
+        store::put_mapping(
+            conn,
+            profile,
+            PROVIDER,
+            "acme/web",
+            std::slice::from_ref(&repo_path),
+        )
+        .unwrap();
+        let mut preset = store::default_preset(
             &crate::session::config::profile_config::resolve_config_or_warn(profile),
         );
-        preset.agent = "no-such-agent".into();
-        crate::plugin::suggestions::set_preset(conn, profile, PROVIDER, "assigned", &preset)
-            .unwrap();
-        // "running" was auto started by an earlier pass and still holds its link.
-        crate::plugin::suggestions::claim_auto(conn, profile, PROVIDER, "running").unwrap();
-        conn.execute(
-            "INSERT INTO suggestion_links (profile, provider_id, item_id, holder, pending)
-             VALUES (?1, ?2, 'running', 's-running', 0)",
-            [profile, PROVIDER],
+        preset.worktree = false;
+        store::set_preset(conn, profile, PROVIDER, "assigned", &preset).unwrap();
+        store::set_auto_start(
+            conn,
+            profile,
+            PROVIDER,
+            "assigned",
+            Some(store::AutoStart {
+                cap: 5,
+                in_flight: 1,
+            }),
         )
         .unwrap();
     });
-    // The Project path the create uses, which is what a started Session records.
+    let note = |id: &str| -> Option<String> {
+        host.with_suggestions_db(|conn, profile| {
+            conn.query_row(
+                "SELECT note FROM suggestion_auto_skips
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                rusqlite::params![profile, PROVIDER, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+        })
+    };
+    let recorded = |host: &PluginHost| -> Vec<(String, String)> {
+        host.with_suggestions_db(|conn, profile| {
+            let mut recorded: Vec<(String, String)> =
+                store::auto_sessions(conn, profile, PROVIDER, "assigned")
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+            recorded.sort();
+            recorded
+        })
+    };
+
+    super::suggestions::sweep_auto_start(&state).await;
+    let started = recorded(&host);
+    assert_eq!(started.len(), 1, "one Session started, one recorded");
+    assert_eq!(
+        std::fs::canonicalize(&started[0].1).unwrap(),
+        std::fs::canonicalize(&repo_path).unwrap(),
+        "counted under the Project it was admitted for"
+    );
+    let session_id = started[0].0.clone();
+    assert!(
+        state
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|i| i.id == session_id),
+        "the create persisted the Session it recorded"
+    );
+    let held = |note: Option<String>| {
+        note.is_some_and(|note| note.contains("limit of 1 in flight in that Project"))
+    };
+    let held_count = || {
+        ["first", "second"]
+            .iter()
+            .filter(|id| held(note(id)))
+            .count()
+    };
+    assert_eq!(
+        held_count(),
+        1,
+        "the candidate behind the one this sweep started is held by it"
+    );
+
+    // The next refresh counts the recorded Session, and archiving it frees the
+    // slot. Its own path is a worktree, so only the recorded Project can key it.
+    let mut live = crate::session::Instance::new("live", "/tmp/aoe-worktree/first");
+    live.id = session_id.clone();
+    live.status = crate::session::Status::Running;
+    {
+        let mut instances = state.instances.write().await;
+        instances.retain(|i| i.id != session_id);
+        instances.push(live);
+    }
+    super::suggestions::sweep_auto_start(&state).await;
+    assert_eq!(
+        held_count(),
+        1,
+        "a worktree Session still holds its Project"
+    );
+    assert_eq!(recorded(&host).len(), 1, "nothing else started");
+
+    for instance in state.instances.write().await.iter_mut() {
+        if instance.id == session_id {
+            instance.archive();
+        }
+    }
+    super::suggestions::sweep_auto_start(&state).await;
+    assert_eq!(
+        recorded(&host).len(),
+        2,
+        "the held candidate starts once the slot frees"
+    );
+    assert_eq!(held_count(), 0, "nothing is held with the Project idle");
+}
+
+/// The in-flight limit is per Project: one at its limit holds its own
+/// candidates and leaves another Project's alone.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_in_flight_limit_holds_one_project_and_not_another() {
+    use crate::plugin::suggestions as store;
+    let f = fixture();
+    let other = tempfile::tempdir().unwrap();
+    projects::add(
+        "default",
+        ProjectScope::Global,
+        Project::new(
+            "other",
+            other.path().to_string_lossy(),
+            ProjectScope::Global,
+        ),
+        false,
+    )
+    .unwrap();
+    for (id, key) in [("a", "acme/web"), ("b", "acme/other")] {
+        f.seed_item(id, Some(key), "42");
+    }
+    let repo = f.repo.to_string_lossy().into_owned();
+    let idle = other.path().to_string_lossy().into_owned();
+    for (key, path) in [("acme/web", repo.clone()), ("acme/other", idle)] {
+        f.call(
+            Method::PUT,
+            "/api/suggestions/mappings",
+            json!({ "provider_id": PROVIDER, "mapping_key": key, "projects": [path] }),
+        )
+        .await;
+    }
+    // The Project path admission uses, which is what a start records.
     let (_, _, prepared) = f
         .call(
             Method::POST,
             "/api/suggestions/prepare",
-            json!({ "provider_id": PROVIDER, "id": "running" }),
+            json!({ "provider_id": PROVIDER, "id": "a" }),
         )
         .await;
     let project = prepared["project"]["path"].as_str().unwrap().to_string();
-    let mut live = crate::session::Instance::new("running", &project);
+    // An agent that does not exist makes every create fail the same way, which
+    // keeps an admitted candidate apart from a held one.
+    f.host.with_suggestions_db(|conn, profile| {
+        let mut preset = store::default_preset(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile),
+        );
+        preset.agent = "no-such-agent".into();
+        store::set_preset(conn, profile, PROVIDER, "assigned", &preset).unwrap();
+        // An earlier pass auto started this kind in the first Project. Its item is
+        // no longer published, and the Session runs in a worktree there, so only
+        // the Project recorded at admission can key it.
+        store::record_auto_session(
+            conn,
+            profile,
+            PROVIDER,
+            "assigned",
+            "gone-from-the-publication",
+            "s-running",
+            &project,
+        )
+        .unwrap();
+    });
+    let mut live = crate::session::Instance::new("running", "/tmp/aoe-worktree/running");
     live.id = "s-running".into();
     live.status = crate::session::Status::Running;
     f.state.instances.write().await.push(live);
@@ -1783,38 +1942,27 @@ async fn auto_start_stops_at_the_in_flight_limit_of_a_project() {
     super::suggestions::sweep_auto_start(&f.state).await;
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     let items = items_by_id(&snapshot);
-    for id in ["a", "b"] {
-        let note = items[id]["auto_note"].as_str().unwrap_or_default();
-        assert!(
-            note.contains("limit of 1 in flight in that Project"),
-            "{id}: {note}"
-        );
-    }
-    let attempted = |f: &Fixture| -> i64 {
-        f.host.with_suggestions_db(|conn, _| {
-            conn.query_row("SELECT COUNT(*) FROM suggestion_auto_started", [], |r| {
-                r.get(0)
-            })
-            .unwrap()
-        })
+    let note = |id: &str| {
+        items[id]["auto_note"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
     };
-    assert_eq!(attempted(&f), 1, "only the seeded pass was attempted");
-
-    // Parking that Session frees the Project's slot at the next pass.
-    f.state.instances.write().await[0].archive();
-    super::suggestions::sweep_auto_start(&f.state).await;
-    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
-    let notes: Vec<String> = items_by_id(&snapshot)
-        .into_values()
-        .filter_map(|item| item["auto_note"].as_str().map(String::from))
-        .collect();
     assert!(
-        notes
-            .iter()
-            .filter(|note| note.starts_with("Auto start failed"))
-            .count()
-            == 2,
-        "{notes:?}"
+        note("a").contains("limit of 1 in flight in that Project"),
+        "{}",
+        note("a")
     );
-    assert_eq!(attempted(&f), 3);
+    assert!(
+        note("b").starts_with("Auto start failed: "),
+        "the Project with a free slot still starts: {}",
+        note("b")
+    );
+    let recorded: i64 = f.host.with_suggestions_db(|conn, _| {
+        conn.query_row("SELECT COUNT(*) FROM suggestion_auto_sessions", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    });
+    assert_eq!(recorded, 1, "only the seeded Session is recorded");
 }

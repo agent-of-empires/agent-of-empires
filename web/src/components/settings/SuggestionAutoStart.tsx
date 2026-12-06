@@ -3,7 +3,7 @@ import { putSuggestionAutoStart } from "../../lib/api";
 import type { SuggestionProvider, SuggestionSource } from "../../lib/types";
 import { SuggestionSwitch } from "./suggestionsShared";
 
-const CAPS = [1, 2, 3, 5, 10];
+const CAPS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const DEFAULT_CAP = 3;
 const DEFAULT_IN_FLIGHT = 3;
 
@@ -31,7 +31,6 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const off = disabled || busy;
-  const options = (value: number) => (CAPS.includes(value) ? CAPS : [...CAPS, value].sort((a, b) => a - b));
 
   const save = async (enabled: boolean, nextCap: number, nextInFlight: number) => {
     setBusy(true);
@@ -80,7 +79,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               onChange={(e) => void save(true, Number(e.target.value), current.in_flight)}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
             >
-              {options(current.cap).map((n) => (
+              {CAPS.map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>
@@ -94,7 +93,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               onChange={(e) => void save(true, current.cap, Number(e.target.value))}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
             >
-              {options(current.in_flight).map((n) => (
+              {CAPS.map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>
@@ -128,7 +127,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               onChange={(e) => setCap(Number(e.target.value))}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
             >
-              {options(cap).map((n) => (
+              {CAPS.map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>
@@ -145,7 +144,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               onChange={(e) => setInFlight(Number(e.target.value))}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
             >
-              {options(inFlight).map((n) => (
+              {CAPS.map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>

@@ -226,6 +226,15 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              failure     TEXT,
              PRIMARY KEY (profile, provider_id, item_id)
          );
+         CREATE TABLE IF NOT EXISTS suggestion_auto_sessions (
+             profile      TEXT NOT NULL,
+             provider_id  TEXT NOT NULL,
+             criterion    TEXT NOT NULL,
+             item_id      TEXT NOT NULL,
+             session_id   TEXT NOT NULL,
+             project_path TEXT NOT NULL,
+             PRIMARY KEY (profile, session_id)
+         );
          CREATE TABLE IF NOT EXISTS suggestion_auto_skips (
              profile     TEXT NOT NULL,
              provider_id TEXT NOT NULL,

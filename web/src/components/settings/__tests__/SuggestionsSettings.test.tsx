@@ -350,24 +350,32 @@ describe("SuggestionsSettings", () => {
     await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3, 3));
   });
 
-  it("a kind with auto start on saves either limit on its own, keeping one that is off the list", async () => {
-    api.putSuggestionAutoStart.mockResolvedValue(ok);
+  it("a kind with auto start on offers every limit and saves either one on its own", async () => {
     const snap = snapshot();
     snap.providers[0]!.sources[0]!.auto_start = { cap: 4, in_flight: 7 };
-    api.fetchSuggestions.mockResolvedValue(snap);
+    // The server stores each save, and the refresh after it returns what is stored.
+    api.putSuggestionAutoStart.mockImplementation(async (_provider, _criterion, _enabled, cap, inFlight) => {
+      snap.providers[0]!.sources[0]!.auto_start = { cap, in_flight: inFlight };
+      return ok;
+    });
+    api.fetchSuggestions.mockImplementation(async () => JSON.parse(JSON.stringify(snap)));
     api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
     api.fetchAgents.mockResolvedValue([]);
     render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
     const cap = (await screen.findByLabelText("Auto start limit per refresh")) as HTMLSelectElement;
     const inFlight = screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement;
-    expect([...cap.options].map((o) => o.value)).toEqual(["1", "2", "3", "4", "5", "10"]);
-    expect([...inFlight.options].map((o) => o.value)).toEqual(["1", "2", "3", "5", "7", "10"]);
+    expect([...cap.options].map((o) => o.value)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+    expect([...inFlight.options].map((o) => o.value)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
 
     fireEvent.change(cap, { target: { value: "5" } });
     await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 7));
+    // The refresh exposes the saved cap, so the in-flight edit keeps it.
+    await waitFor(() =>
+      expect((screen.getByLabelText("Auto start limit per refresh") as HTMLSelectElement).value).toBe("5"),
+    );
     fireEvent.change(inFlight, { target: { value: "2" } });
-    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 4, 2));
+    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2));
   });
 
   it("a preset with no prompt uses the plugin's, and typing one replaces it", async () => {
