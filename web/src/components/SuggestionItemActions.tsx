@@ -14,6 +14,8 @@ interface Props {
   presetOf: (providerId: string, criterion: string) => SuggestionPresetEntry | undefined;
   onOpenSession: (sessionId: string) => void;
   onToggleDismiss: () => void;
+  /** On a dismissed row: make the dismissal permanent. */
+  onDismissForever?: () => void;
   /** Opens Settings › Suggestions on this kind's preset; absent where Settings is out of reach. */
   onEditPreset?: (providerId: string, criterion: string) => void;
   /** A CityHall client cannot save the repo-to-Project link that "Start in…" makes. */
@@ -31,6 +33,7 @@ export function SuggestionItemActions({
   presetOf,
   onOpenSession,
   onToggleDismiss,
+  onDismissForever,
   onEditPreset,
   canLink = true,
 }: Props) {
@@ -51,6 +54,8 @@ export function SuggestionItemActions({
       failed={key in ctrl.failures}
       retryable={ctrl.failures[key]?.retryable !== false}
       onToggleDismiss={onToggleDismiss}
+      onDismissForever={onDismissForever}
+      permanent={item.dismissal === "item"}
       startIn={
         !linked && item.mapping_key
           ? {

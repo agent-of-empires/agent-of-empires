@@ -2506,6 +2506,11 @@ impl HomeView {
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('k' | 'K'))
         {
+            // The pane never sees this key, so a half-done permanent dismissal ends
+            // here instead of outliving the palette.
+            if let Some(view) = &mut self.suggestions_view {
+                view.clear_forever_pending();
+            }
             if let Some(selected) = self
                 .suggestions_view
                 .as_ref()
@@ -2529,15 +2534,26 @@ impl HomeView {
             }
         }
         let overlay = self.has_non_live_send_overlay();
+        // A key the pane never sees ends a half-done permanent dismissal.
+        if !(self.suggestions_focused && !overlay) {
+            if let Some(view) = &mut self.suggestions_view {
+                view.clear_forever_pending();
+            }
+        }
         if let (Some(view), true, false) = (
             &mut self.suggestions_view,
             self.suggestions_focused,
             overlay,
         ) {
             let block = self.session_feed.mutation_block();
-            match view.handle_key(key, block, &mut self.suggestions_feed) {
+            match view.handle_key(
+                key,
+                block,
+                &mut self.suggestions_feed,
+                std::time::Instant::now(),
+            ) {
                 SuggestionsAction::Continue => {}
-                SuggestionsAction::Unfocus => self.suggestions_focused = false,
+                SuggestionsAction::Unfocus => self.unfocus_suggestions(),
                 SuggestionsAction::TurnOnPreTrust if !self.suggestions_feed.hold_pre_trust() => {
                     if let Some(view) = &mut self.suggestions_view {
                         view.set_error(
@@ -2606,7 +2622,7 @@ impl HomeView {
                     }
                 }
                 SuggestionsAction::OpenSession(id) => match self.try_open_linked_session(&id) {
-                    Ok(()) => self.suggestions_focused = false,
+                    Ok(()) => self.unfocus_suggestions(),
                     Err(reason) => {
                         if let Some(view) = &mut self.suggestions_view {
                             view.set_error(reason);
@@ -6925,7 +6941,7 @@ impl HomeView {
     ) -> Option<Action> {
         let abs_idx = self.resolve_row_to_index(col, row)?;
         // A click in the list gives it the keys back from the suggestions pane.
-        self.suggestions_focused = false;
+        self.unfocus_suggestions();
 
         let item = self.flat_items[abs_idx].clone();
         let target = match &item {

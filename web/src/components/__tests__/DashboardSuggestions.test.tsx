@@ -6,15 +6,23 @@ import { DashboardSuggestions } from "../DashboardSuggestions";
 import { setServerDown } from "../../lib/connectionState";
 import type { SuggestionItem, SuggestionsSnapshot } from "../../lib/types";
 
-const { fetchSuggestions, prepareSuggestion, refreshSuggestions, dismissSuggestion, startSuggestion, wide } =
-  vi.hoisted(() => ({
-    startSuggestion: vi.fn(),
-    fetchSuggestions: vi.fn(),
-    prepareSuggestion: vi.fn(),
-    refreshSuggestions: vi.fn(),
-    dismissSuggestion: vi.fn(),
-    wide: { value: true },
-  }));
+const {
+  fetchSuggestions,
+  prepareSuggestion,
+  refreshSuggestions,
+  dismissSuggestion,
+  restoreSuggestion,
+  startSuggestion,
+  wide,
+} = vi.hoisted(() => ({
+  startSuggestion: vi.fn(),
+  fetchSuggestions: vi.fn(),
+  prepareSuggestion: vi.fn(),
+  refreshSuggestions: vi.fn(),
+  dismissSuggestion: vi.fn(),
+  restoreSuggestion: vi.fn(),
+  wide: { value: true },
+}));
 
 const { updateSuggestionSource, updateSuggestionPrefs } = vi.hoisted(() => ({
   updateSuggestionSource: vi.fn(),
@@ -29,6 +37,7 @@ vi.mock("../../lib/api", () => ({
   prepareSuggestion,
   refreshSuggestions,
   dismissSuggestion,
+  restoreSuggestion,
   updateSuggestionSource,
   updateSuggestionPrefs,
 }));
@@ -256,13 +265,14 @@ describe("DashboardSuggestions", () => {
   it("Dismiss shows an undo bar that restores the item, and the bar expires after 10s", async () => {
     fetchSuggestions.mockResolvedValueOnce(snap([mk(1)])).mockResolvedValue(snap([mk(1, { dismissed: true })]));
     dismissSuggestion.mockResolvedValue(ok);
+    restoreSuggestion.mockResolvedValue(ok);
     renderIt();
     fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
     expect(await screen.findByText(/Dismissed/)).toBeTruthy();
-    expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", true);
+    expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", "trigger", undefined);
 
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", false));
+    await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "i1"));
     await waitFor(() => expect(screen.queryByText(/Dismissed/)).toBeNull());
   });
 
@@ -481,7 +491,8 @@ describe("DashboardSuggestions", () => {
 
   it("keeps the undo bar when the restore fails", async () => {
     fetchSuggestions.mockResolvedValueOnce(snap([mk(1)])).mockResolvedValue(snap([mk(1, { dismissed: true })]));
-    dismissSuggestion.mockResolvedValueOnce(ok).mockResolvedValueOnce({ ok: false, error: "boom", stale: false });
+    dismissSuggestion.mockResolvedValueOnce(ok);
+    restoreSuggestion.mockResolvedValueOnce({ ok: false, error: "boom", stale: false });
     renderIt();
     fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));

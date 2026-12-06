@@ -4,6 +4,7 @@ import {
   fetchSuggestions,
   prepareSuggestion,
   refreshSuggestions,
+  restoreSuggestion,
   START_BATCH_MAX,
   startSuggestion,
   startSuggestions,
@@ -367,19 +368,25 @@ export function useDismissUndo(act: (key: string, run: () => Promise<SuggestionR
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
 
-  const dismiss = async (item: SuggestionItem, dismissed: boolean) => {
-    const ok = await act(suggestionKey(item), () => dismissSuggestion(item.provider_id, item.id, dismissed));
+  /** Hides only the occurrence published now, so the item returns on its next trigger. */
+  const dismiss = async (item: SuggestionItem, dismissed: boolean, scope: "item" | "trigger" = "trigger") => {
+    const ok = await act(suggestionKey(item), () =>
+      dismissed
+        ? dismissSuggestion(item.provider_id, item.id, scope, item.trigger)
+        : restoreSuggestion(item.provider_id, item.id),
+    );
     if (!ok) return;
     clearTimeout(timer.current);
     if (dismissed) {
-      setUndo(item);
+      setUndo(scope === "item" ? { ...item, dismissal: "item" } : item);
       timer.current = setTimeout(() => setUndo(null), UNDO_MS);
     } else {
       setUndo(null);
     }
   };
+  const dismissForever = (item: SuggestionItem) => dismiss(item, true, "item");
   // Turns the item's kind off, or back on for the bar's Undo.
   const stop = (item: SuggestionItem, enabled = false) =>
     act(`stop:${suggestionKey(item)}`, () => updateSuggestionSource(item.provider_id, item.criterion, enabled));
-  return { undo, dismiss, stop };
+  return { undo, dismiss, dismissForever, stop };
 }
