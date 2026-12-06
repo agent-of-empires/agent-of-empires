@@ -1182,7 +1182,7 @@ fn browser_url(urls: &[ServeUrl], allow_plaintext_remote: bool) -> Option<String
 
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
 /// primary whose host is loopback.
-fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
+pub(crate) fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
     use crate::server::ip_discovery::{classify_host, IpKind};
     let loopback = |url: &str| {
         let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
