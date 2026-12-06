@@ -68,6 +68,10 @@ export interface WizardData {
   useStructuredView: boolean;
   /** False when the profile's `acp.structured_view` is `off`: the toggle is hidden and the view stays off. */
   structuredViewOffered: boolean;
+  /** `acp.structured_view` picks Structured for every Agent; the Agent list below narrows it. */
+  profileStructuredDefault: boolean;
+  /** `acp.structured_view_agents`: Agents whose new Sessions open in Structured view. */
+  structuredViewAgents: string[];
   /** Set by a direct `useStructuredView` edit so mount-time seeding keeps it. */
   structuredViewDirty: boolean;
   agentModel: string;
@@ -129,6 +133,8 @@ export type Action =
       agentEffort?: string;
       useStructuredView?: boolean;
       structuredViewOffered?: boolean;
+      profileStructuredDefault?: boolean;
+      structuredViewAgents?: string[];
       /** Mount-time seeding sets this so a late settings response cannot clobber user edits. */
       skipIfDirty?: boolean;
     }
@@ -179,6 +185,8 @@ export const initialData: WizardData = {
   pathIsGitRepo: true,
   useStructuredView: true,
   structuredViewOffered: true,
+  profileStructuredDefault: true,
+  structuredViewAgents: [],
   structuredViewDirty: false,
   agentModel: "",
   agentEffort: "",
@@ -226,6 +234,7 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
     const scratchTool = data.baseTool || data.tool;
     if (!data.toolDirty && scratchTool !== data.tool) {
       Object.assign(next, { tool: scratchTool, agentModel: "", agentEffort: "" });
+      if (!next.structuredViewDirty) next.useStructuredView = defaultStructuredView(next, scratchTool);
     }
   }
   if (
@@ -262,7 +271,12 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
   if (field === "path") next.pathIsGitRepo = true;
   if (field === "pathIsGitRepo" && value === false) next.useWorktree = false;
   if (PROFILE_FIELDS.includes(field)) next.profileDirty = true;
-  if (field === "tool") next.toolDirty = true;
+  if (field === "tool") {
+    next.toolDirty = true;
+    // Each Agent can carry its own default view, so another Agent's view is not its own.
+    if (!next.structuredViewDirty && !next.importAcpSessionId)
+      next.useStructuredView = defaultStructuredView(next, String(value));
+  }
   if (field === "useWorktree") next.worktreeDirty = true;
   if (field === "useWorkspace") next.workspaceDirty = true;
   if (field === "sandboxEnabled") next.sandboxDirty = true;
@@ -272,6 +286,19 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
     next.useStructuredView = false;
   }
   return next;
+}
+
+/** The view `tool` opens in when the user has not chosen one: its own opt-in outranks the
+ *  profile default, and `off` offers no Structured view at all. Agent names are trimmed as
+ *  the Daemon trims them, so a padded entry still names its Agent. */
+function defaultStructuredView(
+  data: Pick<WizardData, "structuredViewOffered" | "profileStructuredDefault" | "structuredViewAgents">,
+  tool: string,
+): boolean {
+  return (
+    data.structuredViewOffered &&
+    (data.structuredViewAgents.some((agent) => agent.trim() === tool) || data.profileStructuredDefault)
+  );
 }
 
 /** An import (structured on disk) outranks everything; `off` outranks a hand-set view. */
@@ -364,8 +391,11 @@ function reduce(state: WizardState, action: Action): WizardState {
           sandboxEnabled,
           tool,
           baseTool,
-          // Whoever the new agent is, another agent's model and effort are not its defaults.
+          // Whoever the new agent is, another agent's model and effort are not its defaults,
+          // and its own default view is not the departing one's.
           ...(tool !== data.tool && { agentModel: "", agentEffort: "" }),
+          ...(tool !== data.tool &&
+            !data.structuredViewDirty && { useStructuredView: defaultStructuredView(data, tool) }),
         },
       };
     }
@@ -407,6 +437,10 @@ function reduce(state: WizardState, action: Action): WizardState {
         baseTool !== state.data.baseTool ||
         profileToolDefault !== state.data.profileToolDefault ||
         projectToolOverride !== state.data.projectToolOverride;
+      const viewed = (data: typeof state.data, tool: string) =>
+        data.structuredViewDirty || data.importAcpSessionId
+          ? {}
+          : { useStructuredView: defaultStructuredView(data, tool) };
       const data = action.resetTool
         ? {
             ...state.data,
@@ -416,6 +450,7 @@ function reduce(state: WizardState, action: Action): WizardState {
             projectToolOverride,
             agentModel: "",
             agentEffort: "",
+            ...viewed(state.data, action.resetTool),
           }
         : reconciled
           ? {
@@ -424,6 +459,7 @@ function reduce(state: WizardState, action: Action): WizardState {
               profileToolDefault,
               projectToolOverride,
               ...(lostTool && { tool: profileToolDefault || baseTool, agentModel: "", agentEffort: "" }),
+              ...(lostTool && viewed(state.data, profileToolDefault || baseTool)),
             }
           : state.data;
       return {
@@ -466,7 +502,8 @@ function reduce(state: WizardState, action: Action): WizardState {
       const keepWorktree = !!action.skipIfDirty && state.data.worktreeDirty;
       const keepSandbox = !!action.skipIfDirty && state.data.sandboxDirty;
       const structuredViewOffered = action.structuredViewOffered ?? state.data.structuredViewOffered;
-      const useStructuredView = seededStructuredView(state.data, action, structuredViewOffered);
+      const profileStructuredDefault = action.profileStructuredDefault ?? state.data.profileStructuredDefault;
+      const structuredViewAgents = action.structuredViewAgents ?? state.data.structuredViewAgents;
       const resolvedSandbox = state.data.importAcpSessionId
         ? false
         : (state.data.projectSandboxOverride ?? action.sandboxEnabled);
@@ -482,6 +519,14 @@ function reduce(state: WizardState, action: Action): WizardState {
           : action.tool;
       const baseTool = keepTool ? state.data.tool : seededTool || state.data.baseTool || state.data.tool;
       const resolvedTool = keepTool ? state.data.tool : (state.data.projectToolOverride ?? baseTool);
+      // The view follows the Agent the branch keeps, not whichever one the settings seeded.
+      const defaultViewFor = (tool: string) =>
+        defaultStructuredView({ structuredViewOffered, profileStructuredDefault, structuredViewAgents }, tool);
+      const useStructuredView = seededStructuredView(
+        state.data,
+        { useStructuredView: defaultViewFor(resolvedTool) },
+        structuredViewOffered,
+      );
       // The seeded model and effort describe `action.tool`; another agent's are not its defaults.
       // Without a `default_tool` the settings still carry the current agent's model and effort.
       const agentDefaults =
@@ -490,13 +535,20 @@ function reduce(state: WizardState, action: Action): WizardState {
           : { agentModel: "", agentEffort: "" };
       if (action.skipIfDirty && state.data.profileDirty) {
         // Still record the real default, or a later project with no override falls back to `false`.
-        // The view is not a profile-tracked field, so it seeds past other edits.
+        // The view is not a profile-tracked field, so it seeds past other edits, for the tool
+        // this branch keeps rather than the one the settings seeded.
         return {
           ...state,
           data: {
             ...state.data,
-            useStructuredView,
+            useStructuredView: seededStructuredView(
+              state.data,
+              { useStructuredView: defaultViewFor(state.data.tool) },
+              structuredViewOffered,
+            ),
             structuredViewOffered,
+            profileStructuredDefault,
+            structuredViewAgents,
             profileWorktreeDefault: action.worktreeEnabled,
             profileSandboxDefault: action.sandboxEnabled,
             profileToolDefault: seededTool,
@@ -529,6 +581,8 @@ function reduce(state: WizardState, action: Action): WizardState {
           ...agentDefaults,
           useStructuredView,
           structuredViewOffered,
+          profileStructuredDefault,
+          structuredViewAgents,
           profileDirty: false,
           worktreeDirty: keepWorktree,
           sandboxDirty: keepSandbox,

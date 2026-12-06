@@ -840,6 +840,7 @@ pub(crate) mod test_daemon {
                 app_version: None,
                 cli_creation: true,
                 cli_set_base_selection: false,
+                cli_set_worktree_name: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

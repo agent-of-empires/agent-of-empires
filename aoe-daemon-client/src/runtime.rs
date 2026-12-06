@@ -143,6 +143,9 @@ pub struct RuntimeInfo {
     /// Supports strict, epoch-fenced CLI diff-base writes with selector revalidation.
     #[serde(default)]
     pub cli_set_base_selection: bool,
+    /// Supports profile-fenced worktree name edits with a committed outcome.
+    #[serde(default)]
+    pub cli_set_worktree_name: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

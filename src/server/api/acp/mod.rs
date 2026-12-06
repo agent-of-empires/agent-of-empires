@@ -601,7 +601,8 @@ mod tests {
         let mut group = Box::pin(crate::server::api::sessions::update_session_group(
             State(state.clone()),
             Path(id.clone()),
-            Ok(Json(crate::daemon::UpdateGroupBody {
+            axum::http::HeaderMap::new(),
+            Ok(Json(crate::daemon::UpdateGroupBody::Assign {
                 group: "moved".into(),
             })),
         ));
