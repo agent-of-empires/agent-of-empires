@@ -646,7 +646,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let _ = instance.persist_session_id_with_storage(&storage, &expected);
+        assert_eq!(
+            instance.persist_session_id_with_storage(&storage, &expected),
+            SidPersistOutcome::Published
+        );
+        assert_eq!(instance.resume_probe_failed_sid.as_deref(), Some(VALID_SID));
         let stored = storage.load().unwrap().remove(0);
         assert_eq!(stored.lifecycle_generation, generation + 1);
         assert!(stored.lifecycle_reservation.is_none());

@@ -270,6 +270,81 @@ async fn pin_requires_a_newer_receipt_in_the_selected_epoch() {
 }
 
 #[tokio::test]
+async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    for (status, reply_epoch) in [
+        (422, None),
+        (200, None),
+        (200, Some("replaced-epoch")),
+        (200, Some("epoch-1")),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = calls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let captured = captured.clone();
+                serve_stream(stream, move |request| async move {
+                    assert_eq!(request.method(), "PATCH");
+                    captured.fetch_add(1, Ordering::Relaxed);
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        serde_json::json!({
+                            "destination": {"profile": "work", "path": "team/new"},
+                            "identifier": "session",
+                        })
+                    );
+                    if let Some(epoch) = reply_epoch {
+                        reply(
+                            status,
+                            [
+                                (RUNTIME_EPOCH_HEADER, epoch),
+                                (RUNTIME_REVISION_HEADER, "8"),
+                            ],
+                            r#"{"previous_group":"before"}"#,
+                        )
+                    } else {
+                        reply(status, [], "")
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        });
+        let result = DaemonClient::new(&base, None)
+            .unwrap()
+            .move_session_group(
+                "session",
+                GroupLocation {
+                    profile: "work".into(),
+                    path: "team/new".into(),
+                },
+                "session".into(),
+                "epoch-1",
+            )
+            .await;
+        server.abort();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        match (status, reply_epoch) {
+            (422, _) => assert!(matches!(
+                result,
+                Err(DaemonClientError::Status { status, .. }) if status == StatusCode::UNPROCESSABLE_ENTITY
+            )),
+            (_, Some("epoch-1")) => assert_eq!(result.unwrap().outcome.previous_group, "before"),
+            _ => assert!(matches!(
+                result,
+                Err(DaemonClientError::InvalidMutationReceipt)
+            )),
+        }
+    }
+}
+
+#[tokio::test]
 async fn strict_set_base_requires_a_matching_commit_receipt() {
     let baseline = RuntimeCursor {
         epoch: "one".into(),

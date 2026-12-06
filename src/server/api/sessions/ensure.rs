@@ -384,9 +384,17 @@ pub(super) async fn prepared_agent_target_response(
     outcome: Option<crate::session::StartOutcome>,
     prepared: Option<PreparedAgentTarget>,
 ) -> axum::response::Response {
-    if let Some(crate::session::StartOutcome::Indeterminate { cause }) = outcome {
-        return indeterminate_launch_response(cause);
-    }
+    use crate::session::StartOutcome;
+    let (resume_outcome, prior_session_id) = match outcome {
+        None => (None, None),
+        Some(StartOutcome::Resumed) => (Some("resumed"), None),
+        Some(StartOutcome::Fresh) => (Some("fresh"), None),
+        Some(StartOutcome::ResumeFailed { .. }) => (Some("resume_failed"), None),
+        Some(StartOutcome::FreshAfterFailedResume { sid }) => {
+            (Some("fresh_after_failed_resume"), Some(sid))
+        }
+        Some(StartOutcome::Indeterminate { cause }) => return indeterminate_launch_response(cause),
+    };
     let Some(PreparedAgentTarget {
         created_at,
         target,
@@ -431,21 +439,17 @@ pub(super) async fn prepared_agent_target_response(
         "profile": target.profile,
         "tmux_session": target.tmux_session,
         "physical": target.physical,
-        "status": if outcome.is_some() { "restarted" } else { "alive" },
+        "status": if resume_outcome.is_some() { "restarted" } else { "alive" },
     });
-    if let Some(outcome) = outcome {
-        body["resume_outcome"] = match outcome {
-            crate::session::StartOutcome::Resumed => "resumed",
-            crate::session::StartOutcome::Fresh => "fresh",
-            crate::session::StartOutcome::ResumeFailed { .. } => "resume_failed",
-            crate::session::StartOutcome::Indeterminate { cause } => return indeterminate_launch_response(cause),
-            crate::session::StartOutcome::FreshAfterFailedResume { sid } => {
-                body["message"] = format!("Started fresh; the prior conversation {sid} remains available in the agent's history.").into();
-                body["prior_session_id"] = sid.into();
-                "fresh_after_failed_resume"
-            }
-        }
+    if let Some(resume_outcome) = resume_outcome {
+        body["resume_outcome"] = resume_outcome.into();
+    }
+    if let Some(sid) = prior_session_id {
+        body["message"] = format!(
+            "Started fresh; the prior conversation {sid} remains available in the agent's history."
+        )
         .into();
+        body["prior_session_id"] = sid.into();
     }
     crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(body))
 }
