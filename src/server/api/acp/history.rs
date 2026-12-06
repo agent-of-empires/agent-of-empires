@@ -537,6 +537,12 @@ pub(crate) async fn importable_sessions(
             crate::acp::session_listing::list_agent_sessions(agent, profile, &owned).await?;
         return Ok(retain_importable(listed.sessions, &owned, listed.truncated));
     }
+    if !crate::session::claude_import::disk_import_allowed(
+        &crate::acp::AgentRegistry::with_defaults(),
+        agent,
+    ) {
+        return Err(ListSessionsError::Unsupported);
+    }
     let scanned = tokio::task::spawn_blocking(crate::session::claude_import::scan_sessions)
         .await
         .map_err(join_failed)?;
