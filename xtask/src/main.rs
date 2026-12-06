@@ -111,6 +111,7 @@ fn run_dev(args: DevArgs) {
             .args([
                 "serve",
                 "--no-open",
+                "--foreground",
                 "--no-auth",
                 "--behind-proxy",
                 "--allowed-host",
@@ -842,7 +843,7 @@ mod skill_check_tests {
         let cases = [
             (
                 format!("## a\n\n{h}\n\n\n## b\n"),
-                format!("## a\n\n\n\n## b\n"),
+                "## a\n\n\n\n## b\n".to_string(),
             ),
             (format!("## a\n\n{h}\n"), "## a\n\n".to_string()),
             (

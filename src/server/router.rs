@@ -23,6 +23,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/runtime/snapshot",
             get(super::runtime::get_runtime_snapshot),
         )
+        .route(
+            "/api/runtime/set-base-selection",
+            get(api::select_session_diff_base),
+        )
         .route("/api/runtime/ws", get(super::runtime::runtime_ws))
         // Explicit browser visibility heartbeat. Ordinary API requests do not
         // imply the dashboard is foregrounded, so they must not suppress push.
@@ -158,7 +162,9 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/sessions/{id}/diff-base",
-            patch(api::update_session_diff_base).layer(read_only.clone()),
+            patch(api::update_session_diff_base)
+                .post(api::set_session_diff_base)
+                .layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/worktree-name",
@@ -205,7 +211,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/unread",
             patch(api::update_session_unread).layer(read_only.clone()),
         )
-        .route("/api/sessions/{id}/stop", post(api::stop_session))
+        .route(
+            "/api/sessions/{id}/stop",
+            post(api::stop_session).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/smart-rename",
             post(api::force_smart_rename),
@@ -682,7 +691,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/acp/prompt/diff-comments",
             post(api::acp_prompt_diff_comments).layer(read_only.clone()),
         )
-        .route("/api/sessions/{id}/acp/cancel", post(api::acp_cancel))
+        .route(
+            "/api/sessions/{id}/acp/cancel",
+            post(api::acp_cancel).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/acp/cancel/{if_turn_seq}",
+            post(api::acp_cancel_turn).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/acp/tasks/{task_id}/output",
             get(api::acp_task_output),
@@ -745,6 +761,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/acp/agents", get(api::list_acp_agents))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
+        .route(
+            "/api/acp/quickstart",
+            post(api::apply_quickstart).layer(read_only.clone()),
+        )
         .route(
             "/api/importable-sessions",
             get(api::list_importable_sessions),

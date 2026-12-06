@@ -152,7 +152,7 @@ fn reload_title(id: &str) -> (String, bool) {
 #[serial]
 async fn renames_civ_named_terminal_session_from_first_turn() {
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let _home = setup_temp_home();
@@ -186,7 +186,7 @@ async fn forced_rename_bypasses_a_prior_failed_attempt() {
     // unforced path yet re-run under the manual "Auto-name now" force. Without
     // `!force` this test's forced call would no-op and the assertion fail.
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let _home = setup_temp_home();

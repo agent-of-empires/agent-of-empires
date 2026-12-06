@@ -143,6 +143,18 @@ pub(crate) fn fake_sandbox_pin(
     (pin, calls)
 }
 
+/// A sandbox launch record, as a launch AoE prepared without a native
+/// execution leaves it.
+pub(crate) fn sandbox_launch_record(
+    root: &Path,
+    launch_id: &str,
+) -> super::instance::SandboxLaunch {
+    super::instance::SandboxLaunch {
+        launch_id: launch_id.to_owned(),
+        container: crate::containers::launch_stop::fake_container(root, "docker", ""),
+    }
+}
+
 /// Writes an executable stub named `name` into `dir`, for a structured create to find
 /// on hosts without the real ACP adapter (CI runners). It speaks no ACP.
 pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {
@@ -624,6 +636,7 @@ pub(crate) fn sandbox_needing_login(home: &Path, inst: &mut crate::session::Inst
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     shared
 }
@@ -636,6 +649,142 @@ pub(crate) fn write_fake_shared_credential(shared: &Path) {
         crate::session::sandbox_login::claude::fixtures::usable(expires_at as u64),
     )
     .expect("write fake credential");
+}
+
+/// Reduces `value` to a key/type skeleton: sorted keys, primitives named by type, arrays
+/// holding their distinct element skeletons. A null or empty array/object means the sample
+/// does not cover that shape, so it is reported unless `allow_empty` lists its path.
+pub(crate) fn shape_skeleton(
+    value: &serde_json::Value,
+    allow_empty: &[(&str, &str)],
+) -> serde_json::Value {
+    use serde_json::Value;
+
+    fn walk(
+        value: &Value,
+        path: &str,
+        allow: &[(&str, &str)],
+        uncovered: &mut Vec<String>,
+    ) -> Value {
+        let allowed = allow.iter().any(|(allowed, _reason)| *allowed == path);
+        match value {
+            Value::Null => {
+                if !allowed {
+                    uncovered.push(format!("{path}: null"));
+                }
+                Value::String("null".into())
+            }
+            Value::Bool(_) => Value::String("boolean".into()),
+            Value::Number(_) => Value::String("number".into()),
+            Value::String(_) => Value::String("string".into()),
+            Value::Array(items) => {
+                if items.is_empty() && !allowed {
+                    uncovered.push(format!("{path}: empty array"));
+                }
+                let mut distinct: Vec<Value> = Vec::new();
+                for item in items {
+                    let skeleton = walk(item, &format!("{path}[]"), allow, uncovered);
+                    if !distinct.contains(&skeleton) {
+                        distinct.push(skeleton);
+                    }
+                }
+                distinct.sort_by_key(|skeleton| skeleton.to_string());
+                Value::Array(distinct)
+            }
+            Value::Object(map) => {
+                if map.is_empty() && !allowed {
+                    uncovered.push(format!("{path}: empty object"));
+                }
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut out = serde_json::Map::new();
+                for key in keys {
+                    let child = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    out.insert(key.clone(), walk(&map[key], &child, allow, uncovered));
+                }
+                Value::Object(out)
+            }
+        }
+    }
+
+    let mut uncovered = Vec::new();
+    let skeleton = walk(value, "", allow_empty, &mut uncovered);
+    assert!(
+        uncovered.is_empty(),
+        "the sample does not cover these shapes; populate them or allowlist them with a reason:\n{}",
+        uncovered.join("\n")
+    );
+    skeleton
+}
+
+/// Deserializes `sample` into `T` and serializes it back. Fails when a sample key does not
+/// survive the round trip, which is how a renamed or removed persisted field shows up.
+/// Samples keep integers above the range of any narrower type, so narrowing a field fails too.
+pub(crate) fn round_trip_sample<T>(sample: serde_json::Value) -> serde_json::Value
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    use serde_json::Value;
+
+    fn lost(sample: &Value, out: Option<&Value>, path: &str, report: &mut Vec<String>) {
+        match (sample, out) {
+            (Value::Object(sample), Some(Value::Object(out))) => {
+                for (key, value) in sample {
+                    lost(value, out.get(key), &format!("{path}.{key}"), report);
+                }
+            }
+            (Value::Array(sample), Some(Value::Array(out))) => {
+                for (index, value) in sample.iter().enumerate() {
+                    lost(value, out.get(index), &format!("{path}[{index}]"), report);
+                }
+            }
+            (_, None) => report.push(path.to_string()),
+            _ => {}
+        }
+    }
+
+    let typed: T = serde_json::from_value(sample.clone())
+        .unwrap_or_else(|error| panic!("the persisted sample no longer deserializes: {error}"));
+    let out = serde_json::to_value(&typed).unwrap();
+    let mut report = Vec::new();
+    lost(&sample, Some(&out), "", &mut report);
+    assert!(
+        report.is_empty(),
+        "sample fields that no longer serialize (renamed, removed or skipped):\n{}",
+        report.join("\n")
+    );
+    out
+}
+
+/// Compares `actual` with the checked-in snapshot at `path`; `UPDATE_PERSISTED_SNAPSHOTS=1`
+/// rewrites it.
+pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
+    let mut rendered = serde_json::to_string_pretty(actual).unwrap();
+    rendered.push('\n');
+    if std::env::var_os("UPDATE_PERSISTED_SNAPSHOTS").is_some_and(|v| v == "1") {
+        std::fs::write(path, rendered).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    if expected.as_ref() != Some(actual) {
+        panic!(
+            "{} does not match the persisted shapes.\n\nexpected:\n{}\n\nactual:\n{rendered}\n\
+             A persisted field or the schema version changed. If that is intended, ship a \
+             migration (docs/development/adding-a-migration.md), then run\n  \
+             UPDATE_PERSISTED_SNAPSHOTS=1 cargo nextest run persisted_shapes\n\
+             and commit the updated snapshot.",
+            path.display(),
+            expected
+                .map(|value| serde_json::to_string_pretty(&value).unwrap())
+                .unwrap_or_else(|| "<missing or unparsable>".into()),
+        );
+    }
 }
 
 #[cfg(test)]

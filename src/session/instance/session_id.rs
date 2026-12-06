@@ -195,11 +195,15 @@ impl Instance {
                 }
                 None => stored,
             };
-            // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume.
+            // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
+            // a container's store counts only when it is a host directory.
             let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)
                 && execution.map_or_else(
                     || !self.is_sandboxed(),
-                    |execution| execution.inputs.container.is_none(),
+                    |execution| {
+                        execution.inputs.container.is_none()
+                            || execution.binding.filesystem == "host"
+                    },
                 )
                 && !self.agent_session_binding.as_ref().is_some_and(|binding| {
                     binding.session_id == stored
@@ -213,12 +217,20 @@ impl Instance {
                 })
                 && match execution {
                     Some(execution) => execution.binding.stores.first().is_some_and(|root| {
-                        crate::session::capture::claude_host_transcript_confirmed_absent(
-                            execution.inputs.cwd.to_str().unwrap_or(&self.project_path),
-                            &stored,
-                            &[],
-                            Some(root),
-                        )
+                        if execution.inputs.container.is_some() {
+                            execution.inputs.cwd.to_str().is_some_and(|cwd| {
+                                crate::session::capture::claude_transcript_confirmed_absent_in(
+                                    root, cwd, &stored,
+                                )
+                            })
+                        } else {
+                            crate::session::capture::claude_host_transcript_confirmed_absent(
+                                execution.inputs.cwd.to_str().unwrap_or(&self.project_path),
+                                &stored,
+                                &[],
+                                Some(root),
+                            )
+                        }
                     }),
                     None => crate::session::capture::claude_host_transcript_confirmed_absent(
                         &self.project_path,
@@ -562,6 +574,7 @@ impl Instance {
             _ if self.capture_reads_hook_sidecar() => super::execution::hook_session_observation(
                 &self.id,
                 self.active_execution.as_ref(),
+                self.sandbox_launch.as_ref(),
                 None,
             )?,
             SessionCaptureBackend::Pi => self.pi_published_conversation(false)?,
@@ -1855,7 +1868,7 @@ work-opencode = "opencode"
     #[serial(hook_base)]
     fn daemon_backfills_legacy_capture_and_scoped_publications_without_writes_on_misses() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         const PROFILE: &str = "daemon-finished-capture";
@@ -1904,6 +1917,7 @@ work-opencode = "opencode"
                         },
                         capture: Some(CaptureContext::Hooks(sidecar)),
                         container: None,
+                        container_cwd: None,
                     });
                 } else if !published {
                     std::fs::remove_file(directory.join("session_id")).unwrap();

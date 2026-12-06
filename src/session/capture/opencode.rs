@@ -497,6 +497,7 @@ mod tests {
     #[test]
     fn serve_cleanup_waits_for_a_cooperative_descendant_on_every_return_path() {
         let Ok(python) = which::which("python3") else {
+            crate::test_require::skip_or_fail("python3 not available");
             return;
         };
         let directory = tempfile::tempdir().unwrap();

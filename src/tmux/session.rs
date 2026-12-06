@@ -3359,7 +3359,7 @@ mod tests {
     #[test]
     fn a_capture_from_a_stopped_server_ends_at_its_deadline() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let dir = tempfile::tempdir().expect("socket dir");
@@ -3470,7 +3470,7 @@ mod tests {
     #[serial_test::serial]
     fn a_spent_deadline_stops_every_capture_entry_point() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (_guard, session) = owner_lock_session("aoe_test_capture_deadline");
@@ -3576,7 +3576,7 @@ mod tests {
     #[serial_test::serial]
     fn only_the_strict_capture_reports_a_missing_session() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let missing =
@@ -3646,7 +3646,7 @@ mod tests {
     #[serial_test::serial]
     fn wait_until_ready_blocks_until_the_marker_appears() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_ready_marker");
@@ -3935,7 +3935,7 @@ mod tests {
     #[serial_test::serial]
     fn session_created_is_conservative_epoch_millisecond_watermark() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_session_created");
@@ -3961,7 +3961,7 @@ mod tests {
     fn every_kind_is_marked_at_creation_and_keeps_its_mark_across_a_rename() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().expect("tempdir");
@@ -4019,7 +4019,7 @@ mod tests {
     #[serial_test::serial]
     fn capture_remains_available_under_streaming_load() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_race");
@@ -4097,6 +4097,7 @@ mod tests {
     #[serial_test::serial]
     fn missing_transport_target_never_sends_to_a_prefix_sibling() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let missing = TmuxTestSession::new("aoe_test_exact_transport");
@@ -4115,7 +4116,7 @@ mod tests {
     #[serial_test::serial]
     fn size_owner_lock_claims_rejects_steals_and_releases() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (guard, session) = owner_lock_session("aoe_test_owner");
@@ -4301,7 +4302,7 @@ mod tests {
     #[serial_test::serial]
     fn resize_window_if_owner_keeps_timeout_recovery_in_one_deadline() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (_guard, session) = owner_lock_session("aoe_test_owner_resize_deadline");
@@ -4322,7 +4323,7 @@ mod tests {
     #[serial_test::serial]
     fn resize_window_if_owner_retries_same_owner_heartbeat_until_deadline() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (guard, session) = owner_lock_session("aoe_test_owner_resize_heartbeat");
@@ -4400,7 +4401,7 @@ mod tests {
     #[serial_test::serial]
     fn vt_owner_lock_claims_rejects_and_releases_independently() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (guard, session) = owner_lock_session("aoe_test_vt_owner");
@@ -4576,7 +4577,7 @@ mod tests {
     #[serial_test::serial]
     fn capture_pane_with_cursor_returns_content_and_cursor() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4649,7 +4650,7 @@ mod tests {
     #[serial_test::serial]
     fn send_key_tokens_appends_no_implicit_enter() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4710,7 +4711,7 @@ mod tests {
     #[serial_test::serial]
     fn send_key_tokens_sends_exact_sequence_in_order() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4772,7 +4773,7 @@ mod tests {
     #[serial_test::serial]
     fn test_create_with_size_env_rejects_missing_working_dir() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4824,7 +4825,7 @@ mod tests {
     #[serial_test::serial]
     fn test_is_attached_false_for_detached_session() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4863,7 +4864,7 @@ mod tests {
     #[serial_test::serial]
     fn test_is_attached_true_with_live_client() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4933,7 +4934,7 @@ mod tests {
     #[serial_test::serial]
     fn test_is_pane_dead_on_running_session() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5005,7 +5006,7 @@ mod tests {
         use crate::tmux::test_helpers::pane_field;
 
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5092,7 +5093,7 @@ mod tests {
     #[serial_test::serial]
     fn test_capture_pane_targets_first_window_with_multiple_windows() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5171,7 +5172,7 @@ mod tests {
     #[serial_test::serial]
     fn composited_capture_matches_capture_pane_when_unsplit() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5199,7 +5200,7 @@ mod tests {
     #[serial_test::serial]
     fn composited_capture_includes_a_split_off_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5283,7 +5284,7 @@ mod tests {
     #[serial_test::serial]
     fn composited_cursor_and_pane0_origin_track_pane_border_offset() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5372,7 +5373,7 @@ mod tests {
     #[serial_test::serial]
     fn preview_captures_preserve_trailing_bg_fill() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5418,7 +5419,7 @@ mod tests {
     #[serial_test::serial]
     fn a_zoomed_pane_falls_back_to_the_plain_capture() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5527,7 +5528,7 @@ mod tests {
     #[serial_test::serial]
     fn a_stacked_split_composites_one_line_per_window_row() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5566,7 +5567,7 @@ mod tests {
     #[serial_test::serial]
     fn captured_layout_puts_pane_zero_first_at_the_origin() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5674,7 +5675,7 @@ mod tests {
     #[serial_test::serial]
     fn composited_capture_carries_the_pane_cursor() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5742,7 +5743,7 @@ mod tests {
     #[serial_test::serial]
     fn both_composite_transports_agree_on_a_static_window() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5781,7 +5782,7 @@ mod tests {
     fn pane_queries_read_intact_without_a_utf8_locale() {
         const CHILD: &str = "AOE_TEST_PANE_QUERY_LOCALE_CHILD";
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         if std::env::var_os(CHILD).is_none() {
@@ -5872,7 +5873,7 @@ mod tests {
     /// agent's pane (pane 0), not the active split pane.
     fn test_status_checks_target_pane_zero_with_split_panes() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5975,7 +5976,7 @@ mod tests {
     #[serial_test::serial]
     fn test_status_checks_with_split_panes_and_pane_base_index_1() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -6640,7 +6641,7 @@ mod tests {
     fn test_protected_env_reaches_child_without_exposing_secret_in_ps() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_protected_env");
@@ -6756,7 +6757,7 @@ mod tests {
     #[serial_test::serial]
     fn test_is_pane_running_shell_on_shell_session() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -6792,7 +6793,7 @@ mod tests {
     /// A retained dead pane is revivable without exposing its stale process PID.
     fn test_respawn_dead_pane_revives_dead_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -6912,6 +6913,7 @@ mod tests {
             return;
         }
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let directory = tempfile::tempdir().unwrap();
@@ -6952,6 +6954,7 @@ mod tests {
     #[test]
     fn wait_until_ready_in_reads_its_pane_and_stops_when_it_dies() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let budget = std::time::Duration::from_secs(5);

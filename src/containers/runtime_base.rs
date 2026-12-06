@@ -540,7 +540,7 @@ impl RuntimeBase {
         };
         if self.supports_labels {
             use crate::containers::container_interface::{
-                AGENT_TOOL_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL,
+                AGENT_TOOL_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL, WORKSPACE_ROOT_LABEL,
             };
             push(
                 "--label",
@@ -566,6 +566,12 @@ impl RuntimeBase {
                 push(
                     "--label",
                     format!("{AGENT_TOOL_LABEL}={}", config.agent_tool),
+                );
+            }
+            if let Some(root) = config.workspace_root_identity {
+                push(
+                    "--label",
+                    format!("{WORKSPACE_ROOT_LABEL}={}:{}", root.dev, root.ino),
                 );
             }
         }
@@ -891,6 +897,15 @@ impl RuntimeBase {
     }
 
     pub fn remove(&self, name: &str, force: bool) -> Result<()> {
+        self.remove_with_command(name, force, &mut self.command())
+    }
+
+    pub(super) fn remove_with_command(
+        &self,
+        name: &str,
+        force: bool,
+        cmd: &mut std::process::Command,
+    ) -> Result<()> {
         let mut args = vec![self.remove_subcommand.to_string()];
         if force {
             args.push("-f".to_string());
@@ -902,9 +917,8 @@ impl RuntimeBase {
         args.push(name.to_string());
 
         tracing::debug!(target: "containers.runtime", runtime = %self.name, %name, %force, "removing container");
-        let mut cmd = self.command();
         cmd.args(&args);
-        let output = self.probe_output(&mut cmd)?;
+        let output = self.probe_output(cmd)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1876,6 +1890,16 @@ mod tests {
             });
             assert_eq!(selected, expected, "{case}");
         }
+    }
+
+    #[test]
+    fn workspace_root_label_carries_the_recorded_identity() {
+        let config = ContainerConfig {
+            workspace_root_identity: Some(crate::session::DirectoryIdentity { dev: 7, ino: 42 }),
+            ..Default::default()
+        };
+        let args = create_args(&DOCKER, config);
+        assert!(values_of(&args, "--label").contains(&"com.agent-of-empires.workspace-root=7:42"));
     }
 
     #[test]

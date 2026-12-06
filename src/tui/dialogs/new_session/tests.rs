@@ -1562,6 +1562,68 @@ fn structured_default_reseeds_only_until_the_user_decides() {
     }
 }
 
+/// Each Agent can carry its own default view, so another Agent's view is not its own.
+#[test]
+#[serial_test::serial]
+fn switching_agent_reseeds_the_view_from_that_agents_default() {
+    use crate::session::config::StructuredView;
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = StructuredView::Terminal;
+        config.acp.structured_view_agents = vec!["codex".to_string()];
+    })
+    .expect("config");
+
+    let mut dialog = NewSessionDialog::new_with_config(
+        vec!["claude", "codex"],
+        TEST_PATH.to_string(),
+        Config::default(),
+    );
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(!dialog.structured_value(), "claude keeps terminal view");
+
+    dialog.set_tool("codex");
+    dialog.set_structured_capable(true);
+    assert!(dialog.structured_value(), "codex opens structured view");
+
+    // A hand-set view outlives the switch, so the Agent's default cannot override it.
+    dialog.set_structured(false);
+    dialog.set_tool("claude");
+    dialog.set_tool("codex");
+    dialog.set_structured_capable(true);
+    assert!(!dialog.structured_value(), "the user's choice survives");
+}
+
+/// The bundled adapter is only an ACP agent, so its tool cannot run as a
+/// terminal command. Submitting it with Structured off would launch `aoe-agent`
+/// as a terminal tool, so the view cannot be turned off.
+#[test]
+fn the_bundled_agent_cannot_leave_the_structured_view() {
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    let mut dialog = NewSessionDialog::new_with_tools(vec![bundle], TEST_PATH.to_string());
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(
+        dialog.structured_value(),
+        "the bundled agent starts structured"
+    );
+
+    dialog.set_structured(false);
+    assert!(
+        dialog.structured_value(),
+        "aoe-agent has no terminal command, so the view cannot be turned off"
+    );
+
+    // A native tool keeps the toggle.
+    let mut native = single_tool_dialog();
+    native.set_structured_capable(true);
+    native.apply_structured_default();
+    native.set_structured(false);
+    assert!(!native.structured_value());
+}
+
 /// Init a repo with one commit so it has a branch to list.
 fn branch_picker_repo_in(parent: &std::path::Path) -> std::path::PathBuf {
     let dir = parent.join("repo");
@@ -2404,6 +2466,7 @@ fn source_session(tool: &str, sandboxed: bool, yolo: bool) -> Instance {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
     }
     inst

@@ -1,10 +1,10 @@
-import { useId, useRef, useState, type RefObject } from "react";
+import { useId, useRef, useState } from "react";
 import { SlidersHorizontal } from "lucide-react";
 
 import type { PluginSortSpec } from "../../lib/pluginUi";
 import {
-  DEFAULT_SIDEBAR_VIEW,
   GROUP_BY_LABEL,
+  listOptionsLabel,
   SORT_LABEL,
   type SidebarGroupBy,
   type SidebarSort,
@@ -17,6 +17,7 @@ import { TOOLBAR_BUTTON, TOOLBAR_TINT } from "./styles";
 
 type PluginSortRef = { pluginId: string; entryId: string };
 
+const OPEN_TINT = "text-text-primary bg-surface-700/60";
 const GROUPINGS: readonly SidebarGroupBy[] = ["project", "group"];
 const SORTS: readonly SidebarSort[] = ["custom", "newest", "name"];
 
@@ -55,8 +56,7 @@ function Option({
 }
 
 /** The sidebar's one view control, as Claude Code desktop keeps a single icon by its list: the grouping and sort
- *  every Client shares, this browser's plugin sorts, and whether the filter and plugin facets show. A dot marks a
- *  view other than the default. */
+ *  every Client shares, this browser's plugin sorts, and whether the filter bar shows. Its name says the view. */
 export function SidebarViewMenu({
   groupBy,
   onGroupByChange,
@@ -70,13 +70,7 @@ export function SidebarViewMenu({
   newGroupDisabled = false,
   newGroupLocked = false,
   filterOpen,
-  filterActive = false,
   onToggleFilter,
-  hasFacets,
-  facetsActive,
-  facetOpen,
-  onToggleFacets,
-  triggerRef: outerTriggerRef,
 }: {
   groupBy: SidebarGroupBy;
   onGroupByChange: (groupBy: SidebarGroupBy) => void;
@@ -94,20 +88,11 @@ export function SidebarViewMenu({
   /** Refused by a read-only Daemon: reachable and described by the lock reason, like the choices. */
   newGroupLocked?: boolean;
   filterOpen: boolean;
-  /** A filter applies while its panel is closed, such as Needs you. */
-  filterActive?: boolean;
   onToggleFilter: () => void;
-  hasFacets: boolean;
-  facetsActive: boolean;
-  facetOpen: boolean;
-  onToggleFacets: () => void;
-  /** Lets the sidebar move focus here when the control that had it goes away. */
-  triggerRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const [open, setOpen] = useState(false);
   const reasonId = useId();
-  const ownTriggerRef = useRef<HTMLButtonElement>(null);
-  const triggerRef = outerTriggerRef ?? ownTriggerRef;
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   useOutsideDismiss(open, [triggerRef, menuRef], (e) => {
     setOpen(false);
@@ -117,13 +102,7 @@ export function SidebarViewMenu({
   const activePlugin = pluginSortRef
     ? pluginSorts.find((s) => s.pluginId === pluginSortRef.pluginId && s.entryId === pluginSortRef.entryId)
     : undefined;
-  const customized =
-    groupBy !== DEFAULT_SIDEBAR_VIEW.group_by ||
-    sort !== DEFAULT_SIDEBAR_VIEW.sort ||
-    !!activePlugin ||
-    filterOpen ||
-    filterActive ||
-    facetsActive;
+  const name = listOptionsLabel(groupBy, sort, activePlugin?.label);
   // A keyboard choice hands focus back to the trigger, where a pointer's would only raise its tooltip; a
   // choice that opens the filter then moves it there.
   const choose = (keyboard: boolean, fn: () => void) => {
@@ -133,29 +112,29 @@ export function SidebarViewMenu({
   };
   return (
     <div className="relative">
-      <Tooltip text="View options" open={open ? false : undefined}>
+      <Tooltip text={name} multiline open={open ? false : undefined}>
         <button
           ref={triggerRef}
           type="button"
           onClick={() => setOpen((o) => !o)}
           aria-haspopup="menu"
           aria-expanded={open}
-          aria-label="View options"
+          aria-label={name}
           data-testid="sidebar-view-toggle"
           data-group-by={groupBy}
           data-sort={activePlugin ? "plugin" : sort}
-          // A phone shows it as a round button beside the title, as Claude's app does.
-          className={`relative ${TOOLBAR_BUTTON} ${TOOLBAR_TINT(open)} max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control`}
+          // Neutral when open: amber stays for Needs you and the selection. A phone shows it as a round button
+          // beside the title, as Claude's app does.
+          className={`${TOOLBAR_BUTTON} ${TOOLBAR_TINT(open, OPEN_TINT)} max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control`}
         >
           <SlidersHorizontal className="size-3.5" aria-hidden />
-          {customized && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-brand-500" aria-hidden />}
         </button>
       </Tooltip>
       {open && (
         <DropdownMenu
           menuRef={menuRef}
           initialFocus="checked"
-          label="View options"
+          label="List options"
           describedBy={lockReason ? reasonId : undefined}
           testId="sidebar-view-menu"
           onKeyDown={(e) => {
@@ -244,18 +223,9 @@ export function SidebarViewMenu({
             role="menuitemcheckbox"
             checked={filterOpen}
             testId="sidebar-filter-toggle"
-            label={filterActive && !filterOpen ? "Filter sessions · active" : "Filter sessions"}
+            label="Show filter bar"
             onSelect={(k) => choose(k, onToggleFilter)}
           />
-          {hasFacets && (
-            <Option
-              role="menuitemcheckbox"
-              checked={facetOpen}
-              testId="sidebar-facet-toggle"
-              label={facetsActive ? "Plugin facets · active" : "Plugin facets"}
-              onSelect={(k) => choose(k, onToggleFacets)}
-            />
-          )}
         </DropdownMenu>
       )}
     </div>

@@ -17,6 +17,13 @@ pub(super) fn reopen_terminal_fd(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Re
     super::unix::open_terminal_path(Path::new(&path))
 }
 
+pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+    super::SupervisorSignals {
+        container_init: std::process::id() == 1,
+        ..Default::default()
+    }
+}
+
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.
 pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
     read_mount_points(Path::new("/proc/self/mountinfo"))

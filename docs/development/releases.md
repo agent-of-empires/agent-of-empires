@@ -4,7 +4,7 @@ Maintainer reference for how `agent-of-empires` ships: stable releases cut from 
 
 ## Stable releases
 
-`.github/workflows/release-plz.yml` runs [release-plz](https://release-plz.dev) on every push to `main`, daily, and on `workflow_dispatch`. It keeps one release PR open as a draft, branch `release-plz-*` and label `release`, that bumps `Cargo.toml` and `Cargo.lock` and prepends the new section to `CHANGELOG.md`. Each refresh force-pushes the PR and dismisses its approval, so mark it ready for review and approve it right before queueing. CI skips release PRs on `pull_request`; the merge queue runs the full suite on them. When it merges, release-plz pushes the `vX.Y.Z` tag on the PR's own squash commit with `RELEASE_TOKEN`, and the tag push starts `release.yml`. That workflow waits for `release` environment approval, builds the platform binaries through `build-binaries.yml`, publishes the GitHub release with the version's `CHANGELOG.md` section as its body, and publishes the ClawHub skill. `docker.yml` pushes the sandbox images for the same tag. If the `Tag release` job warns, the commits it lists merged after the PR's last refresh: they ship in the tag but are missing from `CHANGELOG.md`. Add the ones that need an entry (types `release-plz.toml` does not skip, and breaking commits) to that version's section in a follow-up PR and to the GitHub release notes.
+`.github/workflows/release-plz.yml` runs [release-plz](https://release-plz.dev) on every push to `main`, daily, and on `workflow_dispatch`. It keeps one release PR open as a draft, branch `release-plz-*` and label `release`, that bumps `Cargo.toml` and `Cargo.lock` and prepends the new section to `CHANGELOG.md`. Each refresh force-pushes the PR and dismisses its approval, so mark it ready for review and approve it right before queueing. CI skips release PRs on `pull_request`; the merge queue runs the full suite on them. When it merges, release-plz pushes the `vX.Y.Z` tag on the PR's own squash commit with `RELEASE_TOKEN`, and the tag push starts `release.yml`. That workflow runs `Deny advisories` (`cargo deny check advisories` on the tagged tree), waits for `release` environment approval, builds the platform binaries through `build-binaries.yml`, publishes the GitHub release, which waits for `Deny advisories`, with the version's `CHANGELOG.md` section as its body, and publishes the ClawHub skill. `docker.yml` pushes the sandbox images for the same tag. If the `Tag release` job warns, the commits it lists merged after the PR's last refresh: they ship in the tag but are missing from `CHANGELOG.md`. Add the ones that need an entry (types `release-plz.toml` does not skip, and breaking commits) to that version's section in a follow-up PR and to the GitHub release notes.
 
 In the merge queue, the `Release PR Up To Date` step of CI's `Quick checks` job fails the release PR if commits that need a changelog entry landed after its last refresh. The push that landed them refreshes the release PR (or dispatch `release-plz.yml`); re-approve it, then queue it again. It blocks only while `Quick checks` is a required status check in the `main` ruleset.
 
@@ -36,6 +36,8 @@ Dispatch the release workflow with the existing tag, subject to the same release
 gh workflow run release.yml -f tag=v1.18.0
 ```
 
+Dispatch skips `Deny advisories`: an old tag's `deny.toml` predates today's ignores and would fail it. For the same reason, dispatching the tag is how to release a new tag held by an advisory published after tagging; fix or ignore the advisory on `main` afterwards.
+
 The build checks out the requested tag and reads `[toolchain].channel` from its `rust-toolchain.toml`. Numeric pins are preserved. Historical tags using `stable` install the current stable compiler through the external setup action, without requiring helper files in the old tree. Such rebuilds do not reproduce the original compiler version.
 
 ## Versioning
@@ -46,6 +48,8 @@ Semver, from conventional commits since the last `v*` tag: `feat` is minor, anyt
 
 `.github/workflows/nightly.yml` runs daily, and on `workflow_dispatch`. It skips when `main` has not moved since the last nightly. Otherwise it builds `main` through `build-binaries.yml` with the version stamped as `X.Y.(Z+1)-nightly.YYYYMMDD`, where `X.Y.Z` is the version in `Cargo.toml`, publishes a GitHub prerelease tagged `nightly-YYYYMMDD`, pushes the sandbox images as `:nightly`, and deletes all but the newest `NIGHTLY_KEEP` nightlies with their tags. It does not need `release` environment approval and never publishes to ClawHub.
 
+The `arm64-tests` and `tmux-versions` jobs in the same file only run tests: linux arm64 lib, bins and seccomp staging tests, and the tmux module plus a live-input e2e subset on tmux 3.3a, 3.4 and 3.8. They ignore `NIGHTLY_ENABLED` and the skip check, publish nothing, and 3.3a (below the supported floor) is report-only.
+
 A nightly's release body carries the same grouped changelog bullets a stable release gets, which is what the in-app What's New dialog shows when a nightly update is applied. `.github/scripts/nightly-notes.py` renders them from the `[changelog]` rules in `release-plz.toml` (which commits are listed and in which group) between the previous `nightly-*` tag and the built commit, or the last stable tag for the first nightly. Its bullet shape copies that section's `body` template, so a template change is a change to both. Author handles are omitted, since they would need one API call per commit.
 
 The tag stays outside `v*` so `release.yml`, `docker.yml`'s tag trigger and release-plz ignore it, and the version sorts above the stable release it builds on. The update check follows the running binary's channel: stable builds only see stable releases and nightly builds only see nightlies. A nightly release's version is read from its name, `Agent of Empires vX.Y.Z-nightly.YYYYMMDD`, because its tag only carries the date.
@@ -54,7 +58,7 @@ Once a migration is merged to `main`, its number and behavior are frozen: nightl
 
 ### Enabling nightlies
 
-The workflow does nothing until the `NIGHTLY_ENABLED` repository variable is `true`. Stable clients up to v1.22.2 read the newest entry of the full release list, cannot parse a `nightly-*` tag as a version, and then report no update, so publishing a nightly hides every later stable release from them. Before turning nightlies on:
+The publish jobs do nothing until the `NIGHTLY_ENABLED` repository variable is `true`. Stable clients up to v1.22.2 read the newest entry of the full release list, cannot parse a `nightly-*` tag as a version, and then report no update, so publishing a nightly hides every later stable release from them. Before turning nightlies on:
 
 1. Ship a stable release with the channel-aware update check, and wait until most users have updated to it.
 2. Exclude `refs/tags/nightly-*` from the `Tags` ruleset, whose deletion rule otherwise makes the prune step fail.

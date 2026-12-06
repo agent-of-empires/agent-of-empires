@@ -280,9 +280,11 @@ pub struct CreateSessionBody {
     #[serde(default)]
     pub suggestion: Option<SuggestionOrigin>,
     pub profile: Option<String>,
-    /// Structured view requires an ACP-capable agent.
-    #[serde(default)]
-    pub view: crate::View,
+    /// An explicit view requires an ACP-capable agent. Omitted asks the Daemon for the
+    /// Agent's configured default view, which is terminal when that Agent cannot run
+    /// Structured view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<crate::View>,
     #[serde(default)]
     pub agent_name: Option<String>,
     #[serde(default)]
@@ -354,11 +356,17 @@ pub struct SetWorktreeNameBody {
     pub name: String,
     #[serde(default)]
     pub rename_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_profile: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorktreeEditOutcome {
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -392,7 +400,8 @@ pub struct AttachProjectOutcome {
     pub worker: AttachedWorkerOutcome,
 }
 
-/// Persisted group identity; empty paths and synthetic sidebar sections are invalid.
+/// A profile-scoped group path. A Session move can use an empty path to clear its group.
+/// Registry operations require an explicit path, not a synthetic sidebar section.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GroupLocation {
     pub profile: String,
@@ -1080,10 +1089,67 @@ pub struct UpdateUnreadBody {
     pub unread: bool,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum UpdateGroupBody {
+    /// Assign an implicit group without writing the group registry.
+    Assign { group: String },
+    /// Retain the destination in the registry after its last Session leaves.
+    /// The distinct payload makes older Daemons reject rather than assign implicitly.
+    Move {
+        destination: GroupLocation,
+        identifier: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for UpdateGroupBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Request {
+            // Decode `group` directly so legacy requests keep field-specific errors.
+            #[serde(default, deserialize_with = "present_group")]
+            group: Option<String>,
+            #[serde(flatten)]
+            move_fields: MoveFields,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum MoveFields {
+            Move {
+                destination: GroupLocation,
+                identifier: String,
+            },
+            Other {},
+        }
+
+        fn present_group<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<String>, D::Error> {
+            String::deserialize(deserializer).map(Some)
+        }
+
+        let Request { group, move_fields } = Request::deserialize(deserializer)?;
+        match (group, move_fields) {
+            (Some(group), _) => Ok(Self::Assign { group }),
+            (
+                None,
+                MoveFields::Move {
+                    destination,
+                    identifier,
+                },
+            ) => Ok(Self::Move {
+                destination,
+                identifier,
+            }),
+            (None, MoveFields::Other {}) => Err(serde::de::Error::missing_field("group")),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-pub struct UpdateGroupBody {
-    /// Empty means ungrouped; nonempty paths create an implicit group.
-    pub group: String,
+pub struct MoveSessionGroupOutcome {
+    pub previous_group: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1098,6 +1164,71 @@ pub struct UpdateDiffBaseBody {
     /// `diff_base_generation` equals this. Absent writes unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_generation: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetBaseBody {
+    pub profile: String,
+    pub identifier: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub selected_repo: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub base_branch: Option<String>,
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct SetBaseSelectionQuery {
+    #[serde(default)]
+    pub profile: String,
+    pub identifier: String,
+    pub repo: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SetBaseSelection {
+    pub profile: String,
+    pub session_id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub repo: Option<String>,
+    pub generation: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum SetBaseRefusal {
+    RepoNotApplicable,
+    UnknownRepo { available: Vec<String> },
+    RepoRequired { available: Vec<String> },
+    TargetChanged,
+    GenerationMismatch { expected: u64, actual: u64 },
+}
+
+impl SetBaseRefusal {
+    pub fn code(&self) -> crate::ApiErrorCode {
+        match self {
+            Self::RepoNotApplicable | Self::UnknownRepo { .. } | Self::RepoRequired { .. } => {
+                crate::ApiErrorCode::SetBaseRepoRefused
+            }
+            Self::TargetChanged | Self::GenerationMismatch { .. } => {
+                crate::ApiErrorCode::DiffBaseSuperseded
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SetBaseOutcome {
+    pub session_id: String,
+    pub title: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub repo: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub base_branch: Option<String>,
+    pub generation: u64,
 }
 
 /// Missing fields preserve overrides; null restores inherited defaults.
@@ -1391,6 +1522,10 @@ pub struct SessionResponse {
     /// session has no alias of its own.
     #[serde(default)]
     pub detect_as: String,
+    /// The agent's mode as its detection manifest reads it off the screen, such as Claude
+    /// Code's "auto mode on". Absent when the agent has no mode line or it isn't on screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_mode: Option<String>,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -1830,9 +1965,10 @@ mod tests {
         assert_eq!(row.view, crate::View::Terminal);
         assert_eq!(row.acp_worker_state, AcpWorkerState::Absent);
         assert_eq!(row.acp_worker_start, None);
-        assert!(!serde_json::to_string(&row)
-            .unwrap()
-            .contains("acp_worker_start"));
+        assert_eq!(row.agent_mode, None);
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(!json.contains("acp_worker_start"));
+        assert!(!json.contains("agent_mode"));
         assert!(!row.cleanup_defaults.delete_to_trash);
         assert!(row.workspace_repos.is_empty());
         assert_eq!(row.context_resume, None);

@@ -238,4 +238,62 @@ done
         );
         let _ = client.shutdown().await;
     }
+
+    /// A refused prompt hands back what the user typed, never the default
+    /// instructions the agent was sent with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejected_prompt_returns_the_original_text() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (script, capture) = write_compacting_fake_agent(tmp.path());
+        let mut config = reset_fake_spawn_config(&script, tmp.path());
+        config.spec.description = "scripted compacting fake".into();
+        let mut client = AcpClient::spawn(config, AcpSessionId("original-text".into()))
+            .await
+            .expect("spawn scripted fake agent");
+
+        client
+            .send_prompt_as("Be terse.\n\n/compact", "/compact", &[])
+            .await
+            .expect("send /compact");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, client.next_event())
+                .await
+                .expect("timed out waiting for the compaction to start")
+                .expect("event channel closed");
+            if matches!(&ev, Event::ConversationCompactionStarted) {
+                break;
+            }
+        }
+        client
+            .send_prompt_as(
+                "Be terse.\n\nalso check the tests",
+                "also check the tests",
+                &[],
+            )
+            .await
+            .expect("send follow-up");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, client.next_event())
+                .await
+                .expect("timed out waiting for PromptRejected")
+                .expect("event channel closed");
+            if let Event::PromptRejected { text, .. } = &ev {
+                assert_eq!(text, "also check the tests");
+                std::fs::write(tmp.path().join("capture.ndjson.prompt-release"), "release")
+                    .unwrap();
+                break;
+            }
+        }
+        let wire = std::fs::read_to_string(&capture).expect("read capture");
+        assert!(
+            wire.contains("Be terse.\\n\\n/compact"),
+            "the agent still receives the instructions;\nwire capture:\n{wire}"
+        );
+        let _ = client.shutdown().await;
+    }
 }

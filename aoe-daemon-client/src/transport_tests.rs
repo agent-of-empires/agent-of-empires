@@ -397,7 +397,7 @@ async fn local_create_hook_refusal_times_out_while_reading_the_body() {
         ERROR_CODE_HEADER,
         HeaderValue::from_static(ApiErrorCode::CreateHookFailed.as_str()),
     );
-    let read = client.check_response(response, true, None);
+    let read = client.check_response(response, true, None, false);
     tokio::pin!(read);
     assert!(futures_util::poll!(&mut read).is_pending());
     assert!(

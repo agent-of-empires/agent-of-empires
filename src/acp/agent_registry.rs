@@ -285,7 +285,7 @@ mod tests {
             ..Default::default()
         };
         let acp = crate::session::config::AcpConfig {
-            default_agent: "opencode".into(),
+            default_agent: Some("opencode".into()),
             ..Default::default()
         };
 

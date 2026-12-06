@@ -14,11 +14,19 @@ pub enum ApiErrorCode {
     CityhallMode,
     LocalPluginSourceRequired,
     PluginPreviewFailed,
+    /// A reserved-namespace plugin id that the featured index does not list.
+    PluginReservedNamespace,
+    /// A reserved-namespace candidate whose version this build has not pinned.
+    PluginVersionUnpinned,
+    /// A pinned version whose fetched tree hash is not the attested one.
+    PluginTreeHashMismatch,
     PluginJobActive,
     PluginAlreadyInstalled,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
+    /// A conditional mutation no longer identifies its selected target.
+    StaleTarget,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
@@ -51,12 +59,20 @@ pub enum ApiErrorCode {
     /// A Group created with `sessions` must name at least one Session.
     GroupSessionsRequired,
     SessionNotRunning,
+    SessionRunning,
+    DuplicateSession,
+    WorktreeTied,
+    WorktreeNotManaged,
+    WorktreeNameUnchanged,
+    WorktreeEditConflict,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
     SessionArchived,
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
     DiffBaseSuperseded,
+    SetBaseRepoRefused,
+    SetBaseSelectionRefused,
     AccountSwapUnavailable,
     /// A sandboxed Session cannot switch to an agent that only runs on the host.
     HostOnlyAgentInSandbox,
@@ -91,11 +107,15 @@ impl ApiErrorCode {
             Self::CityhallMode => "cityhall_mode",
             Self::LocalPluginSourceRequired => "local_plugin_source_required",
             Self::PluginPreviewFailed => "preview_failed",
+            Self::PluginReservedNamespace => "plugin_reserved_namespace",
+            Self::PluginVersionUnpinned => "plugin_version_unpinned",
+            Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
+            Self::StaleTarget => "stale_target",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
             Self::StartFailed => "start_failed",
@@ -124,10 +144,18 @@ impl ApiErrorCode {
             Self::GroupNotEmpty => "group_not_empty",
             Self::GroupSessionsRequired => "group_sessions_required",
             Self::SessionNotRunning => "session_not_running",
+            Self::SessionRunning => "session_running",
+            Self::DuplicateSession => "duplicate_session",
+            Self::WorktreeTied => "tied",
+            Self::WorktreeNotManaged => "worktree_not_managed",
+            Self::WorktreeNameUnchanged => "worktree_name_unchanged",
+            Self::WorktreeEditConflict => "worktree_edit_failed",
             Self::InputLineBusy => "input_line_busy",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
+            Self::SetBaseRepoRefused => "set_base_repo_refused",
+            Self::SetBaseSelectionRefused => "set_base_selection_refused",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::HostOnlyAgentInSandbox => "host_only_agent_in_sandbox",
             Self::HostOnlyAgentWorkerStopped => "host_only_agent_worker_stopped",
@@ -160,6 +188,7 @@ impl ApiErrorCode {
             Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
+            | Self::StaleTarget
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
@@ -177,6 +206,10 @@ impl ApiErrorCode {
             | Self::PluginAlreadyInstalled
             | Self::GroupNotEmpty
             | Self::SessionNotRunning
+            | Self::SessionRunning
+            | Self::DuplicateSession
+            | Self::WorktreeTied
+            | Self::WorktreeEditConflict
             | Self::InputLineBusy
             | Self::SessionArchived
             | Self::SessionTrashed
@@ -200,14 +233,23 @@ impl ApiErrorCode {
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::WorktreeNotManaged
+            | Self::WorktreeNameUnchanged
+            | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
             | Self::UnknownAgent
             | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
-            Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
+            Self::SmartRenameFailed
+            | Self::PluginPreviewFailed
+            | Self::PluginReservedNamespace
+            | Self::PluginVersionUnpinned
+            | Self::PluginTreeHashMismatch => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::PinSelectionRefused => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::OutcomeUnconfirmed => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
@@ -250,11 +292,15 @@ impl ApiErrorCode {
             b"cityhall_mode" => Self::CityhallMode,
             b"local_plugin_source_required" => Self::LocalPluginSourceRequired,
             b"preview_failed" => Self::PluginPreviewFailed,
+            b"plugin_reserved_namespace" => Self::PluginReservedNamespace,
+            b"plugin_version_unpinned" => Self::PluginVersionUnpinned,
+            b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
+            b"stale_target" => Self::StaleTarget,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"tls_required" => Self::TlsRequired,
@@ -283,10 +329,18 @@ impl ApiErrorCode {
             b"group_not_empty" => Self::GroupNotEmpty,
             b"group_sessions_required" => Self::GroupSessionsRequired,
             b"session_not_running" => Self::SessionNotRunning,
+            b"session_running" => Self::SessionRunning,
+            b"duplicate_session" => Self::DuplicateSession,
+            b"tied" => Self::WorktreeTied,
+            b"worktree_not_managed" => Self::WorktreeNotManaged,
+            b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
+            b"worktree_edit_failed" => Self::WorktreeEditConflict,
             b"input_line_busy" => Self::InputLineBusy,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
+            b"set_base_repo_refused" => Self::SetBaseRepoRefused,
+            b"set_base_selection_refused" => Self::SetBaseSelectionRefused,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"host_only_agent_in_sandbox" => Self::HostOnlyAgentInSandbox,
             b"host_only_agent_worker_stopped" => Self::HostOnlyAgentWorkerStopped,
@@ -585,6 +639,12 @@ mod tests {
             ),
             (
                 StatusCode::CONFLICT,
+                "stale_target",
+                false,
+                Some(ApiErrorCode::StaleTarget),
+            ),
+            (
+                StatusCode::CONFLICT,
                 "session_not_running",
                 false,
                 Some(ApiErrorCode::SessionNotRunning),
@@ -661,6 +721,25 @@ mod tests {
                 Some(ApiErrorCode::PluginPreviewFailed),
             ),
             (StatusCode::CONFLICT, "preview_failed", false, None),
+            (
+                StatusCode::BAD_GATEWAY,
+                "plugin_reserved_namespace",
+                false,
+                Some(ApiErrorCode::PluginReservedNamespace),
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "plugin_version_unpinned",
+                false,
+                Some(ApiErrorCode::PluginVersionUnpinned),
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "plugin_tree_hash_mismatch",
+                false,
+                Some(ApiErrorCode::PluginTreeHashMismatch),
+            ),
+            (StatusCode::CONFLICT, "plugin_version_unpinned", false, None),
             (
                 StatusCode::CONFLICT,
                 "plugin_job_active",
@@ -869,11 +948,15 @@ mod tests {
             CityhallMode,
             LocalPluginSourceRequired,
             PluginPreviewFailed,
+            PluginReservedNamespace,
+            PluginVersionUnpinned,
+            PluginTreeHashMismatch,
             PluginJobActive,
             PluginAlreadyInstalled,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
+            StaleTarget,
             ProfileMismatch,
             PendingTargetGone,
             StartFailed,
@@ -906,6 +989,8 @@ mod tests {
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
+            SetBaseRepoRefused,
+            SetBaseSelectionRefused,
             AccountSwapUnavailable,
             ModelPinned,
             UnknownAgent,
@@ -921,6 +1006,12 @@ mod tests {
             ProviderRejected,
             ProviderQueueFull,
             WorktreeRestoreFailed,
+            SessionRunning,
+            DuplicateSession,
+            WorktreeTied,
+            WorktreeNotManaged,
+            WorktreeNameUnchanged,
+            WorktreeEditConflict,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
             InvalidSnoozeDuration,

@@ -265,7 +265,7 @@ mod tests {
     #[serial_test::serial]
     fn test_ensure_pane_ready_alive_pane_is_noop() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -288,10 +288,10 @@ mod tests {
                 "60",
             ])
             .status();
-        if !created.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("tmux new-session failed; skipping");
-            return;
-        }
+        assert!(
+            created.map(|s| s.success()).unwrap_or(false),
+            "tmux new-session failed"
+        );
         crate::tmux::refresh_session_cache();
 
         inst.status = Status::Running;

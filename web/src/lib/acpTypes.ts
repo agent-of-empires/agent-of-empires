@@ -317,6 +317,7 @@ export type AcpEvent =
         todos: Array<{ id: string; text: string; completed: boolean }>;
       };
     }
+  | { SessionTitleSuggested: { title: string } }
   | { ToolCallStarted: { tool_call: ToolCall } }
   | {
       ToolCallCompleted: {
@@ -362,6 +363,7 @@ export type AcpEvent =
   | "SessionCleared"
   | "ConversationCompactionStarted"
   | "ConversationCompacted"
+  | "ConversationCompactionFailed"
   | { ConversationCompactionSummary: { compaction_id: string; text: string } }
   | { DiffEmitted: { diff: DiffPreview } }
   | "ThinkingStarted"
@@ -487,7 +489,8 @@ export type AcpEvent =
   | { WorkflowRunFinished: { run_id: string } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
   | { AgentSwitched: { from: string; to: string; reason: string } }
-  | { ConversationSummary: { text: string; summarized_until_seq: number } };
+  | { ConversationSummary: { text: string; summarized_until_seq: number } }
+  | { TurnStarted: { generation: number; ordinal: number } };
 
 export interface PromptAttachmentRefWire {
   id: string;
@@ -569,6 +572,8 @@ export interface ReducedState {
   /** Absent means no loss. */
   integration_lost?: IntegrationLostReason | null;
   turn_active: boolean;
+  /** Seq of the live turn's `TurnStarted` event, the `if_turn_seq` of a conditional cancel or stop; absent when idle. */
+  turn_seq?: number | null;
   cancelling: boolean;
   compacting: boolean;
   /** Absent on a daemon that predates session notices. */

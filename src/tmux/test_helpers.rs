@@ -168,7 +168,7 @@ pub(crate) fn tmux_available() -> bool {
 macro_rules! require_tmux {
     () => {
         if !$crate::tmux::test_helpers::tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
     };

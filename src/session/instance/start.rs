@@ -715,6 +715,13 @@ impl Instance {
         self.capture_poller.clear();
         if !self.is_sandboxed() {
             self.with_hook_agent(|this, agent| this.install_agent_status_hooks(agent));
+            // A plugin-declared tool's extension ships with the plugin, so core
+            // installs no hook file that would mark it launched.
+            if self.resolved_capture_backend()
+                == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+            {
+                self.identity_publisher_launched = true;
+            }
         }
         self.report_store_override(prepared.execution.as_ref());
         let canonicalized = prepared.canonical_conversation.is_some();
@@ -934,6 +941,11 @@ impl Instance {
         self.sandbox_launch = prepared.sandbox_launch.take();
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
+            let container_cwd = execution
+                .inputs
+                .container
+                .is_some()
+                .then(|| execution.inputs.cwd.to_string_lossy().into_owned());
             self.active_execution = Some(ActiveExecution {
                 launch_id: execution.inputs.launch_id,
                 binding: execution.binding.clone(),
@@ -941,6 +953,7 @@ impl Instance {
                     .capture
                     .or_else(|| omp_capture_metadata.cloned().map(CaptureContext::Omp)),
                 container: execution.inputs.container,
+                container_cwd: container_cwd.clone(),
             });
 
             debug_assert!(
@@ -979,7 +992,10 @@ impl Instance {
                         transcript_path: None,
                     });
                 if matches!(prepared.expected_conversation.intent, ResumeIntent::Default)
-                    && super::execution::transcript_confirms_reserved_claude_conversation(&binding)
+                    && super::execution::transcript_confirms_reserved_claude_conversation(
+                        &binding,
+                        container_cwd.as_deref(),
+                    )
                 {
                     binding.provenance = ConversationProvenance::Observed;
                 }
@@ -1438,6 +1454,7 @@ mod tests {
             only_pane_id, pane_field, tmux_available, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -1601,9 +1618,11 @@ mod tests {
             return;
         }
         let Ok(python) = which::which("python3") else {
+            crate::test_require::skip_or_fail("python3 not available");
             return;
         };
         if which::which("tmux").is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, tool_instance};

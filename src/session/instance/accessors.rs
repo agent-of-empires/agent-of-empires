@@ -23,6 +23,7 @@ impl Instance {
             terminal_scopes: Some(Vec::new()),
             last_auto_title: None,
             first_launch_names_agent: false,
+            default_instructions_sent: false,
             sort_index: None,
             smart_rename_attempted: false,
             project_path: project_path.to_string(),
@@ -107,6 +108,7 @@ impl Instance {
             ever_confirmed_present: false,
             unknown_since: None,
             detection: DetectionState::default(),
+            agent_mode: None,
             pending_host_env: Vec::new(),
             launch_admission: None,
             before_start_minted_for_launch: false,
@@ -679,6 +681,20 @@ impl Instance {
         let Some(active) = &self.active_execution else {
             return self.resolved_session_support();
         };
+        // A launch the declaration captured through the hook sidecar is described
+        // by that declaration, even where the tool name also carries a built-in
+        // capture: a declaration for `omp` hides the bundled definition from
+        // listings, so resolution took the declared path and recording the
+        // bundled one here would leave the sidecar unread. A launch that captured
+        // any other way keeps the backend it ran under.
+        let hook_sidecar_launch = active.binding.agent == self.tool
+            && matches!(active.capture, Some(CaptureContext::Hooks(_)));
+        if let Some(declared) = hook_sidecar_launch
+            .then(|| self.declared_session_support(active.container.is_some()))
+            .flatten()
+        {
+            return Some(declared);
+        }
         let Some(native) = crate::agents::native_definition(&active.binding.agent) else {
             if active.binding.agent != self.tool {
                 return None;
@@ -1389,6 +1405,7 @@ replies = true
             },
             capture: None,
             container: None,
+            container_cwd: None,
         });
 
         let (capture, context) = instance
@@ -2098,6 +2115,7 @@ replies = true
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         sandboxed.agent_session_binding = Some(legacy());
         assert!(!sandboxed.attest_launch_default_store(Some(&observed)));
