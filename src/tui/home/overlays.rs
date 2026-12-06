@@ -52,6 +52,9 @@ impl HomeView {
             }
         }
         changed |= self.tick_sandbox_login();
+        if let Some(dialog) = &mut self.mcp_login_dialog {
+            changed |= dialog.tick();
+        }
 
         // Poll the skills manager's in-flight share.
         if let Some(dialog) = &mut self.skills_manager_dialog {
@@ -113,6 +116,7 @@ impl HomeView {
             || self.rename_dialog.is_some()
             || self.worktree_name_dialog.is_some()
             || self.sandbox_login_dialog.is_some()
+            || self.mcp_login_dialog.is_some()
             || self.new_group_dialog.is_some()
             || self.restart_dialog.is_some()
             || self.context_menu.is_some()

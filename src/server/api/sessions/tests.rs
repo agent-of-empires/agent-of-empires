@@ -5803,6 +5803,114 @@ fn parent_row_with_id(
 }
 
 #[test]
+fn a_fork_from_child_takes_the_elected_parents_mcp_toggles() {
+    let toggles = |key: &str| -> crate::session::mcp::mcp_toggle::McpToggles {
+        [(key.to_string(), false)].into()
+    };
+    let binding = qualified_parent_binding();
+    let mut terminal = crate::session::Instance::new("terminal parent", "/tmp");
+    terminal.agent_session_id = Some(binding.session_id.clone());
+    terminal.agent_session_binding = Some(binding);
+    terminal.mcp_toggles = toggles("docs");
+    let mut structured = vec![
+        crate::session::Instance::new("other", "/tmp"),
+        crate::session::Instance::new("structured parent", "/tmp"),
+    ];
+    structured[0].acp_session_id = Some("other-acp".into());
+    structured[0].mcp_toggles = toggles("other");
+    structured[1].acp_session_id = Some("parent-acp".into());
+    structured[1].mcp_toggles = toggles("git");
+
+    assert_eq!(
+        create::fork_from_parent_toggles("parent-uuid", false, &[terminal]),
+        toggles("docs")
+    );
+    assert_eq!(
+        create::fork_from_parent_toggles("parent-acp", true, &structured),
+        toggles("git")
+    );
+    assert!(create::fork_from_parent_toggles("missing", true, &structured).is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_forked_session_copies_its_parents_mcp_toggles() -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let _adapters = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let project = tempfile::tempdir()?;
+    let mut parent = Instance::new("toggled parent", project.path().to_str().unwrap());
+    parent.source_profile = "fork-toggles".into();
+    parent.tool = "claude".into();
+    parent.view = crate::session::View::Structured;
+    parent.status = Status::Stopped;
+    parent.acp_session_id = Some("11111111-1111-4111-8111-111111111111".into());
+    parent.mcp_toggles = [("docs".to_string(), false)].into();
+    let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        vec![parent.clone()],
+        launcher,
+    );
+    let storage = Storage::new("fork-toggles", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(parent.clone());
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    let mut panes = Vec::new();
+    let mut guarded = std::collections::HashSet::from([parent.id.clone()]);
+    for (title, fork) in [
+        ("forked child", Some(parent.id.clone())),
+        ("plain child", None),
+    ] {
+        let response = create_session(
+            State(state.clone()),
+            axum::extract::Query(create::CreateSessionQuery { wait: None }),
+            None,
+            None,
+            axum::http::HeaderMap::new(),
+            Ok(Json(create_body_from_json(serde_json::json!({
+                "title": title, "path": project.path(), "profile": "fork-toggles",
+                "tool": "claude", "view": "structured", "fork_session_id": fork,
+            })))),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        for instance in storage.load()? {
+            if guarded.insert(instance.id.clone()) {
+                panes.push(crate::tmux::test_helpers::TmuxTestSession::from_name(
+                    crate::tmux::Session::generate_name(&instance.id, &instance.title),
+                ));
+            }
+        }
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{title}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    let rows = storage.load()?;
+    let stored = |title: &str| {
+        rows.iter()
+            .find(|row| row.title == title)
+            .map(|row| row.mcp_toggles.clone())
+            .expect("created row is stored")
+    };
+    assert_eq!(stored("forked child"), parent.mcp_toggles);
+    assert!(stored("plain child").is_empty());
+    Ok(())
+}
+
+#[test]
 fn fork_seed_and_structured_fork_guard_agree_per_agent() {
     {
         let parent_binding = qualified_parent_binding();

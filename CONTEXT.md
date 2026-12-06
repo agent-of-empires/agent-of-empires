@@ -117,6 +117,15 @@ _Avoid_: workspace, separate workspace
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
 _Avoid_: substrate for tmux vs acp (that axis is Terminal view vs Structured view)
 
+### MCP servers
+
+**MCP toggle**:
+A per-key on or off switch for an AoE-owned MCP server: one from the global or Profile `mcp.json`, one a plugin serves, or the built-in `aoe` server. Toggles are stored sparsely at four layers, and the first layer that has an entry for a key decides: Session, then Project, then Profile, then global, else on. A same-name server from the agent's own config or a repository `.mcp.json` is not AoE-owned and is not switched. A layer that cannot be read leaves undecided servers off.
+_Avoid_: disable list, MCP enabled (that is the `mcp.enabled` setting, which turns the daemon's `/mcp` endpoint on)
+
+**Unknown server**:
+A stored MCP toggle whose key matches no current server. It is kept, never pruned, and offers a remove action.
+
 ### Agents
 
 **Agent**:

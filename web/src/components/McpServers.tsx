@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchMcpServers,
   resolveMcpConflict,
@@ -7,16 +7,28 @@ import {
   createMcpServer,
   updateMcpServer,
   deleteMcpServer,
+  fetchMcpLogins,
+  type McpLoginSummary,
   type McpServerInput,
   type McpServersResponse,
   type McpServerView,
   type McpConflictView,
+  type McpToggleList,
+  type McpToggleRow,
 } from "../lib/api";
 import { BACKDROP, BUTTON_GHOST, BUTTON_PRIMARY, BUTTON_SECONDARY, CARD, DIALOG } from "../lib/surfaces";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 import { BUTTON_DANGER_GHOST_SM, BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM, ROWS } from "../lib/surfaces";
 import { Notice, PanelMessage, SectionHeading } from "./panelParts";
 import { McpServerForm } from "./McpServerForm";
+import { McpToggleChoices, McpToggleNotices, McpToggleState, McpUnlistedToggles } from "./McpToggles";
+import { McpLoginState } from "./McpLogin";
+import { useMcpToggles } from "../hooks/useMcpToggles";
+import { loginFor, showsLoginState } from "../lib/mcpLogin";
+
+const GLOBAL_SCOPE = { layer: "global" } as const;
+const SETTLE_MS = 1500;
+const SETTLE_TRIES = 5;
 
 /** One-line redacted connection detail: command/args or url, plus secret NAMES. */
 function detail(s: McpServerView): string {
@@ -28,43 +40,65 @@ function detail(s: McpServerView): string {
   return base;
 }
 
+const ownsToggle = (provenance: string) => provenance === "global" || provenance.startsWith("profile:");
+
 function ServerRow({
   s,
+  off,
   busy,
+  toggle,
+  ownToggle,
+  locked,
+  onToggle,
   onEdit,
   onDelete,
+  children,
 }: {
   s: McpServerView;
+  off: boolean;
   busy: boolean;
+  toggle?: McpToggleRow;
+  ownToggle?: McpToggleRow;
+  locked: boolean;
+  onToggle?: (enabled: boolean | null) => void;
   onEdit?: () => void;
   onDelete?: () => void;
+  children?: React.ReactNode;
 }) {
   return (
-    <div className="py-3">
-      <div className="flex items-center gap-2">
+    <div data-testid="mcp-server-row" data-mcp-key={s.name} className="py-3">
+      <div className="flex flex-wrap items-center gap-2">
         <span className="text-[15px] md:text-sm font-medium text-text-primary">{s.name}</span>
         <span className="font-mono text-[11px] text-text-muted">({s.transport})</span>
         <ProvenanceBadge label={s.provenance} />
-        {onEdit && onDelete && (
-          <span className="ml-auto flex gap-1">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onEdit}
-              aria-label={`edit ${s.name}`}
-              className={BUTTON_SECONDARY_SM}
-            >
-              Edit
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onDelete}
-              aria-label={`delete ${s.name}`}
-              className={BUTTON_DANGER_GHOST_SM}
-            >
-              Delete
-            </button>
+        {off && <ProvenanceBadge label="Off" tone="primary" />}
+        {((toggle && onToggle) || (onEdit && onDelete)) && (
+          <span className="ml-auto flex items-center gap-1">
+            {toggle && onToggle && (
+              <McpToggleChoices row={ownToggle ?? toggle} layer="global" busy={busy || locked} onPick={onToggle} />
+            )}
+            {onEdit && onDelete && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onEdit}
+                  aria-label={`edit ${s.name}`}
+                  className={BUTTON_SECONDARY_SM}
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onDelete}
+                  aria-label={`delete ${s.name}`}
+                  className={BUTTON_DANGER_GHOST_SM}
+                >
+                  Delete
+                </button>
+              </>
+            )}
           </span>
         )}
       </div>
@@ -72,6 +106,12 @@ function ServerRow({
       {s.shadowed && s.shadowed.length > 0 && (
         <p className="mt-0.5 text-[12px] text-text-dim">shadows: {s.shadowed.join(", ")}</p>
       )}
+      {toggle && (
+        <div className="mt-0.5">
+          <McpToggleState row={toggle} layer="global" />
+        </div>
+      )}
+      {children}
     </div>
   );
 }
@@ -136,23 +176,96 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   const [notice, setNotice] = useState<string | null>(null);
   const [form, setForm] = useState<{ server?: McpServerView } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [logins, setLogins] = useState<McpLoginSummary[]>([]);
+  const latestLoad = useRef(0);
+  const toggles = useMcpToggles(
+    GLOBAL_SCOPE,
+    data?.profile ? { layer: "profile", profile: data.profile } : GLOBAL_SCOPE,
+  );
 
-  const load = useCallback(async () => {
-    const result = await fetchMcpServers();
-    if (result === null) {
-      setError(true);
-    } else {
-      setError(false);
-      setData(result);
+  const own = useMcpToggles(GLOBAL_SCOPE, GLOBAL_SCOPE, !data?.profile);
+  const ownList = data?.profile ? own.list : toggles.list;
+  const globalLocked = !!data?.profile && own.list === null;
+  const refocus = useRef<string | null>(null);
+
+  const { reload: reloadToggles } = toggles;
+  const { reload: reloadOwn } = own;
+
+  const loadServers = useCallback(async (refresh = false) => {
+    const request = ++latestLoad.current;
+    const loginsDone = fetchMcpLogins().then((loginList) => {
+      if (request === latestLoad.current) setLogins(loginList ?? []);
+    });
+    const result = await fetchMcpServers(undefined, refresh);
+    if (request === latestLoad.current) {
+      if (result === null) {
+        setError(true);
+      } else {
+        setError(false);
+        setData(result);
+      }
     }
+    await loginsDone;
   }, []);
 
   useEffect(() => {
-    const first = setTimeout(load, 0);
+    const first = setTimeout(loadServers, 0);
     return () => clearTimeout(first);
-  }, [load]);
+  }, [loadServers]);
+
+  const load = useCallback(
+    async (refresh = false) => {
+      reloadToggles();
+      reloadOwn();
+      await loadServers(refresh);
+    },
+    [reloadToggles, reloadOwn, loadServers],
+  );
+
+  const [settling, setSettling] = useState(0);
+  const checking = [...(data?.effective ?? []), ...(data?.disabled ?? [])].some(
+    (s) => s.loginSupportReason === "pending",
+  );
+  useEffect(() => {
+    if (!checking || settling >= SETTLE_TRIES) return;
+    const timer = setTimeout(() => {
+      setSettling((tries) => tries + 1);
+      void load();
+    }, SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [checking, settling, load]);
 
   const agent = data?.agent ?? "";
+
+  const onToggle = async (key: string, enabled: boolean | null) => {
+    refocus.current = key;
+    await toggles.pick(key, enabled);
+    reloadOwn();
+    await loadServers();
+  };
+
+  useEffect(() => {
+    const key = refocus.current;
+    if (key === null || toggles.busy) return;
+    const active = document.activeElement;
+    if (active && active !== document.body) {
+      refocus.current = null;
+      return;
+    }
+    const row = Array.from(document.querySelectorAll<HTMLElement>("[data-mcp-key]")).find(
+      (el) => el.dataset.mcpKey === key,
+    );
+    const target = row?.querySelector<HTMLElement>("[aria-pressed=true]");
+    if (target) {
+      target.focus();
+      refocus.current = null;
+    }
+  }, [data, toggles.list, toggles.busy]);
+
+  const rowFor = (list: McpToggleList | null, s: McpServerView) =>
+    ownsToggle(s.provenance)
+      ? list?.rows.find((row) => row.key === s.name && row.plugin_id === null && !row.unknown)
+      : undefined;
 
   const onResolve = async (winner: "aoe" | "native") => {
     if (!active) return;
@@ -217,16 +330,43 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     await load();
   };
 
-  if (error || data === null) {
+  if (data === null || error) {
     return (
-      <div>
-        <SectionHeading title="MCP Servers" />
-        <PanelMessage tone={error ? "error" : "dim"} className="px-1">
-          {error ? "Could not load MCP servers" : "Loading..."}
-        </PanelMessage>
+      <div className="space-y-6">
+        <div>
+          <SectionHeading title="MCP Servers" />
+          <PanelMessage tone={error ? "error" : "dim"} className="px-1">
+            {error ? "Could not load MCP servers" : "Loading..."}
+          </PanelMessage>
+        </div>
+        {error && (
+          <>
+            {toggles.notice && (
+              <PanelMessage tone="warning" role="status" className="px-1 mb-2">
+                {toggles.notice}
+              </PanelMessage>
+            )}
+            <McpToggleNotices toggles={toggles} />
+            <McpUnlistedToggles
+              toggles={{ ...toggles, busy: toggles.busy || globalLocked, pick: onToggle }}
+              own={ownList}
+              readOnly={readOnly}
+            />
+          </>
+        )}
       </div>
     );
   }
+
+  const servers = [
+    ...data.effective.map((s) => ({ s, off: false })),
+    ...data.disabled.map((s) => ({ s, off: true })),
+  ].map((entry) => ({
+    ...entry,
+    toggle: rowFor(toggles.list, entry.s),
+    ownToggle: rowFor(ownList, entry.s),
+  }));
+  const repeated = new Set(servers.map(({ s }) => s.name)).size !== servers.length;
 
   return (
     <div data-testid="mcp-panel" className="space-y-6">
@@ -241,9 +381,23 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
           }
         />
 
-        {notice && (
-          <PanelMessage tone="warning" role="status" className="px-1 mb-2">
-            {notice}
+        {[notice, toggles.notice].map(
+          (message, i) =>
+            message && (
+              <PanelMessage key={i} tone="warning" role="status" className="px-1 mb-2">
+                {message}
+              </PanelMessage>
+            ),
+        )}
+
+        <McpToggleNotices toggles={toggles} />
+
+        {globalLocked && own.failed && (
+          <PanelMessage tone="error" role="alert" testId="mcp-own-toggles-failed" className="px-1 mb-2">
+            Could not load the global toggle choices, so they are locked.{" "}
+            <button type="button" onClick={reloadOwn} className="underline cursor-pointer">
+              Retry
+            </button>
           </PanelMessage>
         )}
 
@@ -275,19 +429,24 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
           </Notice>
         )}
 
-        {data.effective.length === 0 ? (
+        {data.effective.length === 0 && data.disabled.length === 0 ? (
           <div className={`${CARD} py-3`}>
             <PanelMessage>No servers forwarded.</PanelMessage>
           </div>
         ) : (
           <div className={`${CARD} ${ROWS}`}>
-            {data.effective.map((s) => {
+            {servers.map(({ s, off, toggle, ownToggle }) => {
               const owned = !readOnly && s.provenance === "global";
               return (
                 <ServerRow
-                  key={s.name}
+                  key={repeated ? `${off ? "off" : "on"}:${s.name}` : s.name}
                   s={s}
-                  busy={busy}
+                  off={off}
+                  busy={busy || toggles.busy}
+                  toggle={toggle}
+                  ownToggle={ownToggle}
+                  locked={globalLocked}
+                  onToggle={toggle && !readOnly ? (enabled) => void onToggle(toggle.key, enabled) : undefined}
                   onEdit={
                     owned
                       ? () => {
@@ -297,7 +456,17 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
                       : undefined
                   }
                   onDelete={owned ? () => onDelete(s.name) : undefined}
-                />
+                >
+                  {showsLoginState(s) && (
+                    <McpLoginState
+                      server={s}
+                      login={loginFor(s, logins)}
+                      readOnly={readOnly}
+                      onChanged={() => void load()}
+                      onRecheck={() => load(true)}
+                    />
+                  )}
+                </ServerRow>
               );
             })}
           </div>
@@ -316,6 +485,12 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
           </button>
         )}
       </div>
+
+      <McpUnlistedToggles
+        toggles={{ ...toggles, busy: toggles.busy || globalLocked, pick: onToggle }}
+        own={ownList}
+        readOnly={readOnly}
+      />
 
       {data.keptOnRemoval.length > 0 && (
         <div data-testid="mcp-kept">

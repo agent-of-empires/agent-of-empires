@@ -432,6 +432,7 @@ pub struct HomeView {
     pub(super) sandbox_login_clock: super::sandbox_login_poller::QuitClock,
     /// What the open dialog logs in, resolved once when it opened.
     pub(super) sandbox_login_selection: Option<sandbox_login::LoginSelection>,
+    pub(super) mcp_login_dialog: Option<super::dialogs::McpLoginDialog>,
     pub(super) command_palette: Option<CommandPaletteDialog>,
     pub(super) serve_view: Option<ServeView>,
     pub(super) serve_jobs: super::dialogs::ServeJobs,
