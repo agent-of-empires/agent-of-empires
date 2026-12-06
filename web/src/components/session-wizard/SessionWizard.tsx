@@ -836,7 +836,7 @@ export function SessionWizard({
   // The Session the running create opened, which the wizard no longer waits on.
   const openedIdRef = useRef<string | null>(null);
   // The request in flight, remembered once the Daemon names its Session: it has launched by then.
-  const sendingRef = useRef<{ body: CreateSessionRequest; tool: string } | null>(null);
+  const sendingRef = useRef<{ body: CreateSessionRequest; tool: string; remembered?: boolean } | null>(null);
   const rememberLaunch = (body: CreateSessionRequest, tool: string) => {
     if (isAcpCapable(agents.find((a) => a.name === tool)?.acp_capable)) safeSetItem(LAST_USED_TOOL_KEY, tool);
     safeSetItem(LAST_USED_INSTRUCTION_KEY, body.custom_instruction ?? "");
@@ -846,7 +846,10 @@ export function SessionWizard({
   const openCreating = (id: string, key: string) => {
     // A naming answer that lands after the create settled would register an entry nothing removes.
     if (!onOpenCreating || backgroundRef.current || unmountedRef.current || progressKeyRef.current !== key) return;
-    if (sendingRef.current) rememberLaunch(sendingRef.current.body, sendingRef.current.tool);
+    if (sendingRef.current) {
+      rememberLaunch(sendingRef.current.body, sendingRef.current.tool);
+      sendingRef.current.remembered = true;
+    }
     backgroundRef.current = true;
     openedIdRef.current = id;
     noteCreatingSession(id, {
@@ -1076,7 +1079,8 @@ export function SessionWizard({
       if (result.ok) {
         dispatch({ type: "SUBMIT_SUCCESS" });
         dropDraft();
-        rememberLaunch(body, tool);
+        // Remembered once: a later launch from another form may have been remembered since.
+        if (!sendingRef.current?.remembered) rememberLaunch(body, tool);
         for (const w of result.session?.warnings ?? []) toastBus.handler?.error(w);
         // An empty image is the Daemon's default, which only the banner's status resolves.
         if (body.pull_latest_image) notifySandboxImagePulled(body.sandbox_image || undefined);

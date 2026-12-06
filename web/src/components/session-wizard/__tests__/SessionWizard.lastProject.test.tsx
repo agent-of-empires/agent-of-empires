@@ -185,8 +185,9 @@ describe("SessionWizard last-project memory", () => {
     });
   }
 
-  it("remembers the project once the Daemon names the Session, before the create answers", async () => {
-    createSession.mockReturnValueOnce(new Promise(() => {}));
+  it("remembers the project once the Daemon names the Session, and not again when the create answers", async () => {
+    let finish!: (r: unknown) => void;
+    createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
     vi.mocked(fetchCreateProgress).mockResolvedValueOnce({
       stage: "preparing",
       hook: null,
@@ -204,9 +205,17 @@ describe("SessionWizard last-project memory", () => {
         prefill={{ path: "/tmp/other", tool: "claude" }}
       />,
     );
-    await clickLaunch(getByText);
-    await waitFor(() => expect(opened).toHaveBeenCalledWith("s1"));
-    expect(localStorage.getItem(PROJECT_KEY)).toBe("/tmp/other");
+    try {
+      await clickLaunch(getByText);
+      await waitFor(() => expect(opened).toHaveBeenCalledWith("s1"));
+      expect(localStorage.getItem(PROJECT_KEY)).toBe("/tmp/other");
+      // A later launch from another form is remembered before this create answers.
+      localStorage.setItem(PROJECT_KEY, "/tmp/later");
+    } finally {
+      // Settled here, so its poll ends with the test rather than outliving it.
+      await act(async () => finish({ ok: true, session: { id: "s1" } }));
+    }
+    expect(localStorage.getItem(PROJECT_KEY)).toBe("/tmp/later");
   });
 
   it("keeps the remembered project for a group-only prefill and sends the group", async () => {
