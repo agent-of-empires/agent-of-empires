@@ -897,6 +897,15 @@ impl RuntimeBase {
     }
 
     pub fn remove(&self, name: &str, force: bool) -> Result<()> {
+        self.remove_with_command(name, force, &mut self.command())
+    }
+
+    pub(super) fn remove_with_command(
+        &self,
+        name: &str,
+        force: bool,
+        cmd: &mut std::process::Command,
+    ) -> Result<()> {
         let mut args = vec![self.remove_subcommand.to_string()];
         if force {
             args.push("-f".to_string());
@@ -908,9 +917,8 @@ impl RuntimeBase {
         args.push(name.to_string());
 
         tracing::debug!(target: "containers.runtime", runtime = %self.name, %name, %force, "removing container");
-        let mut cmd = self.command();
         cmd.args(&args);
-        let output = self.probe_output(&mut cmd)?;
+        let output = self.probe_output(cmd)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

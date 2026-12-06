@@ -9,7 +9,6 @@ use crate::daemon::{
     DeleteGroupMode, GroupLocation, RuntimeHealth, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::session::config::resolve_default_profile;
-use crate::session::{GroupTree, Storage};
 
 #[derive(Subcommand)]
 pub enum GroupCommands {
@@ -166,24 +165,39 @@ async fn delete_group(profile: &str, args: GroupDeleteArgs) -> Result<()> {
 }
 
 async fn move_session(profile: &str, args: GroupMoveArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
-    let identifier = args.identifier.trim().to_string();
-    let group = args.group.trim().to_string();
-
-    let old_group = storage.update(|instances, groups| {
-        let old = super::patch_instance(instances, &identifier, |inst| {
-            let old = inst.group_path.clone();
-            inst.group_path = group.clone();
-            Ok(old)
+    let identifier = args.identifier.trim();
+    let group = args.group.trim();
+    let (client, info, (id, profile)) = super::session::daemon_row(Some(profile), |rows| {
+        let row = super::resolve_session(identifier, rows)?;
+        Ok((row.id.clone(), row.profile.clone()))
+    })
+    .await?;
+    let receipt = client
+        .move_session_group(
+            &id,
+            GroupLocation {
+                profile,
+                path: group.into(),
+            },
+            identifier.into(),
+            &info.epoch,
+        )
+        .await
+        .map_err(|error| {
+            if matches!(
+                &error,
+                DaemonClientError::Status {
+                    code: Some(ApiErrorCode::StaleTarget),
+                    ..
+                }
+            ) {
+                anyhow::Error::from(error)
+                    .context("Session selection changed; no group move was made")
+            } else {
+                error.into()
+            }
         })?;
-
-        if !group.is_empty() {
-            let mut group_tree = GroupTree::new_with_groups(instances, groups);
-            group_tree.create_group(&group);
-            *groups = group_tree.get_all_groups();
-        }
-        Ok(old)
-    })?;
+    let old_group = super::terminal_text(&receipt.outcome.previous_group);
 
     if old_group.is_empty() {
         println!("✓ Moved session to group: {}", group);

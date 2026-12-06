@@ -809,6 +809,10 @@ pub(crate) struct CheckoutProof {
 }
 
 impl CheckoutProof {
+    pub(crate) fn common_dir(&self) -> &Path {
+        &self.common_dir.0
+    }
+
     fn stamp(path: &Path) -> std::io::Result<Option<CheckoutPathStamp>> {
         match std::fs::metadata(path) {
             Ok(metadata) => Ok(Some((
