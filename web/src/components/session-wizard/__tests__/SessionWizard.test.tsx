@@ -2900,15 +2900,21 @@ describe("SessionWizard create failures", () => {
       expect(screen.getByTestId("create-failure-output").textContent).toContain("npm ERR! late");
     });
 
-    it("keeps the newer snapshot when an older poll answers last", async () => {
+    it("waits for each poll's answer before sending the next, and keeps the latest snapshot", async () => {
       const { finish, onReopenFailure } = await launchAndBackground();
       const answers: ((p: unknown) => void)[] = [];
       vi.mocked(fetchCreateProgress).mockImplementation(() => new Promise((r) => answers.push(r)));
-      await vi.advanceTimersByTimeAsync(1_400);
-      expect(answers.length).toBeGreaterThanOrEqual(2);
+      await vi.advanceTimersByTimeAsync(5_000);
+      // A stalled answer holds the poll: nothing piles up behind it.
+      const stalled = answers.length;
+      expect(stalled).toBeGreaterThanOrEqual(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(answers.length).toBe(stalled);
       const snapshot = (line: string) => ({ stage: "running_hooks", hook: null, output: [line] });
-      await act(async () => answers[1]!(snapshot("newer")));
-      await act(async () => answers[0]!(snapshot("older")));
+      await act(async () => answers.at(-1)!(snapshot("older")));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(answers.length).toBe(stalled + 1);
+      await act(async () => answers.at(-1)!(snapshot("newer")));
       await finish(failure("hook_failed", "running_hooks", "An on_create hook exited with code 1."));
       await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
       toastAction.mock.calls[0]![2]();

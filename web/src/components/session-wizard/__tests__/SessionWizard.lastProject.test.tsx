@@ -185,6 +185,30 @@ describe("SessionWizard last-project memory", () => {
     });
   }
 
+  it("remembers the project once the Daemon names the Session, before the create answers", async () => {
+    createSession.mockReturnValueOnce(new Promise(() => {}));
+    vi.mocked(fetchCreateProgress).mockResolvedValueOnce({
+      stage: "preparing",
+      hook: null,
+      output: [],
+      session_id: "s1",
+    });
+    const opened = vi.fn();
+    const { getByText } = render(
+      <SessionWizard
+        onOpenSettingsTab={vi.fn()}
+        servedProfile="default"
+        onClose={() => {}}
+        onCreated={() => {}}
+        onOpenCreating={opened}
+        prefill={{ path: "/tmp/other", tool: "claude" }}
+      />,
+    );
+    await clickLaunch(getByText);
+    await waitFor(() => expect(opened).toHaveBeenCalledWith("s1"));
+    expect(localStorage.getItem(PROJECT_KEY)).toBe("/tmp/other");
+  });
+
   it("keeps the remembered project for a group-only prefill and sends the group", async () => {
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
     const { getByText } = renderWizard({ group: "alpha" });
@@ -366,6 +390,16 @@ describe("SessionWizard last-project memory", () => {
         yolo_mode: true,
       });
       await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
+    });
+
+    it("a restored draft closed untouched leaves a newer draft saved by another tab", async () => {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify([["initialPrompt", "older"]]));
+      const first = renderWizard();
+      await ready();
+      const newer = JSON.stringify([["initialPrompt", "newer"]]);
+      localStorage.setItem(DRAFT_KEY, newer);
+      first.unmount();
+      expect(localStorage.getItem(DRAFT_KEY)).toBe(newer);
     });
 
     it("a create that finishes after its form closed leaves a newer form's draft", async () => {
