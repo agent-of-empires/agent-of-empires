@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use crate::session::Status;
 use adapter::Adapter;
 pub use adapter::{CapturePolicy, CaptureScope};
-pub use input_line::InputLine;
+pub use input_line::{InputLine, InputLineWait};
 pub use manifest::HookObservation;
 use manifest::Manifest;
 use region::Rows;

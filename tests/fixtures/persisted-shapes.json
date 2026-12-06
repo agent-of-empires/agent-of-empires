@@ -1411,6 +1411,7 @@
       "tool": "string",
       "trash_lifecycle_id": "string",
       "trashed_at": "string",
+      "unproven_native_birth_generation": "number",
       "unread": "boolean",
       "view": "string",
       "workspace_info": {

@@ -244,6 +244,7 @@ pub(crate) fn instance() -> Value {
         "sandbox_launch": {"launch_id": "l", "container": container},
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
+        "unproven_native_birth_generation": 5_000_000_000_u64,
         "prior_tool_session_ids": {"claude": {
             "agent_session_id": "sid",
             "agent_session_binding": conversation,

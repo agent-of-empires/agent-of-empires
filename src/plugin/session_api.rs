@@ -1333,6 +1333,11 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
             "input_line_busy",
             "the agent's input box holds text someone has not sent; retry once it is sent or cleared",
         ),
+        SendKeysError::AgentBlocked => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "agent_blocked",
+            "the agent is showing a dialog of its own; answer it in the terminal and send again",
+        ),
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "plugin.host", %error, "plugin terminal send failed");
             DispatchError::internal("terminal send failed")
@@ -2204,6 +2209,7 @@ mod tests {
             ),
             (SendKeysError::NotRunning, "session_not_running"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
+            (SendKeysError::AgentBlocked, "agent_blocked"),
             (
                 SendKeysError::Transient(Status::Starting),
                 "session_transient",
