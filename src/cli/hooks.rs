@@ -94,7 +94,7 @@ const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
 /// unapproved hooks, and returns whether the user accepted. Enter accepts; end of input
-/// or no answer within [`PROMPT_TIMEOUT`] declines, and the web can still approve later.
+/// or no answer within 30 seconds declines, and the web can still approve later.
 /// An unreadable config skips the question rather than stopping `aoe serve`, and so does
 /// a terminal this process doesn't hold the foreground of, where a read stops it with
 /// SIGTTIN. The caller records an approval after startup migrations, which may still have
