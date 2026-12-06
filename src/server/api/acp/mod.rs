@@ -169,6 +169,15 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             format!("worker_not_ready: {context}: {err}"),
         ),
+        SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(crate::acp::dispatch::PromptDispatch::Unavailable {
+                    unavailability: *unavailability,
+                }),
+            )
+                .into_response();
+        }
         SupervisorError::Acp(AcpError::RateLimited(_)) => (
             StatusCode::TOO_MANY_REQUESTS,
             format!("rate_limited: {context}: {err}"),
@@ -435,6 +444,16 @@ mod tests {
             (
                 SupervisorError::Acp(AcpError::Protocol("bad frame".into())),
                 StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                SupervisorError::Acp(AcpError::ConnectionUnavailable(
+                    crate::acp::state::AcpConnectionUnavailability {
+                        source: crate::acp::state::AcpConnectionSource::Native,
+                        cause: crate::acp::state::AcpConnectionCause::StdoutEof,
+                        phase: crate::acp::state::AcpConnectionPhase::Established,
+                    },
+                )),
+                StatusCode::CONFLICT,
             ),
             (
                 SupervisorError::UnknownSession("s-1".into()),
@@ -903,8 +922,7 @@ mod tests {
             ("mode", Some("plan"), true),
         ] {
             let id = format!("sess-5921-{gate_at}-{worker_fails}");
-            let (launcher, workers) =
-                crate::server::test_support::succeeding_launcher_with_senders();
+            let launcher = crate::server::test_support::succeeding_launcher();
             let state = errored_retry_state_with(project.path(), &id, launcher, mode).await;
             let listener =
                 tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
@@ -947,11 +965,9 @@ mod tests {
             assert_eq!(state.instances.read().await[0].status, Starting, "{id}");
             assert_eq!(rolled_back(&state, &id), Some(false), "{id}");
             if worker_fails {
-                let worker = workers.lock().unwrap().last().cloned().expect("a worker");
-                worker
-                    .send(crate::acp::Event::startup_error("adapter exited"))
-                    .await
-                    .expect("drain open");
+                state
+                    .acp_supervisor
+                    .publish_startup_error(&id, "adapter exited".into());
                 assert_eq!(next_change(&mut changes).await, (Starting, Error), "{id}");
                 assert_eq!(
                     rolled_back(&state, &id),
@@ -1007,7 +1023,7 @@ mod tests {
         };
         // (case, the retired worker's unresolved event, what the new worker sends; None runs
         // lag recovery instead of the listener)
-        for (case, orphan, fresh) in [
+        for (case_index, (case, orphan, fresh)) in [
             (
                 "detach",
                 Some(task("old")),
@@ -1025,10 +1041,12 @@ mod tests {
             ),
             ("detach-recovery", Some(task("old")), None),
             ("own-background", None, Some(task("new"))),
-        ] {
-            let id = format!("sess-5921-retired-{case}");
-            let (launcher, workers) =
-                crate::server::test_support::succeeding_launcher_with_senders();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("r5921-{case_index}");
+            let launcher = crate::server::test_support::succeeding_launcher();
             let state = errored_retry_state_with(project.path(), &id, launcher, None).await;
             let mut seq = 0;
             for event in orphan.iter().chain([&Event::Stopped {
@@ -1059,7 +1077,12 @@ mod tests {
             let mid_install = gate.is_some();
             if let Some((gate, parked)) = gate {
                 tokio::select! {
-                    response = &mut launch => panic!("{case}: launch ended before the gate: {}", response.into_response().status()),
+                    response = &mut launch => {
+                        let response = response.into_response();
+                        let status = response.status();
+                        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+                        panic!("{case}: launch ended before the gate: {status}: {}", String::from_utf8_lossy(&body));
+                    },
                     parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked) => {
                         parked.expect("the install reaches the gate").expect("gate open");
                     }
@@ -1077,6 +1100,7 @@ mod tests {
                 state
                     .acp_events_tx
                     .send(crate::acp::protocol::AcpBroadcastFrame {
+                        native_subject: None,
                         session_id: sentinel.id.clone(),
                         seq: 1,
                         event: Arc::new(Event::startup_error("sentinel")),
@@ -1114,9 +1138,18 @@ mod tests {
             );
             match fresh {
                 Some(event) => {
-                    let worker = workers.lock().unwrap().last().cloned().expect("a worker");
-                    worker.send(event).await.expect("drain open");
-                    let change = next_change(&mut changes).await;
+                    // This test checks the retirement cutoff, not runner attestation.
+                    assert!(state.acp_supervisor.publish_if_seq(
+                        &id,
+                        &event,
+                        state.acp_supervisor.latest_seq(&id)
+                    ));
+                    let change =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+                            .await
+                            .unwrap_or_else(|_| panic!("{case}: new worker did not settle Retry"))
+                            .expect("status channel open");
+                    let change = (change.old, change.new);
                     if case == "own-background" {
                         assert_eq!(change.0, Starting, "{case}: {change:?}");
                         assert_ne!(change.1, Starting, "{case}");
@@ -1715,9 +1748,12 @@ mod tests {
         for (seq, event) in [
             crate::acp::Event::AcpSessionAssigned {
                 acp_session_id: "late".into(),
+                connection_ready: false,
+                native_subject: None,
             },
             crate::acp::Event::SessionContextReset {
                 reason: "late".into(),
+                fork_rejection: None,
             },
             crate::acp::Event::SessionCleared,
         ]
@@ -1727,6 +1763,7 @@ mod tests {
             state
                 .acp_events_tx
                 .send(crate::server::AcpBroadcastFrame {
+                    native_subject: None,
                     session_id: id.clone(),
                     seq: seq as u64 + 1,
                     event: Arc::new(event),
@@ -1773,10 +1810,13 @@ mod tests {
         state
             .acp_events_tx
             .send(crate::server::AcpBroadcastFrame {
+                native_subject: None,
                 session_id: other_id.clone(),
                 seq: 1,
                 event: Arc::new(crate::acp::Event::AcpSessionAssigned {
                     acp_session_id: "drained".into(),
+                    connection_ready: false,
+                    native_subject: None,
                 }),
                 worker_generation: None,
                 sidebar_status: None,

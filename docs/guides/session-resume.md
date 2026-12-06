@@ -6,6 +6,7 @@ Runtime conversation changes such as `/clear`, `/new`, fork, continue, or a fres
 
 Physical launch and pane adoption decisions probe the exact tmux name live.
 A cached tmux session snapshot cannot suppress recreation of a missing pane.
+If more than one agent pane could belong to the session, AoE refuses to launch another. Inspect the existing panes before retrying.
 
 ## Automatic capture matrix
 
@@ -115,7 +116,11 @@ This records an assertion about the intended native target, separately from any 
 
 When a launch requests resume, AoE preserves an unknown stored ID and attempts it only when native execution resolves. A qualified capture can establish its binding. If the native resume probe fails, AoE preserves the ID, records a durable failure marker, and returns `resume_failed` without starting fresh in that call. The probe watches a host resume for about 2 seconds. A sandboxed resume of an agent whose detection can read idle from the screen, by a manifest rule other than its hook or title, is watched for up to 10 seconds, until the screen reads idle, because the agent starts inside the container after `docker exec` does. Other sandboxed agents get the host's probe.
 
+`launch_indeterminate` means AoE could not confirm that the agent is ready. This can happen when tmux cannot confirm which pane belongs to the launch or the pane still shows a shell at the readiness deadline. AoE preserves the existing runtime and conversation and does not send input or start fresh. Inspect the pane and restore tmux access before retrying. An explicit Stop remains available for an owned session.
+
 Same-ID observations, including binding qualification and OMP launch confirmation, preserve the durable failure marker. Capturing a different ID clears it; an explicit `set-session-id` assertion or a successful launch can also clear it.
+
+Restarting a structured session with a different account preserves the interrupted prompt when the session is paused at a rate limit.
 
 On the next orchestrated restart or send-driven revival under `Default`, a resume-capable conversation with that marker starts fresh instead of repeating the probe. This applies to both restart policies, including when `auto_resume_on_restart = false`. The fresh launch abandons the AoE association with the old conversation, not its native transcript. CLI restart reports the fresh result; sends may then reach the new conversation.
 
@@ -124,6 +129,20 @@ AoE reports this fresh result only after the new association, or the cleared ass
 To retry the original conversation through the restart cascade, first restore its original configuration and store, then run `aoe session set-session-id <session> <native-id>`, using `--store` with the exact store or transcript where required. That assertion clears the failure marker. An intentional configured-fresh restart remains available; use the empty-ID command below for a one-shot fresh conversation.
 
 Direct `aoe session start` keeps its separate policy: it may retry a previously failed ID when native execution and target validation succeed. It performs that shared preflight before replacing an ordinary dead pane, but does not run the cascade's final resume probe. A successful start therefore does not prove that the native conversation loaded.
+
+If AoE cannot prove that a switch to Terminal launched its own pane, it leaves the switch pending and preserves the existing pane and conversation.
+
+To recover an unproven terminal handoff, close its exact pane explicitly in tmux
+first. Then use
+`aoe session set-session-id <session> <native-id> --store /absolute/native/store`,
+or `aoe session set-session-id <session> ""` to select fresh. The command refuses a
+live pane, an unproven corpse, an incomplete tmux inventory or an original
+structured worker whose retirement is unproven. After confirmed absence, it
+records a new target generation without attesting the old birth. Retry the
+terminal-view switch to launch that target once and finish projection cleanup.
+Selecting a target neither recovers nor deletes the original native history.
+
+Renaming or moving a pane does not close it. If the original agent or detached work might still be running, settle that exact execution before selecting a new target. AoE refuses when it cannot verify that retrying is safe.
 
 An explicit pin or fork that migration left unqualified resumes against the store current configuration resolves. Agents that resolve their store or transcript before that check still refuse, for the reasons listed in [Supported managed contexts](#supported-managed-contexts). An armed pin is the exception to the rule above: no capture qualifies the binding it names.
 

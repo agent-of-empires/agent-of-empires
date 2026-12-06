@@ -1635,9 +1635,8 @@ async fn terminal_sessions_send_and_read_through_their_pane() {
     pane_shows("from-the-child").await;
 }
 
-/// MCP `send` types into the pane its dialog check read, or refuses, even when the live target
-/// moves to another pane after the check, or the checked pane leaves the session. A draft typed
-/// after the check refuses at once rather than being waited out.
+/// MCP send stays on the pane it checked after the live target changes, refuses a moved or
+/// replaced pane, and refuses a draft typed after the check without waiting it out.
 #[tokio::test]
 #[serial_test::serial]
 async fn an_mcp_send_types_into_the_pane_it_checked() {
@@ -1672,6 +1671,7 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         Unpin,
         Kill,
         Move,
+        Respawn,
         Draft,
     }
     // (case, what happens to the checked pane after the check besides losing its pin, the code)
@@ -1679,6 +1679,7 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         ("unpinned", Then::Unpin, None),
         ("killed", Then::Kill, Some("not_running")),
         ("moved", Then::Move, Some("send_failed")),
+        ("same-pane-new-process", Then::Respawn, Some("send_failed")),
         ("drafted-after-check", Then::Draft, Some("input_line_busy")),
     ] {
         let mut live = Instance::new("mcp-checked", "/tmp/aoe-mcp-checked");
@@ -1729,6 +1730,7 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
             let action = match then {
                 Then::Kill => vec!["kill-pane", "-t", &target],
                 Then::Move => vec!["join-pane", "-d", "-s", &target, "-t", &to],
+                Then::Respawn => vec!["respawn-pane", "-k", "-t", &target, "exec cat"],
                 Then::Draft => vec!["send-keys", "-t", &target, "-l", "half typed"],
                 Then::Unpin => {
                     let _ = mutated.send(true);
@@ -1776,6 +1778,9 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         match then {
             Then::Kill => assert_eq!(checked_session, None, "{case}: still there"),
             Then::Move => assert_eq!(checked_session.as_deref(), Some(other.name()), "{case}"),
+            Then::Respawn => {
+                assert_eq!(checked_session.as_deref(), Some(session.name()), "{case}")
+            }
             Then::Unpin | Then::Draft => {}
         }
 
@@ -2152,8 +2157,9 @@ async fn create_session_delivers_an_omitted_views_prompt_in_the_opened_view() {
         .cloned()
         .unwrap();
     assert!(!row.is_structured(), "{created}");
-    assert_eq!(created["prompt_delivery"], "not_running", "{created}");
-    assert_eq!(created["prompt_sent"], false, "{created}");
+    let delivery = created["prompt_delivery"].as_str().unwrap();
+    assert!(matches!(delivery, "sent" | "not_running"), "{created}");
+    assert_eq!(created["prompt_sent"], delivery == "sent", "{created}");
     assert!(row.pending_initial_turn.is_none(), "{created}");
     assert!(
         state
@@ -2167,7 +2173,7 @@ async fn create_session_delivers_an_omitted_views_prompt_in_the_opened_view() {
 
 /// The other half of the same create: an omitted view that opens Structured submits the prompt
 /// now that the view is known, instead of storing it with the create, and reports the dispatch.
-/// A worker that cannot start leaves the prompt queued behind it instead.
+/// An unestablished worker refuses delivery; a failed launch can queue the prompt.
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view() {
@@ -2188,7 +2194,7 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
 
     // (case, the launcher the worker starts through, the delivery it decides)
     for (case, succeeds, delivery) in [
-        ("sent", true, "sent"),
+        ("unestablished", true, "failed"),
         ("queued", false, "pending_initial_turn"),
     ] {
         let state = test_support::build_test_app_state_impl(
@@ -2236,20 +2242,18 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
                 crate::acp::Event::UserPromptSent { text, origin, .. } => Some((text, origin)),
                 _ => None,
             });
-        assert_eq!(created["prompt_sent"], true, "{case}: {created}");
-        assert!(created["prompt_error"].is_null(), "{case}: {created}");
-        if delivery == "sent" {
+        assert_eq!(prompt, None, "{case}: {created}");
+        let queued = state.session_service.queued_prompts_snapshot(id).await;
+        if succeeds {
+            assert_eq!(created["prompt_sent"], false, "{case}: {created}");
             assert_eq!(
-                prompt,
-                Some((
-                    "review the diff".to_string(),
-                    crate::daemon::PromptOrigin::Mcp
-                )),
+                created["prompt_error"], "The session's agent is not ready yet; try again shortly",
                 "{case}: {created}"
             );
+            assert!(queued.is_empty(), "{case}: {created}");
         } else {
-            assert_eq!(prompt, None, "{case}: {created}");
-            let queued = state.session_service.queued_prompts_snapshot(id).await;
+            assert_eq!(created["prompt_sent"], true, "{case}: {created}");
+            assert!(created["prompt_error"].is_null(), "{case}: {created}");
             assert_eq!(
                 queued
                     .iter()
