@@ -11707,6 +11707,20 @@ async fn creation_progress_reports_an_orphaned_creating_row_as_an_unknown_outcom
             "{key}"
         );
     }
+    // CityHall hides a terminal row, so its orphan answers like an unknown key.
+    let mut hidden = Instance::new("hidden", "/tmp/hidden");
+    hidden.status = Status::Creating;
+    hidden.idempotency_key = Some("hidden-key".into());
+    let cityhall = crate::server::test_support::build_test_app_state_cityhall(vec![hidden]);
+    let response = super::create::create_session_progress(
+        State(cityhall),
+        Path("hidden-key".into()),
+        axum::extract::Query(super::create::CreateSessionQuery { wait: None }),
+        None,
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let _live = state
         .create_progress
         .register("orphan-key", CreateProgressVisibility::UnixOwnerOnly);
@@ -11718,7 +11732,7 @@ async fn creation_progress_reports_an_orphaned_creating_row_as_an_unknown_outcom
 
 #[tokio::test]
 #[serial_test::serial]
-async fn a_keyless_creating_row_left_by_a_restart_reports_an_unknown_outcome_and_deletes(
+async fn a_keyless_creating_row_left_by_a_restart_reports_an_unknown_outcome_and_clears(
 ) -> anyhow::Result<()> {
     let _home = crate::session::test_support::isolate_app_dir();
     crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
@@ -11737,15 +11751,23 @@ async fn a_keyless_creating_row_left_by_a_restart_reports_an_unknown_outcome_and
     done.source_profile = "receipt".into();
     let mut running = orphan.clone();
     running.id = "still-creating".into();
+    let mut to_trash = orphan.clone();
+    to_trash.id = "orphan-to-trash".into();
     let id = orphan.id.clone();
     let state = crate::server::test_support::build_test_app_state(vec![
         orphan.clone(),
         done.clone(),
         running.clone(),
+        to_trash.clone(),
     ]);
     let storage = Storage::new("receipt", state.file_watch.clone())?;
     storage.update(|rows, _| {
-        rows.extend([orphan.clone(), done.clone(), running.clone()]);
+        rows.extend([
+            orphan.clone(),
+            done.clone(),
+            running.clone(),
+            to_trash.clone(),
+        ]);
         Ok(())
     })?;
     let _live = state
@@ -11777,11 +11799,20 @@ async fn a_keyless_creating_row_left_by_a_restart_reports_an_unknown_outcome_and
         .into_response();
     assert_ne!(response.status(), StatusCode::OK);
     assert!(storage.load()?.iter().any(|row| row.id == running.id));
-    let response = delete_session(State(state), Path(id.clone()), None)
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
         .await
         .into_response();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!storage.load()?.iter().any(|row| row.id == id));
+    // Trash, a Profile's default for Delete, frees the dead create's reservation too.
+    let response = trash_session(State(state), Path(to_trash.id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(storage
+        .load()?
+        .iter()
+        .any(|row| row.id == to_trash.id && row.is_trashed()));
     Ok(())
 }
 
