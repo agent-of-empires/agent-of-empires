@@ -8,6 +8,7 @@ import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionW
 import { initialData } from "../wizardReducer";
 import {
   fetchProfileAgents,
+  installAgentAdapter,
   fetchCreateProgress,
   fetchDockerStatus,
   fetchGroups,
@@ -24,6 +25,7 @@ import { agent } from "./fixtures";
 import { toastBus } from "../../../lib/toastBus";
 import { toWizardPrefill } from "../../../lib/suggestionPrefill";
 import type { SuggestionPrepared } from "../../../lib/types";
+import type { InstallAdapterFailure } from "../../../lib/api";
 import { useAgentDisplayNames } from "../../../lib/agentDisplayName";
 import { startPendingCreates } from "../../../lib/pendingCreates";
 import { creatingSession } from "../../../lib/creatingSessions";
@@ -49,6 +51,7 @@ vi.mock("../../../lib/api", () => ({
   fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
   fetchSettings: vi.fn().mockResolvedValue({}),
   fetchProfileAgents: vi.fn().mockResolvedValue([]),
+  installAgentAdapter: vi.fn().mockResolvedValue(null),
   fetchAgents: vi.fn().mockResolvedValue([]),
   fetchIsGitRepo: vi.fn().mockResolvedValue(true),
   fetchBranches: vi.fn().mockResolvedValue([]),
@@ -565,6 +568,210 @@ describe("SessionWizard rows", () => {
       cards,
     ],
   ];
+  it("Install it installs the adapter, re-reads the agents and turns on Structured view", async () => {
+    const npm = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
+    vi.mocked(fetchProfileAgents)
+      .mockResolvedValueOnce([
+        agent("claude", {
+          display_name: "Claude Code",
+          acp_create_ready: false,
+          acp_install_command: npm,
+          acp_installable: true,
+        }),
+      ])
+      .mockResolvedValueOnce([agent("claude", { display_name: "Claude Code", acp_install_command: npm })]);
+    // Folded, as on a first visit: the offer unfolds More options by itself.
+    localStorage.removeItem(MORE_OPTIONS_KEY);
+    // Terminal remembered: only the install itself turns Structured on.
+    renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: false }, "default", true);
+    const install = await screen.findByRole("button", { name: "Install it" });
+    install.focus();
+    fireEvent.click(install);
+    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
+    expect(installAgentAdapter).toHaveBeenCalledWith("claude");
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
+    // Install it is gone, so keyboard focus lands on the View it changed.
+    expect(document.activeElement).toBe(viewSwitch());
+  });
+
+  const pickAgent = (name: RegExp) => {
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.click(screen.getByRole("button", { name }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  };
+  // [label, remembered View, picks made while the install runs]
+  const choicesDuringInstall: [string, boolean | undefined, () => Promise<void>][] = [
+    [
+      "Terminal view on another Agent, then back",
+      undefined,
+      async () => {
+        pickAgent(/^codex/i);
+        await waitFor(() => expect(viewSwitch().disabled).toBe(false));
+        fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
+        pickAgent(/^claude/i);
+      },
+    ],
+    // Structured remembered, so the click re-picks the Terminal view the row shows.
+    [
+      "the shown Terminal view",
+      undefined,
+      async () => fireEvent.click(screen.getByRole("radio", { name: "Terminal view" })),
+    ],
+    [
+      "another Agent, then back",
+      false,
+      async () => {
+        pickAgent(/^codex/i);
+        pickAgent(/^claude/i);
+      },
+    ],
+  ];
+  it.each(choicesDuringInstall)("Install it leaves the View alone after picking %s", async (_label, view, choose) => {
+    let installed!: (v: null) => void;
+    vi.mocked(installAgentAdapter).mockReturnValueOnce(new Promise((r) => (installed = r)));
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("claude", { display_name: "Claude Code", acp_create_ready: false, acp_installable: true }),
+      agent("codex", { display_name: "Codex" }),
+    ]);
+    renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: view }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    await choose();
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("claude", { display_name: "Claude Code" }),
+      agent("codex", { display_name: "Codex" }),
+    ]);
+    installed(null);
+    await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId("wizard-structured-reason")).toBeNull());
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
+  });
+
+  const unpinned = (name: string, display_name: string) =>
+    agent(name, { display_name, acp_create_ready: false, acp_installable: true });
+  const holdInstall = () => {
+    let settle!: (v: InstallAdapterFailure | null) => void;
+    vi.mocked(installAgentAdapter).mockReturnValueOnce(new Promise((r) => (settle = r)));
+    return (v: InstallAdapterFailure | null) => act(async () => settle(v));
+  };
+  const moreToggle = () => screen.getByTestId("wizard-more-options");
+
+  it("Install it's progress and failure outlive folding More options", async () => {
+    const settle = holdInstall();
+    vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code")]);
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    fireEvent.click(moreToggle());
+    fireEvent.click(moreToggle());
+    expect(screen.getByRole("button", { name: "Installing…" }).getAttribute("aria-disabled")).toBe("true");
+    await settle({ message: "Couldn't download Node.", retry: false });
+    expect(screen.getByRole("alert").textContent).toBe("Couldn't download Node.");
+    expect(installAgentAdapter).toHaveBeenCalledOnce();
+  });
+
+  it("a finished install unfolds More options and holds Launch until the agents reload", async () => {
+    const settle = holdInstall();
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([unpinned("claude", "Claude Code")]);
+    let reloaded!: (agents: AgentInfo[]) => void;
+    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (reloaded = r)));
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    fireEvent.click(moreToggle());
+    await settle(null);
+    expect(moreToggle().getAttribute("aria-expanded")).toBe("true");
+    const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
+    expect(launchButton.disabled).toBe(true);
+    await act(async () => reloaded([agent("claude", { display_name: "Claude Code" })]));
+    await waitFor(() => expect(launchButton.disabled).toBe(false));
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("a second Agent's install keeps the Terminal view picked during the first", async () => {
+    const settleClaude = holdInstall();
+    holdInstall();
+    vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code"), unpinned("codex", "Codex")]);
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    // Structured remembered, so this re-picks the Terminal view the row shows.
+    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
+    pickAgent(/^codex/i);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    pickAgent(/^claude/i);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("claude", { display_name: "Claude Code" }),
+      unpinned("codex", "Codex"),
+    ]);
+    await settleClaude(null);
+    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("an agents answer already in flight when an install finishes doesn't release Launch", async () => {
+    let settleClaude!: (v: InstallAdapterFailure | null) => void;
+    let settleCodex!: (v: InstallAdapterFailure | null) => void;
+    vi.mocked(installAgentAdapter)
+      .mockReturnValueOnce(new Promise((r) => (settleClaude = r)))
+      .mockReturnValueOnce(new Promise((r) => (settleCodex = r)));
+    const before = [unpinned("claude", "Claude Code"), unpinned("codex", "Codex")];
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce(before);
+    let inFlight!: (agents: AgentInfo[]) => void;
+    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (inFlight = r)));
+    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise(() => {}));
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    pickAgent(/^codex/i);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    await act(async () => settleClaude(null));
+    // The Codex install finishes first, so the answer to Claude's reload predates it.
+    await act(async () => {
+      settleCodex(null);
+      inFlight([agent("claude", { display_name: "Claude Code" }), unpinned("codex", "Codex")]);
+    });
+    const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
+    expect(launchButton.disabled, "a pre-install agent list released Launch").toBe(true);
+  });
+
+  it("an install doesn't override the View of a Profile picked during it", async () => {
+    onTestFinished(() => {
+      vi.mocked(fetchSettings)
+        .mockReset()
+        .mockResolvedValue({} as never);
+      vi.mocked(fetchProfiles).mockReset().mockResolvedValue([]);
+    });
+    const settle = holdInstall();
+    vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "terminal" } } as never);
+    vi.mocked(fetchProfiles).mockResolvedValue([
+      { name: "alpha", is_default: true },
+      { name: "beta", is_default: false },
+    ] as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code")]);
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "alpha", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    fireEvent.click(await screen.findByText("Profile"));
+    fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude", { display_name: "Claude Code" })]);
+    await settle(null);
+    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("a Profile with Structured view off doesn't unfold More options for Install it", async () => {
+    onTestFinished(
+      () =>
+        void vi
+          .mocked(fetchSettings)
+          .mockReset()
+          .mockResolvedValue({} as never),
+    );
+    localStorage.removeItem(MORE_OPTIONS_KEY);
+    vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "off" } } as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code")]);
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/Launch session/).closest("button")!.disabled).toBe(false));
+    expect(moreToggle().getAttribute("aria-expanded")).toBe("false");
+  });
+
   it.each(viewGates)("gates the structured view: %s", async (_label, tool, agents, setup, disabled, text) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
     const { commandOverride, ...prefill } = setup;

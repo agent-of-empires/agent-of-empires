@@ -125,7 +125,7 @@ pub(crate) async fn ensure_node() {
     let Ok(app_dir) = crate::session::get_app_dir() else {
         return;
     };
-    if let Err(error) = crate::acp::node::download(&app_dir).await {
+    if let Err(error) = crate::acp::node::download(&app_dir, None).await {
         tracing::warn!(target: "plugin.install", %error, "bundled Node download failed");
     }
 }

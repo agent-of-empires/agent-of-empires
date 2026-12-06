@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::acp::node::{NodeSource, ResolvedNode};
 
@@ -96,6 +96,8 @@ pub enum AdapterError {
     NpmUnavailable(PathBuf),
     #[error("npm ci exited with {0}")]
     NpmFailed(String),
+    #[error("npm ci did not finish within {}s", .0.as_secs())]
+    NpmTimedOut(std::time::Duration),
     #[error("adapter binary `{0}` missing after install")]
     BinaryMissing(String),
     #[error("`{adapter}` needs Node {major}.{minor} or newer to run its sources; found {found}")]
@@ -107,6 +109,26 @@ pub enum AdapterError {
     },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Each stream's last bytes kept in the log; lifecycle scripts can be verbose.
+const NPM_LOG_TAIL_BYTES: usize = 16 * 1024;
+
+fn log_npm_output(binary: &str, output: &std::process::Output) {
+    let tail = |raw: &[u8]| {
+        let text = String::from_utf8_lossy(raw);
+        let mut cut = text.len().saturating_sub(NPM_LOG_TAIL_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text[cut..].trim().to_string()
+    };
+    let (stdout, stderr) = (tail(&output.stdout), tail(&output.stderr));
+    if output.status.success() {
+        debug!(target: "acp.adapters", adapter = binary, %stdout, %stderr, "npm ci output");
+    } else {
+        warn!(target: "acp.adapters", adapter = binary, status = %output.status, %stdout, %stderr, "npm ci failed");
+    }
 }
 
 pub fn lookup(binary: &str) -> Option<&'static BundledAdapter> {
@@ -225,8 +247,13 @@ pub fn installation_is_current(app_dir: &Path, binary: &str) -> bool {
 }
 
 /// Install (or upgrade) one pinned adapter into the data dir using `node`'s
-/// npm.
-pub fn install(app_dir: &Path, node: &ResolvedNode, binary: &str) -> Result<(), AdapterError> {
+/// npm. With `timeout`, npm's process group is killed once it passes.
+pub fn install(
+    app_dir: &Path,
+    node: &ResolvedNode,
+    binary: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), AdapterError> {
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serialized = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
     let adapter = lookup(binary).ok_or_else(|| AdapterError::UnknownAdapter(binary.to_string()))?;
@@ -276,7 +303,23 @@ pub fn install(app_dir: &Path, node: &ResolvedNode, binary: &str) -> Result<(), 
     // The npm CLI itself is `#!/usr/bin/env node`; make sure the resolved
     // node is reachable when it is not already on PATH.
     prepend_dir_to_path(&mut cmd, node.path.parent());
-    let status = cmd.status().inspect_err(|_| {
+    let status = match timeout {
+        // The Daemon's install: npm's output goes to the aoe log, not the Daemon's stdio.
+        Some(limit) => crate::process::run_until_cancelled_process_group(
+            &mut cmd,
+            limit,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .map(|output| {
+            let output = output.ok_or(AdapterError::NpmTimedOut(limit))?;
+            log_npm_output(binary, &output);
+            Ok(output.status)
+        }),
+        None => cmd.status().map(Ok),
+    }
+    .map_err(AdapterError::from)
+    .and_then(std::convert::identity)
+    .inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&tmp);
     })?;
     if !status.success() {
@@ -532,6 +575,78 @@ mod tests {
         assert_eq!(program, node_bin);
         assert_eq!(args[0], npm_cli.to_string_lossy());
         assert_eq!(&args[1..], &["ci", "--no-audit", "--no-fund"]);
+    }
+
+    /// A bounded install kills npm's whole process group past its timeout, a lifecycle
+    /// script's child included, and leaves no staging dir.
+    #[cfg(unix)]
+    #[test]
+    fn install_kills_npm_past_its_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        struct KillOnDrop(i32);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+        let gone = |pid: i32| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout);
+            stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("node");
+        let node_bin = root.join("bin").join("node");
+        let pid_file = tmp.path().join("grandchild.pid");
+        std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &node_bin,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_cli = root.join("lib/node_modules/npm/bin/npm-cli.js");
+        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
+        std::fs::write(&npm_cli, b"").unwrap();
+        let node = ResolvedNode {
+            path: node_bin,
+            version: "v99.0.0".to_string(),
+            source: NodeSource::Bundled,
+        };
+        let app_dir = tmp.path().join("app");
+        let limit = std::time::Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let result = install(&app_dir, &node, "codex-acp", Some(limit));
+        let grandchild: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the fake npm started its child before the timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        let _reap = KillOnDrop(grandchild);
+        assert!(
+            matches!(result, Err(AdapterError::NpmTimedOut(d)) if d == limit),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gone(grandchild) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild {grandchild} outlived the install timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let staged: Vec<_> = std::fs::read_dir(bundled_adapters_dir(&app_dir))
+            .unwrap()
+            .collect();
+        assert!(staged.is_empty(), "{staged:?}");
     }
 
     #[test]
