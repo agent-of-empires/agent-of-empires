@@ -5,7 +5,7 @@
 import { devices, type Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { openLiveSession } from "./helpers/liveTerminal";
-import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { mockTerminalApis, type seedSettings } from "./helpers/terminal-mocks";
 
 test.use({ ...devices["iPhone 13"] });
 
@@ -122,7 +122,7 @@ test("a Waiting Session's bar reads Reply to, outlined amber, and leaves the key
 
 // Holds the app's live-ws onopen, as on a slow network: the socket is open, so a resize is still sent, but the view
 // isn't connected until `openLive()` runs.
-async function holdLiveOpen(page: Page) {
+async function holdLiveOpen(page: Page, settings: Parameters<typeof seedSettings>[1] = {}) {
   const handle = await mockTerminalApis(page);
   // After mockTerminalApis: its routeWebSocket replaces window.WebSocket with Playwright's mock, so this wraps that.
   await page.addInitScript(() => {
@@ -140,7 +140,7 @@ async function holdLiveOpen(page: Page) {
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   await openLiveSession(page, handle, {
     mobile: true,
-    settings: { autoOpenKeyboard: false, showArrowJoystick: false },
+    settings: { autoOpenKeyboard: false, showArrowJoystick: false, ...settings },
     waitForLive: false,
   });
   const resizes = () =>
@@ -155,33 +155,30 @@ async function holdLiveOpen(page: Page) {
   };
 }
 
-// Sized before the socket opens, tmux's first size already leaves room for the bar instead of hiding rows above it.
-test("the first resize, sent before the socket opens, counts the typing bar", async ({ page }) => {
+// Sized before the socket opens, tmux's first size already leaves room for both bars instead of hiding rows above them.
+test("the first resize, sent before the socket opens, counts the typing bar and the key bar", async ({ page }) => {
   const { firstResize, openLive } = await holdLiveOpen(page);
-  const typingBar = page.locator("[data-terminal-typing-bar]");
-  const barBefore = (await typingBar.boundingBox())!.height;
-  await openLive();
   const keys = page.locator("[data-terminal-toolbar]");
-  await expect(keys).toBeVisible();
+  await expect(keys, "the key row before the socket opens").toBeVisible();
+  await expect(keys.getByRole("button", { name: "Escape" })).toBeDisabled();
+  await openLive();
+  await expect(keys.getByRole("button", { name: "Escape" })).toBeEnabled();
   await expect(page.locator("[data-live-content] > div:not([aria-hidden])").first()).toBeVisible();
-  // At connect the key bar mounts and the typing bar hands it the bottom gap, so before it the pane was this tall.
   const { paneHeight, lineH } = await page.evaluate(() => {
     const content = document.querySelector<HTMLElement>("[data-live-content]")!;
     const row = content.querySelector<HTMLElement>(":scope > div:not([aria-hidden])")!;
     return { paneHeight: content.parentElement!.clientHeight, lineH: row.getBoundingClientRect().height };
   });
-  const keysHeight = (await keys.boundingBox())!.height;
-  const gapHandedOver = barBefore - (await typingBar.boundingBox())!.height;
-  expect(firstResize.rows).toBe(Math.floor((paneHeight + keysHeight - gapHandedOver) / lineH));
+  expect(firstResize.rows).toBe(Math.floor(paneHeight / lineH));
 });
 
-test("until the socket opens the typing bar holds its place, off the screen edge, but a tap does nothing", async ({
+test("until the socket opens the typing bar holds its place, off the screen edge with no key row, but a tap does nothing", async ({
   page,
 }) => {
-  const { openLive } = await holdLiveOpen(page);
+  const { openLive } = await holdLiveOpen(page, { mobileToolbarKeys: [] });
   const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
   await expect(bar).toHaveAttribute("aria-disabled", "true");
-  // No key row yet, so the bar keeps the row's 0.375rem gap above the bottom edge (Chromium reports no inset to add).
+  // No key row, so the bar keeps the row's 0.375rem gap above the bottom edge (Chromium reports no inset to add).
   const box = (await bar.boundingBox())!;
   expect(page.viewportSize()!.height - (box.y + box.height), "gap between the bar and the screen edge").toBeCloseTo(
     6,
