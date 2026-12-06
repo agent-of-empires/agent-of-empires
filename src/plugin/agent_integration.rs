@@ -1116,10 +1116,18 @@ fn eligible(instance: &Instance) -> bool {
         )
 }
 
-/// Whether a plugin claims `alias`, a detection alias that [`owned_status`] would read
-/// for `instance` when no plugin claims its own tool.
-pub(crate) fn claims_alias(instance: &Instance, alias: &str) -> bool {
-    eligible(instance) && !matches!(provider(&super::registry(), alias), Ok(None))
+/// Whether a plugin owns this session's status the way `owned_status` decides, including
+/// while its configuration or report is unavailable. `alias` is the detection alias.
+pub(crate) fn owns_status(instance: &Instance, alias: &str) -> bool {
+    if !eligible(instance) {
+        return false;
+    }
+    let registry = super::registry();
+    match provider(&registry, &instance.tool) {
+        Ok(None) => alias != instance.tool && !matches!(provider(&registry, alias), Ok(None)),
+        // A custom wrapper under the plugin's name is a different program, so the pane decides.
+        _ => custom_ownership(instance, &instance.tool) != CustomOwnership::Custom,
+    }
 }
 
 pub fn configured(instance: &Instance) -> bool {
@@ -3453,6 +3461,29 @@ oneshot_flag = "-p"
             owned_status(&instance, false),
             Some((crate::session::Status::Unknown, false))
         );
+    }
+
+    /// An own-name claim with an unreadable config is owned but unavailable, so Clients keep
+    /// seeing Unknown rather than the detector-less Running fallback.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn unreadable_config_keeps_an_own_name_claim_unknown_for_clients() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_test_integration("acme.own-unreadable", "own-unreadable");
+        super::super::reload_registry();
+        std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
+
+        let mut instance = Instance::new("unreadable-own", "/tmp");
+        instance.tool = "own-unreadable".into();
+        instance.status = crate::session::Status::Unknown;
+        assert_eq!(
+            owned_status(&instance, false),
+            Some((crate::session::Status::Unknown, false))
+        );
+        assert_eq!(instance.shown_status(), crate::session::Status::Unknown);
     }
 
     /// A metadata-only change (`chmod`) must invalidate a warm entry for a
