@@ -3249,6 +3249,47 @@ pub(crate) struct SandboxYolo {
     pub(crate) enabled: bool,
 }
 
+/// `host:container[:ro]`, or `None` when malformed.
+fn parse_extra_volume(entry: &str) -> Option<VolumeMount> {
+    let parts: Vec<&str> = entry.splitn(3, ':').collect();
+    (parts.len() >= 2).then(|| VolumeMount {
+        host_path: parts[0].to_string(),
+        container_path: parts[1].to_string(),
+        read_only: parts.get(2) == Some(&"ro"),
+    })
+}
+
+/// The project mounts and the `extra_volumes` that override them, with the working
+/// directory a create would use. Reads configuration only: no credentials, agent
+/// content or launch state is prepared.
+pub(crate) fn planned_workspace_mounts(
+    project_path_str: &str,
+    workspace_info: Option<&crate::session::WorkspaceInfo>,
+    extra_volumes: &[String],
+) -> Result<(Vec<VolumeMount>, String)> {
+    let project_path = Path::new(project_path_str);
+    let (mut volumes, working_dir) = if let Some(ws_info) = workspace_info {
+        compute_workspace_volume_paths(project_path, ws_info)?
+    } else {
+        let (volumes, path, _) = compute_volume_paths_with_resolve(project_path, project_path_str)?;
+        (volumes, path)
+    };
+    volumes.extend(
+        extra_volumes
+            .iter()
+            .filter_map(|entry| parse_extra_volume(entry)),
+    );
+    // Last writer wins, as in the launch's own deduplication.
+    let mut seen = std::collections::HashSet::new();
+    let mut planned: Vec<VolumeMount> = volumes
+        .into_iter()
+        .rev()
+        .filter(|volume| seen.insert(volume.container_path.clone()))
+        .collect();
+    planned.reverse();
+    Ok((planned, working_dir))
+}
+
 /// Build a sandboxed container config with the selected profile's overrides.
 /// An empty profile uses the configured default.
 pub(crate) fn build_container_config(
@@ -3829,20 +3870,15 @@ pub(crate) fn build_container_config(
     let mut extra_volume_container_paths: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     for entry in &sandbox_config.extra_volumes {
-        let parts: Vec<&str> = entry.splitn(3, ':').collect();
-        if parts.len() >= 2 {
+        if let Some(volume) = parse_extra_volume(entry) {
             tracing::info!(target: "session.profile",
                 "Mounting extra volume: {} -> {} (ro: {})",
-                parts[0],
-                parts[1],
-                parts.get(2) == Some(&"ro")
+                volume.host_path,
+                volume.container_path,
+                volume.read_only
             );
-            extra_volume_container_paths.insert(parts[1].to_string());
-            volumes.push(VolumeMount {
-                host_path: parts[0].to_string(),
-                container_path: parts[1].to_string(),
-                read_only: parts.get(2) == Some(&"ro"),
-            });
+            extra_volume_container_paths.insert(volume.container_path.clone());
+            volumes.push(volume);
         } else {
             tracing::warn!(target: "session.profile", "Ignoring malformed extra_volume entry: {}", entry);
         }
@@ -3992,6 +4028,7 @@ pub(crate) fn build_container_config(
         identity_publisher_installed,
         shared_credential_mounts,
         agent_tool: agent_identity(agent_selection.tool, config_tool),
+        workspace_root_identity: None,
         run_policy: RunPolicy {
             privileged: sandbox_config.privileged,
             cap_add: sandbox_config.cap_add.clone(),
@@ -4991,6 +5028,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         }
     }
 
@@ -6115,6 +6153,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "separate-login-a";
         let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
@@ -6182,6 +6221,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let shared = host.join(SANDBOX_PRIVATE_SUBDIR).join(".credentials.json");
         // A store the v027 move left a copy in, and a fresh one with none: both
@@ -6710,6 +6750,7 @@ mount_ssh = true
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = project_dir.path().to_str().unwrap();
@@ -6835,6 +6876,7 @@ extra_run_args = ["--privileged"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = project_dir.path().to_str().unwrap();
@@ -6894,6 +6936,7 @@ extra_run_args = ["--privileged"]
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             };
 
             let config = build_container_config(
@@ -6952,6 +6995,7 @@ port_mappings = ["3000:3000", "0.0.0.0:22:22"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let config = build_container_config(
@@ -7031,6 +7075,7 @@ volume_ignores = ["**/bin", "**/obj", "target"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = project_dir.path().to_str().unwrap();
@@ -7123,6 +7168,7 @@ volume_ignores_strategy = "named"
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             };
             build_container_config(
                 project.to_str().unwrap(),
@@ -7258,6 +7304,7 @@ volume_ignores = ["node_modules"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let config = build_container_config(
@@ -7310,6 +7357,7 @@ volume_ignores = ["node_modules"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "codex-sandbox-hooks-test";
         let config = build_container_config(
@@ -7603,6 +7651,7 @@ volume_ignores = ["node_modules"]
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             };
             let instance_id = format!("claude-trust-test-{is_yolo}");
             let config = build_container_config(
@@ -7684,6 +7733,7 @@ claude-personal = "~/.claude-personal"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "declared-config-dir-test";
         let config = build_container_config(
@@ -7778,6 +7828,7 @@ codex-work = "{}"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "declared-codex-dir-test";
         let config = build_container_config(
@@ -7871,6 +7922,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let launch = |instance: &str, yolo: bool| {
             build_container_config(
@@ -8791,6 +8843,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let config = build_container_config(
@@ -8894,6 +8947,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         for agent in crate::agents::native_agents().filter(|agent| !agent.host_only) {
             let mounts: Vec<_> = AGENT_CONFIG_MOUNTS
@@ -8981,6 +9035,7 @@ sandbox = "SANDBOX"
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             };
             let instance_id = format!("{}-sidecar-sandbox-test", agent.name);
             let config = build_container_config(
@@ -9075,6 +9130,7 @@ sandbox = "SANDBOX"
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             },
             ContainerAgentSelection::new("cursor", None),
             SandboxYolo::default(),
@@ -9145,6 +9201,7 @@ sandbox = "SANDBOX"
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             },
             ContainerAgentSelection::new("kiro", None).with_selected_agent(Some("custom-agent")),
             SandboxYolo::default(),
@@ -9221,6 +9278,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let result = build_container_config(
@@ -9316,6 +9374,7 @@ sandbox = "pane_scoped"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "plugin-hook-mount";
         let config = build_container_config(
@@ -9420,6 +9479,7 @@ sandbox = "pane_scoped"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let config = build_container_config(
             project_dir.path().to_str().unwrap(),
@@ -9492,6 +9552,7 @@ sandbox = "pane_scoped"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let config = build_container_config(
             project_dir.path().to_str().unwrap(),
@@ -9758,6 +9819,7 @@ sandbox = "pane_scoped"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "codex-sandbox-refresh-hooks-test";
         build_container_config(
@@ -9864,6 +9926,7 @@ trusted_hash = "keep"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let build = |instance_id: &str| {
             build_container_config(
@@ -9957,6 +10020,7 @@ trusted_hash = "keep"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instances = [
             ("codex-work-status-map-refresh-test", "work", "waiting"),
@@ -10242,6 +10306,7 @@ volume_ignores = ["target", "node_modules"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = worktree_path.to_str().unwrap();
@@ -10337,6 +10402,7 @@ volume_ignores = ["target"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = worktree_path.to_str().unwrap();
@@ -10387,6 +10453,7 @@ volume_ignores = ["target"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         for (name, expect_err) in [("wt:x", true), ("wt", false)] {
@@ -10846,6 +10913,7 @@ volume_ignores = ["target"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         build_container_config(
             project_dir.path().to_str().unwrap(),

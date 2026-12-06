@@ -995,10 +995,10 @@ async fn apply_intent(
         Intent::CancelInFlight => {
             match state
                 .http
-                .cancel(&state.session_id, state.host_prompt_intent())
+                .cancel_host_prompt(&state.session_id, state.host_prompt_intent())
                 .await
             {
-                Ok(()) => set_toast(state, toast_deadline, "cancel sent".into(), ToastKind::Info),
+                Ok(_) => set_toast(state, toast_deadline, "cancel sent".into(), ToastKind::Info),
                 Err(e) => set_toast(
                     state,
                     toast_deadline,

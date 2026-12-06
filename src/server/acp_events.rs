@@ -3531,6 +3531,7 @@ mod tests {
                     &state,
                     "test".into(),
                     &id,
+                    None,
                 )
                 .await
                 .unwrap_or_else(|response| panic!("Stop failed: {}", response.status()));

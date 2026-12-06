@@ -1822,6 +1822,10 @@ mod tests {
                     current_mode_id: "default".into(),
                     modes: vec![],
                 },
+                Event::TurnStarted {
+                    generation: 1,
+                    ordinal: 1,
+                },
             ],
         );
         for (id, seq, created_at) in [

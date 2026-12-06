@@ -9,7 +9,7 @@ use crate::acp::establishment::{
     NativeResourceSelector, NativeWorkflowSelector,
 };
 use crate::acp::event_sender::{EventMetadata, EventScope, EventSender};
-use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord};
+use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
@@ -38,6 +38,7 @@ use crate::acp::acp_client::tool_context::{
     ToolCallContextCache, ToolContextCache,
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
+use crate::acp::acp_client::turns::TurnTracker;
 use crate::acp::acp_client::update_events::{
     lifecycle_events, map_update_to_events, qualify_compaction_id, restored_wake_tool_event,
     AgentMessageDedup, CompactionFold, CompactionTracker,
@@ -89,6 +90,7 @@ pub(super) struct Shared {
     pub(super) prompt_epoch: AtomicU64,
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
+    pub(super) turns: Arc<TurnTracker>,
     /// SDK reset epochs, cleared at each prompt. Native captures belong to
     /// their admitted original and Written window in ingress.
     pub(super) rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
@@ -185,6 +187,7 @@ impl Shared {
             bg_tasks: Arc::default(),
             aoe: AoeIngress::default(),
             claude_home,
+            turns: state.turns.clone(),
             state,
         }
     }
@@ -454,13 +457,17 @@ impl Shared {
             return;
         }
         let _publication = self.state.publication.lock().await;
-        self.between_prompt.observe(
+        let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
+        if self.between_prompt.observe(
             Some(&LifecycleSignal::SubagentActivity),
             None,
             now_ms(),
-            self.adopted_turn_active.load(Ordering::Relaxed),
+            adopted,
             &self.terminal_claim,
-        );
+        ) && !adopted
+        {
+            self.start_turn().await;
+        }
     }
 
     pub(super) fn observe_turn_text(&self, event: &Event) {
@@ -471,6 +478,7 @@ impl Shared {
     }
 
     /// A claimed terminal must reach the drain even if SDK teardown cancels its caller.
+    /// `owner` is the turn this terminal ends, read before a newer turn could begin.
     pub(super) async fn publish_terminal(
         self: &Arc<Self>,
         turn: u64,
@@ -1125,6 +1133,7 @@ impl Shared {
             }
         }
     }
+
     /// `local_prompt_signals` is false for a replayed update committed with
     /// the session: it belongs to no local prompt, so it must not reach the
     /// per-prompt watchdog.
@@ -1350,13 +1359,14 @@ impl Shared {
         let publication = self.state.publication.lock().await;
         let prompt_active = self.prompt_in_flight.load(Ordering::Acquire);
         let failed_main_turn = !prompt_active && self.terminal_claim.failed();
+        let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         if !prompt_active
             && self.connection_state.loss().is_none()
             && self.between_prompt.observe(
                 lifecycle.as_ref(),
                 wakeup.as_ref(),
                 now_ms(),
-                self.adopted_turn_active.load(Ordering::Relaxed),
+                adopted,
                 &self.terminal_claim,
             )
         {
@@ -1365,6 +1375,10 @@ impl Shared {
                 session = %self.session_label,
                 "between-prompt watchdog armed for an agent-initiated turn"
             );
+            // An adopted turn already started when it was adopted.
+            if !adopted {
+                self.start_turn().await;
+            }
         }
         drop(publication);
         self.capture_rate_limit(&notification.update);
@@ -1481,6 +1495,22 @@ impl Shared {
             )
             .await;
         }
+    }
+
+    /// Records a new turn and publishes its start, so it precedes the turn's
+    /// first event.
+    pub(super) async fn start_turn(&self) -> TurnIdentity {
+        let identity = self.turns.begin();
+        // An adopted turn inherits the cancel grace its predecessor armed.
+        if self.cancel_deadline.lock().unwrap().is_some() {
+            self.turns.begin_cancel(None);
+        }
+        self.emit(Event::TurnStarted {
+            generation: identity.generation,
+            ordinal: identity.ordinal,
+        })
+        .await;
+        identity
     }
 
     /// Only rejections are retained (#3152); every observation is logged as

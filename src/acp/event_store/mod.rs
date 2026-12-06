@@ -52,7 +52,9 @@ pub use search::ContentHit;
 pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
-/// of them are also retention-pinned.
+/// of them are also retention-pinned. `TurnStarted` is bookkeeping that every
+/// reattach re-emits for an adopted turn, and pinned so a long turn keeps the
+/// token a cold fold reads.
 const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -60,6 +62,7 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "AcpSessionAssigned",
     "PromptCapabilities",
     "AuthStatusUpdated",
+    "TurnStarted",
 ];
 
 /// Selects the shell starts among task starts (`recent` is the start row).
@@ -106,6 +109,7 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "SessionCleared",
     "PromptCapabilities",
     "AuthStatusUpdated",
+    "TurnStarted",
     "BackgroundAgentLaunched",
     "BackgroundAgentCompleted",
     "BackgroundTaskStarted",
@@ -1531,11 +1535,15 @@ mod tests {
                 connection_ready: false,
                 native_subject: None,
             },
+            Event::TurnStarted {
+                generation: 1,
+                ordinal: 1,
+            },
         ];
         record_from(&store, "s-1", 1, snapshots);
-        record_from(&store, "s-1", 4, (4..=20).map(|_| Event::ThinkingStarted));
+        record_from(&store, "s-1", 5, (5..=20).map(|_| Event::ThinkingStarted));
         let kept = seqs(&store.replay_from("s-1", 0).unwrap());
-        for seq in [1, 2, 3, 20] {
+        for seq in [1, 2, 3, 4, 20] {
             assert!(kept.contains(&seq), "seq {seq} dropped: {kept:?}");
         }
         assert!(
@@ -1838,6 +1846,10 @@ mod tests {
                     provenance: None,
                 },
                 at: now(),
+            },
+            "TurnStarted" => Event::TurnStarted {
+                generation: 1,
+                ordinal: 1,
             },
             other => panic!("no factory for pinned discriminant {other}"),
         }

@@ -5190,10 +5190,13 @@ mod tests {
                 .is_err());
             assert_eq!(births.load(Ordering::SeqCst), 1);
 
-            let response =
-                crate::server::api::acp::shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                    .await
-                    .into_response();
+            let response = crate::server::api::acp::shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .into_response();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             let stopped = storage.load().unwrap().remove(0);
             assert!(stopped.lifecycle_generation > working.lifecycle_generation);
@@ -5294,6 +5297,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
@@ -5718,6 +5722,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let mut copilot_sandboxed = sandboxed.clone();
         copilot_sandboxed.id = uuid::Uuid::new_v4().to_string();
@@ -6053,6 +6058,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         row
     }
@@ -6536,6 +6542,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
         }
         crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
@@ -6595,6 +6602,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -7523,11 +7531,11 @@ mod tests {
             }
             assert!(stored(&held.id)?.terminal_handoff.is_some());
             let switch = || {
-                acp_disable(
+                Box::pin(acp_disable(
                     State(state.clone()),
                     Path(held.id.clone()),
                     axum::body::Bytes::from_static(b""),
-                )
+                ))
             };
             if *tried != Tried::Never {
                 let set_command = |command: &'static str| -> anyhow::Result<()> {
@@ -7728,7 +7736,11 @@ mod tests {
                 );
             } else {
                 // So does the daemon's own recovery, which has no request to answer.
-                recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
+                Box::pin(recover_pending_terminal_handoffs(
+                    &state,
+                    HandoffRecovery::Maintenance,
+                ))
+                .await;
             }
             let ended = stored(&held.id)?;
             assert!(ended.terminal_handoff.is_none(), "the handoff ended");
@@ -7812,7 +7824,7 @@ mod tests {
         }
         let parsed =
             SessionCli::try_parse_from(["aoe-session", "set-session-id", &id_cleared.id, ""])?;
-        crate::cli::session::run("default", parsed.command).await?;
+        Box::pin(crate::cli::session::run("default", parsed.command)).await?;
         crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
         for (row, command_override, command, launched) in [
             (
@@ -7832,14 +7844,14 @@ mod tests {
             ),
         ] {
             let _ = std::fs::remove_file(&argv);
-            let response = crate::server::api::restart_session(
+            let response = Box::pin(crate::server::api::restart_session(
                 State(state.clone()),
                 Path(row.id.clone()),
                 Ok(Some(axum::Json(crate::daemon::RestartSessionBody {
                     command_override,
                     ..Default::default()
                 }))),
-            )
+            ))
             .await;
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), 8192).await?;

@@ -250,7 +250,7 @@ async fn runner_load_uses_requested_id_and_caches_response() {
         assert_eq!(first_receipt.owner, client.lease.spawned_runner().unwrap());
         client.send_prompt("cancel the loaded conversation", &[]).await.unwrap();
         let prompt_id = control_deadline(prompt_received).await.unwrap();
-        client.cancel_prompt().await.unwrap();
+        client.cancel_prompt(None).await.unwrap();
         control_deadline(cancel_received).await.unwrap();
         native.send(json!({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"cancelled"}})).await;
         control_stopped(&mut client, "cancelled").await;

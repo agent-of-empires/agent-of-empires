@@ -2968,6 +2968,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             let mut prev = std::collections::HashMap::from([(row.id.clone(), status)]);
             let mut health = std::collections::HashMap::new();
@@ -3026,6 +3027,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
         };
         // (case, status, edit, suppressed, the container is down, want)

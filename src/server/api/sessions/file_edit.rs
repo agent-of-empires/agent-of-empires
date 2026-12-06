@@ -823,6 +823,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         fs::write(roots[0].join("a.txt"), "original").unwrap();
         let calls = Rc::new(Cell::new(0));
