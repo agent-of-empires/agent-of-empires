@@ -1228,6 +1228,19 @@ fn agent_profile_free_text_options_need_api_38_and_are_bounded() {
         .collect::<Vec<_>>()
         .join(", ");
     let cases = [
+        // A blank label would start every option; a padded one would match none.
+        (
+            r#"{ selected = ">", labels = [" "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = [" a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a "] }"#.to_string(),
+            "labels",
+        ),
         (
             r#"{ selected = "", labels = ["a"] }"#.to_string(),
             "selected",

@@ -1161,11 +1161,11 @@ fn validate_agent_profile(
         check(
             !options.labels.is_empty()
                 && options.labels.len() <= AGENT_FREE_TEXT_LABELS_MAX
-                && profile_list_ok(&options.labels, |_| true),
+                && profile_list_ok(&options.labels, |label| label.trim() == label),
             format!(
                 "agent_integrations[{i}].profile.free_text_options.labels must hold \
-                 1..={AGENT_FREE_TEXT_LABELS_MAX} unique, nonempty printable strings of at most \
-                 {AGENT_PROFILE_STRING_MAX} bytes"
+                 1..={AGENT_FREE_TEXT_LABELS_MAX} unique, nonempty printable strings without leading \
+                 or trailing whitespace, of at most {AGENT_PROFILE_STRING_MAX} bytes"
             ),
         );
     }

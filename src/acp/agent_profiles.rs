@@ -360,14 +360,18 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         };
         p.memory_path_regex = Some(r"/\.claude/projects/[^/]+/memory/.*\.md$".into());
         p.mobile_monitor_only = true;
-        // Claude Code 2.1.335's wording; a release that renames these needs its labels here.
+        // Claude Code 2.1.335 to 2.1.337's wording; a release that renames these needs its labels
+        // here. An empty input option draws its placeholder, or its label then the field, so the plan
+        // approval and the send-to-project dialog are listed both ways.
         p.free_text_options = Some(FreeTextOptions {
             selected: "❯".into(),
             labels: strs(&[
-                "Type something.",
                 "Type something",
                 "No, and tell Claude what to do differently",
                 "Deny, and tell Claude what to do differently",
+                "Tell Claude what to change",
+                "No, keep planning",
+                "tell Claude what to change",
             ]),
         });
         p.fullscreen_probe = Some(JsonProbe {
@@ -870,10 +874,12 @@ mod tests {
             serde_json::json!({
                 "selected": "❯",
                 "labels": [
-                    "Type something.",
                     "Type something",
                     "No, and tell Claude what to do differently",
                     "Deny, and tell Claude what to do differently",
+                    "Tell Claude what to change",
+                    "No, keep planning",
+                    "tell Claude what to change",
                 ],
             })
         );
