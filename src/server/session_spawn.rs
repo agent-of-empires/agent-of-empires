@@ -28,8 +28,13 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
 /// The bundled agent's built-in model is an Anthropic id an Otari key cannot
 /// authenticate, so its first Structured launch saves the gateway model `aoe setup`
 /// would. `config` gets it too, so this launch runs on it.
-fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config) {
-    let env = |name: &str| std::env::var(name).ok();
+fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config, sandboxed: bool) {
+    let configured = if sandboxed {
+        Vec::new()
+    } else {
+        crate::session::environment::resolve_host_environment_pairs(&config.environment)
+    };
+    let env = adapter_env(&configured, &|name| std::env::var(name).ok());
     let Some(model) = crate::acp::quickstart::launch_gateway_model(agent, &config.acp, &env) else {
         return;
     };
@@ -52,6 +57,22 @@ fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config) {
         .entry(agent.to_string())
         .or_default()
         .model = Some(model.to_string());
+}
+
+/// A lookup of what a host adapter sees: the trusted `environment` pairs over the
+/// Daemon's own env, as the spawn layers them.
+fn adapter_env<'a>(
+    configured: &'a [(String, String)],
+    process: &'a dyn Fn(&str) -> Option<String>,
+) -> impl Fn(&str) -> Option<String> + 'a {
+    move |name| {
+        configured
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .or_else(|| process(name))
+    }
 }
 
 /// Validated creation inputs shared by HTTP and plugin callers.
@@ -531,7 +552,11 @@ pub(crate) async fn spawn_structured_session(
             if instance.is_structured()
                 && agent_model.as_deref().is_none_or(|model| model.trim().is_empty())
             {
-                pin_bundled_gateway_model(&agent_key, &mut resolved_config);
+                pin_bundled_gateway_model(
+                    &agent_key,
+                    &mut resolved_config,
+                    instance.is_sandboxed(),
+                );
             }
             let acp_registry = crate::acp::AgentRegistry::with_defaults();
             let defaults = resolved_config.acp.acp_defaults_for(&agent_key);
@@ -1291,6 +1316,27 @@ pub(crate) async fn finish_structured_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_launch_gateway_model_reads_the_configured_environment_too() {
+        use crate::acp::quickstart::{launch_gateway_model, BUNDLED_AGENT, OTARI_MODEL_EXAMPLE};
+        let pair = |key: &str| vec![(key.to_string(), "k".to_string())];
+        // (configured, process key, model)
+        for (configured, process, model) in [
+            (pair("ANTHROPIC_API_KEY"), None, None),
+            (Vec::new(), Some("OTARI_API_KEY"), Some(OTARI_MODEL_EXAMPLE)),
+            (pair("OTARI_API_KEY"), None, Some(OTARI_MODEL_EXAMPLE)),
+        ] {
+            let process_env = |name: &str| (Some(name) == process).then(|| "k".to_string());
+            let env = adapter_env(&configured, &process_env);
+            let config = crate::session::config::AcpConfig::default();
+            assert_eq!(
+                launch_gateway_model(BUNDLED_AGENT, &config, &env),
+                model,
+                "{configured:?} {process:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_pull_cancelled_for_everyone_fails_the_create_but_its_own_cancel_stops_it() {
