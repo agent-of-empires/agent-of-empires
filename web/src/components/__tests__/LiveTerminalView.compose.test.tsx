@@ -46,6 +46,7 @@ afterEach(() => {
   cleanup();
   toastBus.handler = null;
   live.state.isOwner = true;
+  live.state.connected = true;
 });
 
 async function openCompose(sessionId: string, delivered: boolean) {
@@ -85,6 +86,22 @@ describe("LiveTerminalView compose", () => {
     const { error, text } = await openCompose("compose-refused", false);
     expect(screen.getByRole("status").textContent).toBe("Not sent. Take control to type.");
     expect(error).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Compose" })).toBeTruthy();
+    expect(text.value).toBe("ship it");
+  });
+
+  it("keeps the sheet and draft when the socket drops before Send, queueing nothing", async () => {
+    live.sendPaste.mockReset().mockReturnValue(true);
+    const view = () => <LiveTerminalView readOnly={false} session={makeSession({ id: "compose-offline" })} />;
+    const { rerender } = render(view());
+    fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
+    const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
+    fireEvent.input(text, { target: { value: "ship it" } });
+    live.state.connected = false;
+    rerender(view());
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(live.sendPaste).not.toHaveBeenCalled();
+    expect(screen.getByRole("status").textContent).toBe("Not sent: terminal not connected.");
     expect(screen.getByRole("dialog", { name: "Compose" })).toBeTruthy();
     expect(text.value).toBe("ship it");
   });

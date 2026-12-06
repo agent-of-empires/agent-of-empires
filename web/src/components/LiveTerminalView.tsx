@@ -8,11 +8,6 @@ import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
-
-/** The typing bar's padding above the screen edge with no key row under it, in pixels (index.css). */
-function typingBarEdgeGap(): number {
-  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap")) || 0;
-}
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
@@ -49,6 +44,11 @@ interface Props {
   /** Paired-terminal instance index for the tabbed terminal groups (#2437).
    *  Ignored for the agent surface; 0 is the primary paired shell. */
   terminalIndex?: number;
+}
+
+/** The typing bar's padding above the screen edge with no key row under it, in pixels (index.css). */
+function typingBarEdgeGap(): number {
+  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap")) || 0;
 }
 
 /** How long a blocked key's "Not sent" text holds; each further blocked key restarts it. */
@@ -356,14 +356,21 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [sendDataOrReport],
   );
+  const socketOpen = live.state.connected;
   const submitCompose = useCallback(
     (text: string, submit: boolean) => {
+      // Before the socket opens a send would queue, and a tab that turns out not to own the pane drops the queue;
+      // the sheet keeps the draft instead.
+      if (!socketOpen) {
+        noteBlocked();
+        return false;
+      }
       invalidateRetainedImeContext(inputRef.current);
       const ok = sendPasteOrReport(text, submit);
       if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
       return ok;
     },
-    [sendPasteOrReport],
+    [socketOpen, noteBlocked, sendPasteOrReport],
   );
   const sendToolbarKeys = useCallback(
     (data: string) => {
@@ -733,6 +740,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           sendPaste={sendToolbarPaste}
           onCompose={openCompose}
           secretPrompt={typedLine.masked}
+          modeLine={session.mode_line === true}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
           compact={!keyboardOpen && !inputFocused}
