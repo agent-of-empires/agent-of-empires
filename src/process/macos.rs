@@ -2402,7 +2402,7 @@ pub(super) fn terminal_session_identities(
 ) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
     let mut command = Command::new("ps");
     command.args(["-A", "-o", "pid=,stat="]);
-    let output = crate::session::capture::run_with_timeout_limit(
+    let output = crate::session::capture::run_with_complete_stdout(
         command,
         std::time::Duration::from_secs(2),
         "terminal session identities",
