@@ -269,3 +269,60 @@ describe("fetchTail", () => {
     expect(frames).toEqual([]);
   });
 });
+
+describe("cursor outside retained history", () => {
+  // `floor` is the lowest `since=` the server accepts; the tail answers `before=`.
+  function mockWindow(floor: number) {
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        const params = new URLSearchParams(url.split("?")[1]);
+        if (params.has("since")) {
+          const lost = Number(params.get("since")) < floor;
+          return new Response(JSON.stringify({ frames: [], rows: [], lost, highest_seq: 1000 }));
+        }
+        const rows = params.get("view") === "rows" ? [row("u", "user_prompt")] : null;
+        return new Response(
+          JSON.stringify({ frames: [], rows, lost: false, highest_seq: 1000, next_cursor: 1, has_more: false }),
+        );
+      }),
+    );
+    return requests;
+  }
+
+  async function replayFrom(lastSeq: number, oldestSeq: number) {
+    const actions: { kind: string }[] = [];
+    const cursor = { current: lastSeq };
+    await fetchReplay("sid", cursor, oldestSeq, (a) => actions.push(a), vi.fn(), new AbortController().signal);
+    return { kinds: actions.map((a) => a.kind), cursor };
+  }
+
+  it("resets, reloads the tail once and adopts the server head instead of sticking lagged", async () => {
+    const requests = mockWindow(990);
+    const { kinds, cursor } = await replayFrom(900, 40);
+    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
+    expect(cursor.current).toBe(1000);
+    expect(requests.filter((u) => u.includes("before=") && u.includes("view=rows")).length).toBe(1);
+  });
+
+  it("recovers a cached cursor without history the same way", async () => {
+    mockWindow(990);
+    const { kinds, cursor } = await replayFrom(900, 0);
+    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
+    expect(cursor.current).toBe(1000);
+  });
+
+  it("keeps a cursor inside the window when only the overlap start is below it", async () => {
+    // Real cursor 900 is retained; 900 - 50 is not.
+    const requests = mockWindow(900);
+    const { kinds, cursor } = await replayFrom(900, 40);
+    expect(kinds).not.toContain("reset");
+    expect(kinds.at(-1)).toBe("lagged_resolved");
+    expect(requests.some((u) => u.includes("before="))).toBe(false);
+    expect(requests.filter((u) => u.includes("since=850")).length).toBeGreaterThan(0);
+    expect(requests.some((u) => u.includes("since=900"))).toBe(true);
+    expect(cursor.current).toBe(900);
+  });
+});

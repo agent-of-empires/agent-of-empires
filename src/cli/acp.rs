@@ -1191,7 +1191,6 @@ async fn status(session: &str, json: bool) -> Result<()> {
             "session_id": session,
             "highest_seq": probe.highest_seq,
             "lowest_seq": probe.lowest_seq,
-            "lost": probe.lost,
             "daemon_source": format!("{:?}", endpoint.source),
         });
         println!("{}", serde_json::to_string_pretty(&blob)?);
@@ -1346,6 +1345,9 @@ async fn tail(session: &str, since: u64) -> Result<()> {
             }
             Ok(WsMessage::Lagged) => {
                 eprintln!("warning: ring buffer lagged; some events lost. Refetch with `aoe acp history <session>`.");
+            }
+            Ok(WsMessage::CursorOutsideRetainedHistory) => {
+                eprintln!("warning: cursor outside retained history; some events lost.");
             }
             Ok(WsMessage::TranscriptSnapshot(_))
             | Ok(WsMessage::TranscriptDelta { .. })
