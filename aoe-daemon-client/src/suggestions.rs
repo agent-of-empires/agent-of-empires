@@ -154,6 +154,10 @@ pub struct Item {
     /// How the item was hidden; absent when it is not dismissed.
     #[serde(default)]
     pub dismissal: Option<DismissScope>,
+    /// Identifies the published occurrence, echoed on a trigger dismissal so a
+    /// stale client cannot hide a newer one.
+    #[serde(default)]
+    pub trigger: Option<String>,
 }
 
 /// The live Session an item was started as.
@@ -332,6 +336,7 @@ impl DaemonClient {
         id: &str,
         dismissed: bool,
         scope: DismissScope,
+        trigger: Option<&str>,
     ) -> Result<(), DaemonClientError> {
         let verb = if dismissed { "dismiss" } else { "undismiss" };
         let mut body = serde_json::json!({
@@ -341,6 +346,9 @@ impl DaemonClient {
         });
         if dismissed {
             body["scope"] = scope.as_str().into();
+            if scope == DismissScope::Trigger {
+                body["trigger"] = trigger.into();
+            }
         }
         self.suggestion_post(&format!("suggestions/{verb}"), body)
             .await

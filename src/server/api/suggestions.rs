@@ -77,6 +77,10 @@ pub struct ItemRef {
     /// What the dismissal hides; a permanent one when omitted.
     #[serde(default)]
     scope: suggestions::DismissScope,
+    /// The occurrence the client acted on, echoed from the snapshot. A trigger
+    /// dismissal is refused when the stored occurrence no longer matches.
+    #[serde(default)]
+    trigger: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -325,7 +329,15 @@ async fn set_dismissed(
     };
     let result = tokio::task::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
-            suggestions::set_dismissed(conn, profile, &provider, &item.id, dismissed, scope)
+            suggestions::set_dismissed(
+                conn,
+                profile,
+                &provider,
+                &item.id,
+                dismissed,
+                scope,
+                item.trigger.as_deref(),
+            )
         })
     })
     .await;

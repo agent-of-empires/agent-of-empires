@@ -214,6 +214,9 @@ enum Req {
         dismissed: bool,
         /// Hide the item for good, not only until its next trigger.
         forever: bool,
+        /// The occurrence the list showed, so the daemon can refuse a dismissal
+        /// meant for content the provider already replaced.
+        trigger: Option<String>,
         origin: Option<Origin>,
     },
     Prepare {
@@ -440,6 +443,7 @@ async fn run(req: &Req) -> Res {
             id,
             dismissed,
             forever,
+            trigger,
             ..
         } => {
             let scope = if *forever {
@@ -448,7 +452,14 @@ async fn run(req: &Req) -> Res {
                 DismissScope::Trigger
             };
             match client
-                .set_suggestion_dismissed(expected, provider_id, id, *dismissed, scope)
+                .set_suggestion_dismissed(
+                    expected,
+                    provider_id,
+                    id,
+                    *dismissed,
+                    scope,
+                    trigger.as_deref(),
+                )
                 .await
             {
                 Ok(()) => match load(&client, &daemon).await {
@@ -964,20 +975,23 @@ impl SuggestionsView {
         };
         // The second step of a permanent dismissal: Enter, which key repeat cannot
         // produce, on the item the `X` was pressed on and while its ask still holds.
-        if code == KeyCode::Enter
-            && self.marked.is_empty()
-            && forever_pending
+        // Enter never falls through to Start while an ask is open.
+        if code == KeyCode::Enter && self.marked.is_empty() && forever_pending.is_some() {
+            let confirmed = forever_pending
                 .as_ref()
                 .is_some_and(|(pending, listed, armed)| {
                     now.saturating_duration_since(*armed) < FOREVER_ARM_TTL
                         && store.origin().as_ref() == listed.as_ref()
                         && self.selected_key().as_ref() == Some(pending)
-                })
-        {
-            if let Some(item) = self.item_at(store, self.selected) {
-                let key = (item.provider_id.clone(), item.id.clone());
-                self.begin();
-                store.dismiss(&key, true, true);
+                });
+            if confirmed {
+                if let Some(item) = self.item_at(store, self.selected) {
+                    let key = (item.provider_id.clone(), item.id.clone());
+                    self.begin();
+                    store.dismiss(&key, true, true);
+                }
+            } else {
+                self.notice = Some("Dismissing for good was not confirmed. Press X again.".into());
             }
             return SuggestionsAction::Continue;
         }
@@ -1052,6 +1066,9 @@ impl SuggestionsView {
                             "Dismissed for good already; {} restores it.",
                             self.key_label('z')
                         ));
+                    } else if !self.marked.is_empty() {
+                        self.notice =
+                            Some("Enter starts the marked items; unmark them first.".into());
                     } else {
                         // A held key repeats ordinary presses, so the ask waits for
                         // Enter rather than for a second press of this key.
@@ -2029,7 +2046,7 @@ pub(super) struct SuggestionsFeed {
     /// User requests that arrived while another request was in flight.
     queued: std::collections::VecDeque<Req>,
     /// The dismiss or restore request in flight, to clear only its own pending entry on failure.
-    in_flight_dismiss: Option<(ItemKey, bool)>,
+    in_flight_dismiss: Option<(ItemKey, bool, bool)>,
     /// Dismiss requests not yet answered by a snapshot showing them.
     dismissing: Vec<ItemKey>,
     /// Restore requests not yet answered by a snapshot showing them.
@@ -2097,8 +2114,12 @@ impl SuggestionsFeed {
                 provider_id,
                 id,
                 dismissed,
+                forever,
                 ..
-            } => self.in_flight_dismiss = Some(((provider_id.clone(), id.clone()), *dismissed)),
+            } => {
+                self.in_flight_dismiss =
+                    Some(((provider_id.clone(), id.clone()), *dismissed, *forever))
+            }
             _ => {}
         }
         self.worker.request(req);
@@ -2443,12 +2464,17 @@ impl SuggestionsFeed {
                     id,
                     dismissed,
                     forever,
+                    trigger,
                     ..
                 } => {
+                    let shown = trigger
+                        .as_ref()
+                        .map(|t| format!(" on {t}"))
+                        .unwrap_or_default();
                     let message = if forever {
-                        format!("dismiss forever {provider_id}/{id}")
+                        format!("dismiss forever {provider_id}/{id}{shown}")
                     } else {
-                        format!("dismiss {provider_id}/{id} {dismissed}")
+                        format!("dismiss {provider_id}/{id} {dismissed}{shown}")
                     };
                     let _ = sink.send(message);
                     Res::Snapshot(parse())
@@ -2541,11 +2567,13 @@ impl SuggestionsFeed {
         if !pending.contains(key) {
             pending.push(key.clone());
         }
+        let trigger = self.item(key).and_then(|item| item.trigger.clone());
         self.submit(Req::Dismiss {
             provider_id: key.0.clone(),
             id: key.1.clone(),
             dismissed,
             forever,
+            trigger,
             origin: self.origin(),
         });
     }
@@ -2900,7 +2928,9 @@ impl SuggestionsFeed {
                         }
                     }
                 }
-                if let (ResKind::Snapshot, Some((key, dismissed))) = (req_kind, in_flight_dismiss) {
+                if let (ResKind::Snapshot, Some((key, dismissed, _))) =
+                    (req_kind, in_flight_dismiss)
+                {
                     // A failed dismiss or restore leaves the undo window as it was.
                     let pending = if dismissed {
                         &mut self.dismissing
@@ -2918,7 +2948,7 @@ impl SuggestionsFeed {
             Res::DismissKept(e) => {
                 // The daemon accepted it: show it from the snapshot we have and
                 // open the undo window, even though the reload failed.
-                if let (Some((key, dismissed)), Some(snapshot)) =
+                if let (Some((key, dismissed, forever)), Some(snapshot)) =
                     (&in_flight_dismiss, self.snapshot.as_mut())
                 {
                     if let Some(item) = snapshot
@@ -2927,6 +2957,11 @@ impl SuggestionsFeed {
                         .find(|i| (&i.provider_id, &i.id) == (&key.0, &key.1))
                     {
                         item.dismissed = *dismissed;
+                        item.dismissal = dismissed.then_some(if *forever {
+                            DismissScope::Item
+                        } else {
+                            DismissScope::Trigger
+                        });
                     }
                     self.settle_dismissals();
                     out.changed = true;
@@ -2964,6 +2999,7 @@ mod tests {
             project: project.map(str::to_owned),
             dismissed,
             dismissal: dismissed.then_some(DismissScope::Trigger),
+            trigger: Some(format!("trigger-{id}")),
             draft: Draft {
                 prompt: "do the thing".into(),
             },
@@ -3026,15 +3062,6 @@ mod tests {
         Worker::spawn("test-suggestions", |_| unreachable!("no request expected"))
     }
 
-    /// A clock that moves a full [`SEPARATE_PRESS`] per press, so consecutive
-    /// test presses read as deliberate ones.
-    fn test_now() -> Instant {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TICKS: AtomicU64 = AtomicU64::new(0);
-        let tick = TICKS.fetch_add(1, Ordering::Relaxed) as u32;
-        Instant::now() + Duration::from_millis(800) * tick
-    }
-
     fn press(rig: &mut Rig, code: KeyCode, mutations: bool) -> SuggestionsAction {
         press_blocked(rig, code, (!mutations).then_some(MutationBlock::ReadOnly))
     }
@@ -3048,7 +3075,7 @@ mod tests {
             KeyEvent::new(code, KeyModifiers::NONE),
             block,
             &mut rig.store,
-            test_now(),
+            Instant::now(),
         )
     }
 
@@ -3690,7 +3717,7 @@ mod tests {
         rig.store.restoring.push(key.clone());
         rig.store.busy = true;
         rig.store.in_flight_user = true;
-        rig.store.in_flight_dismiss = Some((key.clone(), false));
+        rig.store.in_flight_dismiss = Some((key.clone(), false, false));
         let mut failed = FeedPoll {
             changed: false,
             refreshed: false,
@@ -3733,7 +3760,7 @@ mod tests {
         rig.store.dismissing.push(key.clone());
         rig.store.busy = true;
         rig.store.in_flight_user = true;
-        rig.store.in_flight_dismiss = Some((key.clone(), true));
+        rig.store.in_flight_dismiss = Some((key.clone(), true, false));
         let mut polled = rig.store.poll();
         for _ in 0..200 {
             if polled.error.is_some() {
@@ -4267,7 +4294,7 @@ mod tests {
             "items": [{
                 "provider_id": "p", "id": "a", "title": "a", "reason": "r",
                 "source_url": "https://example.test/a", "source_ref": "#a",
-                "preview": "", "draft": { "prompt": "x" }
+                "preview": "", "trigger": "t1", "draft": { "prompt": "x" }
             }],
         }));
         let mut view = SuggestionsView::new(&store);
@@ -4276,13 +4303,13 @@ mod tests {
             KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
             None,
             &mut store,
-            test_now(),
+            Instant::now(),
         );
         assert_eq!(
             requests
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap(),
-            "dismiss p/a true"
+            "dismiss p/a true on t1"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut polled = store.poll();
@@ -4314,7 +4341,7 @@ mod tests {
                 "items": [{
                     "provider_id": "p", "id": "a", "title": "a", "reason": "r",
                     "source_url": "https://example.test/a", "source_ref": "#a",
-                    "preview": "", "draft": { "prompt": "x" }
+                    "preview": "", "trigger": "t1", "draft": { "prompt": "x" }
                 }],
             })
         };
@@ -4326,12 +4353,16 @@ mod tests {
                 KeyEvent::new(key, KeyModifiers::NONE),
                 None,
                 store,
-                test_now(),
+                Instant::now(),
             );
         };
         let timeout = std::time::Duration::from_secs(5);
         press(&mut view, &mut store, KeyCode::Char('z'));
-        assert_eq!(requests.recv_timeout(timeout).unwrap(), "dismiss p/a true");
+        assert_eq!(
+            requests.recv_timeout(timeout).unwrap(),
+            "dismiss p/a true on t1",
+            "the occurrence the list showed travels with the dismissal"
+        );
         // Let the answer land so the next key is not queued behind it.
         let deadline = std::time::Instant::now() + timeout;
         while store.is_busy_for_test() {
@@ -4349,7 +4380,7 @@ mod tests {
         press(&mut view, &mut store, KeyCode::Enter);
         assert_eq!(
             requests.recv_timeout(timeout).unwrap(),
-            "dismiss forever p/a"
+            "dismiss forever p/a on t1"
         );
     }
 
@@ -4718,7 +4749,7 @@ mod tests {
         press(&mut rig, KeyCode::Char('D'), true);
         assert!(rig.view.show_dismissed, "D shows dismissed");
         rig.view
-            .handle_key(ctrl_n, None, &mut rig.store, test_now());
+            .handle_key(ctrl_n, None, &mut rig.store, Instant::now());
         assert!(rig.view.preparing.is_some() && rig.view.prepare_another);
         let text = render_text(&rig);
         assert!(text.contains("Ctrl+N another"), "{text}");

@@ -94,6 +94,7 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
             "1",
             true,
             aoe_daemon_client::suggestions::DismissScope::Trigger,
+            Some("occurrence"),
         )
         .await
         .unwrap();
@@ -104,6 +105,7 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
             "1",
             false,
             aoe_daemon_client::suggestions::DismissScope::Item,
+            None,
         )
         .await
         .unwrap();
@@ -120,10 +122,15 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
         assert_eq!(body["expected_profile"], "work");
     }
     assert_eq!(bodies[1]["scope"], "trigger", "{bodies:?}");
+    assert_eq!(
+        bodies[1]["trigger"], "occurrence",
+        "the occurrence the list showed travels with the dismissal"
+    );
     assert!(
         bodies[2].get("scope").is_none(),
         "undismiss restores whatever the scope"
     );
+    assert!(bodies[2].get("trigger").is_none(), "{bodies:?}");
 }
 
 #[tokio::test]

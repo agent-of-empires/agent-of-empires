@@ -371,7 +371,9 @@ export function useDismissUndo(act: (key: string, run: () => Promise<SuggestionR
   /** Hides only the occurrence published now, so the item returns on its next trigger. */
   const dismiss = async (item: SuggestionItem, dismissed: boolean, scope: "item" | "trigger" = "trigger") => {
     const ok = await act(suggestionKey(item), () =>
-      dismissed ? dismissSuggestion(item.provider_id, item.id, scope) : restoreSuggestion(item.provider_id, item.id),
+      dismissed
+        ? dismissSuggestion(item.provider_id, item.id, scope, item.trigger)
+        : restoreSuggestion(item.provider_id, item.id),
     );
     if (!ok) return;
     clearTimeout(timer.current);

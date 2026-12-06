@@ -2529,6 +2529,12 @@ impl HomeView {
             }
         }
         let overlay = self.has_non_live_send_overlay();
+        // A key the pane never sees ends a half-done permanent dismissal.
+        if !(self.suggestions_focused && !overlay) {
+            if let Some(view) = &mut self.suggestions_view {
+                view.clear_forever_pending();
+            }
+        }
         if let (Some(view), true, false) = (
             &mut self.suggestions_view,
             self.suggestions_focused,

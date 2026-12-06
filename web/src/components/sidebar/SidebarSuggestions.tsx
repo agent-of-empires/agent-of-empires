@@ -135,7 +135,12 @@ function SuggestedRows({
   const { busy, failures, start } = ctrl;
 
   const dismiss = async (item: SuggestionItem) => {
-    if (!(await ctrl.act(suggestionKey(item), () => dismissSuggestion(item.provider_id, item.id, "trigger")))) return;
+    if (
+      !(await ctrl.act(suggestionKey(item), () =>
+        dismissSuggestion(item.provider_id, item.id, "trigger", item.trigger),
+      ))
+    )
+      return;
     toastBus.handler?.infoAction?.(
       `Dismissed \u201c${item.title}\u201d`,
       "Undo",

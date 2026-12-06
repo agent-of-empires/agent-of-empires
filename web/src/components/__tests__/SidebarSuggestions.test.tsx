@@ -186,7 +186,7 @@ describe("SidebarSuggestions", () => {
       "Dismiss",
     ]);
     fireEvent.click(screen.getByRole("menuitem", { name: "Dismiss" }));
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", "trigger"));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", "trigger", undefined));
   });
 
   it("a stale row has no \u25be menu, as on Home", async () => {

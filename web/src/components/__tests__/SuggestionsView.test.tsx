@@ -708,7 +708,7 @@ describe("SuggestionsView", () => {
     const button = await screen.findByRole("button", { name: "Dismiss" });
     fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true }] }));
     fireEvent.click(button);
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "trigger"));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "trigger", undefined));
     restoreSuggestion.mockResolvedValue(ok);
     fireEvent.click(await screen.findByRole("button", { name: "Dismissed 1" }));
     fireEvent.click(await screen.findByRole("button", { name: "Restore" }));
@@ -719,7 +719,7 @@ describe("SuggestionsView", () => {
     dismissSuggestion.mockResolvedValue(ok);
     await open(snapshot({ items: [{ ...item, dismissed: true }] }), { initialDismissed: true });
     fireEvent.click(await screen.findByRole("button", { name: "Dismiss forever" }));
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "item"));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "item", undefined));
   });
 
   it("hides Forever on a dismissal that is already permanent", async () => {

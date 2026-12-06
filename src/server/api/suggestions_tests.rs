@@ -403,6 +403,42 @@ async fn dismiss_and_undismiss() {
     let (status, _, _) = f
         .call(
             Method::POST,
+            "/api/suggestions/undismiss",
+            item(PROVIDER, "a"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let occurrence = snapshot["items"][0]["trigger"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A client that rendered an older occurrence must not hide the newer one.
+    let (status, code, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger", "trigger": "the replaced one" }),
+        )
+        .await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "stale_suggestion")
+    );
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    assert_eq!(snapshot["items"][0]["dismissed"], false);
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger", "trigger": occurrence }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
             "/api/suggestions/dismiss",
             json!({ "provider_id": PROVIDER, "id": "a", "scope": "bogus" }),
         )

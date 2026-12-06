@@ -192,7 +192,16 @@ mod tests {
         for n in 0..MAX_ITEMS {
             push_one(&conn, Some(&format!("k{n}")), "T").unwrap();
         }
-        set_dismissed(&conn, "p", &provider(), "k0", true, DismissScope::Trigger).unwrap();
+        set_dismissed(
+            &conn,
+            "p",
+            &provider(),
+            "k0",
+            true,
+            DismissScope::Trigger,
+            None,
+        )
+        .unwrap();
         // Replacing a visible item keeps the count, and so does a push that
         // leaves the dismissal in place.
         push_one(&conn, Some("extra"), "T").unwrap();
@@ -217,13 +226,13 @@ mod tests {
             push_one(&conn, Some(&format!("k{n}")), "T").unwrap();
         }
         let p = provider();
-        set_dismissed(&conn, "p", &p, "k0", true, DismissScope::Item).unwrap();
+        set_dismissed(&conn, "p", &p, "k0", true, DismissScope::Item, None).unwrap();
         push_one(&conn, Some("extra"), "T").unwrap();
         // Restore is the user's own move, so the provider can sit above the cap.
-        set_dismissed(&conn, "p", &p, "k0", false, DismissScope::Item).unwrap();
+        set_dismissed(&conn, "p", &p, "k0", false, DismissScope::Item, None).unwrap();
         // Neither of these newly shows an item, so both still write.
         push_one(&conn, Some("extra"), "T changed").unwrap();
-        set_dismissed(&conn, "p", &p, "k1", true, DismissScope::Item).unwrap();
+        set_dismissed(&conn, "p", &p, "k1", true, DismissScope::Item, None).unwrap();
         push_one(&conn, Some("k1"), "T changed").unwrap();
         // Showing one more would raise the count further.
         assert!(push_one(&conn, Some("extra2"), "T").is_err());

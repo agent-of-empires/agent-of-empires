@@ -3930,11 +3930,11 @@ export const runSuggestionChecks = () => suggestionRequest("/api/suggestions/che
 
 /** `scope` is `trigger` to hide only the published occurrence, `item` to hide it for good.
  * `item` is left off, which older daemons read as their default. */
-export const dismissSuggestion = (providerId: string, id: string, scope: "item" | "trigger") =>
+export const dismissSuggestion = (providerId: string, id: string, scope: "item" | "trigger", trigger?: string) =>
   suggestionMutation("/api/suggestions/dismiss", "POST", {
     provider_id: providerId,
     id,
-    ...(scope === "trigger" ? { scope } : {}),
+    ...(scope === "trigger" ? { scope, trigger } : {}),
   });
 
 /** Restores an item hidden by either scope. */

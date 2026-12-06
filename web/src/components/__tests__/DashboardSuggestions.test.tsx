@@ -269,7 +269,7 @@ describe("DashboardSuggestions", () => {
     renderIt();
     fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
     expect(await screen.findByText(/Dismissed/)).toBeTruthy();
-    expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", "trigger");
+    expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", "trigger", undefined);
 
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "i1"));

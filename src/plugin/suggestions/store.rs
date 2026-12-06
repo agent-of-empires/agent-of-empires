@@ -170,8 +170,10 @@ pub(crate) fn is_published(
 }
 
 /// `false` when the provider has no such live item, so a stale client cannot
-/// accumulate dismissals for ids that were never published. A permanent
-/// dismissal is not weakened by a later trigger-scoped one.
+/// accumulate dismissals for ids that were never published, and when
+/// `expected` names an occurrence other than the stored one, so a client that
+/// acted on stale content never hides a newer occurrence. A permanent dismissal
+/// is not weakened by a later trigger-scoped one.
 pub(crate) fn set_dismissed(
     conn: &Connection,
     profile: &str,
@@ -179,14 +181,19 @@ pub(crate) fn set_dismissed(
     id: &str,
     dismissed: bool,
     scope: DismissScope,
+    expected: Option<&str>,
 ) -> anyhow::Result<bool> {
     let Some(item) = find_item(conn, profile, provider, id)? else {
         return Ok(false);
     };
+    let trigger = trigger_hash(&item);
+    if dismissed && scope == DismissScope::Trigger && expected.is_some_and(|e| e != trigger) {
+        return Ok(false);
+    }
     if dismissed {
         let trigger = match scope {
             DismissScope::Item => String::new(),
-            DismissScope::Trigger => trigger_hash(&item),
+            DismissScope::Trigger => trigger,
         };
         conn.execute(
             "INSERT INTO suggestion_dismissals (profile, provider_id, item_id, trigger)
@@ -347,6 +354,9 @@ pub(crate) fn snapshot(
             let mut value = serde_json::to_value(&item)?;
             value["provider_id"] = json!(provider.id);
             value["dismissed"] = json!(dismissal.is_some());
+            // A client echoes this on a trigger-scoped dismissal, so a dismissal
+            // meant for the occurrence it showed cannot hide a newer one.
+            value["trigger"] = json!(trigger_hash(&item));
             if let Some(trigger) = dismissal {
                 value["dismissal"] = json!(if trigger.is_empty() {
                     "item"
@@ -575,7 +585,7 @@ mod tests {
         let conn = store();
         let p = provider();
         let dismiss = |id: &str, dismissed, scope| {
-            set_dismissed(&conn, "p", &p, id, dismissed, scope).unwrap()
+            set_dismissed(&conn, "p", &p, id, dismissed, scope, None).unwrap()
         };
         assert!(!dismiss("a", true, DismissScope::Item));
         publish(&conn, "p", &[item("a", "assigned")]);
@@ -593,7 +603,7 @@ mod tests {
         let conn = store();
         let p = provider();
         publish(&conn, "p", &[item("a", "assigned")]);
-        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger).unwrap());
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap());
         // The same occurrence published again stays hidden.
         publish(&conn, "p", &[item("a", "assigned")]);
         assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
@@ -607,14 +617,44 @@ mod tests {
     }
 
     #[test]
+    fn a_dismissal_for_a_replaced_occurrence_is_refused() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        let shown = trigger_hash(&item("a", "assigned"));
+        let mut changed = item("a", "assigned");
+        changed.reason = "New comment".into();
+        publish(&conn, "p", &[changed]);
+        assert!(!set_dismissed(
+            &conn,
+            "p",
+            &p,
+            "a",
+            true,
+            DismissScope::Trigger,
+            Some(&shown)
+        )
+        .unwrap());
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], false);
+        let now = snap(&conn, "p")["items"][0]["trigger"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, Some(&now)).unwrap()
+        );
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+    }
+
+    #[test]
     fn a_permanent_dismissal_outlives_a_trigger_dismissal() {
         let conn = store();
         let p = provider();
         publish(&conn, "p", &[item("a", "assigned")]);
-        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item).unwrap();
+        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap();
         assert_eq!(snap(&conn, "p")["items"][0]["dismissal"], "item");
         // A second, narrower dismissal must not weaken it.
-        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger).unwrap();
+        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
         let mut changed = item("a", "assigned");
         changed.reason = "New comment".into();
         publish(&conn, "p", &[changed]);
@@ -626,7 +666,7 @@ mod tests {
         let conn = store();
         let p = provider();
         publish(&conn, "p", &[item("a", "assigned")]);
-        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger).unwrap();
+        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
         let mut stale = item("a", "assigned");
         stale.stale = true;
         publish(&conn, "p", &[stale]);
@@ -638,7 +678,7 @@ mod tests {
         let conn = store();
         let p = provider();
         publish(&conn, "p", &[item("a", "assigned")]);
-        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger).unwrap();
+        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
         let mut relabelled = item("a", "assigned");
         relabelled.author = Some("octocat".into());
         relabelled.project = Some("Widgets".into());
@@ -662,7 +702,9 @@ mod tests {
             &[item("urgent-42", "assigned"), item("backlog-1", "assigned")],
         );
         assert_eq!(ids(&snap(&conn, "p")), ["urgent-42", "backlog-1"]);
-        assert!(set_dismissed(&conn, "p", &p, "urgent-42", true, DismissScope::Item).unwrap());
+        assert!(
+            set_dismissed(&conn, "p", &p, "urgent-42", true, DismissScope::Item, None).unwrap()
+        );
         publish(
             &conn,
             "p",
@@ -688,7 +730,7 @@ mod tests {
         // The manifest changed, the old worker's rows are still stored.
         assert!(ids(&snapshot(&conn, "p", &[new()]).unwrap()).is_empty());
         assert!(find_item(&conn, "p", &new(), "a").unwrap().is_none());
-        assert!(!set_dismissed(&conn, "p", &new(), "a", true, DismissScope::Item).unwrap());
+        assert!(!set_dismissed(&conn, "p", &new(), "a", true, DismissScope::Item, None).unwrap());
 
         // A late write under the old spec stays hidden; one under the new spec shows.
         publish(&conn, "p", &[item("a", "assigned")]);
@@ -712,7 +754,9 @@ mod tests {
         for profile in ["p", "q"] {
             publish(&conn, profile, &[item("a", "assigned")]);
             set_source(&conn, profile, "acme.github", "quiet", true).unwrap();
-            assert!(set_dismissed(&conn, profile, &p, "a", true, DismissScope::Item).unwrap());
+            assert!(
+                set_dismissed(&conn, profile, &p, "a", true, DismissScope::Item, None).unwrap()
+            );
             for (table, columns, values) in [
                 ("suggestion_checks", "checks_json", "'[]'"),
                 (
