@@ -692,13 +692,24 @@ pub async fn creation_outcome(
     if let Some(response) = cityhall_block_non_structured(&state, &id).await {
         return response;
     }
-    // The row first: a create registers before it adds its row and keeps that
-    // registration until the row leaves Creating.
-    let creating = match state.instances.read().await.iter().find(|row| row.id == id) {
-        Some(row) => row.status == Status::Creating,
-        None => return crate::server::api::session_not_found(),
+    // A create registers before it adds its row and drops the registration only after the row
+    // leaves Creating, so: Creating, then unregistered, then still Creating is an orphan.
+    let creating = || async {
+        state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.status == Status::Creating)
     };
-    if creating && !state.session_service.has_active_creation(&id) {
+    let Some(was_creating) = creating().await else {
+        return crate::server::api::session_not_found();
+    };
+    if was_creating
+        && !state.session_service.has_active_creation(&id)
+        && creating().await == Some(true)
+    {
         return crate::server::api::api_error_with_code_header(
             crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
             "This session's creation did not finish, so whether it was created is unknown.",
@@ -2472,12 +2483,15 @@ pub async fn create_session_progress(
     if let Some(snapshot) = snapshot {
         return Json(snapshot).into_response();
     }
-    // The row first: a create registers before it adds its row, so a Creating row read here
-    // belongs to a create that is either still registered or gone.
-    let creating = find_by_idempotency_key(&state.instances.read().await, &key)
-        .is_some_and(|row| row.status == Status::Creating);
-    let orphaned = creating && !state.create_progress.is_registered(&key);
-    if orphaned {
+    // A create registers before it adds its row and drops the registration only after the row
+    // leaves Creating, so: Creating, then unregistered, then still Creating is an orphan.
+    // CityHall hides terminal rows, so it can't tell their orphans apart either.
+    let creating = || async {
+        find_by_idempotency_key(&state.instances.read().await, &key).is_some_and(|row| {
+            row.status == Status::Creating && (!state.cityhall_mode || row.is_structured())
+        })
+    };
+    if creating().await && !state.create_progress.is_registered(&key) && creating().await {
         return crate::server::api::api_error_with_code_header(
             crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
             "This session's creation did not finish, so whether it was created is unknown.",

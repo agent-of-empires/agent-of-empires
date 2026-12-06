@@ -755,6 +755,20 @@ pub(crate) fn trash_sweep_interval() -> std::time::Duration {
     )
 }
 
+/// A row left Creating by a create the Daemon no longer runs, as a restart leaves it, keeps
+/// that create's Launch reservation for its whole TTL; this frees it so Delete or Trash runs.
+/// Call it inside a store update: a live create holds its registration until its row leaves
+/// Creating, and that move needs the store.
+pub(super) fn release_orphaned_launch(state: &AppState, row: &mut Instance) {
+    if row.status == Status::Creating && !state.session_service.has_active_creation(&row.id) {
+        let generation = row.lifecycle_generation;
+        row.release_lifecycle_reservation_if_owned(
+            crate::session::LifecycleOperation::Launch,
+            generation,
+        );
+    }
+}
+
 pub async fn delete_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -829,24 +843,12 @@ pub async fn delete_session(
             {
                 return Ok(row);
             }
-            // A row left Creating by a create the Daemon no longer runs, as a restart leaves it,
-            // keeps that create's Launch reservation for its whole TTL; free it so this delete runs.
-            // Checked under the store lock: a live create holds its registration until its row
-            // leaves Creating.
             let _lifecycle = store
                 .storage()
                 .acquire_instance_lifecycle_lock(&worker_id)?;
             (&store as &dyn SessionStore).update(|rows, _| {
                 if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
-                    if row.status == Status::Creating
-                        && !worker_state.session_service.has_active_creation(&worker_id)
-                    {
-                        let generation = row.lifecycle_generation;
-                        row.release_lifecycle_reservation_if_owned(
-                            crate::session::LifecycleOperation::Launch,
-                            generation,
-                        );
-                    }
+                    release_orphaned_launch(&worker_state, row);
                 }
                 Ok(())
             })?;
