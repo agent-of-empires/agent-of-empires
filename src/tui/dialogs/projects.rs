@@ -11,6 +11,24 @@ use crate::session::config::update_app_state;
 use crate::session::projects;
 use crate::session::{Project, ProjectScope};
 use crate::tui::components::hint_buttons::HintButtons;
+
+fn cycle_access(
+    current: aoe_daemon_client::McpAccess,
+    backwards: bool,
+) -> aoe_daemon_client::McpAccess {
+    use aoe_daemon_client::McpAccess::{Full, Inherit, Profile, Tree};
+    let order = [Inherit, Tree, Profile, Full];
+    let at = order
+        .iter()
+        .position(|level| *level == current)
+        .unwrap_or(0);
+    let next = if backwards {
+        (at + order.len() - 1) % order.len()
+    } else {
+        (at + 1) % order.len()
+    };
+    order[next]
+}
 use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::set_prefixed_input_cursor_position;
 use crate::tui::styles::Theme;
@@ -35,8 +53,9 @@ pub struct ProjectsDialog {
     add_worktree_override: Option<bool>,
     add_smart_rename_override: Option<bool>,
     add_sandbox_override: Option<bool>,
+    add_access_override: aoe_daemon_client::McpAccess,
     /// 0=path, 1=base-branch, 2=scope, 3=allow-override, 4=worktree-override,
-    /// 5=smart-rename-override, 6=sandbox-override.
+    /// 5=smart-rename-override, 6=sandbox-override, 7=aoe-tools-reach.
     add_focused: usize,
     error: Option<String>,
     info: Option<String>,
@@ -68,6 +87,7 @@ impl ProjectsDialog {
             add_worktree_override: None,
             add_smart_rename_override: None,
             add_sandbox_override: None,
+            add_access_override: aoe_daemon_client::McpAccess::Inherit,
             add_focused: 0,
             error: None,
             info: None,
@@ -97,6 +117,7 @@ impl ProjectsDialog {
         self.add_worktree_override = None;
         self.add_smart_rename_override = None;
         self.add_sandbox_override = None;
+        self.add_access_override = aoe_daemon_client::McpAccess::Inherit;
         self.add_focused = 0;
         self.error = None;
         self.close_on_add_cancel = close_on_cancel;
@@ -228,11 +249,11 @@ impl ProjectsDialog {
                 DialogResult::Continue
             }
             KeyCode::Tab => {
-                self.add_focused = super::cycle_focus(self.add_focused, 7, false);
+                self.add_focused = super::cycle_focus(self.add_focused, 8, false);
                 DialogResult::Continue
             }
             KeyCode::BackTab => {
-                self.add_focused = super::cycle_focus(self.add_focused, 7, true);
+                self.add_focused = super::cycle_focus(self.add_focused, 8, true);
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 2 => {
@@ -294,6 +315,14 @@ impl ProjectsDialog {
                 };
                 DialogResult::Continue
             }
+            KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 7 => {
+                self.add_access_override = cycle_access(self.add_access_override, false);
+                DialogResult::Continue
+            }
+            KeyCode::Left if self.add_focused == 7 => {
+                self.add_access_override = cycle_access(self.add_access_override, true);
+                DialogResult::Continue
+            }
             KeyCode::Enter => {
                 let path = self.add_input.value().trim().to_string();
                 if path.is_empty() {
@@ -331,6 +360,7 @@ impl ProjectsDialog {
                     worktree_enabled: self.add_worktree_override,
                     smart_rename: self.add_smart_rename_override,
                     sandbox_enabled: self.add_sandbox_override,
+                    mcp_access: self.add_access_override,
                     ..Default::default()
                 };
                 let project =
@@ -412,7 +442,7 @@ impl ProjectsDialog {
         let dialog_width: u16 = 76;
         let list_height: u16 = (self.items.len() as u16).clamp(3, 12);
         let adding_extra: u16 = if matches!(self.mode, Mode::Adding) {
-            6
+            7
         } else {
             0
         };
@@ -425,7 +455,7 @@ impl ProjectsDialog {
             Constraint::Length(list_height),
             Constraint::Length(1),
             Constraint::Length(if matches!(self.mode, Mode::Adding) {
-                9
+                10
             } else {
                 1
             }),
@@ -623,6 +653,24 @@ impl ProjectsDialog {
                         Style::default().fg(theme.accent).bold(),
                     ),
                 ]);
+                let access_label_style = if self.add_focused == 7 {
+                    Style::default().fg(theme.accent).underlined()
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                let access_value = match self.add_access_override {
+                    aoe_daemon_client::McpAccess::Inherit => "(use profile or global)",
+                    aoe_daemon_client::McpAccess::Tree => "own tree",
+                    aoe_daemon_client::McpAccess::Profile => "whole profile",
+                    aoe_daemon_client::McpAccess::Full => "everything",
+                };
+                let access_line = Line::from(vec![
+                    Span::styled("Sessions' aoe tools reach: ", access_label_style),
+                    Span::styled(
+                        format!("< {} >", access_value),
+                        Style::default().fg(theme.accent).bold(),
+                    ),
+                ]);
                 let mut lines = vec![
                     path_line,
                     base_line,
@@ -631,6 +679,7 @@ impl ProjectsDialog {
                     worktree_line,
                     smart_rename_line,
                     sandbox_line,
+                    access_line,
                 ];
                 if let Some(err) = &self.error {
                     lines.push(Line::from(Span::styled(
@@ -645,7 +694,7 @@ impl ProjectsDialog {
                     height: 1,
                     ..chunks[2]
                 };
-                self.field_rects = (0..7).map(row).collect();
+                self.field_rects = (0..8).map(row).collect();
                 if self.add_focused == 0 {
                     set_prefixed_input_cursor_position(frame, row(0), "Path: ", &self.add_input);
                 } else if self.add_focused == 1 {
@@ -855,6 +904,32 @@ mod tests {
 
     #[test]
     #[serial]
+    fn add_form_sets_the_aoe_tools_reach_on_submit() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let repo = temp.path().join("reaching");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let mut dialog = ProjectsDialog::new("test");
+        dialog.handle_key(key(KeyCode::Char('a')), None);
+        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
+        dialog.handle_key(key(KeyCode::BackTab), None);
+        assert_eq!(dialog.add_focused, 7);
+        for _ in 0..3 {
+            dialog.handle_key(key(KeyCode::Right), None);
+        }
+        dialog.handle_key(key(KeyCode::Enter), None);
+
+        let saved = crate::session::projects::load_global().expect("load global");
+        let project = saved.iter().find(|p| p.name == "reaching").unwrap();
+        assert_eq!(
+            project.overrides.mcp_access,
+            aoe_daemon_client::McpAccess::Full
+        );
+    }
+
+    #[test]
+    #[serial]
     fn add_form_sets_sandbox_override_on_submit() {
         let temp = tempdir().unwrap();
         let _home = isolate_home(temp.path());
@@ -864,7 +939,8 @@ mod tests {
         let mut dialog = ProjectsDialog::new("test");
         dialog.handle_key(key(KeyCode::Char('a')), None);
         dialog.add_input = Input::new(repo.to_string_lossy().to_string());
-        // BackTab from path(0) wraps to the last row, sandbox_override(6).
+        // BackTab from path(0) wraps to the last row, aoe-tools-reach(7), then back to sandbox_override(6).
+        dialog.handle_key(key(KeyCode::BackTab), None);
         dialog.handle_key(key(KeyCode::BackTab), None);
         assert_eq!(dialog.add_focused, 6);
         dialog.handle_key(key(KeyCode::Left), None); // None -> Some(false)

@@ -203,6 +203,19 @@ fn resolve_config_via(profile: &str, read: super::ReadFile) -> Result<Config> {
     Ok(config)
 }
 
+/// The `mcp.access` a profile resolves to (global setting with the profile's override),
+/// without the side effects of [`resolve_config`]. `None` when a config cannot be read, and a
+/// profile that sets `inherit` keeps the global value.
+pub fn mcp_access_for(profile: &str) -> Option<super::McpAccess> {
+    let global = Config::load().ok()?;
+    let profile_config = load_profile_config(profile).ok()?;
+    let global_access = global.mcp.access;
+    Some(match merge_configs(global, &profile_config).mcp.access {
+        super::McpAccess::Inherit => global_access,
+        level => level,
+    })
+}
+
 /// Like [`resolve_config`], but logs a warning on failure instead of
 /// propagating the error. A broken profile file falls back to the global
 /// config; only a broken global config falls back to defaults.
@@ -967,6 +980,32 @@ mod tests {
         assert_eq!(merged.acp.node_path, "/opt/node");
         // Not overridden: inherits global default.
         assert!(merged.acp.show_tool_durations);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mcp_access_keeps_the_global_level_on_profile_inherit_and_fails_closed() {
+        use crate::session::config::McpAccess::{Full, Tree};
+        let _guard = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| config.mcp.access = Full).unwrap();
+        assert_eq!(mcp_access_for("work"), Some(Full), "no profile override");
+
+        save_profile_config("work", &profile_from(json!({"mcp": {"access": "inherit"}}))).unwrap();
+        assert_eq!(
+            mcp_access_for("work"),
+            Some(Full),
+            "explicit inherit defers upward"
+        );
+
+        save_profile_config("work", &profile_from(json!({"mcp": {"access": "tree"}}))).unwrap();
+        assert_eq!(mcp_access_for("work"), Some(Tree), "an explicit level wins");
+
+        std::fs::write(get_profile_config_path("work").unwrap(), "mcp = [").unwrap();
+        assert_eq!(
+            mcp_access_for("work"),
+            None,
+            "an unreadable profile resolves to nothing"
+        );
     }
 
     #[test]

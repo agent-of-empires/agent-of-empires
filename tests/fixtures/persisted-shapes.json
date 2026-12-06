@@ -150,6 +150,7 @@
         }
       },
       "mcp": {
+        "access": "string",
         "enabled": "boolean"
       },
       "plugins": {

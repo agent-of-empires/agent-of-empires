@@ -1963,6 +1963,33 @@
       ]
     },
     {
+      "id": "settings.project-mcp-access",
+      "notes": "The project form offers how far a Session's aoe tools reach (inherit, own tree, whole profile, everything): creating sends the chosen level, editing patches only a changed choice and sends null to inherit again, and saving a change needs a recent passphrase on the server.",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/__tests__/ProjectFormModal.test.tsx"],
+      "components": ["web/src/components/ProjectFormModal.tsx", "web/src/lib/types.ts"]
+    },
+    {
+      "id": "sessions.mcp-access",
+      "notes": "A Session's own aoe tools reach (inherit, own tree, whole profile, everything): the sidebar menu opens a dialog that patches it and keeps the dialog open with an error on failure, the create wizard sends a level only when one is picked, and any change needs a recent passphrase on the server.",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/__tests__/SessionMcpAccessModal.test.tsx",
+        "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
+        "src/components/session-wizard/createRequest.test.ts",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/SessionMcpAccessModal.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/lib/mcpAccess.ts"
+      ]
+    },
+    {
       "id": "wizard.project-agent-override",
       "notes": "A Project's default_tool is the agent the wizard starts on: it outranks the Profile's session.default_tool and a remembered last-used tool, a hand-picked or prefilled agent outranks it, a Project that sets none inherits the Profile's, and leaving for scratch drops it.",
       "kind": "vitest",

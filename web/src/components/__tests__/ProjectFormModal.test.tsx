@@ -157,8 +157,53 @@ describe("ProjectFormModal", () => {
         { scope: "profile", profile: "served" },
         {
           default_base_branch: null,
-          overrides: { worktree_enabled: false, smart_rename: null, sandbox_enabled: expected },
+          overrides: { sandbox_enabled: expected },
         },
+      ),
+    );
+  });
+
+  it.each([
+    ["full", "full"],
+    ["profile", "profile"],
+    ["inherit", null],
+  ])("patches the aoe tools reach %s choice and sends nothing for an unchanged one", async (choice, expected) => {
+    vi.mocked(updateProject).mockResolvedValue({ ok: true });
+    const initial: ProjectInfo = {
+      name: "friendly",
+      path: "/repo/extra",
+      scope: "profile",
+      pinned: false,
+      overrides: choice === "inherit" ? { mcp_access: "tree" } : {},
+    };
+    render(<ProjectFormModal profile="served" initial={initial} onClose={() => {}} onSaved={() => {}} />);
+    fireEvent.change(screen.getByText("How far a Session's aoe tools reach").nextElementSibling!, {
+      target: { value: choice },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(updateProject).toHaveBeenCalledWith(
+        "/repo/extra",
+        { scope: "profile", profile: "served" },
+        {
+          default_base_branch: null,
+          overrides: { mcp_access: expected },
+        },
+      ),
+    );
+  });
+
+  it("creates a project with the chosen aoe tools reach", async () => {
+    vi.mocked(createProject).mockResolvedValue({ ok: true });
+    render(<ProjectFormModal profile="served" onClose={() => {}} onSaved={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText("/path/to/repo"), { target: { value: "/repo/extra" } });
+    fireEvent.change(screen.getByText("How far a Session's aoe tools reach").nextElementSibling!, {
+      target: { value: "profile" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() =>
+      expect(createProject).toHaveBeenCalledWith(
+        expect.objectContaining({ overrides: expect.objectContaining({ mcp_access: "profile" }) }),
       ),
     );
   });
@@ -273,12 +318,7 @@ describe("ProjectFormModal", () => {
         expect(init).toMatchObject({ method: "PATCH", headers: { "Content-Type": "application/json" } });
         expect(JSON.parse(String(init.body))).toEqual({
           default_base_branch: null,
-          overrides: {
-            worktree_enabled: false,
-            smart_rename: null,
-            sandbox_enabled: null,
-            plugin_settings: { "acme.kit": { label: "mine" } },
-          },
+          overrides: { plugin_settings: { "acme.kit": { label: "mine" } } },
         });
         await expect(mockUpdate.mock.results[0]!.value).resolves.toEqual({ ok: true, project: canonical });
       },
@@ -318,12 +358,7 @@ describe("ProjectFormModal", () => {
       expect(init).toMatchObject({ method: "PATCH" });
       expect(JSON.parse(String(init.body))).toEqual({
         default_base_branch: null,
-        overrides: {
-          worktree_enabled: false,
-          smart_rename: null,
-          sandbox_enabled: null,
-          plugin_settings: { "acme.kit": { label: null } },
-        },
+        overrides: { plugin_settings: { "acme.kit": { label: null } } },
       });
       await expect(mockUpdate.mock.results[0]!.value).resolves.toEqual({ ok: true, project: canonical });
     });

@@ -1493,6 +1493,25 @@ describe("SessionWizard Group field", () => {
   });
 });
 
+describe("SessionWizard aoe tools reach", () => {
+  it("sends no level by default and the picked one otherwise", async () => {
+    renderWizard({ path: "/tmp/proj" });
+    const row = await screen.findByTestId("wizard-mcp-access-row");
+    expect(row.textContent).toContain("project, profile or global setting");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().mcp_access).toBeUndefined();
+    cleanup();
+
+    renderWizard({ path: "/tmp/proj" });
+    fireEvent.click(await screen.findByRole("radio", { name: "Whole profile" }));
+    expect(screen.getByTestId("wizard-mcp-access-row").textContent).toContain("every live session in its profile");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
+    expect(payload(1)).toMatchObject({ mcp_access: "profile" });
+  });
+});
+
 describe("SessionWizard Yolo mode", () => {
   const yolo = () => screen.getByRole("switch", { name: "Yolo mode" }) as HTMLButtonElement;
   const yoloRow = () => screen.getByTestId("wizard-yolo-row").textContent ?? "";

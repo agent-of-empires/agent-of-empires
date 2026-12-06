@@ -57,6 +57,8 @@ export interface SessionResponse {
   /** Token for a conditional diff-base write when `workspace_repos` is empty. */
   diff_base_generation?: number;
   is_sandboxed: boolean;
+  /** The Session's own aoe tools reach; absent means it inherits from its project, profile or the global setting. */
+  mcp_access?: Exclude<McpAccessChoice, "inherit">;
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -402,12 +404,17 @@ export interface GroupInfo {
   archived?: boolean;
 }
 
+/** How far a Session's `aoe` tools reach; `inherit` defers to the next layer up. */
+export type McpAccessChoice = "inherit" | "tree" | "profile" | "full";
+
 export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
   sandbox_enabled?: boolean;
   /** The agent new sessions in this project start on, over `session.default_tool`. */
   default_tool?: string;
+  /** How far the `aoe` tools of a Session started in this project reach. Absent inherits. */
+  mcp_access?: Exclude<McpAccessChoice, "inherit">;
   /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
   plugin_settings?: Record<string, Record<string, unknown>>;
 }
@@ -443,6 +450,8 @@ export interface CreateSessionRequest {
   tool: string;
   group?: string;
   yolo_mode?: boolean;
+  /** How far the new Session's aoe tools reach; omitted to inherit. Needs a recent passphrase. */
+  mcp_access?: Exclude<McpAccessChoice, "inherit">;
   /** Worktree mode without an explicit branch; the server derives it from the title. */
   worktree_enabled?: boolean;
   worktree_branch?: string;

@@ -6163,14 +6163,21 @@ impl HomeView {
                     super::Item::Session { id, .. } => self.session_switch_view_target(id),
                     _ => None,
                 };
-                ContextMenuDialog::for_session(
+                let menu = ContextMenuDialog::for_session(
                     anchor,
                     is_archived,
                     snooze,
                     unread,
                     can_fork,
                     switch_view,
-                )
+                );
+                match &self.flat_items[idx] {
+                    super::Item::Session { id, .. } => match self.get_instance(id) {
+                        Some(inst) => menu.with_mcp_access(id, inst.mcp_access),
+                        None => menu,
+                    },
+                    _ => menu,
+                }
             });
             return true;
         }
@@ -6229,6 +6236,10 @@ impl HomeView {
     /// site.
     pub(super) fn dispatch_context_menu_action(&mut self, action: ContextMenuAction) {
         let menu = self.context_menu.take();
+        let reach_target = menu
+            .as_ref()
+            .and_then(ContextMenuDialog::reach_target)
+            .map(str::to_owned);
         if let Some(target) = menu.as_ref().and_then(ContextMenuDialog::session_target) {
             let valid = target
                 .epoch
@@ -6304,6 +6315,15 @@ impl HomeView {
             // from selection" path: a session row prefills its own repo path and group, a
             // group row borrows a member's, as `'N'` does.
             ContextMenuAction::NewFromSelection => self.open_new_from_selection(),
+            ContextMenuAction::SetMcpAccess(level) => {
+                let result = match reach_target {
+                    Some(id) => self.set_mcp_access_for(id, level),
+                    None => Ok(()),
+                };
+                if let Err(e) = result {
+                    self.info_dialog = Some(InfoDialog::new("Reach not changed", &e.to_string()));
+                }
+            }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
             ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
@@ -8991,6 +9011,7 @@ mod tests {
             sandbox: true,
             sandbox_image: "ubuntu:latest".to_string(),
             yolo_mode: false,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             extra_env: Vec::new(),
             hook_env: Vec::new(),
             extra_args: String::new(),

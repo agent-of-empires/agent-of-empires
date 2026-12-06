@@ -769,6 +769,7 @@ fn wizard_create_body(
         idempotency_key: None,
         retry_origin: None,
         parent_session_id: None,
+        mcp_access: Some(data.mcp_access).filter(|level| !level.is_inherit()),
         cli: None,
     }
 }
@@ -839,6 +840,29 @@ impl HomeView {
             self.update_selected();
         } else {
             self.selected_session = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aoe_daemon_client::McpAccess;
+
+    #[test]
+    fn the_create_body_carries_a_chosen_level_and_leaves_inherit_unset() {
+        for (level, expected) in [
+            (McpAccess::Inherit, None),
+            (McpAccess::Tree, Some(McpAccess::Tree)),
+            (McpAccess::Profile, Some(McpAccess::Profile)),
+            (McpAccess::Full, Some(McpAccess::Full)),
+        ] {
+            let data = NewSessionData {
+                mcp_access: level,
+                ..NewSessionData::default()
+            };
+            let body = wizard_create_body(&data, None, None, None);
+            assert_eq!(body.mcp_access, expected, "{level:?}");
         }
     }
 }

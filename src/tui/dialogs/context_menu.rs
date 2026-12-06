@@ -47,6 +47,8 @@ pub enum ContextMenuAction {
     /// Restore a trashed session.
     Restore,
     RetryTrash,
+    /// Set the session's own `mcp.access` layer to the level the row names.
+    SetMcpAccess(aoe_daemon_client::McpAccess),
 }
 
 impl ContextMenuAction {
@@ -85,6 +87,8 @@ pub struct ContextMenuDialog {
     /// Last rendered rect, so click-outside needs no layout math.
     last_area: Rect,
     session_target: Option<SessionMenuTarget>,
+    /// The session whose row opened the menu, which the reach row acts on.
+    reach_target: Option<String>,
 }
 
 /// The menu item at `(col, row)`, or `None` on any border, past the last item,
@@ -156,6 +160,54 @@ impl ContextMenuDialog {
         Self::new(anchor, items)
     }
 
+    /// Adds the row that steps the session's own `mcp.access` layer, labelled with the level
+    /// it lands on.
+    pub fn with_mcp_access(
+        mut self,
+        session_id: &str,
+        level: aoe_daemon_client::McpAccess,
+    ) -> Self {
+        self.reach_target = Some(session_id.to_owned());
+        use aoe_daemon_client::McpAccess;
+        let (next, label) = match level {
+            McpAccess::Inherit => (McpAccess::Tree, "Aoe tools reach: set to own tree"),
+            McpAccess::Tree => (McpAccess::Profile, "Aoe tools reach: set to whole profile"),
+            McpAccess::Profile => (McpAccess::Full, "Aoe tools reach: set to everything"),
+            McpAccess::Full => (McpAccess::Inherit, "Aoe tools reach: inherit"),
+        };
+        let at = self
+            .items
+            .iter()
+            .position(|(action, _)| *action == ContextMenuAction::SwitchView)
+            .unwrap_or(self.items.len());
+        self.items
+            .insert(at, (ContextMenuAction::SetMcpAccess(next), label));
+        if matches!(level, McpAccess::Profile | McpAccess::Full) {
+            self.items.insert(
+                at + 1,
+                (
+                    ContextMenuAction::SetMcpAccess(McpAccess::Tree),
+                    "Aoe tools reach: set to own tree",
+                ),
+            );
+        }
+        if matches!(level, McpAccess::Tree | McpAccess::Profile) {
+            let at = self
+                .items
+                .iter()
+                .position(|(action, _)| *action == ContextMenuAction::SwitchView)
+                .unwrap_or(self.items.len());
+            self.items.insert(
+                at,
+                (
+                    ContextMenuAction::SetMcpAccess(McpAccess::Inherit),
+                    "Aoe tools reach: inherit",
+                ),
+            );
+        }
+        self
+    }
+
     pub fn for_trashed_session(anchor: (u16, u16), unfinished: bool) -> Self {
         Self::new(
             anchor,
@@ -188,6 +240,10 @@ impl ContextMenuDialog {
 
     pub fn session_target(&self) -> Option<&SessionMenuTarget> {
         self.session_target.as_ref()
+    }
+
+    pub fn reach_target(&self) -> Option<&str> {
+        self.reach_target.as_deref()
     }
 
     pub fn is_read_only_session_menu(&self) -> bool {
@@ -279,6 +335,7 @@ impl ContextMenuDialog {
             anchor,
             last_area: Rect::default(),
             session_target: None,
+            reach_target: None,
         }
     }
 
@@ -510,6 +567,69 @@ mod tests {
 
     fn labels(menu: &ContextMenuDialog) -> Vec<&'static str> {
         menu.items_for_test().iter().map(|(_, l)| *l).collect()
+    }
+
+    #[test]
+    fn the_reach_row_leaves_the_view_switch_last() {
+        let menu =
+            ContextMenuDialog::for_session((0, 0), false, Some(false), None, true, Some(true))
+                .with_mcp_access("sess", aoe_daemon_client::McpAccess::Inherit);
+        let actions: Vec<_> = menu.items_for_test().iter().map(|(a, _)| *a).collect();
+        assert_eq!(actions.last(), Some(&A::SwitchView));
+        assert!(matches!(
+            actions[actions.len() - 2],
+            A::SetMcpAccess(aoe_daemon_client::McpAccess::Tree)
+        ));
+    }
+
+    #[test]
+    fn the_reach_row_names_the_level_it_steps_to() {
+        use aoe_daemon_client::McpAccess;
+        let reach_rows = |level| {
+            session()
+                .with_mcp_access("sess", level)
+                .items_for_test()
+                .iter()
+                .filter(|(action, _)| matches!(action, A::SetMcpAccess(_)))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        for (level, next, label) in [
+            (
+                McpAccess::Inherit,
+                McpAccess::Tree,
+                "Aoe tools reach: set to own tree",
+            ),
+            (
+                McpAccess::Tree,
+                McpAccess::Profile,
+                "Aoe tools reach: set to whole profile",
+            ),
+            (
+                McpAccess::Profile,
+                McpAccess::Full,
+                "Aoe tools reach: set to everything",
+            ),
+            (
+                McpAccess::Full,
+                McpAccess::Inherit,
+                "Aoe tools reach: inherit",
+            ),
+        ] {
+            let rows = reach_rows(level);
+            assert_eq!(rows[0], (A::SetMcpAccess(next), label));
+            let direct: Vec<_> = rows[1..].iter().map(|(action, _)| *action).collect();
+            let expected: Vec<_> = match level {
+                McpAccess::Inherit => vec![],
+                McpAccess::Tree => vec![A::SetMcpAccess(McpAccess::Inherit)],
+                McpAccess::Profile => vec![
+                    A::SetMcpAccess(McpAccess::Tree),
+                    A::SetMcpAccess(McpAccess::Inherit),
+                ],
+                McpAccess::Full => vec![A::SetMcpAccess(McpAccess::Tree)],
+            };
+            assert_eq!(direct, expected, "{level:?} direct rows");
+        }
     }
 
     #[test]

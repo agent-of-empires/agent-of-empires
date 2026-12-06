@@ -195,6 +195,7 @@ impl NewSessionDialog {
         if has_issue_text {
             constraints.push(Constraint::Length(2)); // Issue text checkbox
         }
+        constraints.push(Constraint::Length(2)); // Aoe tools reach
         if !is_host_only {
             constraints.push(Constraint::Length(2)); // Worktree Branch
         }
@@ -426,6 +427,40 @@ impl NewSessionDialog {
             let area = chunks[ci];
             frame.render_widget(Paragraph::new(line), area);
             self.focusable_rects.push((fields.issue_text, area));
+            ci += 1;
+        }
+
+        {
+            use aoe_daemon_client::McpAccess;
+            let focused = self.focused_field == fields.mcp_access;
+            let label_style = if focused {
+                Style::default().fg(theme.accent).underlined()
+            } else {
+                Style::default().fg(theme.text)
+            };
+            let (value, mut note) = match self.mcp_access {
+                McpAccess::Inherit => ("inherit", " Project, profile or global setting"),
+                McpAccess::Tree => ("own tree", " Itself, its sessions and its siblings"),
+                McpAccess::Profile => ("whole profile", " Every live session in its profile"),
+                McpAccess::Full => ("everything", " No limit"),
+            };
+            if self.sandbox_enabled && self.mcp_access != McpAccess::Inherit {
+                note = " A sandbox holds it to its own tree, no siblings";
+            }
+            let value_style = if self.mcp_access == McpAccess::Inherit {
+                Style::default().fg(theme.dimmed)
+            } else {
+                Style::default().fg(theme.accent).bold()
+            };
+            let line = Line::from(vec![
+                Span::styled("Aoe tools:", label_style),
+                Span::raw(" "),
+                Span::styled(format!("‹ {value} ›"), value_style),
+                Span::styled(note, Style::default().fg(theme.dimmed)),
+            ]);
+            let area = chunks[ci];
+            frame.render_widget(Paragraph::new(line), area);
+            self.focusable_rects.push((fields.mcp_access, area));
             ci += 1;
         }
 
@@ -1446,7 +1481,7 @@ impl NewSessionDialog {
         let dialog_width: u16 = HELP_DIALOG_WIDTH;
         let has_profile_selection = self.has_profile_selection();
         // Base fields: Scratch, Title, Path, YOLO, Worktree, Group + close hint
-        let base_height: u16 = 20;
+        let base_height: u16 = 23;
         let dialog_height: u16 = base_height
             + if has_profile_selection { 3 } else { 0 }
             + if has_tool_selection { 3 } else { 0 }

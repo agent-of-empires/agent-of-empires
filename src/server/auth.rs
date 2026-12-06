@@ -236,6 +236,16 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return true;
     }
 
+    // A session's own `mcp.access` layer widens what a leaked session credential can do.
+    if method == Method::PATCH {
+        if let Some(rest) = path.strip_prefix("/api/sessions/") {
+            if matches!(rest.split('/').collect::<Vec<_>>().as_slice(), [id, "mcp-access"] if !id.is_empty())
+            {
+                return true;
+            }
+        }
+    }
+
     // Device / login-session management.
     if path == "/api/login/logout-all" && method == Method::POST {
         return true;
@@ -1518,6 +1528,7 @@ mod tests {
                 Method::DELETE,
                 "/api/profiles/work/acp-defaults/claude/model",
             ),
+            (Method::PATCH, "/api/sessions/abc123/mcp-access"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
             (Method::POST, "/api/passkeys/register/start"),
