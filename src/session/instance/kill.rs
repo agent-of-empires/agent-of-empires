@@ -1387,6 +1387,7 @@ esac
             panic!("missing sandbox Pi sidecar");
         };
         let sid = "99999999-9999-4999-8999-999999999999";
+        let published_path = format!("/root/.pi/agent/sessions/time_{sid}.jsonl");
         let transcript = sidecar
             .parent()
             .unwrap()
@@ -1410,7 +1411,7 @@ case "$*" in
         if [ -f stopped ]; then echo false; else echo true; fi ;;
     'stop pinned-id')
         echo '{sid}' > '{sidecar}/session_id'
-        echo '/root/.pi/agent/sessions/time_{sid}.jsonl' > '{sidecar}/session_path'
+        echo '{published_path}' > '{sidecar}/session_path'
         touch stopped ;;
     *) exit 2 ;;
 esac
@@ -1445,7 +1446,10 @@ esac
         );
         let saved = storage.load().unwrap().remove(0);
         assert_eq!(saved.agent_session_id.as_deref(), Some(sid));
-        assert_eq!(saved.pi_session_path.as_deref(), transcript.to_str());
+        assert_eq!(
+            saved.pi_resumable_transcript().as_deref(),
+            Some(published_path.as_str())
+        );
     }
 
     #[test]
