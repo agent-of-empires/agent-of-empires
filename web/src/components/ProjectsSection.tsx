@@ -132,7 +132,7 @@ const ProjectRow = memo(function ProjectRow({
         data-testid="sidebar-project-row"
         data-repo-path={project.repoPath}
         tabIndex={canModify ? 0 : undefined}
-        aria-haspopup={canModify ? "menu" : undefined}
+        aria-keyshortcuts={canModify ? "Shift+F10" : undefined}
         aria-label={canModify ? `Project actions for ${project.displayName}` : undefined}
         onContextMenu={
           canModify
