@@ -904,6 +904,11 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) extra_args_replaced: bool,
 
+    /// Runtime-only, launch-scoped: the `extra_args` the restart replaced, so a launch
+    /// that never started can put them back and keep the prompt undelivered.
+    #[serde(skip)]
+    pub(crate) replaced_extra_args: Option<String>,
+
     /// Runtime-only: the child sid that settled a pending fork before the
     /// launch capture ran, so the resume policy does not drop it.
     #[serde(skip)]

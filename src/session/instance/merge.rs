@@ -19,8 +19,6 @@ impl Instance {
             self.detection.captured_at = None;
         }
         self.pane_dead_observed = prior.pane_dead_observed;
-        // Describes the launch about to run, not the process that was running.
-        self.extra_args_replaced = prior.extra_args_replaced;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
         self.inherit_process_runtime(prior);
@@ -46,6 +44,10 @@ impl Instance {
         self.capture_poller = prior.capture_poller;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        // Launch-scoped: the launch sets both after its merge, and a launch that ran clears
+        // them on the row it adopts, so only the launch that still owes a prompt carries them.
+        self.extra_args_replaced = prior.extra_args_replaced;
+        self.replaced_extra_args = prior.replaced_extra_args;
         self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
@@ -195,7 +197,6 @@ impl Instance {
         self.unknown_since = previous.unknown_since;
         self.pane_dead_observed = previous.pane_dead_observed;
         self.force_fresh_next_launch = previous.force_fresh_next_launch;
-        self.extra_args_replaced = previous.extra_args_replaced;
         self.pending_host_env = previous.pending_host_env.clone();
         self.file_watch = previous.file_watch.clone();
         if let (Some(reloaded_sandbox), Some(runtime_sandbox)) =

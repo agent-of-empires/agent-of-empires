@@ -2601,6 +2601,31 @@ pub(super) fn account_swap_refusal(
     }
 }
 
+/// Put back the arguments a restart replaced when the launch it admitted never started.
+///
+/// Nothing delivered that prompt, so the row keeps describing the launch its conversation
+/// last ran with and a retry of the same restart still owes it.
+fn restore_undelivered_extra_args(
+    started: &mut Instance,
+    previous: String,
+    store: &dyn crate::session::SessionStore,
+) {
+    started.extra_args = previous;
+    started.extra_args_replaced = false;
+    let restored = started.extra_args.clone();
+    let id = started.id.clone();
+    if let Err(error) = store.update(|rows, _| {
+        let row = rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .ok_or_else(|| anyhow::anyhow!("the restarted session is gone"))?;
+        row.extra_args.clone_from(&restored);
+        Ok(())
+    }) {
+        tracing::warn!(target: "session.restart", session = %id, %error, "could not restore the arguments a failed launch never delivered");
+    }
+}
+
 fn admit_restart(
     row: &mut Instance,
     body: &crate::daemon::RestartSessionBody,
@@ -3982,14 +4007,17 @@ async fn prepare_agent_session_inner(
         }
         started.source_profile = native.storage().profile().to_owned();
         started.file_watch = Some(worker_state.file_watch.clone());
-        // A restart that replaces the arguments supplies a startup prompt the
-        // conversation has not received, so this launch must still deliver it.
+        // A restart that replaces the arguments supplies a startup prompt the conversation
+        // has not received, so this launch must still deliver it. Only a launch that runs
+        // settles that: one that fails puts the replaced arguments back.
         let replaced_extra_args = worker_restart
             .as_ref()
             .and_then(|body| body.extra_args.as_ref())
             .is_some_and(|args| *args != outgoing.extra_args);
+        let superseded = replaced_extra_args.then(|| outgoing.extra_args.clone());
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
         started.extra_args_replaced = replaced_extra_args;
+        started.replaced_extra_args = superseded;
         let store: &dyn crate::session::SessionStore = &native;
         if worker_restart.as_ref().is_some_and(|body| {
             body.discard_sandbox_container
@@ -4098,6 +4126,12 @@ async fn prepare_agent_session_inner(
                     generation,
                     hooks,
                 );
+                match started.replaced_extra_args.take() {
+                    // The launch delivered the prompt it admitted.
+                    _ if outcome.is_ok() => started.extra_args_replaced = false,
+                    Some(previous) => restore_undelivered_extra_args(&mut started, previous, &native),
+                    None => {}
+                }
                 let title = crate::session::acquire_session_title_lock(&started.id)?;
                 let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
                 let panes = match crate::tmux::batch_pane_metadata() {

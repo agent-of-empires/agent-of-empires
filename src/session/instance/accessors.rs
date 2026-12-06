@@ -83,6 +83,7 @@ impl Instance {
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
             extra_args_replaced: false,
+            replaced_extra_args: None,
             recovered_fork_child: None,
             source_profile: String::new(),
             notify_on_waiting: None,
