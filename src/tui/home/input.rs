@@ -937,7 +937,6 @@ impl HomeView {
         hit
     }
 
-    /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
     /// Whether a bare `c` runs something on Home first, so the usage-counts line can't
     /// offer it as an answer.
     pub(super) fn home_takes_char(&self, c: char) -> bool {
@@ -947,6 +946,7 @@ impl HomeView {
                 .is_some()
     }
 
+    /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
     pub fn handle_telemetry_ask_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;
