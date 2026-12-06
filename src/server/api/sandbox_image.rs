@@ -274,7 +274,7 @@ fn pull_blocked(state: &AppState, configured: &Configured) -> Option<&'static st
 fn pull_disabled() -> Response {
     api_error_with_code_header(
         ApiErrorCode::PullDisabled,
-        "Pulling sandbox images from the web is off. Enable sandbox.allow_image_pull (Settings, local only).",
+        "Pulling sandbox images for a client is off. Enable sandbox.allow_image_pull (Settings, local only).",
     )
 }
 
@@ -1124,9 +1124,7 @@ mod tests {
             "a Done doesn't name what it installed"
         );
         let second = image_pull::join_with(pull_key.clone(), |pull| {
-            while !pull.kill.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            image_pull::until_killed(pull.kill)?;
             Err(crate::containers::error::DockerError::Cancelled(
                 "pull".into(),
             ))

@@ -738,9 +738,7 @@ mod tests {
             "a cancel of the ended pull answers with its outcome and its id"
         );
         let second = join_with(replaced.clone(), |pull: &PullContext| {
-            while !pull.kill.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            until_killed(pull.kill)?;
             Err(DockerError::Cancelled("pull".into()))
         });
         let current = second.flight_id();
