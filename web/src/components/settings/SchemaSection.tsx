@@ -29,8 +29,8 @@ interface Props {
   /** CityHall curation: an allowlist and a denylist of field names. */
   onlyFields?: readonly string[];
   hideFields?: readonly string[];
-  /** The setup wizard shows rows without their config keys. */
-  hideKeys?: boolean;
+  /** The setup wizard shows only each row's label and control. */
+  compact?: boolean;
 }
 
 /** Client-side list-entry check mirroring the server rule. */
@@ -212,7 +212,7 @@ export function SchemaSection({
   focusRequest,
   onlyFields,
   hideFields,
-  hideKeys = false,
+  compact = false,
 }: Props) {
   const fields = schema.filter(
     (d) =>
@@ -249,7 +249,7 @@ export function SchemaSection({
         data-settings-field={`${d.section}.${d.field}`}
         className={isTarget ? "animate-settings-highlight" : undefined}
       >
-        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)} hideKey={hideKeys}>
+        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)} compact={compact}>
           {(row) => node(row)}
         </SettingRow>
       </div>
