@@ -88,8 +88,9 @@ mod v069_shared_custom_order;
 mod v070_favorite_to_pin;
 mod v071_mcp_section;
 mod v072_default_instructions_sent;
+mod v073_suggestion_dismissal_trigger;
 #[path = "v070_reconcile_acp_and_sidebar.rs"]
-mod v073_reconcile_acp_and_sidebar;
+mod v074_reconcile_acp_and_sidebar;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -130,7 +131,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 73;
+const CURRENT_VERSION: u32 = 74;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -371,8 +372,13 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (
         73,
+        "suggestion_dismissal_trigger",
+        v073_suggestion_dismissal_trigger::run,
+    ),
+    (
+        74,
         "reconcile_acp_and_sidebar",
-        v073_reconcile_acp_and_sidebar::run,
+        v074_reconcile_acp_and_sidebar::run,
     ),
 ];
 
@@ -579,16 +585,14 @@ fn run_migrations_inner(
                 }
                 // Preserve malformed ACP evidence before v072 rewrites session rows.
                 (72, _) => {
-                    v073_reconcile_acp_and_sidebar::run()?;
+                    v074_reconcile_acp_and_sidebar::run()?;
                     run()?;
                 }
                 // A v070 marker may mean the ACP bridge ran instead of Favorite-to-Pin.
                 // The upstream conversion is idempotent on completed rows. Its pending
                 // file, if present, reserves unfinished profiles for explicit recovery.
-                (73, _) if current >= 70 => {
-                    if current == 72 {
-                        run()?;
-                    }
+                (74, _) if current >= 70 => {
+                    run()?;
                     let app = crate::session::get_app_dir()?;
                     if !app.join(".v070_favorites_pending").try_exists()? {
                         v070_favorite_to_pin::run()?;

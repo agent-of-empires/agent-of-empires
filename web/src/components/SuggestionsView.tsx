@@ -94,7 +94,7 @@ export function SuggestionsView({
   const { snapshot, loading, loadFailed, refreshing, busy, notice, failures, offline, act, refresh, load } = ctrl;
   const agentName = useAgentNames();
   const presetOf = useSuggestionPresets();
-  const { undo, dismiss, stop } = useDismissUndo(act);
+  const { undo, dismiss, dismissForever, stop } = useDismissUndo(act);
   useReportFeatureOnce("suggest_from_page", snapshot !== null);
   const [filter, setFilter] = useState<Filter>(initialDismissed ? "dismissed" : "all");
   const [query, setQuery] = useState("");
@@ -494,6 +494,7 @@ export function SuggestionsView({
                                 presetOf={presetOf}
                                 onOpenSession={onOpenSession}
                                 onToggleDismiss={() => void dismiss(item, !item.dismissed)}
+                                onDismissForever={() => void dismissForever(item)}
                                 onEditPreset={onEditPreset}
                                 canLink={canLink}
                               />
@@ -574,6 +575,8 @@ export function SuggestionsView({
                 title={undo.title}
                 disabled={busy !== null || disabled}
                 onUndo={() => void dismiss(undo, false)}
+                onDismissForever={() => void dismissForever(undo)}
+                permanent={undo.dismissal === "item"}
                 stopLabel={snapshot?.providers
                   .find((p) => p.id === undo.provider_id)
                   ?.sources.find((src) => src.criterion === undo.criterion)

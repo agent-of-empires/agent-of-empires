@@ -11,20 +11,18 @@ pub fn run() -> Result<()> {
 }
 
 fn validate_file(path: &Path) -> Result<()> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(
-        metadata.file_type().is_file(),
-        "ACP establishment migration requires a regular sessions file: {}",
-        path.display()
-    );
+    if !path.try_exists()? {
+        return Ok(());
+    }
     let parent = path.parent().context("sessions file has no parent")?;
     let _lock =
         crate::session::acquire_storage_flock(parent, crate::session::STORAGE_LOCK_FILENAME)?;
-    let bytes = std::fs::read(path)?;
+    let file = crate::session::anchored_fs::ResolvedDataFile::open(path)?;
+    let Some((mut snapshot, _)) = file.open_read_snapshot()? else {
+        return Ok(());
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut snapshot, &mut bytes)?;
     // Keep unreadable legacy components quarantined, but validate every authority
     // that can be inspected before allowing the upgrade chain to proceed.
     let document: Value = match serde_json::from_slice(&bytes) {

@@ -312,8 +312,8 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
         .unwrap()
         .iter()
         .map(|pair| {
-            let variant = pair[1].as_object().unwrap().keys().next().unwrap();
-            (pair[0].as_u64().unwrap(), variant.as_str())
+            let variant = pair["event"].as_object().unwrap().keys().next().unwrap();
+            (pair["seq"].as_u64().unwrap(), variant.as_str())
         })
         .collect();
     assert_eq!(
@@ -329,7 +329,7 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
         ]
     );
     assert_eq!(
-        upgraded["events"][4][1]["UserPromptSent"]["synthesized"],
+        upgraded["events"][4]["event"]["UserPromptSent"]["synthesized"],
         false
     );
     assert_eq!(

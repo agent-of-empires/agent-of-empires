@@ -106,6 +106,7 @@ fn set_at(
         )
         .map_err(db_error)?;
     }
+    prune_trigger_dismissals(&tx, profile, provider_id, &kept).map_err(db_error)?;
     record_status(&tx, profile, provider_id, None).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
     Ok(json!({ "ok": true, "accepted": kept.len(), "dropped": total - kept.len() }))

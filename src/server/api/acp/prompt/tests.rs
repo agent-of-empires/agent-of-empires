@@ -996,15 +996,16 @@ async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-ended-turn".to_string();
     let state = state_with_live_turn(&id).await;
+    let stopped = Event::Stopped {
+        reason: "end_turn".into(),
+    };
     state
         .acp_event_store
-        .record_at(
+        .record(
             &id,
             3,
-            &Event::Stopped {
-                reason: "end_turn".into(),
-            },
-            crate::time::Timestamp::now().as_millis(),
+            &stopped,
+            &crate::acp::event_sender::EventMetadata::host(&stopped),
         )
         .unwrap();
     let response = acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(2))

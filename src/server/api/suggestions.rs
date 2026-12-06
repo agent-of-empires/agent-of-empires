@@ -74,6 +74,13 @@ pub struct ItemRef {
     expected_profile: Option<String>,
     provider_id: String,
     id: String,
+    /// What the dismissal hides; a permanent one when omitted.
+    #[serde(default)]
+    scope: suggestions::DismissScope,
+    /// The occurrence the client acted on, echoed from the snapshot. A trigger
+    /// dismissal is refused when the stored occurrence no longer matches.
+    #[serde(default)]
+    trigger: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +316,7 @@ async fn set_dismissed(
     state: Arc<AppState>,
     item: ItemRef,
     dismissed: bool,
+    scope: suggestions::DismissScope,
 ) -> axum::response::Response {
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
@@ -321,7 +329,15 @@ async fn set_dismissed(
     };
     let result = tokio::task::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
-            suggestions::set_dismissed(conn, profile, &provider, &item.id, dismissed)
+            suggestions::set_dismissed(
+                conn,
+                profile,
+                &provider,
+                &item.id,
+                dismissed,
+                scope,
+                item.trigger.as_deref(),
+            )
         })
     })
     .await;
@@ -431,7 +447,8 @@ pub async fn dismiss_suggestion(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    set_dismissed(state, item, true).await
+    let scope = item.scope;
+    set_dismissed(state, item, true, scope).await
 }
 
 pub async fn undismiss_suggestion(
@@ -445,7 +462,7 @@ pub async fn undismiss_suggestion(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    set_dismissed(state, item, false).await
+    set_dismissed(state, item, false, suggestions::DismissScope::Item).await
 }
 
 pub async fn update_suggestion_source(
