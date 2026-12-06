@@ -43,7 +43,9 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   }
   if (profile.free_text_options) {
     const { selected, labels } = profile.free_text_options;
-    details.push(`profile free-text options (highlighted by ${selected}): ${labels.join(", ")}`);
+    // Quoted, so a label holding ", " cannot read as two.
+    const quoted = labels.map((label) => JSON.stringify(label)).join(", ");
+    details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quoted}`);
   }
   return details;
 }

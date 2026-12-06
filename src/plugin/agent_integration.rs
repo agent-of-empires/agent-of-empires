@@ -620,6 +620,14 @@ pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Opti
     Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
 }
 
+/// A literal in double quotes, so a value holding `, ` can't read as two.
+fn quoted(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        display_command(&value.replace('\\', "\\\\").replace('"', "\\\""))
+    )
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -1060,11 +1068,11 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
     if let Some(options) = &profile.free_text_options {
         lines.push(format!(
             "    free-text options (highlighted by {}): {}",
-            display_command(&options.selected),
+            quoted(&options.selected),
             options
                 .labels
                 .iter()
-                .map(|label| display_command(label))
+                .map(|label| quoted(label))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -4054,7 +4062,7 @@ command = "acme-omp-shim"
             free_text_options: Some(
                 aoe_plugin_api::agent_integration::AgentFreeTextOptionsDeclaration {
                     selected: ">".into(),
-                    labels: vec!["Other".into(), "Tell me".into()],
+                    labels: vec!["No, and tell me".into(), r#"Say "stop""#.into()],
                 },
             ),
             ..Default::default()
@@ -4064,7 +4072,7 @@ command = "acme-omp-shim"
             "  profile: todos, skills",
             "    subagent tools: Task",
             "    memory path regex (runs in the browser):",
-            "    free-text options (highlighted by >): Other, Tell me",
+            r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
         ] {
             assert!(
                 lines.iter().any(|line| line.contains(expected)),
