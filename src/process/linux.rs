@@ -11,6 +11,13 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+    super::SupervisorSignals {
+        container_init: std::process::id() == 1,
+        ..Default::default()
+    }
+}
+
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.
 pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
     read_mount_points(Path::new("/proc/self/mountinfo"))
@@ -913,7 +920,14 @@ fn staging_socket_filter() -> anyhow::Result<fs::File> {
         instruction(0x06, 0, 0, deny),
         instruction(0x06, 0, 0, 0x7fff0000),
     ];
-    let raw = unsafe { libc::memfd_create(c"staging-seccomp".as_ptr(), libc::MFD_CLOEXEC) };
+    // Raw syscall: glibc before 2.27 has no memfd_create wrapper.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"staging-seccomp".as_ptr(),
+            libc::MFD_CLOEXEC,
+        )
+    } as libc::c_int;
     anyhow::ensure!(raw >= 0, "cannot create staging seccomp filter");
     let mut file = unsafe { fs::File::from_raw_fd(raw) };
     let bytes = unsafe {

@@ -753,9 +753,7 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
         .map(|row| (row.id.clone(), row.status))
         .collect();
     replace_committed_profiles(&mut current, &mut metadata, committed, committed_status)?;
-    state
-        .mutation_epoch
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state.note_row_mutation();
     state.runtime.request_publish();
     for (id, old) in prior_statuses {
         if let Some(row) = current.iter().find(|row| row.id == id) {
@@ -808,6 +806,7 @@ pub(super) struct PriorTickTracking {
     ever_confirmed_present: bool,
     unknown_since: Option<std::time::Instant>,
     detection: crate::session::DetectionState,
+    agent_mode: Option<String>,
     auxiliary_targets: Vec<crate::session::AuxiliaryTarget>,
 }
 
@@ -819,6 +818,7 @@ impl PriorTickTracking {
             ever_confirmed_present: inst.ever_confirmed_present,
             unknown_since: inst.unknown_since,
             detection: inst.detection,
+            agent_mode: inst.agent_mode.clone(),
             auxiliary_targets: inst
                 .auxiliary
                 .iter()
@@ -838,6 +838,10 @@ pub(super) fn seed_tick_tracking(
             inst.ever_confirmed_present = prior.ever_confirmed_present;
             inst.unknown_since = prior.unknown_since;
             inst.detection = prior.detection;
+            inst.settle_mode(
+                prior.agent_mode.clone(),
+                crate::session::ModeEvidence::Kept { pane: None },
+            );
             inst.auxiliary = prior
                 .auxiliary_targets
                 .iter()
@@ -915,10 +919,12 @@ fn apply_tick_status_decision(
     now: crate::time::Timestamp,
 ) -> Option<Status> {
     if inst.status == Status::Creating {
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return None;
     }
     if suppressed {
         inst.status = Status::Starting;
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return None;
     }
     let baseline = if inst.is_structured() {
@@ -938,14 +944,17 @@ fn apply_tick_status_decision(
         if let Some(live) = baseline {
             inst.status = live;
         }
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return baseline;
     }
     if skip_tmux_decision_for_structured(inst) {
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return baseline;
     }
     if inst.has_fresh_lifecycle_reservation(now)
         || (inst.status == Status::Starting && starting_status_in_grace(inst, now))
     {
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return baseline;
     }
     if inst.is_sandboxed()
@@ -968,6 +977,7 @@ fn apply_tick_status_decision(
         inst.idle_entered_at = None;
         inst.pane_dead_observed = false;
         inst.live_status_baseline = Some(Status::Error);
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return Some(Status::Error);
     }
     let Some(pane_metadata) = pane_metadata else {
@@ -1457,7 +1467,7 @@ pub(super) async fn reload_state_instances_from_disk(
 
 /// Hash of everything a reload can change that the projection reads from rows and the cache.
 /// The `Debug` output covers every field by default; the poll bookkeeping the projection never
-/// reads (`detection.captured_at` is restamped on every poll) is cleared first.
+/// reads (`detection.captured_at` changes with every capture) is cleared first.
 fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
     use std::fmt::Write as _;
     use std::hash::{Hash as _, Hasher as _};
@@ -1552,6 +1562,10 @@ fn merge_supplementary_cache(
             row.ever_confirmed_present = tracking.ever_confirmed_present;
             row.unknown_since = tracking.unknown_since;
             row.detection = tracking.detection;
+            row.settle_mode(
+                tracking.agent_mode.clone(),
+                crate::session::ModeEvidence::Kept { pane: None },
+            );
         }
         row.last_accessed_at = prior_accessed.max(row.last_accessed_at);
     }
@@ -1572,6 +1586,8 @@ pub(super) fn merge_loaded_rows(
             let prior_last_accessed = prior.last_accessed_at;
             let prior_idle_entered = prior.idle_entered_at;
             let prior_captured_at = prior.detection.captured_at;
+            let prior_activity = prior.detection.activity;
+            let prior_mode = prior.agent_mode.clone();
             let prior_generation = prior.lifecycle_generation;
             if matches!(status_source, StatusSource::TmuxApplied) && !row.is_structured() {
                 merge_process_runtime_fields(prior, &mut row);
@@ -1595,6 +1611,12 @@ pub(super) fn merge_loaded_rows(
                     row.status = prior_status;
                     row.idle_entered_at = prior_idle_entered;
                     row.detection.captured_at = prior_captured_at;
+                    // The merge settled the mode on the disk row's status; settle it on the one kept.
+                    row.detection.activity = prior_activity;
+                    row.settle_mode(
+                        prior_mode,
+                        crate::session::ModeEvidence::Kept { pane: None },
+                    );
                 }
             }
             row.last_accessed_at = prior_last_accessed.max(row.last_accessed_at);
@@ -1603,6 +1625,7 @@ pub(super) fn merge_loaded_rows(
             row.status = crate::session::Status::Creating;
         } else if suppressed_ids.contains(&row.id) {
             row.status = Status::Starting;
+            row.settle_mode(None, crate::session::ModeEvidence::Unread);
         }
         merged.push(row);
     }
@@ -1638,6 +1661,7 @@ pub(super) fn merge_loaded_rows(
                     old: prior.status,
                     new: row.status,
                     at: now,
+                    restores_prior: false,
                 });
             }
         }
@@ -2942,6 +2966,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             let mut prev = std::collections::HashMap::from([(row.id.clone(), status)]);
             let mut health = std::collections::HashMap::new();
@@ -2981,6 +3006,154 @@ mod tests {
                 assert!(row.last_error.is_some());
                 assert!(row.idle_entered_at.is_none());
             }
+        }
+    }
+
+    /// A tick that decides a row without reading its screen leaves it no mode and no reusable
+    /// capture; one that can't reach tmux keeps both, as it keeps the status.
+    #[test]
+    fn a_tick_that_reads_no_screen_drops_the_carried_agent_mode() {
+        let sandboxed = |row: &mut Instance| {
+            row.sandbox_info = Some(crate::session::SandboxInfo {
+                provider: None,
+                enabled: true,
+                container_id: None,
+                image: "unused".into(),
+                container_name: "owned-container".into(),
+                extra_env: None,
+                custom_instruction: None,
+                before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+                workspace_root_identity: None,
+            });
+        };
+        // (case, status, edit, suppressed, the container is down, want)
+        type Case = (
+            &'static str,
+            Status,
+            fn(&mut Instance),
+            bool,
+            bool,
+            Option<&'static str>,
+        );
+        let cases: [Case; 5] = [
+            (
+                "container not running",
+                Status::Idle,
+                sandboxed,
+                false,
+                true,
+                None,
+            ),
+            (
+                "trashed",
+                Status::Idle,
+                |row| row.trashed_at = Some(crate::time::Timestamp::now()),
+                false,
+                false,
+                None,
+            ),
+            (
+                "starting, in grace",
+                Status::Starting,
+                |row| row.capture_started_at = Some(std::time::SystemTime::now()),
+                false,
+                false,
+                None,
+            ),
+            ("suppressed", Status::Idle, |_| {}, true, false, None),
+            (
+                "tmux unreachable",
+                Status::Idle,
+                |_| {},
+                false,
+                false,
+                Some("auto mode on"),
+            ),
+        ];
+        for (case, status, edit, suppressed, down, want) in cases {
+            let mut row = Instance::new("mode-tick", "/tmp/mode-tick");
+            row.status = status;
+            row.lifecycle_generation = 4;
+            edit(&mut row);
+            row.agent_mode = Some("auto mode on".into());
+            row.detection.activity = Some(7);
+            let mut prev = std::collections::HashMap::from([(row.id.clone(), status)]);
+            let tracking =
+                std::collections::HashMap::from([(row.id.clone(), PriorTickTracking::of(&row))]);
+            let suppressed_ids = if suppressed {
+                std::collections::HashSet::from([row.id.clone()])
+            } else {
+                Default::default()
+            };
+            let mut health = std::collections::HashMap::new();
+            if down {
+                health.insert(
+                    row.id.clone(),
+                    SandboxHealth {
+                        generation: 4,
+                        container_name: "owned-container".into(),
+                        running: false,
+                    },
+                );
+            }
+            apply_tick_status_decisions(
+                std::slice::from_mut(&mut row),
+                &mut prev,
+                &tracking,
+                &suppressed_ids,
+                None,
+                &health,
+            );
+            assert_eq!(
+                (row.agent_mode.as_deref(), row.detection.activity),
+                (want, want.map(|_| 7)),
+                "{case}"
+            );
+        }
+    }
+
+    /// A DiskOnly reload settles the mode on the status it keeps: the live row's for the same
+    /// launch, the disk row's for a newer one.
+    #[test]
+    fn a_disk_only_reload_settles_the_mode_on_the_status_it_keeps() {
+        for (case, disk_generation, want) in [
+            (
+                "same launch, disk says Stopped",
+                4,
+                (Status::Running, Some("auto mode on"), Some(123)),
+            ),
+            ("newer launch, Stopped", 5, (Status::Stopped, None, None)),
+        ] {
+            let mut live = Instance::new("mode-merge", "/tmp/mode-merge");
+            live.status = Status::Running;
+            live.lifecycle_generation = 4;
+            live.agent_mode = Some("auto mode on".into());
+            live.detection.activity = Some(123);
+            live.detection.captured_at = Some(456);
+            let mut disk = live.clone();
+            disk.status = Status::Stopped;
+            disk.lifecycle_generation = disk_generation;
+            disk.agent_mode = None;
+            disk.detection = Default::default();
+            let mut current = vec![live];
+            merge_loaded_rows(
+                &mut current,
+                vec![disk],
+                StatusSource::DiskOnly,
+                &Default::default(),
+            );
+            let row = &current[0];
+            assert_eq!(
+                (
+                    row.status,
+                    row.agent_mode.as_deref(),
+                    row.detection.activity
+                ),
+                want,
+                "{case}"
+            );
         }
     }
 
@@ -3056,7 +3229,7 @@ mod tests {
     fn a_proposal_survives_the_tick_that_reloads_its_row_from_disk() {
         let _app = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -3248,7 +3421,7 @@ mod tests {
     #[serial_test::serial]
     async fn supplementary_new_generation_stamps_a_visible_idle_observation() {
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -3388,6 +3561,17 @@ mod tests {
         assert_eq!(fresh.acp_load_session_capable, Some(true));
     }
 
+    #[test]
+    fn merge_runtime_fields_does_not_carry_the_terminal_pre_flight_into_the_stored_row() {
+        let mut prior = Instance::new("seed", "/tmp/seed");
+        prior.terminal_destination_preflight = true;
+
+        let mut fresh = Instance::new("seed", "/tmp/seed");
+        merge_runtime_fields(prior, &mut fresh);
+
+        assert!(!fresh.terminal_destination_preflight);
+    }
+
     /// `plugin_revival_pending` is `#[serde(skip)]`, so every 2s status-poll tick's fresh
     /// disk load defaults it to `false`; without carrying it here, a revival slower than one
     /// tick would silently stop counting toward its plugin's concurrency cap.
@@ -3514,6 +3698,7 @@ mod tests {
                 },
                 capture: None,
                 container: None,
+                container_cwd: None,
             })
         };
         let mut mergers: Vec<fn(Instance, Instance) -> Instance> = vec![|prior, mut fresh| {
@@ -4055,5 +4240,25 @@ mod tests {
             assert_eq!(row.detection.pending, reuse.then_some(Status::Waiting));
             assert_eq!(row.detection.captured_at, reuse.then_some(101));
         }
+    }
+
+    #[test]
+    fn an_agent_mode_change_moves_the_projection_fingerprint() {
+        let cache = RuntimeReadCache::default();
+        let row = Instance::new("moded", "/repo");
+        let base = projection_fingerprint(std::slice::from_ref(&row), &cache);
+        let mut moded = row.clone();
+        moded.agent_mode = Some("auto mode on".to_string());
+        assert_ne!(
+            projection_fingerprint(std::slice::from_ref(&moded), &cache),
+            base
+        );
+        // Detection proposals stay out of it, so the mode can't live in `detection`.
+        let mut proposed = row.clone();
+        proposed.detection.rule = Some("a_rule");
+        assert_eq!(
+            projection_fingerprint(std::slice::from_ref(&proposed), &cache),
+            base
+        );
     }
 }

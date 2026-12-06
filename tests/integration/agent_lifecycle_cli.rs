@@ -250,6 +250,7 @@ fn cli_builtin_launch_keeps_prompt_and_project_path_literal() {
         .output()
         .is_ok_and(|output| output.status.success())
     {
+        agent_of_empires::test_require::skip_or_fail("tmux not available");
         return;
     }
     let (_tmp, home, xdg) = isolated_dirs();

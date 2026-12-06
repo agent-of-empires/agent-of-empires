@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Counts tmux execs per Daemon status tick (issue #5788 benchmark).
 # Usage: scripts/bench-status-tick.sh <aoe-binary> [sessions=20] [seconds=120]
+# BENCH_RULES=1 (Linux): hookless sessions under configured status rules (issue #6228).
 # Isolated: throwaway HOME and tmux socket. Sessions are created over the
 # Daemon's HTTP API, since a CLI-spawned Daemon cannot confirm startup where
 # `ps -E` hides process environments (macOS). Hook files live under
@@ -40,8 +41,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ -n "${BENCH_RULES:-}" ]; then
+  # Debug builds read the -dev namespace.
+  for ns in agent-of-empires agent-of-empires-dev; do
+    mkdir -p "$XDG_CONFIG_HOME/$ns"
+    printf '[[agents.claude.status_rules]]\nstatus = "running"\ncontains = "bench-never-matches"\n' \
+      > "$XDG_CONFIG_HOME/$ns/config.toml"
+  done
+fi
 "$AOE" hooks approve >/dev/null  # the Daemon refuses host sessions until approved
-PATH="$B/bin:$PATH" "$AOE" serve --host 127.0.0.1 --port "$PORT" --no-autostart \
+PATH="$B/bin:$PATH" "$AOE" serve --foreground --no-open --host 127.0.0.1 --port "$PORT" --no-autostart \
   >"$B/serve.log" 2>&1 &
 SERVE_PID=$!
 for _ in $(seq 1 60); do
@@ -81,6 +90,7 @@ mkdir -p -m 700 "$H"
 chmod 700 "$H"
 while read -r id; do
   IDS+=("$id")
+  [ -n "${BENCH_RULES:-}" ] && continue
   d="$H/$id"
   mkdir -p "$d" && chmod 700 "$d"
   echo idle > "$d/status"

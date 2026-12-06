@@ -617,7 +617,7 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
   const spawnTimeoutMs = opts.spawnTimeoutMs ?? 10_000;
 
   function buildArgs(boundPort: number): string[] {
-    const args = ["serve", "--host", "127.0.0.1", "--port", String(boundPort)];
+    const args = ["serve", "--foreground", "--no-open", "--host", "127.0.0.1", "--port", String(boundPort)];
     if (authMode === "none") args.push("--no-auth", "--behind-proxy", "--allowed-host", "127.0.0.1");
     if (authMode === "token") args.push("--auth", "token");
     if (authMode === "passphrase") {
@@ -798,6 +798,8 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
 
     return handle;
   } catch (error) {
+    // The server log goes with HOME, and no handle exists to attach it from.
+    const log = readServeLogTail(home);
     try {
       await cleanup();
     } catch (teardownError) {
@@ -805,6 +807,16 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
         cause: teardownError,
       });
     }
+    if (log && error instanceof Error) throw new Error(`${error.message}\n--- serve.log ---\n${log}`, { cause: error });
     throw error;
+  }
+}
+
+/** The tail of the server's stdout and stderr, written when AOE_E2E_DEBUG=1; empty otherwise. */
+export function readServeLogTail(home: string): string {
+  try {
+    return readFileSync(join(home, "serve.log"), "utf8").slice(-8_000);
+  } catch {
+    return "";
   }
 }

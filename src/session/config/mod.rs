@@ -2,6 +2,8 @@
 //! container, and settings-schema layers that derive from it.
 
 pub(crate) mod container_config;
+#[cfg(test)]
+pub(crate) mod persisted_sample;
 pub mod profile_config;
 pub mod repo_config;
 pub mod settings_schema;
@@ -69,6 +71,9 @@ pub struct Config {
 
     #[serde(default)]
     pub web: WebConfig,
+
+    #[serde(default)]
+    pub mcp: McpConfig,
 
     #[serde(default)]
     pub serve: ServeConfig,
@@ -308,7 +313,7 @@ pub struct LoggingConfig {
         options = "file:file,stdout:stdout",
         global_only,
         advanced,
-        summary = "The console only works when you run aoe serve in a terminal. The terminal app and the background Daemon always use the file."
+        summary = "The console only works when aoe serve stays in the foreground: with --foreground, or under a service manager or container. The terminal app and the background Daemon always use the file."
     )]
     pub output: SinkKind,
 
@@ -457,17 +462,29 @@ pub struct AcpConfig {
         summary = "Auto preselects Structured view for new Sessions in the Web dashboard and Terminal view in the terminal app. Off removes Structured view from the new Session dialog and the view switch; you can still switch a Structured view Session to Terminal view."
     )]
     pub structured_view: StructuredView,
+    /// Agent names that open a new Session in Structured view whatever
+    /// `structured_view` says for the rest, so one Agent can be Structured
+    /// while the others keep their own view. `off` still hides Structured view
+    /// everywhere, and an Agent that cannot run it opens terminal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[setting(
+        label = "Agents that open in Structured view",
+        widget = "list",
+        summary = "New Sessions for these Agents start in Structured view; every other Agent follows the setting above."
+    )]
+    pub structured_view_agents: Vec<String>,
     /// Acp agent used when --agent is not specified (e.g. claude-code,
-    /// codex). Must name an agent that can start: `aoe-agent` is not
-    /// packaged yet (#3553).
-    #[serde(default = "default_agent")]
+    /// codex). Absent means the built-in default, and a value here is a choice
+    /// the setup quickstart keeps. Must name an agent that can start: `aoe-agent`
+    /// is not packaged yet (#3553).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[setting(
         label = "Default Agent in Structured view",
-        widget = "text",
+        widget = "optional_text",
         validate = "nonempty",
-        summary = "The Agent a new Structured view Session falls back to when none is chosen and its own Agent can't run in Structured view. Type the Agent's name."
+        summary = "The Agent a new Structured view Session falls back to when none is chosen and its own Agent can't run in Structured view. Type the Agent's name, or clear it to use the built-in default."
     )]
-    pub default_agent: String,
+    pub default_agent: Option<String>,
     /// Restrict structured view sessions to the agents named in
     /// `allowed_agents`. Off by default, which leaves every registered agent
     /// available and matches the behavior before this setting existed.
@@ -757,7 +774,8 @@ impl Default for AcpConfig {
     fn default() -> Self {
         Self {
             structured_view: StructuredView::default(),
-            default_agent: default_agent(),
+            structured_view_agents: Vec::new(),
+            default_agent: None,
             restrict_agents: false,
             allowed_agents: Vec::new(),
             max_concurrent_workers: default_max_workers(),
@@ -780,12 +798,9 @@ impl Default for AcpConfig {
     }
 }
 
-/// Built-in `acp.default_agent`.
+/// Built-in `acp.default_agent`, used while the setting is absent.
 pub const DEFAULT_ACP_AGENT: &str = "claude-code";
 
-fn default_agent() -> String {
-    DEFAULT_ACP_AGENT.to_string()
-}
 fn default_max_workers() -> u32 {
     100
 }
@@ -1069,6 +1084,16 @@ pub struct SessionConfig {
         summary = "New Sessions start with this Agent, in either view. Unset, it uses the first Agent available."
     )]
     pub default_tool: Option<String>,
+
+    /// Text prepended once to the first prompt of every structured (ACP)
+    /// session, skipped when that prompt is a slash command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(
+        label = "Default instructions",
+        widget = "optional_text",
+        summary = "Added once, before the first message of every Structured view Session. Skipped when that message is a slash command."
+    )]
+    pub default_instructions: Option<String>,
 
     /// Enable YOLO mode by default for new sessions (skip permission prompts).
     #[serde(default)]
@@ -2006,18 +2031,44 @@ impl AcpAgentDefaults {
     }
 }
 
+/// How a surface reads `structured_view = auto`: the web dashboard preselects
+/// Structured view, the terminal app and the command line preselect Terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoView {
+    Structured,
+    Terminal,
+}
+
 impl AcpConfig {
+    /// Whether a new Session for `tool` opens in Structured view: the Agent is
+    /// named in `structured_view_agents`, else `structured_view` decides, with
+    /// `auto` read as `auto`. `off` keeps Structured view hidden, so nothing
+    /// opens there. This is the view's default, not a request: a caller that
+    /// cannot run Structured view still opens terminal.
+    pub fn starts_structured_for(&self, tool: &str, auto: AutoView) -> bool {
+        let tool = tool.trim();
+        self.structured_view.is_offered()
+            && (self
+                .structured_view_agents
+                .iter()
+                .any(|agent| agent.trim() == tool)
+                || match self.structured_view {
+                    StructuredView::Structured => true,
+                    StructuredView::Auto => auto == AutoView::Structured,
+                    StructuredView::Off | StructuredView::Terminal => false,
+                })
+    }
+
     /// The agent name a structured-view spawn falls back to when nothing more
-    /// specific applies. A hand-edited config can leave `default_agent` blank
-    /// (the settings layer rejects empty, a file edit does not), which would
-    /// otherwise resolve to `UnknownAgent("")`.
+    /// specific applies. An absent value, or one a hand edit left blank (the
+    /// settings layer rejects empty, a file edit does not), is the built-in
+    /// default; the second case would otherwise resolve to `UnknownAgent("")`.
     pub fn resolved_default_agent(&self) -> &str {
-        let configured = self.default_agent.trim();
-        if configured.is_empty() {
-            DEFAULT_ACP_AGENT
-        } else {
-            configured
-        }
+        self.default_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|agent| !agent.is_empty())
+            .unwrap_or(DEFAULT_ACP_AGENT)
     }
 
     pub fn acp_defaults_for(&self, agent: &str) -> Option<&AcpAgentDefaults> {
@@ -2143,16 +2194,23 @@ pub struct NoticePolicy {
 }
 
 impl NoticePolicy {
-    /// Whether a notice of `severity` that has been visible for `age` is
-    /// hidden. Errors are never hidden: they are failures, not advisories.
-    pub fn hides(&self, severity: &str, age: std::time::Duration) -> bool {
+    /// When a notice of `severity` first seen at `first_seen` is hidden: `None`
+    /// if never (errors are failures, not advisories), `first_seen` itself when
+    /// hidden at once.
+    pub fn hides_at(
+        &self,
+        severity: &str,
+        first_seen: std::time::Instant,
+    ) -> Option<std::time::Instant> {
         if severity == "error" {
-            return false;
+            return None;
         }
         match self.display {
-            NoticeDisplay::Persistent => false,
-            NoticeDisplay::Hidden => true,
-            NoticeDisplay::Timeout => age.as_secs() >= u64::from(self.timeout_secs),
+            NoticeDisplay::Persistent => None,
+            NoticeDisplay::Hidden => Some(first_seen),
+            NoticeDisplay::Timeout => {
+                Some(first_seen + std::time::Duration::from_secs(u64::from(self.timeout_secs)))
+            }
         }
     }
 }
@@ -2225,6 +2283,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             default_tool: None,
+            default_instructions: None,
             yolo_mode_default: false,
             pre_trust_agent_folders: false,
             plugin_staging_sandbox: false,
@@ -2286,7 +2345,7 @@ impl Default for SessionConfig {
 }
 
 fn default_narrow_breakpoint() -> u16 {
-    crate::tui::responsive::STACKED_BREAKPOINT
+    80
 }
 
 fn default_split_terminal_height_percent() -> u16 {
@@ -2652,20 +2711,6 @@ pub struct WebConfig {
     )]
     pub notify_on_wake_fire: bool,
 
-    /// Serve a Model Context Protocol server at `/mcp` on the daemon so MCP
-    /// clients holding the daemon token can list, create and send to sessions,
-    /// read their output, wait on them and approve requests. When false the
-    /// route does not exist. Read at daemon startup.
-    #[serde(default)]
-    #[setting(
-        label = "Let other apps control AoE",
-        widget = "toggle",
-        restart,
-        global_only,
-        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Works when aoe serve uses the access link without a passphrase, or --auth none."
-    )]
-    pub mcp_enabled: bool,
-
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2673,6 +2718,7 @@ pub struct WebConfig {
         label = "Open the diff panel in Sessions",
         widget = "toggle",
         web_only,
+        web_tab = "panels",
         global_only,
         summary = "Show the changed files beside every Session you haven't arranged yourself."
     )]
@@ -2685,6 +2731,7 @@ pub struct WebConfig {
         label = "Open a terminal panel in Sessions",
         widget = "toggle",
         web_only,
+        web_tab = "panels",
         global_only,
         summary = "Show a shell beside every Session you haven't arranged yourself."
     )]
@@ -2696,10 +2743,33 @@ pub struct WebConfig {
         label = "Open plugin panels automatically",
         widget = "toggle",
         web_only,
+        web_tab = "panels",
         global_only,
         summary = "Add panes from installed plugins, such as the GitHub pull-request pane, as they load."
     )]
     pub auto_open_plugin_panes: bool,
+
+    /// When the phone key row shows in the live terminal: always, or only
+    /// while the soft keyboard is open.
+    #[serde(default)]
+    #[setting(
+        label = "Key bar",
+        widget = "select",
+        options = "always:Always,keyboard:Only with keyboard",
+        web_only,
+        web_tab = "terminal",
+        global_only,
+        summary = "Only with keyboard hides the phone key row while the keyboard is closed; the typing bar stays."
+    )]
+    pub mobile_key_bar: MobileKeyBar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileKeyBar {
+    #[default]
+    Always,
+    Keyboard,
 }
 
 impl Default for WebConfig {
@@ -2710,12 +2780,32 @@ impl Default for WebConfig {
             notify_on_idle: false,
             notify_on_error: true,
             notify_on_wake_fire: true,
-            mcp_enabled: false,
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
+            mobile_key_bar: MobileKeyBar::default(),
         }
     }
+}
+
+/// The daemon's own MCP server at `/mcp`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "mcp", category = "Mcp")]
+pub struct McpConfig {
+    /// Serve a Model Context Protocol server at `/mcp` on the daemon so MCP
+    /// clients can list, create and send to sessions, read their output, wait
+    /// on them and approve requests, and so every Session AoE launches gets
+    /// the `aoe` server with its own scoped credential. When false the route
+    /// does not exist and no Session gets the server. Read at daemon startup.
+    #[serde(default)]
+    #[setting(
+        label = "Let other apps control AoE",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
+    )]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
@@ -2903,19 +2993,31 @@ impl FunnelPort {
 impl ServeConfig {
     /// Read only `[serve]`, so an error in another section cannot block `aoe serve`.
     pub(crate) fn load() -> Result<Self> {
-        match Config::load_raw_table() {
-            Ok(table) => Self::from_table(&table),
-            Err(e) => {
-                tracing::warn!(target: "session.store", "Failed to read config, using default [serve]: {e}");
-                Ok(Self::default())
-            }
-        }
+        Self::from_table(&Self::load_table())
+    }
+
+    /// Loads the configured port or calls the fallback when the key is absent.
+    pub(crate) fn load_port(fallback: impl FnOnce() -> u16) -> Result<u16> {
+        let table = Self::load_table();
+        let config = Self::from_table(&table)?;
+        let configured = table
+            .get("serve")
+            .and_then(|serve| serve.get("port"))
+            .map(|_| config.port);
+        Ok(configured.unwrap_or_else(fallback))
     }
 
     /// Like [`ServeConfig::load`], but propagates read and parse errors, for callers that act on
     /// the result destructively. An absent config.toml still yields the defaults.
     pub(crate) fn load_strict() -> Result<Self> {
         Self::from_table(&Config::load_raw_table()?)
+    }
+
+    fn load_table() -> toml::Table {
+        Config::load_raw_table().unwrap_or_else(|error| {
+            tracing::warn!(target: "session.store", "Failed to read config, using default [serve]: {error}");
+            toml::Table::new()
+        })
     }
 
     fn from_table(table: &toml::Table) -> Result<Self> {
@@ -4800,8 +4902,8 @@ mod tests {
             .insert("inherits".into(), "claude".into());
         for (agent, _) in agents {
             assert_eq!(
-                config.clear_alias_profile(agent).map(|p| p.key),
-                (agent == "own").then_some(crate::acp::agent_profiles::CUSTOM_CLEAR.key),
+                config.clear_alias_profile(agent).map(|p| p.key.as_str()),
+                (agent == "own").then_some(crate::acp::agent_profiles::CUSTOM_CLEAR.key.as_str()),
                 "{agent}"
             );
         }
@@ -4840,7 +4942,7 @@ mod tests {
 
     #[test]
     fn notice_policy_hides_by_display_severity_and_age() {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let policy = |display| NoticePolicy {
             display,
@@ -4856,9 +4958,13 @@ mod tests {
             (NoticeDisplay::Timeout, "warning", 10, true),
             (NoticeDisplay::Timeout, "error", 999, false),
         ];
+        let first_seen = Instant::now();
         for (display, severity, age, hidden) in cases {
+            let now = first_seen + secs(age);
             assert_eq!(
-                policy(display).hides(severity, secs(age)),
+                policy(display)
+                    .hides_at(severity, first_seen)
+                    .is_some_and(|at| now >= at),
                 hidden,
                 "{display:?} {severity} {age}s"
             );
@@ -5171,6 +5277,19 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn update_config_leaves_a_wrong_typed_file_untouched() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = config_path().unwrap();
+        let original = "# keep me\n\ndefault_profile   =   5\n[sound]\n  enabled=true # trailing\n";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+
+        assert!(update_config(|c| c.default_profile = "new".to_string()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+
     /// Regression: earlier schemas had `check_enabled`, `auto_update`,
     /// `check_interval_hours`, `notify_in_cli`, and
     /// `web_poll_interval_minutes` on UpdatesConfig. All are gone now;
@@ -5393,6 +5512,48 @@ mod tests {
         );
     }
 
+    /// An Agent's own opt-in opens Structured view; every other Agent keeps the
+    /// profile-wide setting, and `off` keeps Structured view hidden.
+    #[test]
+    fn acp_agent_default_view_outranks_the_profile_view() {
+        use super::AutoView;
+        let mut config = AcpConfig::default();
+        assert!(
+            !config.starts_structured_for("omp", AutoView::Terminal),
+            "auto is terminal in the terminal app"
+        );
+        assert!(
+            config.starts_structured_for("omp", AutoView::Structured),
+            "auto is structured in the web dashboard"
+        );
+        config.structured_view_agents = vec![" omp ".to_string()];
+        assert!(
+            config.starts_structured_for("omp", AutoView::Terminal),
+            "opted in"
+        );
+        assert!(
+            !config.starts_structured_for("claude", AutoView::Terminal),
+            "not opted in"
+        );
+
+        config.structured_view = StructuredView::Structured;
+        assert!(
+            config.starts_structured_for("claude", AutoView::Terminal),
+            "profile-wide default"
+        );
+        config.structured_view = StructuredView::Terminal;
+        assert!(
+            config.starts_structured_for("omp", AutoView::Terminal),
+            "the Agent still wins"
+        );
+
+        config.structured_view = StructuredView::Off;
+        assert!(
+            !config.starts_structured_for("omp", AutoView::Terminal),
+            "off offers no view"
+        );
+    }
+
     /// A pin needs both the flag and a non-blank model; a plain default is not
     /// one, and an agent with no entry is not pinned either.
     #[test]
@@ -5588,6 +5749,13 @@ mod tests {
         assert!(session.confirm_before_quit, "confirm_before_quit (#1569)");
         assert!(session.confirm_delete, "confirm_delete (#3364)");
         assert!(session.host_tab_title, "host_tab_title (#3444)");
+    }
+
+    #[test]
+    fn narrow_breakpoint_defaults_to_80_when_omitted() {
+        let session: SessionConfig = toml::from_str("").unwrap();
+        assert_eq!(session.narrow_breakpoint, 80);
+        assert_eq!(SessionConfig::default().narrow_breakpoint, 80);
     }
 
     /// A non-empty `agent_command_override` wins, an empty one falls through to

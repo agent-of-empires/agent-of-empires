@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::session::{update_config, CapabilityGrant, Config, PluginConfig, StorageFlock};
 
 use super::changelog::UpdateChangelog;
-use super::featured::FeaturedIndex;
+use super::featured::{FeaturedIndex, PinMismatch};
 use super::fetch::{self, FetchedPlugin};
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::registry::{LoadedPlugin, ValidationState};
@@ -803,6 +803,8 @@ pub struct UpdateConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Where a sandboxed provider's reports are read, as the container sees it.
+    pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
     pub trust_downgrade: bool,
     pub fingerprint: String,
@@ -836,6 +838,19 @@ pub(crate) struct PluginAlreadyInstalled {
     id: String,
 }
 
+/// Why a candidate cannot claim a reserved (`aoe.*` / `agent-of-empires.*`) id.
+/// Each reason is its own error so a Client can name the refusal instead of
+/// reporting a generic preview failure.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReservedNamespaceRefusal {
+    #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
+    Unlisted { id: String },
+    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
+    UnpinnedVersion { id: String, version: String },
+    #[error("plugin {id:?} release {version} does not hash to its pinned featured tree; the release may have been replaced")]
+    TreeHashMismatch { id: String, version: String },
+}
+
 struct PreparedInstall {
     persisted_source: String,
     unverified: bool,
@@ -862,6 +877,8 @@ pub struct InstallConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Where a sandboxed provider's reports are read, as the container sees it.
+    pub sandbox_report_dir: String,
     pub fingerprint: String,
 }
 
@@ -880,8 +897,9 @@ async fn prepare_install(
         let fetched = staged.as_ref().unwrap();
 
         let id = fetched.manifest.id.as_str().to_string();
-        let featured_verified = !dev && verify_featured(&FeaturedIndex::load()?, fetched)?;
-        reject_reserved_or_builtin(&fetched.manifest, featured_verified || dev)?;
+        let gate = candidate_gate(fetched, dev)?;
+        let featured_verified = !dev && gate == FeaturedGate::Verified;
+        reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
         reject_incompatible_host(&fetched.manifest)?;
 
         if super::plugins_dir()?.join(&id).exists() {
@@ -1154,6 +1172,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.fetched.manifest.agent_integrations),
+        sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
     p.fetched.cleanup().await?;
@@ -1315,11 +1334,9 @@ async fn prepare_update(
                 fetched.manifest.id.as_str()
             );
         }
-        let featured_verified = !dev && verify_featured(&FeaturedIndex::load()?, fetched)?;
-        reject_reserved_or_builtin(&fetched.manifest, featured_verified || dev)?;
-        reject_incompatible_host(&fetched.manifest)?;
+        let (gate, capabilities) = review_update_candidate(fetched, dev)?;
+        let featured_verified = !dev && gate == FeaturedGate::Verified;
 
-        let capabilities = capability_strings(fetched)?;
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
         let installed = prior_grant.as_ref().and_then(|_| installed_manifest(id));
         let grant_valid = installed.as_ref().is_some_and(|(manifest, hash)| {
@@ -1656,6 +1673,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.fetched.manifest.agent_integrations),
+        sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
         fingerprint: p.fingerprint.clone(),
@@ -2045,15 +2063,32 @@ pub fn uninstall_logged(id: &str, log: &OperationLog) -> Result<()> {
     Ok(())
 }
 
-fn reject_reserved_or_builtin(manifest: &PluginManifest, featured_verified: bool) -> Result<()> {
+fn reject_reserved_or_builtin(
+    manifest: &PluginManifest,
+    gate: FeaturedGate,
+    dev: bool,
+) -> Result<()> {
     let id = manifest.id.as_str();
     if super::registry::is_builtin_id(id) {
         bail!("plugin id {id:?} collides with a builtin plugin");
     }
-    if manifest.id.is_reserved_namespace() && !featured_verified {
-        bail!("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one");
+    if !manifest.id.is_reserved_namespace() || gate == FeaturedGate::Verified || dev {
+        return Ok(());
     }
-    Ok(())
+    Err(match gate {
+        FeaturedGate::Verified => unreachable!("handled above"),
+        FeaturedGate::Unlisted => ReservedNamespaceRefusal::Unlisted { id: id.to_string() }.into(),
+        FeaturedGate::Unpinned => ReservedNamespaceRefusal::UnpinnedVersion {
+            id: id.to_string(),
+            version: manifest.version.clone(),
+        }
+        .into(),
+        FeaturedGate::TreeHashMismatch => ReservedNamespaceRefusal::TreeHashMismatch {
+            id: id.to_string(),
+            version: manifest.version.clone(),
+        }
+        .into(),
+    })
 }
 
 fn reject_incompatible_host(manifest: &PluginManifest) -> Result<()> {
@@ -2140,10 +2175,49 @@ fn confirm_unverified() -> Result<bool> {
     ))
 }
 
-fn verify_featured(featured: &FeaturedIndex, fetched: &FetchedPlugin) -> Result<bool> {
+/// Every gate `prepare_update` applies to a candidate before consent, with the
+/// capabilities an approval would disclose. The update check calls it too, so
+/// availability never advertises a release the update path refuses.
+pub(super) fn review_update_candidate(
+    fetched: &FetchedPlugin,
+    dev: bool,
+) -> Result<(FeaturedGate, Vec<String>)> {
+    let gate = candidate_gate(fetched, dev)?;
+    reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
+    reject_incompatible_host(&fetched.manifest)?;
+    let capabilities = capability_strings(fetched)?;
+    Ok((gate, capabilities))
+}
+
+/// A `--dev` install skips featured verification entirely; everything else is
+/// judged against the embedded index.
+fn candidate_gate(fetched: &FetchedPlugin, dev: bool) -> Result<FeaturedGate> {
+    if dev {
+        return Ok(FeaturedGate::Unlisted);
+    }
+    featured_gate(&FeaturedIndex::load()?, fetched)
+}
+
+/// How the embedded index judges a fetched candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FeaturedGate {
+    /// This exact version and tree are vetted.
+    Verified,
+    /// The id is not in the index at all.
+    Unlisted,
+    /// The candidate's version has no vetted tree in this build.
+    Unpinned,
+    /// The version is vetted, but the fetched tree is not the attested one.
+    TreeHashMismatch,
+}
+
+pub(super) fn featured_gate(
+    featured: &FeaturedIndex,
+    fetched: &FetchedPlugin,
+) -> Result<FeaturedGate> {
     let id = fetched.manifest.id.as_str();
     let Some(entry) = featured.get(id) else {
-        return Ok(false);
+        return Ok(FeaturedGate::Unlisted);
     };
     if matches!(
         fetched.manifest.runtime,
@@ -2158,7 +2232,13 @@ fn verify_featured(featured: &FeaturedIndex, fetched: &FetchedPlugin) -> Result<
             entry.source
         );
     }
-    Ok(entry.verifies(&fetched.tree_hash))
+    Ok(
+        match entry.pin_mismatch(&fetched.manifest.version, &fetched.tree_hash) {
+            None => FeaturedGate::Verified,
+            Some(PinMismatch::Unpinned) => FeaturedGate::Unpinned,
+            Some(PinMismatch::TreeHash) => FeaturedGate::TreeHashMismatch,
+        },
+    )
 }
 
 fn capability_strings(fetched: &FetchedPlugin) -> Result<Vec<String>> {
@@ -2228,7 +2308,7 @@ fn confirm_capabilities(
     if !integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
         for integration in integrations {
-            for line in super::agent_integration::consent_lines(integration) {
+            for line in super::agent_integration::consent_lines(id, integration) {
                 println!("  {line}");
             }
         }
@@ -3797,6 +3877,16 @@ mod tests {
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"outside");
     }
 
+    struct RestoreMode(Vec<std::path::PathBuf>);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for path in &self.0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
     #[test]
     fn owned_cleanup_unlinks_legacy_and_internal_links_without_changing_targets() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -3804,6 +3894,7 @@ mod tests {
         let outside = fixture.path().join("user-source");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("retained"), b"user bytes").unwrap();
+        let mut restore = RestoreMode(vec![outside.clone()]);
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o555)).unwrap();
         let before = std::fs::metadata(&outside).unwrap();
         let legacy = fixture.path().join("legacy-dev");
@@ -3814,6 +3905,8 @@ mod tests {
         std::fs::create_dir(&owned).unwrap();
         std::fs::create_dir(owned.join("nested")).unwrap();
         std::fs::write(owned.join("nested/payload"), b"owned bytes").unwrap();
+        restore.0.push(owned.clone());
+        restore.0.push(owned.join("nested"));
         std::fs::set_permissions(owned.join("nested"), std::fs::Permissions::from_mode(0o555))
             .unwrap();
         symlink(&outside, owned.join("outside")).unwrap();
@@ -3828,7 +3921,6 @@ mod tests {
             std::fs::read(outside.join("retained")).unwrap(),
             b"user bytes"
         );
-        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     async fn readonly_installation_cleanup(case: &str) {
@@ -3852,12 +3944,26 @@ mod tests {
             source.path().join("assets"),
             source.path().join("assets/nested"),
         ];
+        let _restore = RestoreMode(directories.to_vec());
         for directory in &directories {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         let source_identity = std::fs::metadata(source.path()).unwrap();
         let input = source.path().to_str().unwrap();
         let final_dir = super::super::plugins_dir().unwrap().join(id);
+        let backup = final_dir.with_file_name(format!("{id}.bak"));
+        let _installed = RestoreMode(
+            [&final_dir, &backup]
+                .iter()
+                .flat_map(|tree| {
+                    [
+                        tree.to_path_buf(),
+                        tree.join("assets"),
+                        tree.join("assets/nested"),
+                    ]
+                })
+                .collect(),
+        );
         if case == "failed-install" {
             std::fs::write(
                 &manifest,
@@ -3876,8 +3982,6 @@ mod tests {
                     std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
                     0o555
                 );
-                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
             }
             return;
         }
@@ -3946,9 +4050,6 @@ mod tests {
             b"retained"
         );
         assert!(begin_operation().is_ok());
-        for directory in &directories {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
     }
 
     #[tokio::test]
@@ -4090,6 +4191,7 @@ mod tests {
         let readonly = source.path().join("readonly");
         std::fs::create_dir(&readonly).unwrap();
         std::fs::write(readonly.join("payload"), b"approved").unwrap();
+        let _restore = RestoreMode(vec![readonly.clone()]);
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
         let operation = begin_operation().unwrap();
         let prepared = prepare_install(
@@ -4182,7 +4284,6 @@ mod tests {
             std::fs::read(readonly.join("payload")).unwrap(),
             b"approved"
         );
-        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o700)).unwrap();
         drop(operation);
         assert!(begin_operation().is_ok());
     }

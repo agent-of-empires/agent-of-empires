@@ -26,9 +26,64 @@ impl TmuxTestSession {
 
 impl Drop for TmuxTestSession {
     fn drop(&mut self) {
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &self.name])
-            .output();
+        let _ = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+            "kill-session",
+            "-t",
+            &self.name,
+        ]));
+    }
+}
+
+/// Waits until this process's tmux server is running or gone, not exiting, so a following
+/// `new-session` can't reach a server that is exiting after its last session was killed: tmux can
+/// accept that connection and then drop it ("server exited unexpectedly").
+pub(crate) fn settle_server() {
+    // One budget for the probes and the retries, so a server that never answers fails here too.
+    let deadline =
+        crate::tmux::TmuxCommandDeadline::with_timeout(std::time::Duration::from_secs(5));
+    loop {
+        let out = deadline
+            .run(crate::tmux::tmux_query_command().args([
+                "show-options",
+                "-gv",
+                "exit-empty",
+                ";",
+                "list-sessions",
+                "-F",
+                "x",
+            ]))
+            .unwrap_or_else(|error| panic!("tmux server never settled: {error}"));
+        if out.status.success() {
+            // An empty server exits once this client leaves, unless exit-empty is off.
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut lines = stdout.lines();
+            if lines.next() == Some("off") || lines.next().is_some() {
+                return;
+            }
+        } else if crate::tmux::tmux_no_server_running(&out.stderr) {
+            return;
+        }
+        assert!(
+            !deadline.remaining().is_zero(),
+            "tmux server never settled: {out:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The server's answer to `list-sessions`, for a failure's diagnostics. Bounded like any tmux
+/// command, since a panic that unwinds into it would otherwise wait on a stuck server.
+pub(crate) fn server_state() -> String {
+    match crate::tmux::run_tmux_command_with_timeout(
+        crate::tmux::tmux_command().arg("list-sessions"),
+    ) {
+        Ok(out) => format!(
+            "tmux list-sessions: {}, stdout {:?}, stderr {:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(error) => format!("tmux list-sessions: {error}"),
     }
 }
 
@@ -55,6 +110,21 @@ pub(crate) fn only_pane_id(session_name: &str) -> String {
         "no pane id for session {session_name}: {id:?}"
     );
     id
+}
+
+/// Whether this tmux exposes `#{pane_pipe_pid}`; probes by piping the pane
+/// briefly, then closing the pipe.
+pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
+    let probe = crate::tmux::tmux_command()
+        .args(["pipe-pane", "-O", "-t", pane, "cat >/dev/null"])
+        .output()
+        .expect("probe pipe-pane");
+    assert!(probe.status.success());
+    let supported = !pane_field(pane, "#{pane_pipe_pid}").is_empty();
+    let _ = crate::tmux::tmux_command()
+        .args(["pipe-pane", "-t", pane])
+        .output();
+    supported
 }
 
 pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
@@ -98,7 +168,7 @@ pub(crate) fn tmux_available() -> bool {
 macro_rules! require_tmux {
     () => {
         if !$crate::tmux::test_helpers::tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
     };
@@ -286,5 +356,15 @@ pub(crate) fn on_text_typed(pane: &str, hook: impl FnOnce() + Send + 'static) {
 pub(crate) fn after_text_typed(pane: &str) {
     for hook in take_hooks(&TEXT_TYPED_HOOKS, pane) {
         hook();
+    }
+}
+
+mod tests {
+    #[test]
+    fn server_state_runs_under_the_tmux_command_timeout() {
+        let executions = || crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get);
+        let before = executions();
+        let _ = super::server_state();
+        assert_eq!(executions(), before + 1);
     }
 }

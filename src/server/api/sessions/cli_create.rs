@@ -77,7 +77,7 @@ pub(super) async fn resolve_cli_creation(
     let mut inherited_tool = None;
     if let Some(selector) = options.fork_source.as_deref() {
         anyhow::ensure!(
-            body.view == crate::session::View::Terminal && body.agent_name.is_none(),
+            body.view != Some(crate::session::View::Structured) && body.agent_name.is_none(),
             "--fork-from cannot be combined with --structured-view or --agent"
         );
         anyhow::ensure!(
@@ -408,7 +408,7 @@ fn resolve_host_creation(
                 .resolve_image(body.sandbox_image.take().as_deref()),
         );
     }
-    if body.view == crate::session::View::Structured {
+    if body.view == Some(crate::session::View::Structured) {
         use crate::session::builder::structured::{
             preparation_hooks_apply, validate_structured_choice, StructuredChoice,
         };
@@ -442,7 +442,7 @@ fn resolve_host_creation(
                 bail!("{error}");
             }
             warnings.push(format!("{error}; using terminal view"));
-            body.view = crate::session::View::Terminal;
+            body.view = Some(crate::session::View::Terminal);
         }
     }
     if body
@@ -452,7 +452,25 @@ fn resolve_host_creation(
     {
         bail!("--effort cannot be empty");
     }
-    if body.agent_effort.is_some() && body.view != crate::session::View::Structured {
+    // An omitted view takes the Agent's configured default, so `--effort` is judged against
+    // the view the Session will open in rather than the one the caller left unset.
+    let starts_structured = match body.view {
+        Some(view) => view == crate::session::View::Structured,
+        // A fork keeps the terminal view an omitted view has always meant.
+        None => {
+            let agent = body
+                .agent_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&body.tool);
+            !super::names_a_fork_source(&body)
+                && config
+                    .acp
+                    .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
+                && crate::session::builder::structured::tool_acp_capable(agent, &config)
+        }
+    };
+    if body.agent_effort.is_some() && !starts_structured {
         bail!("--effort needs the structured view; pass --agent or --structured-view");
     }
     if let Some(effort) = body.agent_effort.as_deref() {
@@ -618,6 +636,80 @@ provider_versions = ["^18"]
         let (body, _) = resolve_host_creation(body, Default::default(), None, "default")
             .expect("an explicit tool needs no registry");
         assert_eq!(body.tool, "explicit-agent");
+    }
+
+    /// A reserved takeover of a bundled fallback is plugin-owned, so a one-off
+    /// command override is refused unless the tool configures its own override.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_of_a_fallback_refuses_a_command_override_like_any_plugin_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        for tool in ["claude", "omp"] {
+            let manifest = format!(
+                "id = \"aoe.cli-{tool}\"\nname = \"Takeover\"\nversion = \"1.0.0\"\napi_version = 21\n\n[[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n"
+            );
+            crate::session::test_support::install_agent_plugin(
+                &format!("aoe.cli-{tool}"),
+                &manifest,
+            );
+            assert!(crate::agents::get_agent(tool).is_none());
+            let resolve = |override_command: &str| {
+                let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
+                    "path": home.path(), "scratch": true, "tool": tool,
+                    "command_override": override_command
+                }))
+                .unwrap();
+                resolve_host_creation(body, Default::default(), None, "default")
+            };
+
+            let refused = match resolve("false") {
+                Ok(_) => panic!("a plugin-owned {tool} must refuse an override"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                refused.contains("--cmd-override cannot be used"),
+                "{refused}"
+            );
+
+            crate::session::update_config(|config| {
+                config
+                    .session
+                    .agent_command_override
+                    .insert(tool.into(), "true".into());
+            })
+            .unwrap();
+            assert_eq!(resolve("false").unwrap().0.tool, tool);
+
+            crate::session::update_config(|config| {
+                config.session.agent_command_override.clear();
+            })
+            .unwrap();
+            std::fs::remove_dir_all(
+                crate::plugin::plugins_dir()
+                    .unwrap()
+                    .join(format!("aoe.cli-{tool}")),
+            )
+            .unwrap();
+            crate::session::update_config(|config| {
+                config.plugins.remove(&format!("aoe.cli-{tool}"));
+            })
+            .unwrap();
+            crate::plugin::reload_registry();
+            // The fallback is back, so the override is no longer plugin-owned; the
+            // host either has the binary or refuses for its absence.
+            assert!(crate::agents::get_agent(tool).is_some());
+            match resolve("false") {
+                Ok((body, _)) => assert_eq!(body.tool, tool),
+                Err(error) => assert!(
+                    error
+                        .to_string()
+                        .contains("is not installed on the Daemon host"),
+                    "{error}"
+                ),
+            }
+        }
     }
 
     /// A takeover hides `omp` from listings, but a configured wrapper detected

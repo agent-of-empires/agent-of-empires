@@ -15,6 +15,7 @@ import {
   specialKeySequence,
   type KeyboardLayoutReader,
 } from "./keySequences";
+import type { TypedLineEvent } from "../../lib/typedLine";
 
 const textareaOf = (e: Event) => (e.target instanceof HTMLTextAreaElement ? e.target : null);
 
@@ -30,6 +31,8 @@ export function useTerminalInput({
   captureWriteAdmission,
   onTabEscape,
   onSubmit,
+  onTyped,
+  onProxyFocusChange,
 }: {
   active: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
@@ -44,16 +47,26 @@ export function useTerminalInput({
   onTabEscape?: () => boolean;
   /** Runs after a plain Enter reaches the pane; Shift+Enter and other chords are not submits. */
   onSubmit?: () => void;
+  /** What the pane received, for the typing bar's copy of the line; a refused send reports nothing. */
+  onTyped?: (event: TypedLineEvent) => void;
+  /** App's keyboard proxy gained or lost focus while this terminal receives its input. */
+  onProxyFocusChange?: (focused: boolean) => void;
 }) {
   const composingRef = useRef(false);
   const activeRef = useRef(active);
   const onTabEscapeRef = useRef(onTabEscape);
   const onSubmitRef = useRef(onSubmit);
+  const onTypedRef = useRef(onTyped);
+  const onProxyFocusChangeRef = useRef(onProxyFocusChange);
   useLayoutEffect(() => {
     activeRef.current = active;
     onTabEscapeRef.current = onTabEscape;
     onSubmitRef.current = onSubmit;
-  }, [active, onTabEscape, onSubmit]);
+    onTypedRef.current = onTyped;
+    onProxyFocusChangeRef.current = onProxyFocusChange;
+  }, [active, onTabEscape, onSubmit, onTyped, onProxyFocusChange]);
+  const typed = useCallback((event: TypedLineEvent) => onTypedRef.current?.(event), []);
+  const clearTyped = useCallback((sent: boolean) => sent && onTypedRef.current?.({ type: "clear" }), []);
 
   const keyboardLayoutRef = useRef<KeyboardLayoutReader | null>(null);
   useEffect(() => {
@@ -72,14 +85,15 @@ export function useTerminalInput({
     };
   }, []);
 
-  /** Whether `data` itself reached the pane; a virtual-Ctrl chord sends a control code instead. */
+  /** Whether `data` itself reached the pane, or a virtual-Ctrl chord sent a control code instead. */
   const sendKeys = useCallback(
-    (data: string) => {
+    (data: string): "sent" | "ctrl" | "refused" => {
       const ctrl = ctrlActiveRef.current ? controlCode(data) : null;
-      if (ctrl == null) return sendData(data);
-      sendData(ctrl);
+      if (ctrl == null) return sendData(data) ? "sent" : "refused";
+      // A refused chord sent nothing, so Ctrl stays latched and the line is unchanged.
+      if (!sendData(ctrl)) return "refused";
       clearCtrl();
-      return false;
+      return "ctrl";
     },
     [sendData, ctrlActiveRef, clearCtrl],
   );
@@ -88,22 +102,27 @@ export function useTerminalInput({
   const handleProxyInput = useCallback(
     (input: MobileKeyboardProxyInput): boolean => {
       switch (input.inputType) {
-        case "edit":
-          return sendKeys("\x7f".repeat(input.deleted) + input.data);
+        case "edit": {
+          const result = sendKeys("\x7f".repeat(input.deleted) + input.data);
+          if (result === "sent") typed({ type: "edit", deleted: input.deleted, data: input.data });
+          else clearTyped(result === "ctrl");
+          return result === "sent";
+        }
         case "insertLineBreak":
         case "insertParagraph": {
-          const sent = sendKeys("\r");
-          if (sent) onSubmitRef.current?.();
-          return sent;
+          const result = sendKeys("\r");
+          clearTyped(result !== "refused");
+          if (result === "sent") onSubmitRef.current?.();
+          return result === "sent";
         }
         case "insertFromPaste":
           // The paste bypasses the textarea, so the retained IME syllable no longer mirrors the line.
           invalidateRetainedImeContext(inputRef.current);
-          if (input.data) sendPaste(input.data, false);
+          if (input.data && sendPaste(input.data, false)) typed({ type: "paste", text: input.data });
           return true;
       }
     },
-    [sendKeys, sendPaste, inputRef],
+    [sendKeys, sendPaste, inputRef, typed, clearTyped],
   );
 
   useEffect(() => {
@@ -127,7 +146,9 @@ export function useTerminalInput({
         e.preventDefault();
         // Enter submits and other special keys rewrite the line, so the IME shadow is stale either way.
         invalidateRetainedImeContext(textareaOf(e));
-        if (sendData(seq) && e.key === "Enter" && plain) onSubmitRef.current?.();
+        const sent = sendData(seq);
+        clearTyped(sent);
+        if (sent && e.key === "Enter" && plain) onSubmitRef.current?.();
         return;
       }
       // Ctrl+Shift+C copies the rendered selection; the focused textarea has nothing to copy.
@@ -142,10 +163,10 @@ export function useTerminalInput({
       if (ctrl) {
         e.preventDefault();
         invalidateRetainedImeContext(textareaOf(e));
-        sendData(ctrl);
+        clearTyped(sendData(ctrl));
       }
     },
-    [sendData],
+    [sendData, clearTyped],
   );
 
   // Capture phase, so printable Alt chords beat browser accelerators such as Alt+V.
@@ -157,9 +178,9 @@ export function useTerminalInput({
       e.preventDefault();
       e.stopPropagation();
       invalidateRetainedImeContext(textareaOf(e));
-      sendData(`\x1b${metaKey}`);
+      clearTyped(sendData(`\x1b${metaKey}`));
     },
-    [sendData],
+    [sendData, clearTyped],
   );
 
   const onPaste = useCallback(
@@ -178,7 +199,7 @@ export function useTerminalInput({
       e.preventDefault();
       invalidateRetainedImeContext(textareaOf(e));
       if (imageFiles.length === 0) {
-        if (text) sendPaste(text, false);
+        if (text && sendPaste(text, false)) typed({ type: "paste", text });
         return;
       }
       // Images cannot be typed into the pane: upload them and paste the paths the agent can read.
@@ -192,39 +213,59 @@ export function useTerminalInput({
         // A background session may finish its paste but must not invalidate the foreground proxy.
         if (activeRef.current) invalidateRetainedImeContext(target);
         else resetHiddenInput(target);
-        sendPaste(` ${parts.join(" ")} `, false);
+        const pasted = ` ${parts.join(" ")} `;
+        if (sendPaste(pasted, false)) typed({ type: "paste", text: pasted });
       })();
     },
-    [inputRef, sendPaste, uploadPastedImage, captureWriteAdmission],
+    [inputRef, sendPaste, uploadPastedImage, captureWriteAdmission, typed],
   );
 
   // Composition text is sent by the hidden input's diff at compositionend; this only gates key handling.
   const onCompositionStart = useCallback(() => {
     composingRef.current = true;
   }, []);
+  const onCompositionUpdate = useCallback((e: CompositionEvent) => typed({ type: "composing", text: e.data }), [typed]);
   const onCompositionEnd = useCallback(() => {
     composingRef.current = false;
-  }, []);
+    // A committed composition arrives as an edit; a cancelled one leaves nothing.
+    typed({ type: "composing", text: "" });
+  }, [typed]);
 
   // App's persistent keyboard proxy keeps focus after a session tap on iOS, so its native events are handled directly.
   useEffect(() => {
     if (!active) return;
     const proxy = document.querySelector<HTMLTextAreaElement>("[data-keyboard-proxy]");
     if (!proxy) return;
+    // Before the receiver takes queued edits: reporting focus clears the bar, which must not drop them.
+    if (document.activeElement === proxy) onProxyFocusChangeRef.current?.(true);
     const unregister = registerMobileKeyboardProxyReceiver(handleProxyInput);
+    const focusChanged = (focused: boolean) => () => onProxyFocusChangeRef.current?.(focused);
     const listeners: [string, EventListener, boolean?][] = [
+      ["focus", focusChanged(true)],
+      ["blur", focusChanged(false)],
       ["keydown", onKeyDownCapture as EventListener, true],
       ["keydown", onKeyDown as EventListener],
       ["paste", onPaste as EventListener],
       ["compositionstart", onCompositionStart],
+      ["compositionupdate", onCompositionUpdate as EventListener],
       ["compositionend", onCompositionEnd],
     ];
     for (const [type, fn, capture] of listeners) proxy.addEventListener(type, fn, capture);
     return () => {
+      onProxyFocusChangeRef.current?.(false);
       unregister();
       for (const [type, fn, capture] of listeners) proxy.removeEventListener(type, fn, capture);
     };
-  }, [active, onKeyDownCapture, onKeyDown, handleProxyInput, onPaste, onCompositionStart, onCompositionEnd]);
+  }, [
+    active,
+    onKeyDownCapture,
+    onKeyDown,
+    handleProxyInput,
+    onPaste,
+    onCompositionStart,
+    onCompositionUpdate,
+    onCompositionEnd,
+  ]);
 
-  return { onKeyDown, onKeyDownCapture, onPaste, onCompositionStart, onCompositionEnd };
+  return { onKeyDown, onKeyDownCapture, onPaste, onCompositionStart, onCompositionUpdate, onCompositionEnd };
 }

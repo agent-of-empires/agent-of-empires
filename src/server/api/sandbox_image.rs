@@ -1008,9 +1008,7 @@ mod tests {
         };
 
         let first = image_pull::join_with(pull_key.clone(), |pull| {
-            while !pull.kill.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            image_pull::until_killed(pull.kill)?;
             Err(crate::containers::error::DockerError::Cancelled(
                 "pull".into(),
             ))
@@ -1271,9 +1269,7 @@ mod tests {
                 });
             }
             let _ = report.send(());
-            while !pull.kill.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            image_pull::until_killed(pull.kill)?;
             Err(crate::containers::error::DockerError::Cancelled(
                 "pull".into(),
             ))

@@ -160,18 +160,8 @@ pub(crate) struct Classified {
 }
 
 impl SessionAgent {
-    /// The agent's profile under resolved configuration, with any declared reset alias.
-    pub(crate) fn profile_with(
-        &self,
-        registry: &AgentRegistry,
-        session_config: &crate::session::config::SessionConfig,
-        default_agent: &str,
-    ) -> &'static crate::acp::agent_profiles::AgentProfile {
-        self.classify_with(registry, session_config, default_agent)
-            .profile
-    }
-
-    fn classify_with(
+    /// The agent and its profile under resolved configuration, with any declared reset alias.
+    pub(crate) fn classify_with(
         &self,
         registry: &AgentRegistry,
         session_config: &crate::session::config::SessionConfig,
@@ -193,7 +183,7 @@ impl SessionAgent {
         Classified { agent, profile }
     }
 
-    /// [`Self::profile_with`], naming the agent, for a session whose configuration resolves
+    /// [`Self::classify_with`] for a session whose configuration resolves
     /// from `profile` and `project_path`. A built-in worker skips the configuration read.
     pub(crate) async fn classify(self, profile: &str, project_path: &Path) -> Classified {
         use crate::acp::agent_profiles::{is_builtin, resolve};
@@ -480,10 +470,10 @@ mod tests {
     fn revoke_omp_takeover() {
         let plugin = crate::plugin::plugins_dir()
             .unwrap()
-            .join("acme.omp-cutover");
+            .join("aoe.omp-cutover");
         std::fs::remove_dir_all(&plugin).unwrap();
         crate::session::update_config(|config| {
-            config.plugins.remove("acme.omp-cutover");
+            config.plugins.remove("aoe.omp-cutover");
         })
         .unwrap();
         crate::plugin::reload_registry();

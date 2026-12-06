@@ -1887,8 +1887,8 @@ fn archived_section_pinned_to_bottom_in_every_sort() {
     }
 }
 
-/// Repository mode nests each live session's Group under its repository header; archived
-/// rows bucket by repository alone.
+/// Repository mode nests each live session's Group under its repository header, except a
+/// Group named after its repository; archived rows bucket by repository alone.
 #[test]
 #[serial]
 fn project_mode_nests_groups_under_their_repository() {
@@ -1901,12 +1901,24 @@ fn project_mode_nests_groups_under_their_repository() {
         &[
             instance_in("api-feature", "/repos/api", "work/feature"),
             instance_in("api-loose", "/repos/api", ""),
+            instance_in("api-same", "/repos/api", "api"),
+            instance_in("aa-same", "/repos/api", "api"),
+            instance_in("zz-loose", "/repos/api", ""),
+            instance_in("api-same-sub", "/repos/api", "api/sub"),
+            instance_in("api-sub", "/repos/api", "sub"),
             archived,
         ],
         false,
     );
     env.view.group_by = GroupByMode::Project;
+    env.view.sort_order = crate::session::config::SortOrder::Name;
     env.view.archived_section_collapsed = false;
+    env.view.rebuild_flat_items();
+
+    // A collapse saved on the repeated header must not hide its descendants.
+    env.view
+        .project_group_collapsed
+        .insert("api/api".to_string(), true);
     env.view.rebuild_flat_items();
 
     let rows: Vec<(String, usize)> = env
@@ -1929,6 +1941,11 @@ fn project_mode_nests_groups_under_their_repository() {
     for (label, depth) in [
         ("api", 0),
         ("api-loose", 1),
+        ("api-same", 1),
+        ("api/api/sub", 1),
+        ("api-same-sub", 2),
+        ("api/sub", 1),
+        ("api-sub", 2),
         ("api/work", 1),
         ("api/work/feature", 2),
         ("api-feature", 3),
@@ -1936,6 +1953,27 @@ fn project_mode_nests_groups_under_their_repository() {
         assert_eq!(rows[at(label)].1, depth, "{label}: {rows:?}");
     }
     assert!(at("api/work") < at("api/work/feature") && at("api/work/feature") < at("api-feature"));
+    assert!(
+        !rows.iter().any(|(l, _)| l == "api/api"),
+        "no Group header repeats its repository: {rows:?}"
+    );
+    // Under Name, ungrouped rows still lead the repository-named Group's, as on the web.
+    let direct: Vec<&str> = rows[at("api") + 1..]
+        .iter()
+        .take_while(|(l, depth)| *depth == 1 && !l.starts_with("api/"))
+        .map(|(l, _)| l.as_str())
+        .collect();
+    assert_eq!(direct, ["api-loose", "zz-loose", "aa-same", "api-same"]);
+    let names: Vec<&str> = env
+        .view
+        .flat_items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Group { path, name, .. } if path.ends_with("sub") => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["api/sub", "sub"], "{rows:?}");
     assert!(
         at(&archived_project_sub_path("api")) < at("api-old"),
         "{rows:?}"
@@ -2774,7 +2812,7 @@ async fn trashed_row_healing_lands_through_the_native_daemon_snapshot() {
 #[serial]
 fn tui_send_refuses_a_shelved_live_pane() {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
-        eprintln!("tmux not available; skipping");
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let shelves: [(fn(&mut Instance), crate::session::StartBlocked); 2] = [
@@ -2790,10 +2828,10 @@ fn tui_send_refuses_a_shelved_live_pane() {
             let created = crate::tmux::tmux_command()
                 .args(["new-session", "-d", "-s", &pane, "sleep", "60"])
                 .status();
-            if !created.map(|s| s.success()).unwrap_or(false) {
-                eprintln!("tmux new-session failed; skipping");
-                return;
-            }
+            assert!(
+                created.map(|s| s.success()).unwrap_or(false),
+                "tmux new-session failed"
+            );
             crate::tmux::refresh_session_cache();
 
             // The branch submits a message through the daemon feed and starts

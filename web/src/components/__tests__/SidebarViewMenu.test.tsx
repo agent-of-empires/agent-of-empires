@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 
 import { createRef } from "react";
 import { ContextMenu } from "../ContextMenu";
@@ -22,10 +22,6 @@ function setup(overrides: Partial<Parameters<typeof SidebarViewMenu>[0]> = {}) {
     onPluginSortChange: vi.fn(),
     filterOpen: false,
     onToggleFilter: vi.fn(),
-    hasFacets: true,
-    facetsActive: false,
-    facetOpen: false,
-    onToggleFacets: vi.fn(),
     onNewGroup: vi.fn(),
     ...overrides,
   };
@@ -35,7 +31,7 @@ function setup(overrides: Partial<Parameters<typeof SidebarViewMenu>[0]> = {}) {
 }
 
 describe("SidebarViewMenu", () => {
-  it("groups, sorts, filters and shows facets from one menu, closing on each choice", () => {
+  it("groups, sorts and shows the filter bar from one menu, closing on each choice", () => {
     const { props, open } = setup();
     open();
     expect(document.activeElement).toBe(screen.getByTestId("sidebar-view-group-project"));
@@ -49,14 +45,11 @@ describe("SidebarViewMenu", () => {
     fireEvent.click(screen.getByTestId("sidebar-sort-option-plugin-metric"));
     open();
     fireEvent.click(screen.getByTestId("sidebar-filter-toggle"));
-    open();
-    fireEvent.click(screen.getByTestId("sidebar-facet-toggle"));
     expect([
       props.onSortChange.mock.calls,
       props.onPluginSortChange.mock.calls,
       props.onToggleFilter.mock.calls.length,
-      props.onToggleFacets.mock.calls.length,
-    ]).toEqual([[["newest"]], [[{ pluginId: "p", entryId: "metric" }]], 1, 1]);
+    ]).toEqual([[["newest"]], [[{ pluginId: "p", entryId: "metric" }]], 1]);
   });
 
   it("re-picking the current choice changes nothing", () => {
@@ -68,15 +61,61 @@ describe("SidebarViewMenu", () => {
     expect([props.onGroupByChange.mock.calls.length, props.onSortChange.mock.calls.length]).toEqual([0, 0]);
   });
 
-  it("marks a non-default view with a dot and the active sort on the trigger", () => {
-    for (const [overrides, sort, dot] of [
-      [{ sort: "newest" }, "newest", true],
-      [{}, "custom", false],
-      [{ filterActive: true }, "custom", true],
+  it("names the view it shows in its name and tooltip, with only the icon inside", () => {
+    const metric = { pluginId: "p", entryId: "metric" };
+    for (const [overrides, name, sort] of [
+      [{}, "List options: by repository, in custom order", "custom"],
+      [{ groupBy: "group", sort: "name" }, "List options: grouped, sorted by name", "name"],
+      [{ sort: "newest", filterOpen: true }, "List options: by repository, newest first", "newest"],
+      [{ groupBy: "group", pluginSortRef: metric }, "List options: grouped, sorted by By metric", "plugin"],
+      // A stale plugin ref falls back to the shared sort, as the menu's check does.
+      [
+        { sort: "name", pluginSortRef: { pluginId: "gone", entryId: "x" } },
+        "List options: by repository, sorted by name",
+        "name",
+      ],
     ] as const) {
       setup(overrides);
       const trigger = screen.getByTestId("sidebar-view-toggle");
-      expect([trigger.getAttribute("data-sort"), trigger.querySelector(".rounded-full") !== null]).toEqual([sort, dot]);
+      fireEvent.focus(trigger);
+      expect([
+        trigger.getAttribute("aria-label"),
+        screen.getByRole("tooltip").textContent,
+        trigger.getAttribute("data-sort"),
+        // No dot: a changed view is said in the name, not marked.
+        [...trigger.children].map((c) => c.tagName.toLowerCase()),
+      ]).toEqual([name, name, sort, ["svg"]]);
+      cleanup();
+    }
+  });
+
+  it("stays neutral while open, leaving amber to Needs you and the selection", () => {
+    const { open } = setup();
+    open();
+    const classes = screen.getByTestId("sidebar-view-toggle").className.split(/\s+/);
+    expect([classes.includes("text-brand-500"), classes.includes("bg-surface-700/60")]).toEqual([false, true]);
+  });
+
+  it("checks one choice per group, a plugin sort included, and names the filter item Show filter bar", () => {
+    for (const overrides of [{}, { pluginSortRef: { pluginId: "p", entryId: "metric" }, filterOpen: true }]) {
+      const { open } = setup(overrides);
+      open();
+      const menu = screen.getByRole("menu", { name: "List options" });
+      const checked = (group: string) =>
+        [...within(within(menu).getByRole("group", { name: group })).getAllByRole("menuitemradio")]
+          .filter((i) => i.getAttribute("aria-checked") === "true")
+          .map((i) => [i.textContent, i.querySelector("svg") !== null]);
+      const filter = screen.getByTestId("sidebar-filter-toggle");
+      expect([
+        checked("Group by"),
+        checked("Sort by"),
+        filter.textContent,
+        filter.getAttribute("aria-checked"),
+      ]).toEqual(
+        overrides.pluginSortRef
+          ? [[["Repository", true]], [["By metric · this browser", true]], "Show filter bar", "true"]
+          : [[["Repository", true]], [["Custom · drag to reorder", true]], "Show filter bar", "false"],
+      );
       cleanup();
     }
   });
@@ -142,10 +181,10 @@ describe("SidebarViewMenu", () => {
           return screen.getByTestId("sidebar-view-sort-name");
         },
         () => screen.queryByTestId("sidebar-view-menu") === null,
-        // The View options menu keeps the Escape that closes it.
+        // The List options menu keeps the Escape that closes it.
         0,
       ],
-      // The row context menu already marks its Escape handled (ContextMenu.tsx).
+      // A context menu that closes on Escape keeps it too (ContextMenu.tsx).
       [
         "row context menu",
         () => {
@@ -165,7 +204,7 @@ describe("SidebarViewMenu", () => {
           return screen.getByRole("button", { name: "Rename" });
         },
         () => closedMenu(),
-        1,
+        0,
       ],
     ];
     for (const [popup, open, closed, seen] of cases) {

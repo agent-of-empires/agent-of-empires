@@ -1,6 +1,6 @@
 import { memo, useId, useRef, useState } from "react";
 import { Folder } from "lucide-react";
-import { archivableWorkspaces, type SidebarGroup } from "../../lib/sidebarGroups";
+import { archivableWorkspaces, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { STATUS_DOT_CLASS } from "../../lib/session";
 import { usePluginAttention } from "../../lib/pluginUiContext";
@@ -9,7 +9,7 @@ import {
   attentionBadgeText,
   workspaceAttentionCount,
   workspaceErrorCount,
-  workspaceIsSunk,
+  workspaceWaitingCount,
 } from "../../lib/sidebarSort";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { OFFLINE_TITLE } from "../../lib/connectionState";
@@ -20,11 +20,16 @@ import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMar
 import { useContextMenu } from "../useContextMenu";
 import { FoldChevron, PlusIcon } from "../icons";
 import { DISABLED_ICON_BUTTON } from "./styles";
+import { rowSessionCount, type SessionTest } from "./filterGroups";
 import { NAV_ITEM, onSidebarArrowKey, refocusNearbyWhenRemoved } from "./keyboardNav";
 import type { DragHandleProps } from "./types";
 
 interface Props {
   group: SidebarGroup;
+  /** The rows the list shows under this header, which its counts and pills follow; defaults to every row. */
+  rows?: SidebarWorkspaceView[];
+  /** Which Sessions the count includes; every Session when unset. */
+  countSession?: SessionTest;
   hasActiveChild: boolean;
   onClick: () => void;
   onNewSession: () => void;
@@ -78,13 +83,16 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
     </Tooltip>
   );
 
-  // Sunk workspaces render in the footer, so they do not count toward the visible total.
-  const sessionCount = group.workspaces.filter((v) => !workspaceIsSunk(v.workspace)).length;
-  const attentionCount = group.workspaces.reduce(
+  const shown = props.rows ?? group.workspaces;
+  const sessionCount = rowSessionCount(shown, props.countSession);
+  const attentionCount = shown.reduce(
     (n, v) => n + workspaceAttentionCount(v.workspace, pluginAttention, unreadCounts),
     0,
   );
-  const errorCount = group.workspaces.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
+  const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
+  // Waiting gets its own amber pill; the red one counts the rest of attention.
+  const waitingCount = shown.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
+  const otherAttention = attentionCount - waitingCount;
 
   return (
     <>
@@ -191,16 +199,37 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           >
             {group.displayName}
           </span>
-          {attentionCount > 0 && (
-            <Tooltip text={attentionBadgeText(attentionCount, errorCount)}>
-              <span
-                className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] font-semibold leading-[1.25rem] tabular-nums text-white text-center"
-                data-testid="sidebar-group-attention-badge"
-                aria-label={`${attentionCount} needing attention`}
-              >
-                {attentionCount}
-              </span>
-            </Tooltip>
+          {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
+          {(otherAttention > 0 || waitingCount > 0) && (
+            <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
+              {otherAttention > 0 && (
+                <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
+                  <span
+                    className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] font-semibold leading-[1.25rem] tabular-nums text-white text-center"
+                    data-testid="sidebar-group-attention-badge"
+                    aria-label={`${otherAttention} needing attention`}
+                  >
+                    {otherAttention}
+                  </span>
+                </Tooltip>
+              )}
+              {waitingCount > 0 && (
+                <Tooltip text={`${waitingCount} waiting for you`}>
+                  <span
+                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] tabular-nums text-status-waiting ${
+                      compact
+                        ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
+                        : "inline-flex items-center gap-1 h-[18px] font-medium"
+                    }`}
+                    data-testid="sidebar-group-waiting-badge"
+                  >
+                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-waiting" />}
+                    <span aria-hidden="true">{waitingCount}</span>
+                    <span className="sr-only">{waitingCount} waiting for you</span>
+                  </span>
+                </Tooltip>
+              )}
+            </span>
           )}
           {!compact && (
             <span

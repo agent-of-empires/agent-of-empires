@@ -2,6 +2,8 @@
 
 mod account_limits;
 mod attachments;
+#[cfg(test)]
+mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
 mod replay;
@@ -28,7 +30,9 @@ pub use search::ContentHit;
 pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
-/// of them are also retention-pinned.
+/// of them are also retention-pinned. `TurnStarted` is bookkeeping that every
+/// reattach re-emits for an adopted turn, and pinned so a long turn keeps the
+/// token a cold fold reads.
 const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -36,6 +40,7 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "AcpSessionAssigned",
     "PromptCapabilities",
     "AuthStatusUpdated",
+    "TurnStarted",
 ];
 
 /// Selects the shell starts among task starts (`recent` is the start row).
@@ -81,6 +86,7 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "SessionCleared",
     "PromptCapabilities",
     "AuthStatusUpdated",
+    "TurnStarted",
     "BackgroundAgentLaunched",
     "BackgroundAgentCompleted",
     "BackgroundTaskStarted",
@@ -785,6 +791,45 @@ mod tests {
     }
 
     #[test]
+    fn retention_keeps_every_pinned_event_in_both_serde_shapes() {
+        let schema = events::Schema::new("acp").unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = events::open(&tmp.path().join("acp.db"), &schema).unwrap();
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            for (shape, json) in [
+                ("unit", format!("\"{name}\"")),
+                ("struct", format!("{{\"{name}\":{{}}}}")),
+            ] {
+                let topic = format!("{name}-{shape}");
+                events::insert_event(&conn, &schema, &topic, 1, &json, 1).unwrap();
+                for seq in 2..=5u64 {
+                    let filler = "{\"AgentMessageChunk\":{}}";
+                    events::insert_event(&conn, &schema, &topic, seq, filler, 1).unwrap();
+                }
+                events::prune_retention(
+                    &conn,
+                    &schema,
+                    &topic,
+                    2,
+                    RETENTION_PINNED_EVENT_DISCRIMINANTS,
+                );
+                let kept: Vec<u64> = events::scan(
+                    &conn,
+                    &schema,
+                    &topic,
+                    events::SeqBound::After(0),
+                    events::Order::Asc,
+                    None,
+                )
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+                assert_eq!(kept, vec![1, 4, 5], "{name} ({shape})");
+            }
+        }
+    }
+
+    #[test]
     fn record_is_idempotent_and_persisted_shapes_stay_readable() {
         let (tmp, store) = open_store(1000);
         store.record("s-1", 1, &user_prompt("hi")).unwrap();
@@ -883,11 +928,15 @@ mod tests {
             Event::AcpSessionAssigned {
                 acp_session_id: "acp-xyz".into(),
             },
+            Event::TurnStarted {
+                generation: 1,
+                ordinal: 1,
+            },
         ];
         record_from(&store, "s-1", 1, snapshots);
-        record_from(&store, "s-1", 4, (4..=20).map(|_| Event::ThinkingStarted));
+        record_from(&store, "s-1", 5, (5..=20).map(|_| Event::ThinkingStarted));
         let kept = seqs(&store.replay_from("s-1", 0));
-        for seq in [1, 2, 3, 20] {
+        for seq in [1, 2, 3, 4, 20] {
             assert!(kept.contains(&seq), "seq {seq} dropped: {kept:?}");
         }
         assert!(
@@ -913,5 +962,160 @@ mod tests {
             let json = serde_json::to_string(&event).unwrap();
             assert!(json.starts_with(&format!("{{\"{name}\":")), "{json}");
         }
+    }
+
+    fn pinned_event(name: &str) -> Event {
+        use crate::acp::state::{
+            AuthStatus, AuthStatusKind, BackgroundAgentStatus, SubagentRecord, WorkflowProgress,
+        };
+        let now = crate::time::Timestamp::now;
+        match name {
+            "AvailableCommandsUpdated" => Event::AvailableCommandsUpdated { commands: vec![] },
+            "ModesAvailable" => Event::ModesAvailable {
+                current_mode_id: "default".into(),
+                modes: vec![],
+            },
+            "CurrentModeChanged" => Event::CurrentModeChanged {
+                current_mode_id: "default".into(),
+            },
+            "AcpSessionAssigned" => Event::AcpSessionAssigned {
+                acp_session_id: "acp-xyz".into(),
+            },
+            "SessionContextReset" => Event::SessionContextReset {
+                reason: "lost".into(),
+            },
+            "SessionCleared" => Event::SessionCleared,
+            "PromptCapabilities" => Event::PromptCapabilities {
+                image: false,
+                audio: false,
+                embedded_context: false,
+                load_session: None,
+                steering: false,
+            },
+            "AuthStatusUpdated" => Event::AuthStatusUpdated {
+                status: Some(AuthStatus {
+                    kind: AuthStatusKind::ApiKey,
+                    label: "API key".into(),
+                    detail: None,
+                    account: None,
+                }),
+            },
+            "BackgroundAgentLaunched" => Event::BackgroundAgentLaunched {
+                agent_id: "a-1".into(),
+                tool_call_id: "t-1".into(),
+                description: "d".into(),
+                prompt: "p".into(),
+                model: "m".into(),
+                output_file: String::new(),
+                workflow: None,
+                started_at: now(),
+            },
+            "BackgroundAgentCompleted" => Event::BackgroundAgentCompleted {
+                agent_id: "a-1".into(),
+                status: BackgroundAgentStatus::Completed,
+                tools: vec![],
+                result: None,
+                warning: None,
+                ended_at: now(),
+            },
+            "BackgroundTaskStarted" => Event::BackgroundTaskStarted {
+                task_id: "b-1".into(),
+                tool_call_id: None,
+                description: None,
+                workflow: None,
+                started_at: None,
+            },
+            "BackgroundTaskFinished" => Event::BackgroundTaskFinished {
+                task_id: "b-1".into(),
+                ended_at: None,
+            },
+            "WorkflowRunStarted" => Event::WorkflowRunStarted {
+                run_id: "w-1".into(),
+                started_at: None,
+            },
+            "WorkflowRunFinished" => Event::WorkflowRunFinished {
+                run_id: "w-1".into(),
+            },
+            "WorkflowRunProgress" => Event::WorkflowRunProgress {
+                run_id: "w-1".into(),
+                progress: WorkflowProgress {
+                    label: None,
+                    completed: Some(1),
+                    total: Some(2),
+                },
+            },
+            "SubagentUpdated" => Event::SubagentUpdated {
+                subagent: SubagentRecord {
+                    session_id: "child".into(),
+                    parent_session_id: "parent".into(),
+                    parent_tool_call_id: None,
+                    title: None,
+                    description: None,
+                    state: Default::default(),
+                    stop_reason: None,
+                    error: None,
+                    cancel_capable: false,
+                    model: None,
+                    background: false,
+                    runs: 0,
+                },
+                at: now(),
+            },
+            "TurnStarted" => Event::TurnStarted {
+                generation: 1,
+                ordinal: 1,
+            },
+            other => panic!("no factory for pinned discriminant {other}"),
+        }
+    }
+
+    #[test]
+    fn every_pinned_discriminant_survives_retention() {
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            let (_tmp, store) = open_store(3);
+            let event = pinned_event(name);
+            assert_eq!(event_kind(&serde_json::to_string(&event).unwrap()), *name);
+
+            store.record("s-1", 1, &event).unwrap();
+            record_from(&store, "s-1", 2, (2..=10).map(|_| Event::ThinkingStarted));
+            let kept = seqs(&store.replay_from("s-1", 0));
+            assert!(kept.contains(&1), "{name} was pruned: {kept:?}");
+            assert!(!kept.contains(&2), "{name}: retention never ran: {kept:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_rows_without_discriminant_keep_pinned_events_through_retention() {
+        let (_tmp, store) = open_store(3);
+        let table = store.schema.events_table().to_owned();
+        let modes = serde_json::to_string(&pinned_event("ModesAvailable")).unwrap();
+        let cleared = serde_json::to_string(&Event::SessionCleared).unwrap();
+        let thinking = serde_json::to_string(&Event::ThinkingStarted).unwrap();
+        {
+            let conn = store.conn();
+            let insert = |seq: i64, json: &str| {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table} (session_id, seq, event_json, created_at, discriminant)
+                         VALUES ('s-1', ?1, ?2, 0, NULL)"
+                    ),
+                    rusqlite::params![seq, json],
+                )
+                .unwrap();
+            };
+            insert(1, &modes);
+            insert(2, &cleared);
+            for seq in 3..=10 {
+                insert(seq, &thinking);
+            }
+        }
+        store.record("s-1", 11, &Event::ThinkingStarted).unwrap();
+        let kept = seqs(&store.replay_from("s-1", 0));
+        assert!(kept.contains(&1), "ModesAvailable was pruned: {kept:?}");
+        assert!(kept.contains(&2), "SessionCleared was pruned: {kept:?}");
+        assert!(
+            !kept.contains(&3),
+            "non-pinned NULL rows survived: {kept:?}"
+        );
     }
 }

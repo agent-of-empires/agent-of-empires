@@ -529,6 +529,15 @@ impl NativeRuntime {
         self.wake.notify_one();
     }
 
+    /// Test-only: whether a publish was requested since the last call. Nothing else may be
+    /// waiting on the wake, as `publish_loop` would be.
+    #[cfg(test)]
+    pub(crate) async fn take_publish_request(&self) -> bool {
+        tokio::time::timeout(Duration::ZERO, self.wake.notified())
+            .await
+            .is_ok()
+    }
+
     pub(super) async fn wait_for_terminal_subscriber(&self) {
         self.terminal_wake.notified().await;
     }
@@ -554,6 +563,8 @@ impl NativeRuntime {
             protocol_version: RUNTIME_PROTOCOL_VERSION,
             app_version: Some(env!("CARGO_PKG_VERSION").into()),
             cli_creation: true,
+            cli_set_base_selection: true,
+            cli_set_worktree_name: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),

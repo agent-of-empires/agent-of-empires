@@ -1,5 +1,15 @@
-import { memo, useCallback, useId, useMemo, useRef, useState } from "react";
-import { Pin } from "lucide-react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
+import { MoreHorizontal, Pin } from "lucide-react";
 import type { Workspace } from "../../lib/types";
 import { renameSession, type SessionMutation } from "../../lib/api";
 import { isFreshIdle, isSessionActive } from "../../lib/session";
@@ -71,6 +81,57 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const openedAtRef = useRef(0);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<SessionMenuState>(openedAtRef);
   const openMenuAt = (x: number, y: number) => openMenu({ x, y, scope: bulkApi.prepareScope(rowKey) });
+  // The desktop menu isn't modal and returns no focus, so a menu opened from the keyboard puts it back on its
+  // opener when closing left it nowhere, or on the row if the opener is gone or hidden (the ⋯ at phone width,
+  // where crossing the breakpoint closes the menu). A mouse open restores nothing: focus on the ⋯ would let
+  // the next Enter reopen it.
+  const menuOpenerRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (menu) return;
+    const opener = menuOpenerRef.current;
+    menuOpenerRef.current = null;
+    const active = document.activeElement;
+    if (!opener || (active && active !== document.body)) return;
+    const shown = opener.isConnected && (opener.checkVisibility?.() ?? true);
+    (shown ? opener : rowRef.current)?.focus({ preventScroll: true });
+  }, [menu]);
+  const openMenuFrom = (opener: HTMLElement, x: number, y: number, viaKeyboard: boolean) => {
+    menuOpenerRef.current = viaKeyboard ? opener : null;
+    openMenuAt(x, y);
+    if (viaKeyboard) {
+      // The header's close button is phone-only, hidden on desktop, so focus the first action instead.
+      requestAnimationFrame(() =>
+        menuRef.current
+          ?.querySelector<HTMLElement>('button:not([disabled]):not([data-testid="sidebar-context-menu-close"])')
+          ?.focus({ preventScroll: true }),
+      );
+    }
+  };
+  // Focus can stay on the row or its ⋯ while the menu is open; Escape there closes it too.
+  const closeOnEscape = (e: KeyboardEvent) => {
+    if (e.key !== "Escape" || !menu) return false;
+    e.preventDefault();
+    closeMenu();
+    return true;
+  };
+  // Shift+F10 or the Menu key on the row or its ⋯; handled on keydown so no contextmenu event follows.
+  const openOnMenuKey = (e: KeyboardEvent<HTMLElement>) => {
+    if (!sessionId || isDeleting || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return false;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    openMenuFrom(e.currentTarget, rect.left + 12, rect.bottom + 4, true);
+    return true;
+  };
+  const onRowKeyDown = (e: KeyboardEvent<HTMLAnchorElement>) => {
+    if (openOnMenuKey(e) || closeOnEscape(e)) return;
+    onSidebarArrowKey(e);
+  };
+  // The ⋯ sits beside the row link, not in it, so it takes the row's right-click too.
+  const onRowContextMenu = (e: MouseEvent) => {
+    if (isDeleting) return;
+    e.preventDefault();
+    openMenuAt(e.clientX, e.clientY);
+  };
   const longPress = useLongPress(!!sessionId && !isDeleting, (x, y) => {
     openedAtRef.current = Date.now();
     openMenuAt(x, y);
@@ -120,13 +181,19 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   }
 
   const attention = model.needsAttention && !model.showUnreadGlyph;
+  // Not gated on `attention`: an unread fresh-Idle Session shown first must not hide a Waiting one behind it.
+  const waiting = model.hasWaiting;
+  // Only when the tint, weight and spoken hint carry it do the phone line and glyph leave it out.
+  const statusWaiting = waiting && attention && model.status === "Waiting";
   const labelTone = model.showUnreadGlyph
     ? "text-status-unread font-semibold"
-    : isSessionActive({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs)
-      ? model.textClass
-      : isActive
-        ? "text-text-primary"
-        : "text-text-secondary";
+    : waiting
+      ? "text-status-waiting"
+      : isSessionActive({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs)
+        ? model.textClass
+        : isActive
+          ? "text-text-primary"
+          : "text-text-secondary";
   const tooltip = model.showUnreadGlyph
     ? { text: meaningText(MARK_MEANING.unread), detail: null }
     : glyphTooltip(model.status, {
@@ -139,7 +206,11 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const errorLine = tooltip.detail;
   // A phone row reads in two lines, as Claude's app lists sessions: what is happening, then where.
   const phoneStatusLine = [
-    attention ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1) : model.status,
+    statusWaiting
+      ? null
+      : attention
+        ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+        : model.status,
     model.branchLabel,
   ]
     .filter(Boolean)
@@ -147,137 +218,165 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const navigationSessionId = navigationSession?.id ?? null;
   const sessionPath = navigationSessionId ? `/session/${encodeURIComponent(navigationSessionId)}` : "/";
 
+  const showActions = !compact && !!sessionId && !isDeleting;
+
   return (
     <>
-      <a
-        ref={rowRef}
-        href={sessionPath}
-        tabIndex={isDeleting ? -1 : undefined}
-        aria-disabled={isDeleting || undefined}
-        aria-current={isActive && sessionPath === window.location.pathname ? "page" : undefined}
-        data-active-session-row={isActive || undefined}
-        data-testid="sidebar-session-row"
-        aria-describedby={glyphTip ? glyphTipId : undefined}
-        draggable={false}
-        {...{ [NAV_ITEM]: "" }}
-        onKeyDown={onSidebarArrowKey}
-        onFocus={(e) => {
-          if (e.target === e.currentTarget && e.currentTarget.matches(":focus-visible")) setGlyphTip("focus");
-        }}
-        onBlur={() => setGlyphTip(null)}
-        onClick={(e) => {
-          // Middle-click and Alt+click keep the browser's href behavior.
-          if (e.button !== 0 || e.altKey) return;
-          e.preventDefault();
-          if (isDeleting || longPress.fired.current) return;
-          onActivate(rowKey, e, navigationSessionId);
-        }}
-        onContextMenu={(e) => {
-          if (isDeleting) return;
-          e.preventDefault();
-          openMenuAt(e.clientX, e.clientY);
-        }}
-        {...longPress.handlers}
-        data-selected={isSelected || undefined}
-        className={`block w-full max-md:w-auto max-md:mx-2 text-left py-1.5 max-md:py-2.5 rounded-md max-md:rounded-2xl cursor-pointer select-none [-webkit-touch-callout:none] transition-colors duration-75 ${
-          compact ? (indented ? "pl-3 pr-1" : "px-2") : indented ? "pl-5 pr-2" : "px-2.5"
-        } ${sessionRowChromeClass(isActive, isSelected)} ${isDeleting ? "opacity-50 pointer-events-none" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
-      >
-        {isSelected && <span className="sr-only">Selected</span>}
-        <div className="flex items-center gap-2">
-          <Tooltip
-            text={tooltip.text}
-            detail={
-              // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
-              // and Error already say it in the glyph's meaning, so only other attention adds a line.
-              [
-                errorLine,
-                // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
-                // and the reason still has to show.
-                model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
-                  ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
-                  : null,
-                glyphTip === "focus" ? "Press Enter to open" : null,
-              ]
-                .filter(Boolean)
-                .join(" \u00b7 ") || undefined
-            }
-            id={glyphTipId}
-            open={glyphTip !== null}
-            // A recorded error's first line can be a long path or token.
-            multiline={errorLine !== null}
-            bubbleClassName={errorLine !== null ? "break-words" : ""}
-          >
-            <span
-              className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
-                attention ? "motion-safe:animate-pulse font-semibold" : ""
-              }`}
-              data-attention={attention ? "true" : undefined}
-              data-testid="sidebar-status-glyph"
-              aria-label={attention ? `${model.status} · ${model.attentionHint}` : undefined}
-              aria-describedby={errorLine ? errorLineId : undefined}
-              // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
-              onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
-              onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+      <div className="relative group/row">
+        <a
+          ref={rowRef}
+          href={sessionPath}
+          tabIndex={isDeleting ? -1 : undefined}
+          aria-disabled={isDeleting || undefined}
+          aria-current={isActive && sessionPath === window.location.pathname ? "page" : undefined}
+          data-active-session-row={isActive || undefined}
+          data-testid="sidebar-session-row"
+          aria-describedby={glyphTip ? glyphTipId : undefined}
+          draggable={false}
+          {...{ [NAV_ITEM]: "" }}
+          onKeyDown={onRowKeyDown}
+          data-owns-escape={menu ? "open" : undefined}
+          aria-keyshortcuts={sessionId ? "Shift+F10" : undefined}
+          onFocus={(e) => {
+            if (e.target === e.currentTarget && e.currentTarget.matches(":focus-visible")) setGlyphTip("focus");
+          }}
+          onBlur={() => setGlyphTip(null)}
+          onClick={(e) => {
+            // Middle-click and Alt+click keep the browser's href behavior.
+            if (e.button !== 0 || e.altKey) return;
+            e.preventDefault();
+            if (isDeleting || longPress.fired.current) return;
+            onActivate(rowKey, e, navigationSessionId);
+          }}
+          onContextMenu={onRowContextMenu}
+          {...longPress.handlers}
+          data-selected={isSelected || undefined}
+          className={`block w-full max-md:w-auto max-md:mx-2 text-left py-1.5 max-md:py-2.5 rounded-md max-md:rounded-2xl cursor-pointer select-none [-webkit-touch-callout:none] transition-colors duration-75 ${
+            compact ? (indented ? "pl-3 pr-1" : "px-2") : indented ? "pl-5 pr-2 md:pr-8" : "px-2.5 md:pr-8"
+          } ${sessionRowChromeClass(isActive, isSelected, waiting)} ${isDeleting ? "opacity-50 pointer-events-none" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
+        >
+          {isSelected && <span className="sr-only">Selected</span>}
+          <div className="flex items-center gap-2">
+            <Tooltip
+              text={tooltip.text}
+              detail={
+                // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
+                // and Error already say it in the glyph's meaning, so only other attention adds a line.
+                [
+                  errorLine,
+                  // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
+                  // and the reason still has to show.
+                  model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
+                    ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+                    : null,
+                  glyphTip === "focus" ? "Press Enter to open" : null,
+                ]
+                  .filter(Boolean)
+                  .join(" \u00b7 ") || undefined
+              }
+              id={glyphTipId}
+              open={glyphTip !== null}
+              // A recorded error's first line can be a long path or token.
+              multiline={errorLine !== null}
+              bubbleClassName={errorLine !== null ? "break-words" : ""}
             >
-              {model.showUnreadGlyph ? (
-                <span aria-label="Unread" data-testid="sidebar-unread-dot">
-                  ●
-                </span>
-              ) : (
-                <StatusGlyph
-                  status={model.status}
-                  createdAt={model.createdAt}
-                  idleEnteredAt={model.idleEnteredAt}
-                  dormant={model.dormant}
-                />
-              )}
-            </span>
-          </Tooltip>
-          {errorLine && (
-            <span id={errorLineId} hidden>
-              {errorLine}
-            </span>
-          )}
-          <div className="min-w-0 flex-1">
-            <span
-              className={`flex items-center gap-1.5 text-[17px] md:text-[14px] ${labelTone} ${model.effectivePinned ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
-            >
-              {!compact && model.effectivePinned && (
-                <Tooltip text={meaningText(MARK_MEANING.pinned)}>
-                  <span
-                    aria-label="Pinned"
-                    data-testid="sidebar-pinned-mark"
-                    className="shrink-0 inline-flex text-brand-400"
-                  >
-                    <Pin className="h-3 w-3 -rotate-45" />
-                  </span>
-                </Tooltip>
-              )}
-              <span className="truncate" title={label}>
-                {label}
-              </span>
-              {!compact && <RowTrailingBadges workspace={workspace} model={model} />}
-              {!compact && (
-                <GroupExpandToggle
-                  count={workspace.sessions.length}
-                  expanded={expanded}
-                  onToggle={() => setExpanded((e) => !e)}
-                />
-              )}
-            </span>
-            {!compact && phoneStatusLine && (
               <span
-                data-testid="sidebar-row-status-line"
-                className="md:hidden mt-0.5 block truncate text-[15px] text-text-dim"
+                className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
+                  attention ? "motion-safe:animate-pulse font-semibold" : ""
+                }`}
+                data-attention={attention ? "true" : undefined}
+                data-testid="sidebar-status-glyph"
+                aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
+                aria-hidden={statusWaiting || undefined}
+                aria-describedby={errorLine ? errorLineId : undefined}
+                // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
+                onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
+                onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
               >
-                {phoneStatusLine}
+                {model.showUnreadGlyph ? (
+                  <span aria-label="Unread" data-testid="sidebar-unread-dot">
+                    ●
+                  </span>
+                ) : (
+                  <StatusGlyph
+                    status={model.status}
+                    createdAt={model.createdAt}
+                    idleEnteredAt={model.idleEnteredAt}
+                    dormant={model.dormant}
+                  />
+                )}
+              </span>
+            </Tooltip>
+            {errorLine && (
+              <span id={errorLineId} hidden>
+                {errorLine}
               </span>
             )}
-            {!compact && <RowSubRows first={model.firstSession} />}
+            <div className="min-w-0 flex-1">
+              <span
+                className={`flex items-center gap-1.5 text-[17px] md:text-[14px] ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
+              >
+                {!compact && model.effectivePinned && (
+                  <Tooltip text={meaningText(MARK_MEANING.pinned)}>
+                    <span
+                      aria-label="Pinned"
+                      data-testid="sidebar-pinned-mark"
+                      className="shrink-0 inline-flex text-brand-400"
+                    >
+                      <Pin className="h-3 w-3 -rotate-45" />
+                    </span>
+                  </Tooltip>
+                )}
+                <span className="truncate" title={label}>
+                  {label}
+                </span>
+                {waiting && <span className="sr-only">, waiting for you</span>}
+                {!compact && <RowTrailingBadges workspace={workspace} model={model} />}
+                {!compact && (
+                  <GroupExpandToggle
+                    count={workspace.sessions.length}
+                    expanded={expanded}
+                    onToggle={() => setExpanded((e) => !e)}
+                  />
+                )}
+              </span>
+              {!compact && phoneStatusLine && (
+                <span
+                  data-testid="sidebar-row-status-line"
+                  className="md:hidden mt-0.5 block truncate text-[15px] text-text-dim"
+                >
+                  {phoneStatusLine}
+                </span>
+              )}
+              {!compact && <RowSubRows first={model.firstSession} />}
+            </div>
           </div>
-        </div>
-      </a>
+        </a>
+        {showActions && (
+          <button
+            type="button"
+            data-testid="sidebar-row-actions"
+            aria-label={`Actions for ${label}`}
+            aria-expanded={!!menu}
+            data-owns-escape
+            aria-keyshortcuts="Shift+F10"
+            onKeyDown={(e) => openOnMenuKey(e) || closeOnEscape(e)}
+            onContextMenu={onRowContextMenu}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              // A keyboard press clicks with detail 0.
+              openMenuFrom(e.currentTarget, rect.left, rect.bottom + 4, e.detail === 0);
+            }}
+            className={`max-md:hidden absolute right-1 top-1 size-6 inline-flex items-center justify-center rounded text-text-dim hover:text-text-primary hover:bg-surface-700/60 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
+              isActive || menu
+                ? "opacity-100"
+                : "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100 pointer-coarse:opacity-100"
+            }`}
+          >
+            <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+          </button>
+        )}
+      </div>
       <SessionActionsMenu
         menu={menu}
         menuRef={menuRef}

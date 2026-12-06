@@ -39,6 +39,7 @@ pub enum SettingsCategory {
     Hooks,
     Web,
     Acp,
+    Mcp,
     Diff,
     Logging,
     Plugins,
@@ -63,6 +64,7 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "ACP",
+            Self::Mcp => "MCP",
             Self::Diff => "Diff",
             Self::Logging => "Logging",
             Self::Plugins => "Plugins",
@@ -88,6 +90,7 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "Acp",
+            Self::Mcp => "Mcp",
             Self::Diff => "Diff",
             Self::Telemetry => "Telemetry",
             Self::Logging => "Logging",
@@ -535,7 +538,7 @@ fn installed_oneshot_agents() -> Vec<String> {
     let registry = crate::plugin::registry();
     for plugin in crate::plugin::agent_integration::catalog(
         &registry,
-        crate::agents::AGENTS.iter().map(|agent| agent.name),
+        crate::agents::builtin_tool_names(),
         config
             .session
             .custom_agents
@@ -574,9 +577,20 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             FieldValue::Select { selected, options }
         }
         "default-tool" => {
+            let mut agents: Vec<_> = crate::agents::listed_agents().collect();
+            let name = current.as_str();
+            // A taken-over native identity stays selectable so the stored default survives.
+            if let Some(native) = name.and_then(crate::agents::native_definition) {
+                if !agents.iter().any(|agent| agent.name == native.name) {
+                    agents.push(native);
+                }
+            }
             let mut options = vec!["Auto (first available)".to_string()];
-            options.extend(crate::agents::agent_names().iter().map(|n| n.to_string()));
-            let selected = crate::agents::settings_index_from_name(current.as_str());
+            options.extend(agents.iter().map(|agent| agent.display_name.to_string()));
+            let selected = agents
+                .iter()
+                .position(|agent| Some(agent.name) == name)
+                .map_or(0, |i| i + 1);
             FieldValue::Select { selected, options }
         }
         "smart-rename-agent" => {
@@ -700,11 +714,16 @@ fn custom_value_to_json(id: &str, value: &FieldValue) -> Value {
         ("theme-name", FieldValue::Select { selected, options }) => {
             json!(options.get(*selected).cloned().unwrap_or_default())
         }
-        ("default-tool", FieldValue::Select { selected, .. }) => {
-            match crate::agents::name_from_settings_index(*selected) {
-                Some(name) => json!(name),
-                None => Value::Null,
-            }
+        ("default-tool", FieldValue::Select { selected, options }) => {
+            // Persist from the rendered `options`, so a registry change between
+            // render and save cannot shift the pick.
+            let name = options
+                .get(*selected)
+                .filter(|_| *selected > 0)
+                .and_then(|label| {
+                    crate::agents::native_agents().find(|agent| agent.display_name == label)
+                });
+            name.map_or(Value::Null, |agent| json!(agent.name))
         }
         ("smart-rename-agent", FieldValue::Select { selected, options }) => {
             // Index 0 is "Same as session" (empty string), the rest agent
@@ -1484,6 +1503,25 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tab_lists_its_global_only_field_under_global_scope_only() {
+        let profile = ProfileConfig::default();
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Mcp,
+                SettingsScope::Global,
+                &profile
+            )),
+            ["mcp.enabled"]
+        );
+        for scope in [SettingsScope::Profile, SettingsScope::Repo] {
+            assert!(
+                build(SettingsCategory::Mcp, scope, &profile).is_empty(),
+                "{scope:?}"
+            );
+        }
+    }
+
+    #[test]
     fn systemd_tab_lists_its_global_only_fields_under_global_scope_only() {
         let profile = ProfileConfig::default();
         assert_eq!(
@@ -1782,6 +1820,32 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn default_tool_keeps_a_taken_over_agent_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+
+        let value = custom_value_from_json("default-tool", &json!("claude"));
+        let FieldValue::Select { selected, options } = &value else {
+            panic!("default tool should be a Select");
+        };
+        assert_ne!(*selected, 0, "{options:?}");
+        assert_eq!(
+            custom_value_to_json("default-tool", &value),
+            json!("claude")
+        );
+    }
+
+    #[test]
     fn default_tool_options_mirror_the_agent_registry() {
         let fields = build(
             SettingsCategory::Agents,
@@ -1794,13 +1858,10 @@ mod tests {
         };
         // Skip the leading "Auto" entry; the rest must mirror the registry.
         let tool_options: Vec<&str> = options.iter().skip(1).map(|s| s.as_str()).collect();
-        let agent_names = crate::agents::agent_names();
-        for name in &agent_names {
-            assert!(tool_options.contains(name), "missing agent {name}");
-        }
-        for option in &tool_options {
-            assert!(agent_names.contains(option), "unknown agent {option}");
-        }
+        let display_names: Vec<&str> = crate::agents::listed_agents()
+            .map(|agent| agent.display_name)
+            .collect();
+        assert_eq!(tool_options, display_names);
     }
 
     #[test]

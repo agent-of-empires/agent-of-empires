@@ -9,6 +9,13 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+    super::SupervisorSignals {
+        xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),
+        ..Default::default()
+    }
+}
+
 /// A fixed-size disk image. The caller owns the recovery marker and must settle
 /// every Git writer before calling `close`. Deliberately no Drop cleanup: an
 /// interrupted attach or detach must leave its image available for recovery.

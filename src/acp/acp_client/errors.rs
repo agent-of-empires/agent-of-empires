@@ -25,6 +25,9 @@ pub enum AcpError {
     /// The runner's proxy launch config could not be written; no proxy ran.
     #[error("proxy launch config: {0}")]
     ProxyLaunchConfig(String),
+    /// An fs root no longer opens the directory the sandbox container was created against.
+    #[error("fs root {path} is not the directory this session's container was created against; recreate it from the web dashboard (More > Recreate container)")]
+    FsRootIdentityMismatch { path: PathBuf },
     #[error("transport error: {0}")]
     Transport(String),
     #[error("runner attach handshake timed out")]

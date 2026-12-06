@@ -171,20 +171,26 @@ pub struct AddArgs {
     cmd_override: Option<String>,
 
     /// Render this session in the structured view (ACP-based native
-    /// rendering) instead of the default terminal view. `aoe add` defaults
-    /// to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this
-    /// (or `--agent`) to opt into the structured rendering. Ignored for
-    /// tools with no ACP adapter.
+    /// rendering) instead of the Agent's default view. Without this (or
+    /// `--agent`) the session opens in the view configured for its Agent:
+    /// `acp.structured_view_agents` first, then `acp.structured_view`, and
+    /// terminal view for an Agent that cannot run structured view. Ignored
+    /// for tools with no ACP adapter.
     #[arg(long = "structured-view")]
     structured_view: bool,
+
+    /// Render this session in the terminal view even when its Agent's
+    /// configured default view is structured.
+    #[arg(long = "terminal-view", conflicts_with_all = ["structured_view", "agent"])]
+    terminal_view: bool,
 
     /// First turn sent to the agent once it is ready. A structured session gets
     /// it when `aoe serve` starts the worker. A terminal session keeps it until
     /// the agent starts (`--launch`, or later from the dashboard or TUI) and
-    /// types it only into an agent with a ready marker, so a shell, a
-    /// `--cmd-override` command and an agent without one are refused here, with
-    /// nothing created. A terminal session whose agent times out or shows a
-    /// dialog carries `initial_prompt_error`.
+    /// types it into a known agent: one with a ready marker, or one without,
+    /// which gets 5 seconds to start. A shell and a `--cmd-override` command are
+    /// refused here, with nothing created. A terminal session whose agent times
+    /// out or shows a dialog carries `initial_prompt_error`.
     #[arg(long, conflicts_with = "prompt_file")]
     prompt: Option<String>,
 
@@ -257,17 +263,17 @@ fn resolve_initial_prompt(args: &AddArgs) -> Result<Option<String>> {
 }
 
 /// The refusal for a terminal first turn the daemon could never type: it needs a
-/// known agent's input box, so a shell, a command override and an agent with no
-/// ready marker are turned away here instead of failing at launch.
+/// known agent's input box, so a shell and a command override are turned away
+/// here instead of failing at launch.
 const PROMPT_UNDELIVERABLE: &str =
     "--prompt needs an agent whose input box AoE can see, so this terminal session would never \
-     type it: a shell, a command override (flag or config), and an agent with no ready marker \
-     are refused here rather than after launch.\n\
+     type it: a shell and a command override (flag or config) are refused here rather than after \
+     launch.\n\
      Pass --structured-view (or --agent) to send the prompt as the session's first turn.";
 
-/// Whether a terminal session for these arguments has the agent's own program
-/// with a ready marker. Mirrors `wait_for_terminal_agent`, which refuses a shell,
-/// a wrapper and any agent without a ready marker.
+/// Whether a terminal session for these arguments runs a known agent's own
+/// program. Mirrors `wait_for_terminal_agent`, which refuses a shell and a
+/// wrapper; an agent without a ready marker is typed into after a default wait.
 ///
 /// The plugin registry and config are the local ones: a daemon that serves
 /// another profile, or the only install of a plugin, can still refuse the
@@ -293,25 +299,6 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
         .filter(|(_, command)| !command.trim().is_empty())
         .map(|(name, _)| name.as_str())
         .collect();
-    // The program the agent is built to run, and the markers that show a prompt
-    // can be typed into it. A plugin agent stands in for the built-in table, so
-    // its declaration is the only place its markers can come from.
-    let (own, markers) = match crate::agents::get_agent(tool) {
-        Some(agent) => (
-            agent.binary.to_string(),
-            crate::agents::ready_markers(tool)
-                .iter()
-                .map(|marker| marker.to_string())
-                .collect(),
-        ),
-        None => match crate::plugin::agent_integration::declared_launch(tool, custom_names) {
-            Some(declared) => declared,
-            None => return false,
-        },
-    };
-    if markers.is_empty() {
-        return false;
-    }
     // An override replaces that program, so the markers describe a different
     // one; the drain refuses it for the same reason.
     let launched = args
@@ -324,6 +311,23 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
                 (!resolved.is_empty()).then_some(resolved)
             })
         });
+    // A retained native session keeps its binary as a valid override while a
+    // plugin takes the agent over, with the markers of that binary.
+    let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
+    if let (Some(launched), Some(native)) = (&launched, native) {
+        if launched == native.binary {
+            return true;
+        }
+    }
+    // The program the agent is built to run. A plugin agent stands in for the
+    // built-in table, so its declaration is the only place its command can come from.
+    let own: String = match crate::agents::get_agent(tool) {
+        Some(agent) => agent.binary.to_string(),
+        None => match crate::plugin::agent_integration::declared_launch(tool, custom_names) {
+            Some((own, _markers)) => own,
+            None => return false,
+        },
+    };
     launched.is_none_or(|launched| launched == own)
 }
 
@@ -511,10 +515,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         custom_instruction: None,
         suggestion: None,
         profile: Some(profile.clone()),
+        // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
+        // configured default view. A terminal fork keeps its required terminal view.
         view: if args.structured_view || args.agent.is_some() {
-            crate::session::View::Structured
+            Some(crate::session::View::Structured)
+        } else if args.terminal_view || args.fork_from.is_some() {
+            Some(crate::session::View::Terminal)
         } else {
-            crate::session::View::Terminal
+            None
         },
         agent_name: args.agent,
         agent_model: args.model,
@@ -1176,8 +1184,6 @@ mod tests {
             vec!["aoe", "add", path, "--prompt", "go"],
             // A shell named as the tool.
             vec!["aoe", "add", path, "--tool", "bash", "--prompt", "go"],
-            // An agent with no ready marker.
-            vec!["aoe", "add", path, "--tool", "gemini", "--prompt", "go"],
             // A command override under an agent that does have one.
             vec![
                 "aoe",
@@ -1233,9 +1239,10 @@ mod tests {
                 ],
                 true,
             ),
+            // An agent with no ready marker is typed into after a default wait.
             (
                 vec!["aoe", "add", path, "--tool", "gemini", "--prompt", "go"],
-                false,
+                true,
             ),
             (vec!["aoe", "add", path, "--prompt", "go"], false),
         ] {
@@ -1276,6 +1283,48 @@ mod tests {
         })
         .unwrap();
         assert!(super::terminal_prompt_is_deliverable("default", &args()));
+    }
+
+    /// A retained native session keeps its binary as a valid override while a plugin
+    /// takes the agent over; any other override stays refused.
+    #[test]
+    #[serial_test::serial]
+    fn native_binary_override_stays_deliverable_after_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+
+        let path = tempfile::tempdir().unwrap();
+        let path = path.path().to_str().unwrap();
+        // Both are the agent's own program; the takeover declaration carries no ready
+        // marker, so that launch relies on the default wait.
+        for (command, deliverable) in [("claude", true), ("claude-next", true)] {
+            let args = parse_add(&[
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                "claude",
+                "--cmd-override",
+                command,
+                "--prompt",
+                "go",
+            ])
+            .unwrap();
+            assert_eq!(
+                super::terminal_prompt_is_deliverable("default", &args),
+                deliverable,
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -1326,6 +1375,30 @@ mod tests {
         assert!(
             crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
         );
+    }
+
+    /// `--terminal-view` states a view, so it conflicts with the flags that ask for the
+    /// structured one.
+    #[test]
+    fn terminal_view_conflicts_with_the_structured_flags() {
+        assert!(
+            parse_add(&["aoe", "add", ".", "--terminal-view"])
+                .unwrap()
+                .terminal_view
+        );
+        for argv in [
+            &["aoe", "add", ".", "--terminal-view", "--structured-view"][..],
+            &[
+                "aoe",
+                "add",
+                ".",
+                "--terminal-view",
+                "--agent",
+                "claude-code",
+            ][..],
+        ] {
+            assert!(parse_add(argv).is_err(), "{argv:?}");
+        }
     }
 
     #[test]

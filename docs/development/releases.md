@@ -4,11 +4,11 @@ Maintainer reference for how `agent-of-empires` ships: stable releases cut from 
 
 ## Stable releases
 
-`.github/workflows/release-plz.yml` runs [release-plz](https://release-plz.dev) on every push to `main`, daily, and on `workflow_dispatch`. It keeps one release PR open as a draft, branch `release-plz-*` and label `release`, that bumps `Cargo.toml` and `Cargo.lock` and prepends the new section to `CHANGELOG.md`. Each refresh force-pushes the PR and dismisses its approval, so mark it ready for review and approve it right before queueing. CI skips release PRs on `pull_request`; the merge queue runs the full suite on them. When it merges, release-plz pushes the `vX.Y.Z` tag on the PR's own squash commit with `RELEASE_TOKEN`, and the tag push starts `release.yml`. That workflow waits for `release` environment approval, builds the platform binaries through `build-binaries.yml`, publishes the GitHub release with the version's `CHANGELOG.md` section as its body, and publishes the ClawHub skill. `docker.yml` pushes the sandbox images for the same tag. If the `Tag release` job warns, the commits it lists merged after the PR's last refresh: they ship in the tag but are missing from `CHANGELOG.md`. Add the ones that need an entry (types `release-plz.toml` does not skip, and breaking commits) to that version's section in a follow-up PR and to the GitHub release notes.
+`.github/workflows/release-plz.yml` runs [release-plz](https://release-plz.dev) on every push to `main`, daily, and on `workflow_dispatch`. It keeps one release PR open as a draft, branch `release-plz-*` and label `release`, that bumps `Cargo.toml` and `Cargo.lock` and prepends the new section to `CHANGELOG.md`. Each refresh force-pushes the PR and dismisses its approval, so mark it ready for review and approve it right before queueing. CI skips release PRs on `pull_request`; the merge queue runs the full suite on them. When it merges, release-plz pushes the `vX.Y.Z` tag on the PR's own squash commit with `RELEASE_TOKEN`, and the tag push starts `release.yml`. That workflow runs `Deny advisories` (`cargo deny check advisories` on the tagged tree), waits for `release` environment approval, builds the platform binaries through `build-binaries.yml`, publishes the GitHub release, which waits for `Deny advisories`, with the version's `CHANGELOG.md` section as its body, and publishes the ClawHub skill. `docker.yml` pushes the sandbox images for the same tag. If the `Tag release` job warns, the commits it lists merged after the PR's last refresh: they ship in the tag but are missing from `CHANGELOG.md`. Add the ones that need an entry (types `release-plz.toml` does not skip, and breaking commits) to that version's section in a follow-up PR and to the GitHub release notes.
 
 In the merge queue, the `Release PR Up To Date` step of CI's `Quick checks` job fails the release PR if commits that need a changelog entry landed after its last refresh. The push that landed them refreshes the release PR (or dispatch `release-plz.yml`); re-approve it, then queue it again. It blocks only while `Quick checks` is a required status check in the `main` ruleset.
 
-Until #5504 moves it to a GitHub App, `RELEASE_TOKEN` is a personal access token of @njbrake, so the release PR is authored by him and must be approved by another member of `@agent-of-empires/protected`, since it changes `Cargo.toml` and `Cargo.lock`.
+Until #5504 moves it to a GitHub App, `RELEASE_TOKEN` is a personal access token of @njbrake, so the release PR is authored by him and must be approved by another member of `@agent-of-empires/protected`, since it changes the workspace member `Cargo.toml` files.
 
 Configuration lives in `release-plz.toml`: only `agent-of-empires` is tagged, versions come from `v*` tags, and nothing is published to crates.io. The workspace crates share its version, so a change confined to a workspace member still bumps the release and appears in its changelog. The changelog groups commits by conventional-commit type; `pr-title-check.yml` keeps PR titles, which become squash-commit subjects, within those types.
 
@@ -18,11 +18,15 @@ release-plz force-pushes the release PR on every update, so edits made on its br
 
 ## Featured plugin pins
 
-The release PR also carries `plugins/featured.toml`. After release-plz updates the PR, the `Update release PR` job runs `cargo xtask bump-featured-pins` on its own `main` checkout and pushes a `chore(plugins): pin featured plugin releases` commit to the release PR branch, so only the pinned file crosses from trusted code to a PR branch. The command pins every release above each plugin's newest pinned version: it lists the plugin repository's published stable GitHub Releases, clones each missing tag, and hashes the tree with the same `tree_hash` an install verifies against. It needs an authenticated `gh` for the release list. A release this `aoe` cannot pin (a `release-binary` worker, or a manifest it cannot parse) is reported and skipped so it does not block the releases above it; a transient failure such as a clone or hash error stops that plugin there and is retried on the next refresh.
+`.github/workflows/featured-pins.yml` keeps `plugins/featured.toml` current on `main` in its own PR, branch `featured-pins`. It runs on every push to `main`, every three hours, and on `workflow_dispatch`. A plugin release moves no branch here, so the schedule is the trigger that notices one.
 
-The hash records which tree an install must match; it is not itself the review. The pin commit's body and the job summary list `https://github.com/<plugin repo>/tree/<tag>` for every pin the run added, and those trees are what the reviewer approves: read each one, diffed against that plugin's previously pinned release, before approving. The header of `plugins/featured.toml` states the same contract for a pin added by hand.
+The pins live on `main` rather than in the release PR because a nightly builds `main`: a pin carried only by the release PR reaches no binary until the next stable release, a week away at typical cadence, while a merged pin reaches the next nightly. The release PR that is open at the time picks the pins up on its next refresh.
 
-release-plz force-pushes the release PR on every refresh, so that commit is dropped and recreated; a plugin release published after the last refresh is pinned by the next one. Run `cargo xtask bump-featured-pins` locally to see what it would add.
+`cargo run -p aoe-featured-pins` pins every release above each plugin's newest pinned version: it lists the plugin repository's published stable GitHub Releases, clones each missing tag, and hashes the tree with the same `tree_hash` an install verifies against. It needs an authenticated `gh` for the release list. A release this `aoe` cannot pin (a `release-binary` worker, or a manifest it cannot parse) is reported and skipped so it does not block the releases above it, and the PR still opens with the pins that landed; a transient failure such as a clone or hash error stops that plugin there and is retried on the next run.
+
+The hash records which tree an install must match; it is not itself the review. The pin PR's body and its `chore(plugins): pin featured plugin releases` commit list `https://github.com/<plugin repo>/tree/<tag>` for every pin the run added, and those trees are what the reviewer approves: read each one, diffed against that plugin's previously pinned release, before approving. The header of `plugins/featured.toml` states the same contract for a pin added by hand.
+
+Run `cargo run -p aoe-featured-pins` locally to see what it would add.
 
 ## Rebuilding an existing tag
 
@@ -31,6 +35,8 @@ Dispatch the release workflow with the existing tag, subject to the same release
 ```bash
 gh workflow run release.yml -f tag=v1.18.0
 ```
+
+Dispatch skips `Deny advisories`: an old tag's `deny.toml` predates today's ignores and would fail it. For the same reason, dispatching the tag is how to release a new tag held by an advisory published after tagging; fix or ignore the advisory on `main` afterwards.
 
 The build checks out the requested tag and reads `[toolchain].channel` from its `rust-toolchain.toml`. Numeric pins are preserved. Historical tags using `stable` install the current stable compiler through the external setup action, without requiring helper files in the old tree. Such rebuilds do not reproduce the original compiler version.
 
@@ -42,6 +48,8 @@ Semver, from conventional commits since the last `v*` tag: `feat` is minor, anyt
 
 `.github/workflows/nightly.yml` runs daily, and on `workflow_dispatch`. It skips when `main` has not moved since the last nightly. Otherwise it builds `main` through `build-binaries.yml` with the version stamped as `X.Y.(Z+1)-nightly.YYYYMMDD`, where `X.Y.Z` is the version in `Cargo.toml`, publishes a GitHub prerelease tagged `nightly-YYYYMMDD`, pushes the sandbox images as `:nightly`, and deletes all but the newest `NIGHTLY_KEEP` nightlies with their tags. It does not need `release` environment approval and never publishes to ClawHub.
 
+The `arm64-tests` and `tmux-versions` jobs in the same file only run tests: linux arm64 lib, bins and seccomp staging tests, and the tmux module plus a live-input e2e subset on tmux 3.3a, 3.4 and 3.8. They ignore `NIGHTLY_ENABLED` and the skip check, publish nothing, and 3.3a (below the supported floor) is report-only.
+
 A nightly's release body carries the same grouped changelog bullets a stable release gets, which is what the in-app What's New dialog shows when a nightly update is applied. `.github/scripts/nightly-notes.py` renders them from the `[changelog]` rules in `release-plz.toml` (which commits are listed and in which group) between the previous `nightly-*` tag and the built commit, or the last stable tag for the first nightly. Its bullet shape copies that section's `body` template, so a template change is a change to both. Author handles are omitted, since they would need one API call per commit.
 
 The tag stays outside `v*` so `release.yml`, `docker.yml`'s tag trigger and release-plz ignore it, and the version sorts above the stable release it builds on. The update check follows the running binary's channel: stable builds only see stable releases and nightly builds only see nightlies. A nightly release's version is read from its name, `Agent of Empires vX.Y.Z-nightly.YYYYMMDD`, because its tag only carries the date.
@@ -50,7 +58,7 @@ Once a migration is merged to `main`, its number and behavior are frozen: nightl
 
 ### Enabling nightlies
 
-The workflow does nothing until the `NIGHTLY_ENABLED` repository variable is `true`. Stable clients up to v1.22.2 read the newest entry of the full release list, cannot parse a `nightly-*` tag as a version, and then report no update, so publishing a nightly hides every later stable release from them. Before turning nightlies on:
+The publish jobs do nothing until the `NIGHTLY_ENABLED` repository variable is `true`. Stable clients up to v1.22.2 read the newest entry of the full release list, cannot parse a `nightly-*` tag as a version, and then report no update, so publishing a nightly hides every later stable release from them. Before turning nightlies on:
 
 1. Ship a stable release with the channel-aware update check, and wait until most users have updated to it.
 2. Exclude `refs/tags/nightly-*` from the `Tags` ruleset, whose deletion rule otherwise makes the prune step fail.

@@ -134,14 +134,14 @@ deny = [{ kind = "literal", value = "n" }]
                 "[agent_integrations.launch.capture]\nbackend = \"omp\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n",
                 "",
             ),
-            "resume requires OMP capture",
+            "resume requires pane-scoped capture",
         ),
         (
             valid.replace(
                 "host = \"pane_scoped\"\nsandbox = \"pane_scoped\"",
                 "host = \"unsupported\"\nsandbox = \"unsupported\"",
             ),
-            "resume requires OMP capture",
+            "resume requires pane-scoped capture",
         ),
         (
             valid.replace("backend = \"omp\"", "backend = \"codex\""),
@@ -550,6 +550,70 @@ fn ready_markers_require_api_31_and_reject_unusable_text() {
 
     // An empty list declares nothing, so it stays valid before API 31.
     parse(21, &declaration.replace("[\"ask anything\"]", "[]"));
+}
+
+#[test]
+fn blocked_markers_require_api_36_and_reject_unusable_text() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\n\
+                       blocked_markers = [\"reached the limit\"]\n";
+
+    let parsed = parse(36, declaration);
+    let launch = parsed.agent_integrations[0]
+        .launch
+        .as_ref()
+        .expect("declared");
+    assert_eq!(launch.blocked_markers, ["reached the limit"]);
+    assert_eq!(
+        &PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0]
+            .launch
+            .as_ref()
+            .expect("declared")
+            .blocked_markers,
+        &["reached the limit"]
+    );
+
+    // No published host advertises this floor: the last nightly says 35.
+    let errors = invalid(35, declaration);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("blocked_markers requires api_version >= 36")),
+        "{errors:?}"
+    );
+
+    // A blocked marker is the same kind of value as a ready marker: on-screen
+    // text compared against a capture. It holds to the same rules.
+    for marker in ["\"\"", "\"  \"", "\"blocked\\u001b[2J\""] {
+        let errors = invalid(36, &declaration.replace("\"reached the limit\"", marker));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error
+                    .contains("blocked_markers[0] must be a nonempty on-screen string")),
+            "{marker}: {errors:?}"
+        );
+    }
+
+    let too_many: Vec<String> = (0..17).map(|i| format!("\"m{i}\"")).collect();
+    let errors = invalid(
+        36,
+        &declaration.replace(
+            "[\"reached the limit\"]",
+            &format!("[{}]", too_many.join(", ")),
+        ),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("blocked_markers must declare at most 16 markers")),
+        "{errors:?}"
+    );
+
+    // An empty list declares nothing, so it stays valid before API 36.
+    parse(35, &declaration.replace("[\"reached the limit\"]", "[]"));
 }
 
 #[test]
@@ -1041,6 +1105,362 @@ fn hooks_and_trust_require_api_26() {
             "{errors:?}"
         );
     }
+}
+
+#[test]
+fn agent_display_name_and_icon_are_validated() {
+    let body = |fields: &str| {
+        format!("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n{fields}")
+    };
+    let ok = parse(
+        33,
+        &body("display_name = \"Example CLI\"\nicon = \"bot\"\n"),
+    );
+    let integration = &ok.agent_integrations[0];
+    assert_eq!(integration.display_name.as_deref(), Some("Example CLI"));
+    assert_eq!(integration.icon.as_deref(), Some("bot"));
+
+    let gated = invalid(32, &body("display_name = \"Example\"\nicon = \"bot\"\n"));
+    for field in ["display_name", "icon"] {
+        let want = format!("agent_integrations[0].{field} requires api_version >= 33");
+        assert!(gated.iter().any(|error| error.contains(&want)), "{gated:?}");
+    }
+
+    let long = "x".repeat(41);
+    for (fields, want) in [
+        ("display_name = \"\"\n".to_string(), "display_name"),
+        (format!("display_name = \"{long}\"\n"), "display_name"),
+        ("display_name = \" Padded\"\n".to_string(), "display_name"),
+        (
+            "display_name = \"A\\u001b[2J\"\n".to_string(),
+            "display_name",
+        ),
+        ("display_name = \"A\\u202eB\"\n".to_string(), "display_name"),
+        ("icon = \"Not An Icon\"\n".to_string(), "icon"),
+    ] {
+        let errors = invalid(33, &body(&fields));
+        assert!(
+            errors.iter().any(|error| error.contains(want)),
+            "{fields}: {errors:?}"
+        );
+    }
+}
+
+const PROFILE: &str = r#"
+[[agent_integrations]]
+tool = "example"
+command = "example"
+[agent_integrations.profile]
+parent_meta_namespaces = ["example"]
+supports_subagents = true
+todos = true
+subagent_tool_names = ["Task"]
+mcp_prefixes = ["mcp__"]
+memory_path_regex = "(^|/)\\.example/memory/[^/]+\\.md$"
+[agent_integrations.profile.card_aliases]
+execute = ["Bash"]
+[agent_integrations.profile.special_titles]
+skill_names = ["Skill"]
+"#;
+
+#[test]
+fn agent_profile_round_trips_and_rejects_unknown_fields() {
+    let m = parse(35, PROFILE);
+    let profile = m.agent_integrations[0].profile.as_ref().unwrap();
+    assert_eq!(profile.subagent_tool_names, ["Task"]);
+    assert_eq!(profile.card_aliases.execute, ["Bash"]);
+    assert_eq!(profile.special_titles.skill_names, ["Skill"]);
+    assert!(profile.supports_subagents && !profile.skills);
+    let reparsed = PluginManifest::from_toml_str(&toml::to_string(&m).unwrap()).unwrap();
+    assert_eq!(reparsed.agent_integrations[0], m.agent_integrations[0]);
+
+    for extra in [
+        "key = \"x\"\n",
+        "oneshot_gate = \"x\"\n",
+        "fullscreen_probe = \"x\"\n",
+        "clear_aliases = [\"/clear\"]\n",
+        "compact_aliases = [\"/compact\"]\n",
+        "clear_requires_driven_reset = true\n",
+        "yolo_mode_id = \"bypass\"\n",
+    ] {
+        let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
+        let err = PluginManifest::from_toml_str(&manifest(32, &body)).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{extra}: {err}");
+    }
+}
+
+#[test]
+fn agent_profile_requires_api_35() {
+    let errors = invalid(34, PROFILE);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("agent_integrations[0].profile requires api_version >= 35")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn agent_profile_is_validated() {
+    let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
+    let with_regex = |regex: &str| {
+        PROFILE.replace(
+            "memory_path_regex = \"(^|/)\\\\.example/memory/[^/]+\\\\.md$\"",
+            &format!("memory_path_regex = \"{regex}\""),
+        )
+    };
+    let long = "x".repeat(129);
+    let many = (0..33)
+        .map(|n| format!("\"a{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        (with("skills = true"), None),
+        ("".to_string(), None),
+        (
+            PROFILE.replace("[\"mcp__\"]", "[\"\"]"),
+            Some("mcp_prefixes"),
+        ),
+        (
+            PROFILE.replace("[\"mcp__\"]", "[\"a\\u001b\"]"),
+            Some("mcp_prefixes"),
+        ),
+        (
+            PROFILE.replace("[\"mcp__\"]", &format!("[\"{long}\"]")),
+            Some("mcp_prefixes"),
+        ),
+        (
+            PROFILE.replace("[\"mcp__\"]", &format!("[{many}]")),
+            Some("mcp_prefixes"),
+        ),
+        (
+            PROFILE.replace("[\"Bash\"]", "[\"Bash\", \"Bash\"]"),
+            Some("card_aliases.execute"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"(unclosed"),
+            Some("memory_path_regex"),
+        ),
+        (with_regex(r"(a+)+"), Some("must not repeat a group")),
+        (
+            with_regex(r"((a|b*)c){2,}"),
+            Some("must not repeat a group"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", &format!("\"{}", "a".repeat(257))),
+            Some("memory_path_regex"),
+        ),
+        (with_regex(r"(a|b)?"), Some("must not repeat a group")),
+        (with_regex(r"(a|b){2}"), Some("must not repeat a group")),
+        (with_regex(r"(?:a+){3}"), Some("must not repeat a group")),
+        (
+            PROFILE.replace("\"(^|/)", "\"(?i)a"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"(?P<n>a)"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Aa"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\z"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\Z"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"(?>a)"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\p{L}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\P{L}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\pL"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[\\\\p{L}]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\x{41}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\u{41}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\U00000041"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\a"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\<a"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\>"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\b{start}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\d"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\w+"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Wa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[\\\\d]"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\b"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Ba"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\sa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Sa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[]a]"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[^]a]"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"^a*a*a*b$"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a+a+a+"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a{1,}b{1,}c{2,}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"(?:a)(?P<n>b)"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace(
+                "\"(^|/)",
+                &format!("\"{}{}", "a?".repeat(36), "a".repeat(36)),
+            ),
+            Some("memory_path_regex"),
+        ),
+        (with_regex(r"a?b?c?"), Some("at most 2 quantifiers")),
+        (with_regex(r"a+*"), Some("stack a second quantifier")),
+        (with_regex(r"a*+"), Some("stack a second quantifier")),
+        (with_regex(r"a{2}+"), Some("stack a second quantifier")),
+        (with_regex(r"a+{2}"), Some("stack a second quantifier")),
+        (with_regex(r"a+?*"), Some("stack a second quantifier")),
+        (with_regex("[😀-🙏]"), Some("printable ASCII regex")),
+        (with_regex("é"), Some("printable ASCII regex")),
+        (
+            PROFILE.replace("\"(^|/)", "\"[[:alpha:]]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[a[b]]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[a-z&&[^b]]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[a-z--b]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[a~~b]"),
+            Some("memory_path_regex"),
+        ),
+        // Allowed: the core Claude regex (two quantifiers), lazy quantifiers counted once,
+        // and `(?:` not counted.
+        (
+            with_regex(r"/\\.claude/projects/[^/]+/memory/.*\\.md$"),
+            None,
+        ),
+        (with_regex(r"a{1,3}b{2}d\\."), None),
+        (with_regex(r"a?b?"), None),
+        (with_regex(r"a*?b+?"), None),
+        (with_regex(r"a??"), None),
+        (with_regex(r"a+b*"), None),
+        (with_regex(r"[a&b~c-]x"), None),
+        (with_regex(r"[\\]a]x"), None),
+        (with_regex(r"[ \\t]x"), None),
+        (with_regex(r"[a]]"), None),
+        (with_regex(r"(?:a)b+c?"), None),
+        (
+            PROFILE.replace("command = \"example\"\n", ""),
+            Some("profile requires command"),
+        ),
+    ];
+    for (body, want) in cases {
+        let body = if body.is_empty() {
+            PROFILE.to_string()
+        } else {
+            body
+        };
+        match want {
+            None => {
+                parse(35, &body);
+            }
+            Some(want) => {
+                let errors = invalid(35, &body);
+                assert!(
+                    errors.iter().any(|e| e.contains(want)),
+                    "{want}: {errors:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oversized_profile_regex_reports_only_the_length_error() {
+    // The prefix would also trip the stacked-group and inline-flag scanners.
+    let body = PROFILE.replace("\"(^|/)", &format!("\"(?i){}", "(a+)+".repeat(60)));
+    let errors = invalid(35, &body);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("1..=256 bytes"), "{errors:?}");
 }
 
 #[test]

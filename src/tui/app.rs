@@ -121,7 +121,7 @@ struct BannerRedraw {
 pub struct App {
     home: HomeView,
     tool_detection: Option<ToolDetection>,
-    available_tools_rx: Option<tokio::sync::oneshot::Receiver<AvailableTools>>,
+    available_tools_rx: Option<tokio::sync::oneshot::Receiver<DetectedTools>>,
     pending_forced_tool_detection: bool,
     startup_dialogs_pending: bool,
     suppress_first_run_dialogs: bool,
@@ -208,6 +208,14 @@ pub struct App {
     /// The running binary keeps its old version until restart, so this stops
     /// periodic re-checks from re-offering a release we already installed.
     last_installed_version_in_session: Option<String>,
+}
+
+/// What the detection worker reports: the terminal tools, and whether the
+/// bundled adapter could start a turn.
+#[derive(Debug)]
+struct DetectedTools {
+    tools: AvailableTools,
+    detection: crate::acp::quickstart::Detection,
 }
 
 struct ToolDetection {
@@ -463,7 +471,13 @@ impl App {
             return false;
         }
         self.startup_dialogs_pending = false;
-        if !self.home.available_tools.any_available() {
+        // The no-agents screen is a dead end for a first run: the wizard can
+        // still deliver the bundled adapter, which needs no terminal agent. Only
+        // fall back to it when the Structured view is off.
+        let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
+            config.acp.structured_view == crate::session::config::StructuredView::Off
+        });
+        if !self.home.available_tools.any_available() && structured_off {
             self.home.show_no_agents();
             return true;
         }
@@ -510,7 +524,15 @@ impl App {
         match std::thread::Builder::new()
             .name("aoe-agent-detection".into())
             .spawn(move || {
-                let _ = tx.send(AvailableTools::detect_cancellable(&worker_cancel, force));
+                let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
+                // The node probe behind this spawns a process and can time out, so it
+                // runs here once and the wizard and dialog read the cached answer.
+                let app_dir = crate::session::get_app_dir().ok();
+                let detection =
+                    crate::acp::quickstart::Detection::detect(app_dir.as_deref(), &|name| {
+                        std::env::var(name).ok()
+                    });
+                let _ = tx.send(DetectedTools { tools, detection });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -527,7 +549,7 @@ impl App {
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
-                Ok(tools) => {
+                Ok(DetectedTools { tools, detection }) => {
                     if self.home.no_agents_dialog.is_some() {
                         if tools.any_available() {
                             self.home.no_agents_dialog = None;
@@ -536,6 +558,8 @@ impl App {
                         }
                     }
                     self.home.set_available_tools(tools);
+                    self.home.set_bundled_ready(detection.bundled_installed);
+                    self.home.set_detection(detection);
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
@@ -583,6 +607,7 @@ impl App {
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
     fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        super::draw_rate::note_draw();
         // A visible caret (active embedded view, or live-send without an
         // overlay) strobes if hidden before every redraw.
         let embedded_active = self
@@ -802,6 +827,8 @@ impl App {
         crate::telemetry::spawn_process_start(crate::telemetry::Surface::Tui);
         crate::tui::telemetry::report_seen();
         let mut last_telemetry_seen = std::time::Instant::now();
+        // Previous iteration's deadline; a `continue` path can skip its repaint.
+        let mut unpainted_deadline: Option<std::time::Instant> = None;
 
         loop {
             // Paint the redraw now: clearing alone leaves a blank screen until the
@@ -820,6 +847,24 @@ impl App {
 
             // True for a preview too: it streams into the pane.
             let embedded_mounted = self.home.structured_preview.is_some();
+            let mut embedded_deadline = self
+                .home
+                .structured_preview
+                .as_ref()
+                .and_then(|v| v.next_deadline());
+
+            if unpainted_deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                if let Some(view) = self.home.structured_preview.as_mut() {
+                    view.tick();
+                }
+                self.draw(terminal)?;
+                embedded_deadline = self
+                    .home
+                    .structured_preview
+                    .as_ref()
+                    .and_then(|v| v.next_deadline());
+            }
+            unpainted_deadline = embedded_deadline;
 
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
@@ -1306,6 +1351,12 @@ impl App {
                         self.draw(terminal)?;
                 }
                 _ = refresh_interval.tick() => {}
+                _ = async {
+                    match embedded_deadline {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 _ = preview_wake.notified() => {
                     woke_via_preview = true;
                 }
@@ -1509,6 +1560,9 @@ impl App {
             needs_full_refresh |= self.home.try_clear_recovered_reload_dialog();
             needs_full_refresh |= self.home.poll_live_send_takeover();
             needs_full_refresh |= self.home.try_present_shortcut_bar_tip();
+            // The wizard's ACP default seeds the first session only once the
+            // Daemon has confirmed the write.
+            needs_full_refresh |= self.home.take_intro_acp_save();
 
             if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                 crate::session::write_tui_heartbeat();
@@ -1582,13 +1636,11 @@ impl App {
             needs_full_refresh |= self.poll_structured_mount();
             self.drain_structured_paste().await;
 
-            // Same cadence keeps the embedded composer caret blinking.
             if let Some(view) = self.home.structured_preview.as_mut() {
-                let toast_changed = view.tick();
-                if toast_changed || last_spinner_redraw.elapsed() >= SPINNER_REDRAW_INTERVAL {
-                    last_spinner_redraw = std::time::Instant::now();
-                    needs_full_refresh = true;
-                }
+                // Another arm can win while the deadline has also elapsed; paint it once.
+                let deadline_elapsed =
+                    embedded_deadline.is_some_and(|d| d <= std::time::Instant::now());
+                needs_full_refresh |= view.tick() || deadline_elapsed;
             }
 
             // Live-send refreshes on every tick; preview wakes carry changed content.
@@ -3499,15 +3551,12 @@ impl App {
                 // Boot the pane at the size it will be shown at, so entering
                 // live send does not immediately reflow it.
                 let boot_size = self.home.live_send_boot_size();
-                if let Err(error) = self
+                if self
                     .home
                     .prepare_send_target(&id, target, message, boot_size)
+                    .is_err()
                 {
                     self.update_status = None;
-                    self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                        "Send Failed",
-                        &error.to_string(),
-                    ));
                 }
             }
             Action::EnterLiveSend(id) => {
@@ -6898,7 +6947,11 @@ mod tests {
             if let Ok(state) = saved_state {
                 assert!(state.has_seen_welcome);
             }
-            tx.send(AvailableTools::with_tools(&["claude"])).unwrap();
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&["claude"]),
+                detection: Default::default(),
+            })
+            .unwrap();
             assert!(app.poll_tool_detection());
 
             assert!(
@@ -6967,7 +7020,7 @@ mod tests {
         ]);
 
         for deliver_result in [true, false] {
-            for agent in crate::agents::AGENTS {
+            for agent in crate::agents::native_agents() {
                 memo.seed(agent.name, false);
             }
             assert!(
@@ -6998,7 +7051,11 @@ mod tests {
             );
 
             if deliver_result {
-                tx.send(AvailableTools::with_tools(&[])).unwrap();
+                tx.send(DetectedTools {
+                    tools: AvailableTools::with_tools(&[]),
+                    detection: Default::default(),
+                })
+                .unwrap();
             } else {
                 drop(tx);
             }
@@ -7177,6 +7234,43 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn startup_declares_no_agents_only_when_structured_view_is_off() {
+        for tools in [&[][..], &["claude"][..]] {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            crate::session::get_profile_dir("test").unwrap();
+            crate::session::config::update_config(|config| {
+                config.acp.structured_view = crate::session::config::StructuredView::Off;
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(tools),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            assert_eq!(
+                app.home.no_agents_dialog.is_some(),
+                tools.is_empty(),
+                "{tools:?}"
+            );
+            // The dead-end screen and the wizard never share the first run.
+            assert_eq!(app.home.intro_dialog.is_none(), tools.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn startup_waits_for_full_detection_before_declaring_no_agents() {
         for (initial_tools, tools, suppress) in [
             (&[][..], &[][..], false),
@@ -7212,7 +7306,11 @@ mod tests {
             assert!(app.home.intro_dialog.is_none());
             assert!(!Config::load_or_warn().app_state.has_seen_welcome);
 
-            tx.send(AvailableTools::with_tools(tools)).unwrap();
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(tools),
+                detection: Default::default(),
+            })
+            .unwrap();
             assert!(app.poll_tool_detection());
             if suppress {
                 assert!(
@@ -7220,18 +7318,17 @@ mod tests {
                     "the startup warning keeps priority"
                 );
                 app.home.info_dialog = None;
-                assert_eq!(app.poll_tool_detection(), tools.is_empty());
+                assert!(
+                    !app.poll_tool_detection(),
+                    "the Structured view onboards instead of declaring no agents"
+                );
             }
             assert_eq!(app.home.available_tools.available_list().len(), tools.len());
-            assert_eq!(app.home.no_agents_dialog.is_some(), tools.is_empty());
-            assert_eq!(
-                app.home.intro_dialog.is_some(),
-                !tools.is_empty() && !suppress
-            );
-            assert_eq!(
-                Config::load_or_warn().app_state.has_seen_welcome,
-                !tools.is_empty() && !suppress
-            );
+            // With the Structured view offered, no terminal agent is not a dead
+            // end: the wizard reaches the bundled adapter.
+            assert!(app.home.no_agents_dialog.is_none());
+            assert_eq!(app.home.intro_dialog.is_some(), !suppress);
+            assert_eq!(Config::load_or_warn().app_state.has_seen_welcome, !suppress);
             assert!(
                 !app.poll_tool_detection(),
                 "completion is applied only once"

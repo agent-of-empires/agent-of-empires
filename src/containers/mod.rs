@@ -19,6 +19,8 @@ pub use container_interface::{
     ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount,
 };
 use error::Result;
+#[cfg(test)]
+pub(crate) use execution::persisted_sample;
 pub(crate) use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
 pub(crate) use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};
@@ -238,6 +240,14 @@ impl DockerContainer {
 
     pub fn carries_shared_credential_label(&self) -> Result<Option<bool>> {
         self.runtime.carries_shared_credential_label(&self.name)
+    }
+
+    /// Read from `id`, the immutable ID, so it describes the container that ID names.
+    pub fn workspace_root_identity(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::session::DirectoryIdentity>> {
+        self.runtime.workspace_root_identity(id)
     }
 
     pub fn agent_tool_matches(&self, identity: &str) -> Result<Option<bool>> {

@@ -309,7 +309,7 @@ pub async fn move_group(
     }
 }
 
-fn validate_location(location: &GroupLocation) -> Result<(), Response> {
+pub(super) fn validate_location(location: &GroupLocation) -> Result<(), Response> {
     if location.path.is_empty() || crate::session::is_synthetic_project_header(&location.path) {
         return Err((
             StatusCode::BAD_REQUEST,

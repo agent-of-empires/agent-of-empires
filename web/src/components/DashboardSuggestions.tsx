@@ -56,7 +56,7 @@ export function DashboardSuggestions({
   const { snapshot, loadFailed, busy, refreshing, notice, refreshFailed, failures, offline, act, refresh } = ctrl;
   const agentName = useAgentNames();
   const presetOf = useSuggestionPresets();
-  const { undo, dismiss, stop } = useDismissUndo(act);
+  const { undo, dismiss, dismissForever, stop } = useDismissUndo(act);
   useReportFeatureOnce(
     "suggest_from_home",
     Boolean(snapshot?.prefs.homepage && snapshot.items.some((item) => !item.dismissed)),
@@ -123,6 +123,7 @@ export function DashboardSuggestions({
             title={item.title}
             sourceRef={snapshot.prefs.show_source_ref ? item.source_ref : undefined}
             reason={item.reason}
+            author={item.author}
             project={item.resolved_project?.name ?? item.project}
             session={liveSession(item.started_session, sessions)}
             stale={item.stale}
@@ -220,6 +221,8 @@ export function DashboardSuggestions({
           title={undo.title}
           disabled={busy !== null || readOnly || offline}
           onUndo={() => void dismiss(undo, false)}
+          onDismissForever={() => void dismissForever(undo)}
+          permanent={undo.dismissal === "item"}
           stopLabel={kindOf(undo)}
           onStop={() => stop(undo)}
           onResume={() => stop(undo, true)}

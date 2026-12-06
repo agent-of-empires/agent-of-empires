@@ -1,6 +1,6 @@
 [package]
 name = "aoe-plugin-api"
-version = "1.26.0"
+version = "1.27.0"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -21,3 +21,8 @@ sha2 = "0.11"
 # Parses and matches the manifest's `aoe_version` host-compatibility range.
 # Direct dep here (not via the host) so this crate stays standalone.
 semver = "1"
+# Compiles the declared memory-path regex during manifest validation.
+regex = "1.10"
+
+[dev-dependencies]
+tempfile = "3.14"

@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aoe_plugin_api::suggestions::{MAX_KEY_BYTES, SUGGESTIONS_FIX_PREFIX};
 use aoe_plugin_api::{
-    SetChecks, SetSuggestions, SetupCheck, Suggestion, SuggestionFix, SuggestionsError,
-    SuggestionsSpec,
+    SetChecks, SetSuggestions, SetupCheck, Suggestion, SuggestionDraft, SuggestionFix,
+    SuggestionsError, SuggestionsSpec,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 use super::host_api::DispatchError;
 use crate::session::config::profile_config::resolve_config_or_warn;
 use crate::session::config::repo_config::resolve_config_with_repo_or_warn;
-use crate::session::config::StructuredView;
 use crate::session::projects::{self, Project};
 use crate::session::{Instance, SuggestionOrigin, MAX_INITIAL_PROMPT_BYTES};
 use std::path::Path;
@@ -36,6 +35,8 @@ const MAX_CHECKS: usize = 32;
 /// How long an item stays listed after its provider marked it stale.
 const STALE_TTL_SECS: i64 = 24 * 60 * 60;
 const MAX_CHECK_TEXT_BYTES: usize = 2048;
+/// The payload `api_version` a suggestion's `author` field needs.
+const AUTHOR_API_VERSION: u32 = 33;
 pub(crate) const MAX_MAPPING_PROJECTS: usize = 16;
 
 /// An active plugin that declares `[suggestions]` and has a worker.
@@ -74,6 +75,51 @@ pub(crate) fn spec_hash(spec: &SuggestionsSpec) -> String {
         .fold(String::new(), |acc, b| acc + &format!("{b:02x}"))
 }
 
+/// What a dismissal hides. `Item` hides the suggestion until the user restores
+/// it; `Trigger` hides only the published occurrence, so the item returns once
+/// the provider publishes it with different content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DismissScope {
+    #[default]
+    Item,
+    Trigger,
+}
+
+/// The parts of an item that make it the occurrence the user dismissed: what
+/// it shows and what starting it would do. Named fields rather than the whole
+/// item, so routing metadata, provenance and a field added later do not pass
+/// for a new occurrence.
+#[derive(serde::Serialize)]
+struct Occurrence<'a> {
+    title: &'a str,
+    reason: &'a str,
+    preview: &'a str,
+    source_url: &'a str,
+    source_ref: &'a str,
+    variables: &'a BTreeMap<String, String>,
+    draft: &'a SuggestionDraft,
+}
+
+/// Identifies the published occurrence of an item. A trigger-scoped dismissal
+/// holds while this stays the same.
+pub(crate) fn trigger_hash(item: &Suggestion) -> String {
+    use sha2::{Digest, Sha256};
+    let occurrence = Occurrence {
+        title: &item.title,
+        reason: &item.reason,
+        preview: &item.preview,
+        source_url: &item.source_url,
+        source_ref: &item.source_ref,
+        variables: &item.variables,
+        draft: &item.draft,
+    };
+    let bytes = serde_json::to_vec(&occurrence).unwrap_or_default();
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |acc, b| acc + &format!("{b:02x}"))
+}
+
 pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS suggestion_providers (
@@ -103,6 +149,8 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              profile     TEXT NOT NULL,
              provider_id TEXT NOT NULL,
              item_id     TEXT NOT NULL,
+             -- `''` is a permanent dismissal; otherwise the occurrence's hash.
+             trigger     TEXT NOT NULL DEFAULT '',
              PRIMARY KEY (profile, provider_id, item_id)
          );
          CREATE TABLE IF NOT EXISTS suggestion_presets (
@@ -269,6 +317,7 @@ mod fixtures {
             source_url: "https://example.com/1".into(),
             source_ref: "example/1".into(),
             preview: "body".into(),
+            author: None,
             project: None,
             mapping_key: None,
             criterion: criterion.into(),
@@ -305,6 +354,7 @@ mod fixtures {
             profile,
             "acme.github",
             &spec(),
+            aoe_plugin_api::API_VERSION,
             &json!({ "items": items }),
         )
         .unwrap()
@@ -346,7 +396,7 @@ mod tests {
         init(&conn).unwrap();
         assert_eq!(publish(&conn, "p", &[item("a", "assigned")])["accepted"], 1);
         conn.execute_batch(
-            "INSERT INTO suggestion_dismissals VALUES ('p', 'acme.github', 'a');
+            "INSERT INTO suggestion_dismissals (profile, provider_id, item_id) VALUES ('p', 'acme.github', 'a');
              INSERT INTO suggestion_presets VALUES ('p', 'acme.github', 'assigned', '{}');
              INSERT INTO suggestion_mappings VALUES ('p', 'acme.github', 'k', '[]');
              INSERT INTO suggestion_links VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard', NULL);",

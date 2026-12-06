@@ -34,6 +34,14 @@ impl HomeView {
             .position(|item| matches!(item, Item::Suggested { .. }))
     }
 
+    /// The suggestions list lost the keys, so a half-done permanent dismissal ends.
+    pub(super) fn unfocus_suggestions(&mut self) {
+        self.suggestions_focused = false;
+        if let Some(view) = &mut self.suggestions_view {
+            view.clear_forever_pending();
+        }
+    }
+
     /// Creates the list the preview pane shows, keeping one that exists so its
     /// selection survives the cursor leaving the row.
     pub(super) fn ensure_suggestions_view(&mut self) {
@@ -47,7 +55,7 @@ impl HomeView {
         }
     }
 
-    /// Enter or Right on the Suggested row moves the keys into its pane.
+    /// Enter, Tab or Right on the Suggested row moves the keys into its pane.
     /// False when the cursor is elsewhere.
     pub(super) fn focus_suggestions_pane(&mut self) -> bool {
         if !self.on_suggested_row() {

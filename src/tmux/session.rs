@@ -22,6 +22,19 @@ pub struct Session {
     name: String,
 }
 
+/// How [`Session::wait_until_ready_in_unless`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyIn {
+    /// A ready marker, or two stable captures with no marker, said the pane is ready.
+    Ready,
+    /// The screen showed a dialog the caller passed.
+    Blocked,
+    /// The pane was gone or dead.
+    PaneGone,
+    /// The budget ran out with neither.
+    TimedOut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEnvMutation {
     Set { key: String, value: String },
@@ -70,6 +83,7 @@ pub(crate) enum OwnerClaim {
 const VT_OWNER_OPT: &str = "@aoe_vt_owner";
 const VT_OWNER_HB_OPT: &str = "@aoe_vt_owner_hb";
 const VT_PIPE_OWNER_OPT: &str = "@aoe_vt_pipe_owner";
+const VT_PIPE_PID_OPT: &str = "@aoe_vt_pipe_pid";
 
 /// How long a VT-pipe owner lock survives without a heartbeat before another
 /// process may arm over it. The holder refreshes from its sample loop (every
@@ -339,6 +353,24 @@ fn capture_output(success: bool, stdout: &[u8]) -> Option<String> {
     success.then(|| String::from_utf8_lossy(stdout).into_owned())
 }
 
+/// `capture-pane` of `target`'s last `lines` rows with escapes on `command`, a tmux invocation.
+fn capture_target_command(
+    mut command: std::process::Command,
+    target: &str,
+    lines: usize,
+) -> std::process::Command {
+    command.args([
+        "capture-pane",
+        "-t",
+        target,
+        "-p",
+        "-e",
+        "-S",
+        &format!("-{lines}"),
+    ]);
+    command
+}
+
 /// Capture `pane_id` only while `session_name` still lists it. Membership comes from the
 /// session's own pane list, not the bare id, which resolves through whichever session sharing a
 /// linked window was active last. One tmux call frames its markers with a per-call nonce that
@@ -349,28 +381,32 @@ fn capture_pane_in_session(
     lines: usize,
 ) -> std::io::Result<Option<String>> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let output = crate::tmux::tmux_command()
-        .args([
-            "list-panes",
-            "-s",
-            "-t",
-            &format!("={session_name}:"),
-            "-F",
-            &format!("{nonce}:#{{pane_id}}"),
-            ";",
-            "display-message",
-            "-p",
-            &format!("{nonce}:capture"),
-            ";",
-            "capture-pane",
-            "-t",
-            pane_id,
-            "-p",
-            "-e",
-            "-S",
-            &format!("-{lines}"),
-        ])
-        .output()?;
+    let mut command = crate::tmux::tmux_command();
+    command.args([
+        "list-panes",
+        "-s",
+        "-t",
+        &format!("={session_name}:"),
+        "-F",
+        &format!("{nonce}:#{{pane_id}}"),
+        ";",
+        "display-message",
+        "-p",
+        &format!("{nonce}:capture"),
+        ";",
+        "capture-pane",
+        "-t",
+        pane_id,
+        "-p",
+        "-e",
+        "-S",
+        &format!("-{lines}"),
+    ]);
+    let output = match crate::tmux::TmuxCommandDeadline::new().run(&mut command) {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let Some(text) = capture_output(output.status.success(), &output.stdout) else {
         return Ok(None);
     };
@@ -886,33 +922,52 @@ impl Session {
 
     /// [`Self::try_capture_pane`] of exactly `pane`, a `#{pane_id}`, never a re-resolved one.
     pub fn try_capture_pane_in(&self, pane: &str, lines: usize) -> Result<String> {
-        self.capture_target(pane, lines)?
+        self.try_capture_pane_in_with(pane, lines, &crate::tmux::TmuxCommandDeadline::new())
+    }
+
+    /// [`Self::try_capture_pane_in`] within `deadline`; a capture it cuts off is an error.
+    pub(crate) fn try_capture_pane_in_with(
+        &self,
+        pane: &str,
+        lines: usize,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<String> {
+        self.capture_target(pane, lines, deadline)?
             .ok_or_else(|| anyhow::anyhow!("could not capture tmux pane '{pane}'"))
     }
 
     /// `None` when the session is gone or `capture-pane` failed; `Err` when tmux could not run.
     fn capture(&self, lines: usize) -> Result<Option<String>> {
-        if !self.exists() {
-            return Ok(None);
-        }
-        let target =
-            self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        self.capture_target(&target, lines)
+        self.capture_with(lines, &crate::tmux::TmuxCommandDeadline::new())
     }
 
-    fn capture_target(&self, target: &str, lines: usize) -> Result<Option<String>> {
-        let output = crate::tmux::tmux_command()
-            .args([
-                "capture-pane",
-                "-t",
-                target,
-                "-p",
-                "-e",
-                "-S",
-                &format!("-{}", lines),
-            ])
-            .output()?;
-        Ok(capture_output(output.status.success(), &output.stdout))
+    fn capture_with(
+        &self,
+        lines: usize,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<Option<String>> {
+        if crate::tmux::session_exists_from_cache(&self.name) != Some(true)
+            && !self.exists_with_deadline(deadline)
+        {
+            return Ok(None);
+        }
+        let target = self.live_pane_target_with_deadline(deadline)?;
+        self.capture_target(&target, lines, deadline)
+    }
+
+    /// `None` when the capture failed or `deadline` cut it off, as a wedged server would.
+    fn capture_target(
+        &self,
+        target: &str,
+        lines: usize,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<Option<String>> {
+        let mut command = capture_target_command(crate::tmux::tmux_command(), target, lines);
+        match deadline.run(&mut command) {
+            Ok(output) => Ok(capture_output(output.status.success(), &output.stdout)),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Capture a pane the caller already resolved, skipping the existence and pane-id probes.
@@ -935,7 +990,7 @@ impl Session {
     }
 
     /// Wait for any known marker, or for two stable captures when no marker exists.
-    /// The polling budget bounds readiness checks, not each native subprocess.
+    /// Each capture is cut off at the budget, so a wedged tmux server can't hold the wait past it.
     /// Returns false when the budget ran out first.
     pub fn wait_until_ready(
         &self,
@@ -954,43 +1009,58 @@ impl Session {
         ready_markers: &[impl AsRef<str>],
         blocked: impl Fn(&str) -> Option<B>,
     ) -> Result<bool, B> {
-        Self::poll_until_ready(max_wait, ready_markers, blocked, || {
-            Ok(self.capture_pane(0).ok())
+        let deadline = std::time::Instant::now() + max_wait;
+        Self::poll_until_ready(deadline, ready_markers, blocked, |deadline| {
+            Ok(self.capture_with(0, deadline).ok().flatten())
         })
     }
 
-    /// [`Self::wait_until_ready`] reading only `pane`, a `#{pane_id}`. `Err` as soon as the
-    /// pane is gone or dead, rather than at the deadline.
-    pub fn wait_until_ready_in(
+    /// [`Self::wait_until_ready`] reading only `pane`, a `#{pane_id}`, and stopping at once
+    /// when `blocked` recognizes the plain-text screen as a dialog, which can replace the ready
+    /// caption a marker wait looks for. A pane that is gone or dead is reported rather than
+    /// waited out.
+    pub fn wait_until_ready_in_unless(
         &self,
         pane: &str,
         max_wait: std::time::Duration,
         ready_markers: &[impl AsRef<str>],
-    ) -> Result<bool> {
-        Self::poll_until_ready(
-            max_wait,
+        blocked: impl Fn(&str) -> bool,
+    ) -> ReadyIn {
+        let waited = Self::poll_until_ready(
+            std::time::Instant::now() + max_wait,
             ready_markers,
-            |_| None,
-            || {
-                let live = crate::tmux::tmux_command()
-                    .args(["display-message", "-p", "-t", pane, "#{pane_dead}"])
-                    .output()?;
+            |screen| blocked(screen).then_some(ReadyIn::Blocked),
+            |deadline| {
+                let mut probe = crate::tmux::tmux_command();
+                probe.args(["display-message", "-p", "-t", pane, "#{pane_dead}"]);
+                let live = match deadline.run(&mut probe) {
+                    Ok(live) => live,
+                    // A probe the budget cut off says nothing about the pane yet.
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
+                    Err(_) => return Err(ReadyIn::PaneGone),
+                };
                 if !live.status.success() || String::from_utf8_lossy(&live.stdout).trim() != "0" {
-                    bail!("tmux pane '{pane}' is gone or dead");
+                    return Err(ReadyIn::PaneGone);
                 }
-                self.capture_target(pane, 0)
+                // An unreadable capture is "nothing to see yet", like a pane that has not
+                // drawn its caption.
+                Ok(self.capture_target(pane, 0, deadline).ok().flatten())
             },
-        )
+        );
+        match waited {
+            Ok(true) => ReadyIn::Ready,
+            Ok(false) => ReadyIn::TimedOut,
+            Err(outcome) => outcome,
+        }
     }
 
     fn poll_until_ready<B>(
-        max_wait: std::time::Duration,
+        deadline: std::time::Instant,
         ready_markers: &[impl AsRef<str>],
         blocked: impl Fn(&str) -> Option<B>,
-        capture: impl Fn() -> Result<Option<String>, B>,
+        capture: impl Fn(&crate::tmux::TmuxCommandDeadline) -> Result<Option<String>, B>,
     ) -> Result<bool, B> {
         let poll_interval = std::time::Duration::from_millis(200);
-        let deadline = std::time::Instant::now() + max_wait;
         let ready_markers: Vec<String> = ready_markers
             .iter()
             .map(|marker| marker.as_ref().to_lowercase())
@@ -998,7 +1068,7 @@ impl Session {
         let mut last: Option<String> = None;
         while std::time::Instant::now() < deadline {
             std::thread::sleep(poll_interval);
-            let Some(now) = capture()? else {
+            let Some(now) = capture(&crate::tmux::TmuxCommandDeadline::until(deadline))? else {
                 continue;
             };
             #[cfg(test)]
@@ -1069,21 +1139,43 @@ impl Session {
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
-        self.capture_window(lines, false, deadline)
+        self.capture_window(lines, false, None, deadline)
             .map(|capture| (capture.content, capture.cursor))
     }
 
     /// [`Self::capture_window_composited_with_cursor`] plus which rows
     /// soft-wrap, for the Web dashboard. A composited window reports none.
-    pub(crate) fn capture_window_with_wraps(&self, lines: usize) -> Result<WindowCapture> {
+    /// Reuses `pane0` across calls so a steady poll skips the `list-panes`
+    /// fork; a failed or empty capture clears it, so a blank pane re-lists
+    /// panes on every call. A pane moved to another session is
+    /// followed until the live loop's 1 s pane probe drops the cache, since a
+    /// membership check per capture would cost the fork this avoids.
+    pub(crate) fn capture_window_with_wraps_cached(
+        &self,
+        lines: usize,
+        pane0: &mut Option<String>,
+    ) -> Result<WindowCapture> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        self.capture_window(lines, true, &deadline)
+        if pane0.is_none() {
+            *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
+        }
+        let mut capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+        if capture.is_err() && pane0.is_some() {
+            // The cached pane may have exited; retry once with a fresh pane 0.
+            *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
+            capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+        }
+        if !matches!(&capture, Ok(c) if !c.content.is_empty()) {
+            *pane0 = None;
+        }
+        capture
     }
 
     fn capture_window(
         &self,
         lines: usize,
         with_wraps: bool,
+        known_pane0: Option<&str>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<WindowCapture> {
         /// Gates the window-dimensions line. A chained `display-message` can
@@ -1098,8 +1190,11 @@ impl Session {
         /// probe proves that the pane row still indexes the captured bytes.
         const AFTER_CURSOR_SENTINEL: &str = "@@aoe-after-cur@@";
 
-        let pane0 = super::utils::first_pane_id_with_deadline(&self.name, deadline)
-            .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))?;
+        let pane0 = match known_pane0 {
+            Some(pane) => pane.to_string(),
+            None => super::utils::first_pane_id_with_deadline(&self.name, deadline)
+                .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))?,
+        };
         let window = &pane0;
         let start = format!("-{}", lines);
         let joined_mark = with_wraps.then(crate::tmux::wraps::sentinel);
@@ -1461,13 +1556,15 @@ impl Session {
             return Ok(String::new());
         }
         let target = format!("={}:^", self.name);
-        let output = crate::tmux::tmux_command()
-            .args(["capture-pane", "-t", &target, "-p", "-J", "-S", "-"])
-            .output()?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).to_string())
-        } else {
-            Ok(String::new())
+        let mut command = crate::tmux::tmux_command();
+        command.args(["capture-pane", "-t", &target, "-p", "-J", "-S", "-"]);
+        match crate::tmux::TmuxCommandDeadline::new().run(&mut command) {
+            Ok(output) if output.status.success() => {
+                Ok(String::from_utf8_lossy(&output.stdout).to_string())
+            }
+            Ok(_) => Ok(String::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(String::new()),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -2320,7 +2417,8 @@ impl Session {
         );
     }
     /// Arm a pane pipe only if this exact channel generation still owns the
-    /// lease when tmux executes pipe-pane. Competing vacant-lock claimants can
+    /// lease when tmux executes pipe-pane, and, with `require_unpiped`, the
+    /// pane has no pipe yet. Competing vacant-lock claimants can
     /// both pass their confirm read; this final queue-local guard fences the
     /// claimant that lost afterward.
     pub(crate) fn arm_vt_pipe_if_owner_with_deadline(
@@ -2329,26 +2427,30 @@ impl Session {
         pane_id: &str,
         flags: &str,
         pipe_command: &str,
+        require_unpiped: bool,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
         let owner_format = Self::tmux_format_literal(owner_id);
-        let condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner_format}}}");
+        let owner_condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner_format}}}");
+        // `pane_pipe` resolves against the target, so the guard targets the
+        // pane. A user's own pipe-pane must not be replaced.
+        let (condition, if_target) = if require_unpiped {
+            (
+                format!("#{{&&:{owner_condition},#{{==:#{{pane_pipe}},0}}}}"),
+                pane_id.to_string(),
+            )
+        } else {
+            (owner_condition, format!("={}:", self.name))
+        };
         let target = Self::tmux_command_string_literal(pane_id);
         let session_target = Self::tmux_command_string_literal(&format!("={}:", self.name));
         let pipe_command = Self::tmux_command_string_literal(pipe_command);
         let owner_command = Self::tmux_command_string_literal(owner_id);
         let arm = format!(
-            "pipe-pane {flags} -t {target} {pipe_command} ; set-option -t {session_target} {VT_PIPE_OWNER_OPT} {owner_command} ; display-message -p aoe-pipe-armed"
+            "pipe-pane {flags} -t {target} {pipe_command} ; set-option -t {session_target} {VT_PIPE_OWNER_OPT} {owner_command} ; set-option -F -t {target} {VT_PIPE_PID_OPT} '#{{pane_pipe_pid}}' ; display-message -p aoe-pipe-armed"
         );
         let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &condition,
-            &arm,
-        ]);
+        command.args(["if-shell", "-t", &if_target, "-F", &condition, &arm]);
         let Ok(output) = deadline.run(&mut command) else {
             return false;
         };
@@ -2369,10 +2471,15 @@ impl Session {
         armed
     }
 
-    /// Disable the pane pipe and release its lease iff this exact channel
-    /// generation still owns it. A stale channel may share the tmux session
-    /// name with its replacement, so an unconditional pipe-pane teardown
-    /// would kill the replacement's forwarder.
+    /// Release the lease and close the pane pipe iff this exact channel
+    /// generation still owns them. The pipe closes only when the pipe-owner
+    /// option matches and the pane's current pipe pid is non-empty and equals
+    /// the pid recorded at arm time, so a user's replacement pipe-pane, a
+    /// rejected arm, or a stale channel never loses its pipe. Without
+    /// `pane_pipe_pid` the pipe is never closed here: the forwarder exits on
+    /// EOF when the reader closes its socket and tmux clears the pipe itself,
+    /// which older tmux does only at the pane's next output.
+    /// Markers are always cleared.
     pub(crate) fn release_vt_pipe_owner_with_deadline(
         &self,
         owner_id: &str,
@@ -2389,8 +2496,15 @@ impl Session {
         let clear_lease = format!(
             "set-option -u -t {session_target} {VT_OWNER_OPT} ; set-option -u -t {session_target} {VT_OWNER_HB_OPT}"
         );
+        let pipe_owned_condition = format!(
+            "#{{&&:#{{&&:#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}},#{{!=:#{{pane_pipe_pid}},}}}},#{{==:#{{pane_pipe_pid}},#{{{VT_PIPE_PID_OPT}}}}}}}"
+        );
+        let marker_owned_condition = format!("#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}}");
+        let clear_markers = format!(
+            "set-option -u -t {session_target} {VT_PIPE_OWNER_OPT} ; set-option -u -t {session_target} {VT_PIPE_PID_OPT}"
+        );
         let release = format!(
-            "pipe-pane -t {target} ; set-option -u -t {session_target} {VT_PIPE_OWNER_OPT} ; if-shell -t {session_target} -F '{clear_lease_condition}' '{clear_lease}'"
+            "if-shell -t {target} -F '{pipe_owned_condition}' 'pipe-pane -t {target}' ; if-shell -t {session_target} -F '{marker_owned_condition}' '{clear_markers}' ; if-shell -t {session_target} -F '{clear_lease_condition}' '{clear_lease}'"
         );
         let mut command = crate::tmux::tmux_command();
         command.args([
@@ -3263,6 +3377,209 @@ mod tests {
         );
     }
 
+    /// A tmux server stopped with SIGSTOP accepts the connection and never answers, as a wedged
+    /// one does. Its capture ends at the deadline, and the killed client is reaped.
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_from_a_stopped_server_ends_at_its_deadline() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("socket dir");
+        let socket = dir.path().join("s");
+        let tmux = || {
+            let mut command = std::process::Command::new("tmux");
+            command.arg("-S").arg(&socket).args(["-f", "/dev/null"]);
+            command
+        };
+        let started = tmux()
+            .args(["new-session", "-d", "-s", "wedged", "sleep 600"])
+            .status()
+            .expect("start a private tmux server");
+        assert!(started.success());
+        let pid_out = tmux()
+            .args(["display-message", "-p", "#{pid}"])
+            .output()
+            .expect("read the server pid");
+        let pid: i32 = String::from_utf8_lossy(&pid_out.stdout)
+            .trim()
+            .parse()
+            .expect("server pid");
+
+        /// Resumes and kills the private server however the test ends, a panic included.
+        struct Server<'a>(nix::unistd::Pid, &'a std::path::Path);
+        impl Drop for Server<'_> {
+            fn drop(&mut self) {
+                let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+                let _ = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(self.1)
+                    .arg("kill-server")
+                    .status();
+                let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+        let server = Server(nix::unistd::Pid::from_raw(pid), &socket);
+        nix::sys::signal::kill(server.0, nix::sys::signal::Signal::SIGSTOP).expect("SIGSTOP");
+        let state = |pid: i32| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let bound = std::time::Instant::now() + Duration::from_secs(10);
+        while !state(pid).starts_with('T') {
+            assert!(
+                std::time::Instant::now() < bound,
+                "the server never stopped: {:?}",
+                state(pid)
+            );
+            std::thread::yield_now();
+        }
+
+        let mut capture = capture_target_command(tmux(), "wedged", 0);
+        let timeout = Duration::from_millis(300);
+        let before = std::time::Instant::now();
+        let err = crate::tmux::TmuxCommandDeadline::with_timeout(timeout)
+            .run(&mut capture)
+            .expect_err("a stopped server never answers");
+        let waited = before.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(waited < timeout + Duration::from_secs(5), "{waited:?}");
+        let socket_text = socket.to_string_lossy().into_owned();
+        let ps = std::process::Command::new("ps")
+            .args(["-eo", "pid=,args="])
+            .output()
+            .expect("ps");
+        let leftover: Vec<String> = String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter(|line| line.contains(&socket_text))
+            .filter(|line| line.split_whitespace().next() != Some(pid.to_string().as_str()))
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "a client outlived its deadline: {leftover:?}"
+        );
+        drop(server);
+    }
+
+    /// Every capture inside the readiness wait is cut off at the wait's own deadline, one shared
+    /// instant rather than a fresh budget per poll.
+    #[test]
+    fn readiness_captures_never_outlast_the_wait() {
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let ready = Session::poll_until_ready(
+            deadline,
+            &["never"],
+            |_| None::<()>,
+            |deadline| {
+                seen.borrow_mut().push(deadline.deadline);
+                Ok(None)
+            },
+        );
+        assert_eq!(ready, Ok(false));
+        let seen = seen.into_inner();
+        assert!(seen.len() >= 2, "{seen:?}");
+        // Compare instants, not `now + remaining()`: that saturates to `now` on a late poll.
+        assert!(seen.iter().all(|d| *d == deadline), "{deadline:?} {seen:?}");
+    }
+
+    /// Each capture entry point runs through its deadline: a spent one captures nothing from a
+    /// live pane that the same call reads without it.
+    #[test]
+    #[serial_test::serial]
+    fn a_spent_deadline_stops_every_capture_entry_point() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let (_guard, session) = owner_lock_session("aoe_test_capture_deadline");
+        let pane = only_pane_id(session.name());
+        let spent = || crate::tmux::TmuxCommandDeadline::with_timeout(Duration::ZERO);
+        let fresh = crate::tmux::TmuxCommandDeadline::new;
+        assert!(session
+            .capture_target(&pane, 0, &fresh())
+            .unwrap()
+            .is_some());
+        let rows: [(&str, Box<dyn Fn() -> bool>); 2] = [
+            (
+                "capture_target",
+                Box::new(|| {
+                    session
+                        .capture_target(&pane, 0, &spent())
+                        .unwrap()
+                        .is_some()
+                }),
+            ),
+            (
+                "try_capture_pane_in_with",
+                Box::new(|| session.try_capture_pane_in_with(&pane, 0, &spent()).is_ok()),
+            ),
+        ];
+        for (name, captured) in rows {
+            assert!(!captured(), "{name} captured past a spent deadline");
+        }
+
+        // capture_with probes first, so its deadline has to survive them and run out at the
+        // capture itself. Warm the exists cache, count the probes, then spend the deadline there.
+        let executions = || crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get);
+        let capture_with = |deadline| session.capture_with(0, &deadline).ok().flatten();
+        let _ = capture_with(fresh());
+        let before = executions();
+        assert!(
+            capture_with(fresh()).is_some(),
+            "capture_with reads the live pane"
+        );
+        let probes = executions() - before - 1;
+        assert!(probes >= 1, "capture_with resolves its pane first");
+        let budget = i64::try_from(probes).unwrap();
+        let before = executions();
+        assert!(
+            capture_with(crate::tmux::TmuxCommandDeadline::expiring_after_commands(
+                budget
+            ))
+            .is_none(),
+            "capture_with captured past a spent deadline"
+        );
+        assert_eq!(
+            executions() - before,
+            probes,
+            "capture_with's probes ran, its capture didn't"
+        );
+        assert!(
+            capture_with(crate::tmux::TmuxCommandDeadline::expiring_after_commands(
+                budget + 1
+            ))
+            .is_some(),
+            "capture_with captures with one command to spare"
+        );
+        for (name, run) in [
+            (
+                "capture_pane_in_session",
+                Box::new(|| {
+                    capture_pane_in_session(&pane, session.name(), 0).unwrap();
+                }) as Box<dyn Fn()>,
+            ),
+            (
+                "capture_pane_full",
+                Box::new(|| {
+                    session.capture_pane_full().unwrap();
+                }),
+            ),
+        ] {
+            let before = crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get);
+            run();
+            assert!(
+                crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get) > before,
+                "{name} ran its capture without a deadline"
+            );
+        }
+    }
+
     /// A failed `capture-pane` is no output at all, while a successful empty one is a blank pane.
     #[test]
     fn a_failed_capture_is_kept_apart_from_a_blank_pane() {
@@ -3283,7 +3600,7 @@ mod tests {
     #[serial_test::serial]
     fn only_the_strict_capture_reports_a_missing_session() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let missing =
@@ -3353,7 +3670,7 @@ mod tests {
     #[serial_test::serial]
     fn wait_until_ready_blocks_until_the_marker_appears() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_ready_marker");
@@ -3642,7 +3959,7 @@ mod tests {
     #[serial_test::serial]
     fn session_created_is_conservative_epoch_millisecond_watermark() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_session_created");
@@ -3668,7 +3985,7 @@ mod tests {
     fn every_kind_is_marked_at_creation_and_keeps_its_mark_across_a_rename() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().expect("tempdir");
@@ -3726,7 +4043,7 @@ mod tests {
     #[serial_test::serial]
     fn capture_remains_available_under_streaming_load() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_race");
@@ -3804,6 +4121,7 @@ mod tests {
     #[serial_test::serial]
     fn missing_transport_target_never_sends_to_a_prefix_sibling() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let missing = TmuxTestSession::new("aoe_test_exact_transport");
@@ -3822,7 +4140,7 @@ mod tests {
     #[serial_test::serial]
     fn size_owner_lock_claims_rejects_steals_and_releases() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (guard, session) = owner_lock_session("aoe_test_owner");
@@ -4008,7 +4326,7 @@ mod tests {
     #[serial_test::serial]
     fn resize_window_if_owner_keeps_timeout_recovery_in_one_deadline() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (_guard, session) = owner_lock_session("aoe_test_owner_resize_deadline");
@@ -4029,7 +4347,7 @@ mod tests {
     #[serial_test::serial]
     fn resize_window_if_owner_retries_same_owner_heartbeat_until_deadline() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (guard, session) = owner_lock_session("aoe_test_owner_resize_heartbeat");
@@ -4107,7 +4425,7 @@ mod tests {
     #[serial_test::serial]
     fn vt_owner_lock_claims_rejects_and_releases_independently() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (guard, session) = owner_lock_session("aoe_test_vt_owner");
@@ -4144,6 +4462,18 @@ mod tests {
                 .expect("tmux pane pipe state");
             output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "1"
         };
+        // Without `pane_pipe_pid` release leaves the pipe to its forwarder's
+        // EOF exit; close it by hand so the rest of the test starts clean.
+        let pid_supported = crate::tmux::test_helpers::pane_pipe_pid_supported(&pane_id);
+        let assert_pipe_closed_by_release = || {
+            if pid_supported {
+                assert!(!pane_is_piped());
+            } else {
+                let _ = crate::tmux::tmux_command()
+                    .args(["pipe-pane", "-t", &pane_id])
+                    .output();
+            }
+        };
         let pipe_temp = tempfile::tempdir().expect("pipe tempdir");
         let pipe_marker = pipe_temp.path().join("armed #$");
         let pipe_command = format!(
@@ -4157,6 +4487,7 @@ mod tests {
             &pane_id,
             "-IO",
             &pipe_command,
+            false,
             &deadline,
         ));
         assert!(pane_is_piped());
@@ -4195,7 +4526,7 @@ mod tests {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         session.release_vt_pipe_owner_with_deadline("pid-3", &pane_id, &deadline);
         assert!(session.refresh_vt_owner("pid-4"));
-        assert!(!pane_is_piped());
+        assert_pipe_closed_by_release();
 
         // Once pid-4 arms, the stale pid-3 generation can neither re-arm nor
         // tear down the replacement's pipe or lease.
@@ -4204,13 +4535,26 @@ mod tests {
             &pane_id,
             "-O",
             &pipe_command,
+            true,
             &deadline,
         ));
+        assert!(
+            !session.arm_vt_pipe_if_owner_with_deadline(
+                "pid-4",
+                &pane_id,
+                "-O",
+                &pipe_command,
+                true,
+                &deadline,
+            ),
+            "an already piped pane must not be re-armed"
+        );
         assert!(!session.arm_vt_pipe_if_owner_with_deadline(
             "pid-3",
             &pane_id,
             "-O",
             &pipe_command,
+            false,
             &deadline,
         ));
         session.release_vt_pipe_owner_with_deadline("pid-3", &pane_id, &deadline);
@@ -4227,7 +4571,29 @@ mod tests {
 
         session.release_vt_pipe_owner_with_deadline("pid-4", &pane_id, &deadline);
         assert!(!session.refresh_vt_owner("pid-4"));
-        assert!(!pane_is_piped());
+        assert_pipe_closed_by_release();
+
+        // A rejected guarded arm over a user's own pipe-pane must leave that
+        // pipe open on release while still clearing the lease.
+        let user_pipe = crate::tmux::tmux_command()
+            .args(["pipe-pane", "-O", "-t", &pane_id, "cat >/dev/null"])
+            .output()
+            .expect("user pipe-pane");
+        assert!(user_pipe.status.success());
+        assert!(pane_is_piped());
+        session.set_user_option(VT_OWNER_OPT, "pid-6");
+        session.set_user_option(VT_OWNER_HB_OPT, &now_ms().to_string());
+        assert!(!session.arm_vt_pipe_if_owner_with_deadline(
+            "pid-6",
+            &pane_id,
+            "-O",
+            &pipe_command,
+            true,
+            &deadline,
+        ));
+        session.release_vt_pipe_owner_with_deadline("pid-6", &pane_id, &deadline);
+        assert!(!session.refresh_vt_owner("pid-6"));
+        assert!(pane_is_piped(), "user's pipe-pane must survive release");
         session.release_size_owner("sz");
     }
 
@@ -4235,7 +4601,7 @@ mod tests {
     #[serial_test::serial]
     fn capture_pane_with_cursor_returns_content_and_cursor() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4308,7 +4674,7 @@ mod tests {
     #[serial_test::serial]
     fn send_key_tokens_appends_no_implicit_enter() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4369,7 +4735,7 @@ mod tests {
     #[serial_test::serial]
     fn send_key_tokens_sends_exact_sequence_in_order() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4431,7 +4797,7 @@ mod tests {
     #[serial_test::serial]
     fn test_create_with_size_env_rejects_missing_working_dir() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4483,7 +4849,7 @@ mod tests {
     #[serial_test::serial]
     fn test_is_attached_false_for_detached_session() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4522,7 +4888,7 @@ mod tests {
     #[serial_test::serial]
     fn test_is_attached_true_with_live_client() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4592,7 +4958,7 @@ mod tests {
     #[serial_test::serial]
     fn test_is_pane_dead_on_running_session() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4664,7 +5030,7 @@ mod tests {
         use crate::tmux::test_helpers::pane_field;
 
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4751,7 +5117,7 @@ mod tests {
     #[serial_test::serial]
     fn test_capture_pane_targets_first_window_with_multiple_windows() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4830,7 +5196,7 @@ mod tests {
     #[serial_test::serial]
     fn composited_capture_matches_capture_pane_when_unsplit() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4858,7 +5224,7 @@ mod tests {
     #[serial_test::serial]
     fn composited_capture_includes_a_split_off_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -4942,7 +5308,7 @@ mod tests {
     #[serial_test::serial]
     fn composited_cursor_and_pane0_origin_track_pane_border_offset() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5031,7 +5397,7 @@ mod tests {
     #[serial_test::serial]
     fn preview_captures_preserve_trailing_bg_fill() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5077,7 +5443,7 @@ mod tests {
     #[serial_test::serial]
     fn a_zoomed_pane_falls_back_to_the_plain_capture() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5186,7 +5552,7 @@ mod tests {
     #[serial_test::serial]
     fn a_stacked_split_composites_one_line_per_window_row() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5225,7 +5591,7 @@ mod tests {
     #[serial_test::serial]
     fn captured_layout_puts_pane_zero_first_at_the_origin() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5333,7 +5699,7 @@ mod tests {
     #[serial_test::serial]
     fn composited_capture_carries_the_pane_cursor() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5401,7 +5767,7 @@ mod tests {
     #[serial_test::serial]
     fn both_composite_transports_agree_on_a_static_window() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5440,7 +5806,7 @@ mod tests {
     fn pane_queries_read_intact_without_a_utf8_locale() {
         const CHILD: &str = "AOE_TEST_PANE_QUERY_LOCALE_CHILD";
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         if std::env::var_os(CHILD).is_none() {
@@ -5531,7 +5897,7 @@ mod tests {
     /// agent's pane (pane 0), not the active split pane.
     fn test_status_checks_target_pane_zero_with_split_panes() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -5634,7 +6000,7 @@ mod tests {
     #[serial_test::serial]
     fn test_status_checks_with_split_panes_and_pane_base_index_1() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -6299,7 +6665,7 @@ mod tests {
     fn test_protected_env_reaches_child_without_exposing_secret_in_ps() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_protected_env");
@@ -6415,7 +6781,7 @@ mod tests {
     #[serial_test::serial]
     fn test_is_pane_running_shell_on_shell_session() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -6451,7 +6817,7 @@ mod tests {
     /// A retained dead pane is revivable without exposing its stale process PID.
     fn test_respawn_dead_pane_revives_dead_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -6571,6 +6937,7 @@ mod tests {
             return;
         }
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let directory = tempfile::tempdir().unwrap();
@@ -6606,16 +6973,31 @@ mod tests {
         );
     }
 
-    /// A readiness wait on one pane reads only that pane, and ends with `Err` once the pane is
-    /// gone, well inside its budget.
+    /// A readiness wait on one pane reads only that pane, and ends without waiting out its
+    /// budget once the pane is gone or shows a dialog the caller passed.
     #[test]
-    fn wait_until_ready_in_reads_its_pane_and_stops_when_it_dies() {
+    fn wait_until_ready_in_reports_its_pane_and_its_blockers() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let budget = std::time::Duration::from_secs(5);
-        // (case, whether the pane is killed at its first capture)
-        for (case, kill) in [("marker", false), ("killed", true)] {
+        // (case, script, whether the pane is killed at its first capture, expected outcome)
+        for (case, script, kill, expected) in [
+            (
+                "marker",
+                "echo 'ask anything'; exec cat",
+                false,
+                ReadyIn::Ready,
+            ),
+            (
+                "blocked",
+                "echo 'reached the limit'; exec cat",
+                false,
+                ReadyIn::Blocked,
+            ),
+            ("killed", "exec cat", true, ReadyIn::PaneGone),
+        ] {
             let session = TmuxTestSession::new("ready_in");
             let name = session.name();
             let mut args: Vec<String> = ["new-session", "-d", "-s", name, "sh", "-c", "exec cat"]
@@ -6627,11 +7009,6 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            let script = if kill {
-                "exec cat"
-            } else {
-                "echo 'ask anything'; exec cat"
-            };
             let pane = super::super::test_helpers::split_pane(name, script);
             let (captured_tx, captured_rx) = std::sync::mpsc::channel();
             let (resume_tx, resume_rx) = std::sync::mpsc::channel();
@@ -6643,7 +7020,12 @@ mod tests {
                         captured: captured_tx,
                         resume: resume_rx,
                     });
-                    Session::from_name(name).wait_until_ready_in(pane, budget, &["ask anything"])
+                    Session::from_name(name).wait_until_ready_in_unless(
+                        pane,
+                        budget,
+                        &["ask anything"],
+                        |screen| screen.contains("reached the limit"),
+                    )
                 });
                 while captured_rx.recv_timeout(budget).is_ok() {
                     if kill {
@@ -6659,15 +7041,9 @@ mod tests {
                 drop((captured_rx, resume_tx));
                 waiter.join().unwrap()
             });
-            if kill {
-                assert!(result.is_err(), "{case}: {result:?}");
+            assert_eq!(result, expected, "{case}");
+            if kill || expected == ReadyIn::Blocked {
                 assert!(started.elapsed() < budget, "{case}: ran to the deadline");
-            } else {
-                assert_eq!(
-                    result.ok(),
-                    Some(true),
-                    "{case}: the first pane has no marker"
-                );
             }
         }
     }

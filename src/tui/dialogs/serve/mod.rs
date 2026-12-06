@@ -1,4 +1,4 @@
-//! Remote access view: a controller for the `aoe serve --daemon` lifecycle, which outlives the TUI.
+//! Remote access view: a controller for the background `aoe serve` lifecycle, which outlives the TUI.
 
 mod daemon;
 mod jobs;
@@ -223,7 +223,7 @@ impl ServeLaunchRequest {
         let port = std::env::var_os("AOE_SERVE_PORT")
             .is_none_or(|value| value.is_empty())
             .then(|| crate::acp::client::autostart::load_or_generate_port().to_string());
-        let mut argv = vec!["aoe", "serve", "--daemon"];
+        let mut argv = vec!["aoe", "serve"];
         if let Some(port) = port.as_deref() {
             argv.extend(["--port", port]);
         }
@@ -562,6 +562,8 @@ struct RestartEffect {
 struct RestartProbe {
     /// The restart takes the server's Funnel path (Tunnel only).
     on_funnel: bool,
+    /// The daemon serves a `--tailnet` route, whose restart never takes the Funnel path.
+    tailnet: bool,
     /// `auth.persist_sessions` as the next start reads it.
     persists: bool,
     /// The port a Local restart reuses; `None` means a fresh random one.
@@ -586,6 +588,7 @@ impl RestartProbe {
         match mode {
             ServeMode::Local => RestartProbe {
                 on_funnel: false,
+                tailnet: false,
                 persists: persist_sessions(),
                 port: crate::acp::client::autostart::saved_port(),
                 local_hosts: crate::server::local_published_hosts()
@@ -599,6 +602,7 @@ impl RestartProbe {
             },
             ServeMode::Tunnel => RestartProbe {
                 on_funnel: restart_on_funnel(transport, cancel),
+                tailnet: crate::cli::serve::serving_tailnet(),
                 persists: persist_sessions(),
                 named_host: recorded
                     .and_then(|launch| launch.tunnel_name.and(launch.tunnel_url))
@@ -625,6 +629,7 @@ impl RestartEffect {
         running_persists: Option<bool>,
     ) -> Self {
         let retakes_funnel = mode == ServeMode::Tunnel
+            && !probe.tailnet
             && funnel != FunnelReach::Ours
             && probe.on_funnel
             && probe.named_host.is_none();
@@ -653,6 +658,8 @@ impl RestartEffect {
                     Some(named) => urls
                         .iter()
                         .any(|u| link_host(&u.url).is_some_and(|host| host == named)),
+                    // A tailnet restart replays its route, so only a `.ts.net` link stays.
+                    None if probe.tailnet => urls.iter().any(|u| is_funnel_link(&u.url)),
                     None => {
                         retakes_funnel
                             || probe.on_funnel && urls.iter().any(|u| is_funnel_link(&u.url))
@@ -902,6 +909,8 @@ pub struct ServeView {
     elapsed_second: Option<u64>,
     /// When Active last re-read the daemon's URLs and Funnel state.
     access_checked_at: Option<Instant>,
+    /// The observed daemon serves a `--tailnet` route, so a private route is its healthy state.
+    tailnet: bool,
 }
 
 impl ServeView {
@@ -1001,6 +1010,7 @@ impl ServeView {
             running_persists: None,
             restart_probe: RestartProbe::default(),
             access_checked_at: None,
+            tailnet: false,
             pending_launch: None,
             launch_in_flight: false,
             stop_requested: false,
@@ -1858,6 +1868,7 @@ impl ServeView {
         }
         let next = shown_reach(*mode, &observation.urls, observation.funnel);
         let mut changed = std::mem::replace(funnel, next) != next;
+        changed |= std::mem::replace(&mut self.tailnet, observation.tailnet) != observation.tailnet;
         if observation.urls != *urls {
             let label = urls.get(*url_index).map(|url| url.label.clone());
             *url_index = label
@@ -1893,6 +1904,7 @@ impl ServeView {
                     }
                 }
                 self.target = Some(snapshot.target);
+                self.tailnet = snapshot.tailnet;
                 self.control_error = None;
                 if let Some(passphrase) = snapshot.passphrase {
                     self.pending_passphrase = passphrase;
@@ -2034,6 +2046,7 @@ impl ServeView {
                             .flatten()
                     });
                     let funnel = shown_reach(*mode, &observation.urls, observation.funnel);
+                    self.tailnet = observation.tailnet;
                     self.state = ServeViewState::Active {
                         mode: *mode,
                         transport: *transport,
@@ -2047,11 +2060,9 @@ impl ServeView {
                 } else if !observation.running {
                     let headline = match mode {
                         ServeMode::Tunnel => {
-                            "`aoe serve --remote --daemon` exited before the tunnel came up."
+                            "`aoe serve --remote` exited before the tunnel came up."
                         }
-                        ServeMode::Local => {
-                            "`aoe serve --daemon` exited before the server started."
-                        }
+                        ServeMode::Local => "`aoe serve` exited before the server started.",
                     };
                     self.state = ServeViewState::start_failed_with(
                         *mode,

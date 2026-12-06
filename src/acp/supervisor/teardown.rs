@@ -445,6 +445,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         Ok(())
     }
+    /// A running lease for `session_id`, as a live worker would hold.
+    #[cfg(test)]
+    pub(crate) fn admit_running_for_test(&self, session_id: &str) -> Lease {
+        let mut lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle
+            .admit(session_id, crate::acp::runner_lifecycle::ResumeKind::Spawn)
+            .expect("admit a test lease");
+        lifecycle
+            .install(&lease, None)
+            .expect("install a test lease");
+        lease
+    }
+
     pub(crate) fn capture_retirement(
         &self,
         session_id: &str,
@@ -541,6 +554,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             false,
             Some(target),
@@ -622,6 +636,25 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
     }
 
+    /// [`Self::shutdown_and_wait`] for a session parked on a usage limit: the
+    /// closing `Stopped` is `rate_limited`, so the park stands.
+    pub(crate) async fn shutdown_parked_and_wait(
+        &self,
+        session_id: &str,
+        deadline: Duration,
+    ) -> Result<(), SupervisorError> {
+        self.cancel_restart_request(session_id).await;
+        self.shutdown_and_wait_with_pending_cancellation(
+            session_id,
+            "rate_limited",
+            deadline,
+            false,
+            None,
+            true,
+        )
+        .await
+    }
+
     /// Internal restart teardown preserves the claim that protects the stop/start sequence.
     pub(crate) async fn shutdown_and_wait_for_restart(
         &self,
@@ -633,7 +666,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
         if restart.is_cancelled() {
-            return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+            return Err(SupervisorError::spawn_cancelled(session_id));
         }
         self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
             .await
@@ -648,6 +681,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             delete_adapter_state,
             expected,
@@ -659,6 +693,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     async fn shutdown_and_wait_with_pending_cancellation(
         &self,
         session_id: &str,
+        stop_reason: &str,
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
@@ -677,7 +712,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let stopped = self
             .shutdown_with_reason_and_pending_cancellation(
                 session_id,
-                "user_stopped",
+                stop_reason,
                 delete_adapter_state,
                 expected,
                 None,
@@ -1986,7 +2021,11 @@ mod tests {
             .unwrap();
         let pid = child.id().unwrap();
         let mut output = child.stdout.take().unwrap();
-        lease.record_spawned_child(child, RunnerIdentity::unattested(pid, lease.epoch()));
+        lease.record_spawned_child(
+            child,
+            RunnerIdentity::unattested(pid, lease.epoch()),
+            tokio::sync::watch::channel(None).0,
+        );
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).await.unwrap();
         let birth = crate::process::process_birth_identity(pid)

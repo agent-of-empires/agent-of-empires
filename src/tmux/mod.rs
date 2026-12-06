@@ -20,10 +20,11 @@ pub(crate) mod vt;
 pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
-pub use detect::{HookObservation, InputLine, Observation, ObservationKey};
+pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
 pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
 pub use session::{
-    PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL, VT_OWNER_TTL,
+    PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
+    VT_OWNER_TTL,
 };
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
 pub use status_detection::{detect_status_from_content_in, DetectionPlan};
@@ -33,6 +34,20 @@ pub(crate) use tool_session::{LegacyToolScope, LegacyToolUnavailable};
 pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
+
+#[doc(hidden)]
+#[cfg(feature = "e2e-tests")]
+pub fn tmux_pipe_input_version_supported(version: &str) -> bool {
+    #[cfg(unix)]
+    {
+        vt::parse_tmux_pipe_input_support(version) == Some(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = version;
+        false
+    }
+}
 
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
@@ -415,6 +430,16 @@ impl TmuxCommandDeadline {
             budget: None,
         }
     }
+
+    /// [`Self::new`] cut short at `at`, for a command inside a caller's own polling budget.
+    pub(crate) fn until(at: Instant) -> Self {
+        Self {
+            deadline: at.min(Instant::now() + TMUX_COMMAND_TIMEOUT),
+            #[cfg(test)]
+            budget: None,
+        }
+    }
+
     #[cfg(test)]
     fn with_timeout(timeout: Duration) -> Self {
         Self {
@@ -679,11 +704,15 @@ pub(crate) fn marked_names(
 /// scopes (see [`parse_session_scan`]) followed by one line per live session.
 fn session_scan_command() -> Command {
     let mut command = tmux_query_command();
+    append_session_scan_args(&mut command);
+    command
+}
+
+fn append_session_scan_args(command: &mut Command) {
     for flags in INHERITABLE_KIND_SCOPES {
         command.args(["show-options", flags, session_kind::KIND_OPTION, ";"]);
     }
     command.args(["list-sessions", "-F", SESSION_SCAN_FORMAT]);
-    command
 }
 
 /// The server-wide option scopes a `list-sessions` `#{@aoe_kind}` reads, as
@@ -2721,6 +2750,12 @@ pub(crate) struct CurrentTmuxSession {
 
 /// Resolve the caller's pane on its server and retain its kind marker if AoE manages it.
 pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<CurrentTmuxSession>> {
+    current_session_for_current_pane_on(None)
+}
+
+pub(crate) fn current_session_for_current_pane_on(
+    required_socket: Option<&str>,
+) -> anyhow::Result<Option<CurrentTmuxSession>> {
     let Some(pane_id) = std::env::var_os("TMUX_PANE") else {
         if std::env::var_os("TMUX").is_some() {
             return Err(anyhow::anyhow!(
@@ -2737,11 +2772,20 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
         .map_err(|_| anyhow::anyhow!("TMUX is missing from the caller's tmux environment"))?;
     let (expected_socket, expected_pid) = tmux_server_context(&tmux_context)
         .ok_or_else(|| anyhow::anyhow!("TMUX does not contain a valid server context"))?;
+    anyhow::ensure!(
+        required_socket.is_none_or(|socket| socket == expected_socket),
+        "Current tmux server does not match the Daemon. Specify a session ID or title."
+    );
 
     let deadline = TmuxCommandDeadline::new();
     let format = "#{pane_id}|#{session_name}|#{socket_path}|#{pid}";
     let mut command = tmux_query_command_for_socket(expected_socket);
     command.args(["display-message", "-p", "-t", pane_id, "-F", format]);
+    if required_socket.is_some() {
+        // Read the pane and the marker from the same Daemon tmux connection.
+        command.arg(";");
+        append_session_scan_args(&mut command);
+    }
     let output = deadline
         .run(&mut command)
         .map_err(|error| anyhow::anyhow!("failed to inspect caller pane: {error}"))?;
@@ -2753,7 +2797,8 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.trim_end_matches(['\r', '\n']);
+    let (line, scan) = stdout.split_once('\n').unwrap_or((&stdout, ""));
+    let line = line.trim_end_matches('\r');
     let (reported_pane, tail) = line.split_once('|').ok_or_else(|| {
         anyhow::anyhow!("tmux returned an invalid context for caller pane {pane_id:?}")
     })?;
@@ -2772,24 +2817,27 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
         ));
     }
 
-    let Some((managed_socket, managed_pid)) = configured_tmux_server_identity(&deadline)? else {
-        return Ok(None);
+    let sessions = if required_socket.is_some() {
+        parse_session_scan(scan)
+    } else {
+        let Some((managed_socket, managed_pid)) = configured_tmux_server_identity(&deadline)?
+        else {
+            return Ok(None);
+        };
+        if managed_socket != expected_socket || managed_pid != expected_pid {
+            return Ok(None);
+        }
+        let sessions_output = deadline.run(&mut session_scan_command()).map_err(|error| {
+            anyhow::anyhow!("failed to list the caller's tmux session: {error}")
+        })?;
+        if !sessions_output.status.success() {
+            return Err(anyhow::anyhow!(
+                "tmux could not list the caller's session: {}",
+                String::from_utf8_lossy(&sessions_output.stderr).trim()
+            ));
+        }
+        parse_session_scan(&String::from_utf8_lossy(&sessions_output.stdout))
     };
-    if managed_socket != expected_socket || managed_pid != expected_pid {
-        return Ok(None);
-    }
-
-    let mut scan = session_scan_command();
-    let sessions_output = deadline
-        .run(&mut scan)
-        .map_err(|error| anyhow::anyhow!("failed to list the caller's tmux session: {error}"))?;
-    if !sessions_output.status.success() {
-        return Err(anyhow::anyhow!(
-            "tmux could not list the caller's session: {}",
-            String::from_utf8_lossy(&sessions_output.stderr).trim()
-        ));
-    }
-    let sessions = parse_session_scan(&String::from_utf8_lossy(&sessions_output.stdout));
     let session = sessions
         .get(session_name)
         .ok_or_else(|| anyhow::anyhow!("tmux no longer lists the caller's session"))?;
@@ -3196,6 +3244,8 @@ fn plugin_command_available(
         plugin: "availability-test",
         tool: binary,
         command,
+        display_name: binary,
+        icon: None,
     };
     plugin_agents_available(&[agent], login_shell, cancel, false).contains(binary)
 }
@@ -3489,10 +3539,7 @@ pub struct AvailableTools {
 impl AvailableTools {
     /// Startup's local snapshot. Login shells and executable probes run later.
     pub(crate) fn detect_on_path() -> Self {
-        let refs: Vec<_> = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .collect();
+        let refs: Vec<_> = crate::agents::listed_agents().collect();
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
@@ -3506,10 +3553,7 @@ impl AvailableTools {
     }
 
     pub fn detect() -> Self {
-        let refs: Vec<_> = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .collect();
+        let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available(&refs);
         let session = crate::session::config::Config::load()
             .ok()
@@ -3521,10 +3565,7 @@ impl AvailableTools {
         session: &crate::session::config::SessionConfig,
     ) -> Self {
         session.warn_custom_agent_issues();
-        let refs: Vec<_> = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .collect();
+        let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available(&refs);
         Self::from_detected(found, true, None, false, Some(session))
     }
@@ -3533,10 +3574,7 @@ impl AvailableTools {
         cancel: &tokio_util::sync::CancellationToken,
         force: bool,
     ) -> Self {
-        let refs: Vec<_> = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .collect();
+        let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available_inner(&refs, Some(cancel), force);
         let session = crate::session::config::Config::load()
             .ok()
@@ -3551,10 +3589,7 @@ impl AvailableTools {
         force: bool,
         session_config: Option<&crate::session::config::SessionConfig>,
     ) -> Self {
-        let agents = crate::agents::AGENTS;
-        let mut available: Vec<String> = agents
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
+        let mut available: Vec<String> = crate::agents::listed_agents()
             .filter(|agent| found.contains(agent.name))
             .map(|agent| agent.name.to_string())
             .collect();
@@ -3577,7 +3612,7 @@ impl AvailableTools {
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
-            agents.iter().map(|agent| agent.name),
+            crate::agents::builtin_tool_names(),
             custom_agents
                 .iter()
                 .filter(|(_, command)| !command.trim().is_empty())
@@ -3603,6 +3638,16 @@ impl AvailableTools {
 
     pub fn any_available(&self) -> bool {
         !self.available.is_empty()
+    }
+
+    /// This set plus `tool`, for a surface that has another way to start a
+    /// session besides a terminal command.
+    pub(crate) fn with_tool(&self, tool: &str) -> Self {
+        let mut available = self.available.clone();
+        if !available.iter().any(|name| name == tool) {
+            available.push(tool.to_string());
+        }
+        Self { available }
     }
 
     #[cfg(test)]
@@ -3631,7 +3676,7 @@ mod tests {
     #[serial_test::serial]
     fn invalidate_agent_availability_waits_for_an_in_flight_probe() {
         let memo = AgentAvailabilityGuard::capture();
-        memo.seed(crate::agents::AGENTS[0].name, false);
+        memo.seed(crate::agents::native_agents().next().unwrap().name, false);
         let (contended_tx, contended_rx) = std::sync::mpsc::channel();
         let (returned_tx, returned_rx) = std::sync::mpsc::channel();
         let mut worker = BlockedProbeWorker::new(
@@ -3952,11 +3997,15 @@ mod tests {
                 plugin: "plugin-a",
                 tool: "session-agent",
                 command: "TOKEN=local login-agent",
+                display_name: "session-agent",
+                icon: None,
             },
             crate::plugin::agent_integration::PluginAgent {
                 plugin: "plugin-b",
                 tool: "worker-agent",
                 command: "TOKEN=other login-agent --ignored",
+                display_name: "worker-agent",
+                icon: None,
             },
         ];
         std::fs::remove_file(home.path().join("probes")).ok();
@@ -4012,11 +4061,15 @@ mod tests {
                 plugin: "plugin",
                 tool: "direct-agent",
                 command: "direct-agent",
+                display_name: "direct-agent",
+                icon: None,
             },
             crate::plugin::agent_integration::PluginAgent {
                 plugin: "plugin",
                 tool: "login-agent",
                 command: "login-agent",
+                display_name: "login-agent",
+                icon: None,
             },
         ];
         let expected = HashSet::from(["direct-agent".to_owned()]);
@@ -4354,6 +4407,13 @@ mod tests {
             memo.clear();
             let release = home.path().join("release");
             let ready = home.path().join("ready");
+            let _diag = crate::test_diag::on_panic("agent probe timeouts", || {
+                format!(
+                    "{executable}: ready file {:?}, probe log {:?}",
+                    std::fs::read_to_string(&ready).ok(),
+                    std::fs::read_to_string(home.path().join("probes")).ok(),
+                )
+            });
             let wait = format!(
                 "while [ ! -e {} ]; do /bin/sleep 0.02; done",
                 shell_words::quote(release.to_str().unwrap())
@@ -4362,7 +4422,14 @@ mod tests {
                 "#!/bin/sh\n/bin/sh -c {} &\nchild=$!\ntrap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; exit 1' TERM\nprintf '%s %s\\n' \"$$\" \"$child\" > {}\nwait \"$child\"\nexit 1\n",
                 shell_words::quote(&wait), shell_words::quote(ready.to_str().unwrap()),
             );
-            std::fs::write(home.path().join("bin").join(executable), script).unwrap();
+            let program = home.path().join("bin").join(executable);
+            std::fs::write(&program, script).unwrap();
+            // The first exec of a fresh script can outlast the shortened probe timeout on a
+            // loaded macOS runner; run it once, already released, so the probe's exec is warm.
+            std::fs::write(&release, "release").unwrap();
+            Command::new(&program).status().unwrap();
+            std::fs::remove_file(&ready).unwrap();
+            std::fs::remove_file(&release).unwrap();
             std::thread::scope(|scope| {
                 let _release = ReleaseProbe(release);
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -5486,6 +5553,7 @@ mod tests {
     #[serial_test::serial]
     fn session_exists_does_not_accept_a_sibling_name_prefix() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -5894,7 +5962,7 @@ mod tests {
         // fork per row per frame (~1.7ms each), which is what stalled the
         // Terminal-view list at ~19fps.
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -5928,7 +5996,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_adopts_peer_renamed_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Fix login bug");
@@ -5961,7 +6029,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_refreshes_the_status_bar_title() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Britons");
@@ -6000,7 +6068,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_reports_false_for_vanished_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // Keep the isolated tmux server alive after the target is killed, so

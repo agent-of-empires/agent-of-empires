@@ -18,6 +18,19 @@ pub(crate) struct RuntimeExecutionSnapshot {
     pub(crate) global_arguments: Vec<String>,
 }
 
+#[cfg(test)]
+pub(crate) fn persisted_sample() -> Value {
+    serde_json::json!({
+        "kind": "docker",
+        "program": "/usr/bin/docker",
+        "cwd": "/work",
+        "endpoint": "unix:///var/run/docker.sock",
+        "local_mounts": true,
+        "routing": [["DOCKER_HOST", "unix:///var/run/docker.sock"]],
+        "global_arguments": ["--debug"],
+    })
+}
+
 const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",
@@ -101,6 +114,42 @@ impl RuntimeExecutionSnapshot {
             stderr.trim()
         );
         Ok(())
+    }
+
+    pub(crate) fn release_stopped_slot(
+        &self,
+        name: &str,
+        id: &str,
+        discard: bool,
+    ) -> anyhow::Result<bool> {
+        use super::error::DockerError;
+        let runtime = self.runtime();
+        let apple = runtime.kind == RuntimeKind::AppleContainer;
+        if !apple || self.container_exists(name)? {
+            match runtime.inspect_container_id_with_command(name, &mut self.command(&[])) {
+                Ok(observed) => anyhow::ensure!(observed == id, "sandbox container was replaced"),
+                Err(DockerError::ContainerNotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if apple && !self.container_exists(id)? {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            !runtime.is_container_running_with_command(id, &mut self.command(&[]))?,
+            "sandbox container is running"
+        );
+        if !discard {
+            return Ok(false);
+        }
+        match runtime
+            .base
+            .remove_with_command(id, false, &mut self.command(&[]))
+        {
+            Ok(()) => Ok(true),
+            Err(DockerError::ContainerNotFound(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {
@@ -630,6 +679,26 @@ mod tests {
     use super::*;
     use crate::session::ContainerRuntimeName;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn release_stopped_slot_accepts_deleted_apple_container() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut pin, calls) = crate::session::test_support::fake_sandbox_pin(
+            root.path(),
+            "pinned-id",
+            1,
+            "container not found",
+        );
+        pin.runtime.kind = ContainerRuntimeName::AppleContainer;
+        assert!(!pin
+            .runtime
+            .release_stopped_slot("slot-name", "pinned-id", true)?);
+        assert_eq!(
+            std::fs::read_to_string(calls)?,
+            "logs slot-name\nlogs pinned-id\n"
+        );
+        Ok(())
+    }
 
     fn snapshot(local_mounts: bool) -> ContainerExecutionSnapshot {
         ContainerExecutionSnapshot {

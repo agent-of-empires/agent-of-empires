@@ -5,6 +5,7 @@
 import type { Page } from "@playwright/test";
 import { test, expect, pressShortcut, observeFor } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { diffFileResponse, mockDiffFileContents } from "./helpers/diffMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 
@@ -140,10 +141,12 @@ test("a retained plan modal in a covered session ignores Escape meant for the ac
 
 test("a plan file link closes the modal and leaves Tab alone while the approval stays pending", async ({ page }) => {
   const { dialog } = await openPlanModal(page);
+  await mockDiffFileContents(page, diffFileResponse({ path: "PLAN.md" }, "", "plan file body\n"));
 
   await dialog.getByRole("link", { name: "PLAN.md" }).click();
   // The structured stack is hidden, not unmounted, so a role query would pass for a live modal.
   await expect(page.getByTestId("plan-modal")).toHaveCount(0);
+  await expect(page.getByText("plan file body")).toBeVisible();
 
   await page.evaluate(() => {
     const seen: boolean[] = [];

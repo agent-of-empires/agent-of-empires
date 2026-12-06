@@ -3,8 +3,9 @@
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use serial_test::parallel;
+use std::net::Ipv4Addr;
 
-use crate::harness::{app_dir_in, TuiTestHarness};
+use crate::harness::{app_dir_in, bind_saved_port, TuiTestHarness};
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::runtime::Runtime::new()
@@ -70,7 +71,7 @@ fn list_tools() -> Value {
 #[parallel]
 fn cli_mcp_config_entry_connects_to_the_daemon() {
     let mut h = TuiTestHarness::new("mcp_config_connects");
-    h.append_config("[web]\nmcp_enabled = true");
+    h.append_config("[mcp]\nenabled = true");
     h.stop_daemon_on_drop();
     let port = h.start_daemon_with(&[]);
 
@@ -78,7 +79,7 @@ fn cli_mcp_config_entry_connects_to_the_daemon() {
     assert!(out.status.success(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !stderr.contains("mcp_enabled"),
+        !stderr.contains("mcp.enabled"),
         "no route warning with the setting on: {stderr}"
     );
     let printed: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
@@ -126,14 +127,14 @@ fn cli_mcp_config_entry_connects_to_the_daemon() {
 fn cli_mcp_config_guides_when_no_daemon_or_setting_is_off() {
     let mut h = TuiTestHarness::new("mcp_config_guidance");
     let stderr = h.run_cli_err(&["mcp", "config"]);
-    assert!(stderr.contains("aoe serve --daemon"), "{stderr}");
+    assert!(stderr.contains("Start one with: aoe serve"), "{stderr}");
 
     h.stop_daemon_on_drop();
     let port = h.start_daemon();
     let out = h.run_cli(&["mcp", "config"]);
     assert!(out.status.success(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("web.mcp_enabled is off"), "{stderr}");
+    assert!(stderr.contains("mcp.enabled is off"), "{stderr}");
     let printed: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     assert!(
         printed["mcpServers"]["aoe"].get("headers").is_none(),
@@ -153,13 +154,13 @@ fn cli_mcp_config_guides_when_no_daemon_or_setting_is_off() {
     );
 }
 
-/// Rewrite `[web] mcp_enabled` in the harness config without touching the running daemon.
+/// Rewrite `[mcp] enabled` in the harness config without touching the running daemon.
 fn set_mcp_enabled(h: &TuiTestHarness, enabled: bool) {
     let path = app_dir_in(h.home_path()).join("config.toml");
     let raw = std::fs::read_to_string(&path).expect("read config.toml");
-    let from = format!("mcp_enabled = {}", !enabled);
+    let from = format!("[mcp]\nenabled = {}", !enabled);
     assert!(raw.contains(&from), "config has {from}: {raw}");
-    let to = format!("mcp_enabled = {enabled}");
+    let to = format!("[mcp]\nenabled = {enabled}");
     std::fs::write(&path, raw.replace(&from, &to)).expect("write config.toml");
 }
 
@@ -174,13 +175,13 @@ fn headers_of(entry: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// The daemon reads `web.mcp_enabled` only at startup, so the guidance follows the live route.
+/// The daemon reads `mcp.enabled` only at startup, so the guidance follows the live route.
 #[test]
 #[parallel]
 fn cli_mcp_config_reports_the_live_route_after_the_setting_changes() {
     // Turned on after startup: the route is still absent and a restart applies it.
     let mut h = TuiTestHarness::new("mcp_config_enabled_since_start");
-    h.append_config("[web]\nmcp_enabled = false");
+    h.append_config("[mcp]\nenabled = false");
     h.stop_daemon_on_drop();
     h.start_daemon();
     set_mcp_enabled(&h, true);
@@ -193,7 +194,7 @@ fn cli_mcp_config_reports_the_live_route_after_the_setting_changes() {
 
     // Turned off after startup: the route still answers, and only the next restart drops it.
     let mut h = TuiTestHarness::new("mcp_config_disabled_since_start");
-    h.append_config("[web]\nmcp_enabled = true");
+    h.append_config("[mcp]\nenabled = true");
     h.stop_daemon_on_drop();
     h.start_daemon_with(&[]);
     set_mcp_enabled(&h, false);
@@ -219,7 +220,7 @@ fn cli_mcp_config_reports_the_live_route_after_the_setting_changes() {
 #[parallel]
 fn cli_mcp_config_refuses_a_passphrase_daemon_on_loopback() {
     let mut h = TuiTestHarness::new("mcp_config_passphrase_loopback");
-    h.append_config("[web]\nmcp_enabled = true");
+    h.append_config("[mcp]\nenabled = true");
     h.stop_daemon_on_drop();
     let port = h.start_daemon_with(&["--auth", "passphrase", "--passphrase", "e2e-pass"]);
     let out = h.run_cli(&["mcp", "config"]);
@@ -244,7 +245,7 @@ fn cli_mcp_config_refuses_a_passphrase_daemon_on_loopback() {
 #[parallel]
 fn cli_mcp_config_refuses_a_passphrase_daemon_behind_a_proxy() {
     let mut h = TuiTestHarness::new("mcp_config_passphrase_proxy");
-    h.append_config("[web]\nmcp_enabled = true");
+    h.append_config("[mcp]\nenabled = true");
     h.stop_daemon_on_drop();
     let port = h.start_daemon_with(&[
         "--auth",
@@ -284,13 +285,13 @@ fn configured_services_survive_tui_autostart() {
     }
     for enabled in [true, false] {
         let mut h = TuiTestHarness::new_in_tmp("configured_autostart");
-        h.append_config(&format!("[web]\nmcp_enabled = {enabled}"));
+        h.append_config(&format!("[mcp]\nenabled = {enabled}"));
         h.stop_daemon_on_drop();
         h.run_cli_ok(&["migrate"]);
         let app = app_dir_in(h.home_path());
         std::fs::write(
             app.join("profiles/default/config.toml"),
-            format!("[web]\nmcp_enabled = {}", !enabled),
+            format!("[mcp]\nenabled = {}", !enabled),
         )
         .unwrap();
         h.spawn_tui();
@@ -322,16 +323,16 @@ fn configured_services_survive_tui_autostart() {
         h.kill_tui();
         h.run_cli_ok(&["serve", "--stop"]);
 
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         h.run_cli_ok(&["serve", "--restart"]);
         assert!(h.run_cli_err(&["mcp", "config"]).contains("core-only"));
-        h.run_cli_ok(&["serve", "--daemon"]);
+        h.run_cli_ok(&["serve"]);
         if enabled {
             assert_mcp_connects(&h);
         } else {
             let out = h.run_cli(&["mcp", "config"]);
             assert!(out.status.success(), "{out:?}");
-            assert!(String::from_utf8_lossy(&out.stderr).contains("web.mcp_enabled is off"));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("mcp.enabled is off"));
             let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
             let entry = &printed["mcpServers"]["aoe"];
             let (status, _) = block_on(rpc(
@@ -396,7 +397,7 @@ fn configured_read_acquisition_preserves_profiles_and_one_owner() {
     for enabled in [true, false] {
         let mut h = TuiTestHarness::new_in_tmp("configured_read_acquisition");
         h.stop_daemon_on_drop();
-        h.append_config(&format!("[web]\nmcp_enabled = {enabled}"));
+        h.append_config(&format!("[mcp]\nenabled = {enabled}"));
         let app = app_dir_in(h.home_path());
         let path = app.join("config.toml");
         let config = std::fs::read_to_string(&path).unwrap();
@@ -426,6 +427,39 @@ fn configured_read_acquisition_preserves_profiles_and_one_owner() {
     }
 }
 
+#[test]
+#[parallel]
+fn cli_and_tui_autostart_reuse_the_saved_port() {
+    crate::harness::require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("saved_autostart_port");
+    h.remove_env("AOE_SERVE_PORT");
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.append_config("[mcp]\nenabled = true");
+    h.append_config("[serve]\nfunnel_port = \"8443\"");
+    h.stop_daemon_on_drop();
+    let saved_port = bind_saved_port(Ipv4Addr::LOCALHOST)
+        .local_addr()
+        .unwrap()
+        .port();
+    let app = app_dir_in(h.home_path());
+    std::fs::write(app.join("serve.last_port"), saved_port.to_string()).unwrap();
+
+    h.run_cli_ok(&["profile", "list"]);
+    let launch: Value =
+        serde_json::from_slice(&std::fs::read(app.join("serve.launch")).unwrap()).unwrap();
+    assert_eq!(launch["port"], saved_port);
+    assert_mcp_connects(&h);
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    let launch: Value =
+        serde_json::from_slice(&std::fs::read(app.join("serve.launch")).unwrap()).unwrap();
+    assert_eq!(launch["port"], saved_port);
+    assert_mcp_connects(&h);
+}
+
 /// Keep the port occupied through both failures; private recovery requires an
 /// explicit request before repaired TCP acquisition may expose MCP again.
 #[test]
@@ -438,16 +472,19 @@ fn configured_autostart_reports_tcp_bind_failure_without_private_fallback() {
     let port = if cfg!(debug_assertions) { 8081 } else { 8080 };
     let occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let mut h = TuiTestHarness::new_in_tmp("configured_tcp_bind_failure");
-    h.append_config("[web]\nmcp_enabled = true");
+    h.remove_env("AOE_SERVE_PORT");
+    h.append_config("[mcp]\nenabled = true");
+    h.append_config(&format!("[serve]\nport = {port}"));
+    std::fs::write(app_dir_in(h.home_path()).join("serve.last_port"), "49152").unwrap();
     h.stop_daemon_on_drop();
-    h.run_cli_err(&["serve", "--daemon"]);
-    h.run_cli_err(&["profile", "list"]);
-    h.run_cli_err(&["--no-autostart", "profile", "list"]);
+    h.run_cli_err(&["serve"]);
+    h.run_cli_exit(2, &["profile", "list"]);
+    h.run_cli_exit(2, &["--no-autostart", "profile", "list"]);
     let (status, _) = h.run_tui_to_exit(&[]);
     assert_ne!(status, 0, "the TUI opened without a Daemon");
-    h.run_cli_err(&["--no-autostart", "profile", "list"]);
+    h.run_cli_exit(2, &["--no-autostart", "profile", "list"]);
 
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     h.run_cli_ok(&["--no-autostart", "profile", "list"]);
     h.spawn_tui();
     h.wait_for_runtime_ready();
@@ -473,13 +510,13 @@ fn configured_invalid_settings_refuse_fresh_acquisition() {
     }
     let mut h = TuiTestHarness::new_in_tmp("configured_invalid_settings");
     h.stop_daemon_on_drop();
-    h.append_config("[web]\nmcp_enabled = true");
+    h.append_config("[mcp]\nenabled = true");
     h.run_cli_ok(&["migrate"]);
     let app = app_dir_in(h.home_path());
     let config = app.join("config.toml");
-    let broken = "[web]\nmcp_enabled = true\nbroken = [\n";
+    let broken = "[mcp]\nenabled = true\nbroken = [\n";
     std::fs::write(&config, broken).unwrap();
-    let error = h.run_cli_err(&["profile", "list"]);
+    let error = h.run_cli_exit(2, &["profile", "list"]);
     assert!(error.contains(config.to_str().unwrap()), "{error}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), broken);
     assert!(!app.join("serve.pid").exists());
@@ -499,7 +536,7 @@ fn configured_autostart_respects_selected_endpoint_and_opt_out() {
     for remote in [false, true] {
         for environment in [false, true] {
             let mut h = TuiTestHarness::new_in_tmp("configured_no_spawn");
-            h.append_config("[web]\nmcp_enabled = true");
+            h.append_config("[mcp]\nenabled = true");
             h.stop_daemon_on_drop();
             let args = if environment {
                 h.set_env(
@@ -518,7 +555,7 @@ fn configured_autostart_respects_selected_endpoint_and_opt_out() {
             };
             let mut read_args = vec!["list", "--json"];
             read_args.extend_from_slice(&args);
-            h.run_cli_err(&read_args);
+            h.run_cli_exit(if remote { 4 } else { 2 }, &read_args);
             if remote {
                 h.spawn(&args);
                 h.wait_for("Could not reach daemon");
@@ -543,7 +580,7 @@ fn configured_autostart_keeps_security_policy() {
     }
     for cityhall in [false, true] {
         let mut h = TuiTestHarness::new_in_tmp("configured_security");
-        h.append_config("[web]\nmcp_enabled = true");
+        h.append_config("[mcp]\nenabled = true");
         h.stop_daemon_on_drop();
         if cityhall {
             h.set_env("AOE_CITYHALL_MODE", "1");
@@ -592,10 +629,12 @@ fn configured_mcp_respects_disabled_web_across_acquisition_and_reconnect() {
         return;
     }
     let mut h = TuiTestHarness::new_in_tmp("configured_disabled_web");
-    h.append_config("[web]\nmcp_enabled = true");
+    h.remove_env("AOE_SERVE_PORT");
+    h.append_config("[mcp]\nenabled = true");
+    let port = crate::harness::pick_free_port();
+    h.append_config(&format!("[serve]\nport = {port}"));
     h.stop_daemon_on_drop();
     let app = app_dir_in(h.home_path());
-    let port = if cfg!(debug_assertions) { 8081 } else { 8080 };
     let assert_private = |h: &TuiTestHarness| {
         assert!(h
             .run_cli_ok(&["--no-autostart", "profile", "list"])
@@ -628,7 +667,7 @@ fn configured_mcp_respects_disabled_web_across_acquisition_and_reconnect() {
     h.kill_tui();
     h.run_cli_ok(&["serve", "--stop"]);
 
-    let refused = h.run_cli_err(&["serve", "--daemon"]);
+    let refused = h.run_cli_exit(2, &["serve"]);
     assert!(
         refused.contains("unrecognized subcommand 'serve'"),
         "{refused}"
@@ -664,7 +703,7 @@ fn mcp_create_session_types_a_terminal_prompt_into_the_agents_pane() {
         "#!/bin/sh\nstty -echo\nprintf '\\n\\342\\235\\257\\n'\nexec cat -v\n",
     );
     h.add_path_dir(&bin);
-    h.append_config("[web]\nmcp_enabled = true");
+    h.append_config("[mcp]\nenabled = true");
     h.stop_daemon_on_drop();
     let port = h.start_daemon();
     let url = format!("http://127.0.0.1:{port}/mcp");
@@ -740,7 +779,7 @@ fn mcp_never_types_into_claudes_folder_trust_dialog() {
         ),
     );
     h.add_path_dir(&bin);
-    h.append_config("[web]\nmcp_enabled = true");
+    h.append_config("[mcp]\nenabled = true");
     h.stop_daemon_on_drop();
     let port = h.start_daemon();
     let url = format!("http://127.0.0.1:{port}/mcp");

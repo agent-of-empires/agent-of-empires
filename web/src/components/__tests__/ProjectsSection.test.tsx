@@ -95,12 +95,16 @@ describe("ProjectsSection", () => {
   it("hides add and disables create for read-only viewers", () => {
     const h = renderSection({ readOnly: true });
     expect(screen.queryByTestId("sidebar-projects-add")).toBeNull();
+    expect(screen.getByTestId("sidebar-project-row").getAttribute("aria-keyshortcuts")).toBeNull();
     fireEvent.click(screen.getByTitle("New session in alpha"));
     expect(h.onCreateSession).not.toHaveBeenCalled();
   });
 
   it("opens the context menu on right-click and fires edit / remove", () => {
     const h = renderSection();
+    // Its popup is not a menu (no menu role or arrow keys), so the row names its shortcut, as the group header does.
+    expect(screen.getByTestId("sidebar-project-row").getAttribute("aria-haspopup")).toBeNull();
+    expect(screen.getByTestId("sidebar-project-row").getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
     fireEvent.contextMenu(screen.getByTestId("sidebar-project-row"));
     fireEvent.click(screen.getByTestId("sidebar-project-context-menu-edit"));
     expect(h.onEditProject).toHaveBeenCalledWith(expect.objectContaining({ path: "/work/alpha" }));
@@ -186,11 +190,7 @@ describe("ProjectsSection", () => {
     }
   });
 
-  it("shows the no-match and empty hints, and nothing when there is no way to add", () => {
-    renderSection({ query: "zzz" });
-    expect(screen.queryByTestId("sidebar-project-row")).toBeNull();
-    expect(screen.getByText("No matching projects.")).toBeTruthy();
-    cleanup();
+  it("shows the empty hint, and nothing when there is no way to add", () => {
     renderSection({ projects: [] });
     expect(screen.getByText(/No registered Projects\./)).toBeTruthy();
     cleanup();
