@@ -418,7 +418,7 @@ pub async fn install_adapter(
             );
         }
     };
-    let _install_guard = INSTALL_LOCK.lock().await;
+    let install_guard = INSTALL_LOCK.lock().await;
     let probe_dir = app_dir.clone();
     let resolved = tokio::task::spawn_blocking(move || {
         let sources = crate::acp::adapters::ships_sources(adapter);
@@ -456,6 +456,8 @@ pub async fn install_adapter(
     };
     let dir = app_dir.clone();
     let installed = tokio::task::spawn_blocking(move || {
+        // Held by the install itself, so a dropped request can't free it while npm runs.
+        let _install_guard = install_guard;
         crate::acp::adapters::install(&dir, &node, adapter, Some(INSTALL_TIMEOUT))
     })
     .await;

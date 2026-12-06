@@ -255,8 +255,8 @@ fn pinned_for(platform: NodePlatform) -> Option<&'static PlatformTarball> {
 
 /// Download the pinned Node tarball from nodejs.org/dist and extract
 /// to the bundled location. `fetch_timeout` bounds only the network fetch;
-/// verification and extraction run on a blocking thread and are awaited to
-/// completion, so a caller holding a lock still owns the directory until they stop.
+/// extraction runs on a blocking thread under a process-wide lock, so it is
+/// serialized with every other caller even if this future is dropped.
 pub async fn download(
     app_dir: &Path,
     fetch_timeout: Option<Duration>,
@@ -311,6 +311,14 @@ fn install_tarball(
     tarball: &PlatformTarball,
     bytes: &[u8],
 ) -> Result<ResolvedNode, NodeError> {
+    // Adapter installs, plugin installs and a cancelled request's unpack all publish here.
+    static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _publishing = PUBLISHING.lock().unwrap_or_else(|p| p.into_inner());
+    let bundled = bundled_node_path(app_dir);
+    // A download that waited here reuses the one published ahead of it.
+    if let Ok(node) = verify_path(&bundled, NodeSource::Bundled) {
+        return Ok(node);
+    }
     let actual = sha256_hex(bytes);
     if !actual.eq_ignore_ascii_case(tarball.sha256) {
         return Err(NodeError::Io(std::io::Error::other(format!(
@@ -334,7 +342,6 @@ fn install_tarball(
     }
     std::fs::rename(&extracted, &stable)?;
 
-    let bundled = bundled_node_path(app_dir);
     verify_path(&bundled, NodeSource::Bundled)
 }
 
@@ -381,6 +388,25 @@ mod tests {
         assert_eq!(parse_major_minor("20"), Some((20, 0)));
         assert_eq!(parse_major_minor("18.17.1"), Some((18, 17)));
         assert_eq!(parse_major_minor("not a version"), None);
+    }
+
+    /// A download that finds the pinned Node already published keeps it rather than
+    /// unpacking over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_node_is_reused_without_unpacking() {
+        use std::os::unix::fs::PermissionsExt;
+        let app_dir = tempfile::tempdir().unwrap();
+        let node = bundled_node_path(app_dir.path());
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::write(&node, format!("#!/bin/sh\necho v{PINNED_NODE_VERSION}\n")).unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tarball = PlatformTarball {
+            slug: "test",
+            sha256: "not the hash of these bytes",
+        };
+        let resolved = install_tarball(app_dir.path(), &tarball, b"not a tarball").unwrap();
+        assert_eq!(resolved.path, node);
     }
 
     #[cfg(unix)]
