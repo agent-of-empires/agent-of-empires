@@ -906,7 +906,7 @@ impl Instance {
     /// or hook file (a predecessor launch can leave either behind) and not by the idle default.
     /// `None` when no manifest rule can read idle from the screen, or configured rules replace
     /// the manifest (their no-match default reads idle on any screen).
-    pub(crate) fn screen_reads_idle(&self, session: &tmux::Session) -> Option<bool> {
+    pub(super) fn screen_reads_idle(&self, session: &tmux::Session, pane_id: &str) -> Option<bool> {
         let profile = &self.source_profile;
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
@@ -915,7 +915,8 @@ impl Instance {
         if !plan.screen_can_read_idle() {
             return None;
         }
-        let Ok(content) = session.try_capture_pane(plan.capture_policy().scope.lines()) else {
+        let Some(content) = session.capture_pane_at(pane_id, plan.capture_policy().scope.lines())
+        else {
             return Some(false);
         };
         let clean = tmux::utils::strip_ansi(&content);

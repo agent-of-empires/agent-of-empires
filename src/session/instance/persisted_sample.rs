@@ -60,6 +60,9 @@ pub(crate) fn instance() -> Value {
     });
     let scopes = json!([{"state": "owned", "unit": "u"}, {"state": "unscoped"}]);
     let prime = json!({"state": "owned", "runtime": crate::process::prime::persisted_sample()});
+    let pane = json!({"session_id": "$1", "pane_id": "%1", "pane_pid": 123});
+    let birth = json!({"boot_id": "boot", "start_id": "start"});
+    let server = json!({"socket": "/tmux", "pid": 42, "birth": birth});
 
     let terminal_handoff = json!({
         "id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
@@ -98,6 +101,12 @@ pub(crate) fn instance() -> Value {
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
             "omp_capture_metadata": omp,
             "confirm_desired_conversation": true,
+            "receipt": {"identity": pane, "server": server},
+            "birth_inventory": {
+                "socket": "/tmux",
+                "server": server,
+                "panes": [{"identity": pane, "birth": birth}],
+            },
         },
         "selector_ended": true,
     });
