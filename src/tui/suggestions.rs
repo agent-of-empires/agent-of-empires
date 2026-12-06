@@ -831,7 +831,9 @@ impl SuggestionsView {
 
     /// Ends an ask the user left open, for when the list loses the keys.
     pub(super) fn clear_forever_pending(&mut self) {
-        self.forever_pending = None;
+        if self.forever_pending.take().is_some() {
+            self.notice = None;
+        }
     }
 
     pub(super) fn set_notice(&mut self, message: impl Into<String>) {
@@ -977,6 +979,10 @@ impl SuggestionsView {
         // produce, on the item the `X` was pressed on and while its ask still holds.
         // Enter never falls through to Start while an ask is open.
         if code == KeyCode::Enter && self.marked.is_empty() && forever_pending.is_some() {
+            if let Some(block) = block {
+                self.error = Some(block_note(block).to_string());
+                return SuggestionsAction::Continue;
+            }
             let confirmed = forever_pending
                 .as_ref()
                 .is_some_and(|(pending, listed, armed)| {
