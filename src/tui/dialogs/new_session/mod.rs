@@ -869,7 +869,7 @@ impl NewSessionDialog {
         self.prompt = Input::new(prompt);
         self.prompt_origin = Some(origin);
         // The Prompt row lands above Path, so a Path still to pick keeps the focus.
-        if self.path_required {
+        if self.path_required && self.path.value().trim().is_empty() {
             self.focused_field = self.path_field();
         }
     }
