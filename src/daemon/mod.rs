@@ -152,6 +152,37 @@ fn matches_local_identity(client: &DaemonClient, info: &RuntimeInfo) -> bool {
         && namespace.is_some_and(|expected| expected == info.namespace)
 }
 
+/// Host-side validation for a preparation identity carried over the daemon wire.
+pub(crate) trait NativePreparationIdentityExt {
+    fn from_instance(instance: &crate::session::Instance, profile_identity: (u64, u64)) -> Self;
+    fn matches(&self, instance: &crate::session::Instance) -> bool;
+    fn matches_source(&self, storage: &crate::session::Storage) -> bool;
+}
+
+impl NativePreparationIdentityExt for NativePreparationIdentity {
+    fn from_instance(instance: &crate::session::Instance, profile_identity: (u64, u64)) -> Self {
+        Self {
+            created_at: instance.created_at.to_rfc3339(),
+            lifecycle_generation: instance.lifecycle_generation,
+            profile: instance.source_profile.clone(),
+            profile_identity: Some(profile_identity),
+            selection: instance.native_preparation_selection().ok(),
+        }
+    }
+
+    fn matches(&self, instance: &crate::session::Instance) -> bool {
+        crate::time::Timestamp::parse_rfc3339(&self.created_at).ok() == Some(instance.created_at)
+            && self.lifecycle_generation == instance.lifecycle_generation
+            && self.profile == instance.source_profile
+    }
+
+    fn matches_source(&self, storage: &crate::session::Storage) -> bool {
+        self.profile_identity.is_some()
+            && storage.verify_bound_profile().is_ok()
+            && self.profile_identity == storage.bound_profile_identity().ok()
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
