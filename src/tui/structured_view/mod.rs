@@ -21,9 +21,10 @@ use anyhow::{Context, Result};
 use crossterm::event::{
     Event as CrosstermEvent, EventStream, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::Instant;
 
 use self::dashboard_href::resolve_href;
@@ -1200,14 +1201,15 @@ async fn apply_ready_ws_messages(
         let Some(ws) = state.ws.as_mut() else {
             return true;
         };
-        let Some(next) = ws.recv().now_or_never() else {
-            return true;
-        };
-        let Some(msg) = next else {
-            state.ws = None;
-            state.snapshot_fresh = false;
-            state.in_flight = false;
-            return true;
+        let msg = match ws.try_recv() {
+            Ok(msg) => msg,
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => {
+                state.ws = None;
+                state.snapshot_fresh = false;
+                state.in_flight = false;
+                return true;
+            }
         };
         if apply_ws_message(state, toast_deadline, msg).await {
             return false;
@@ -3010,6 +3012,18 @@ mod tests {
     }
 
     /// Enter on the picker's Open row.
+    /// Spends tokio's per-poll budget without yielding, so a ready `recv()`
+    /// polled once reports pending, as it can mid-burst.
+    async fn exhaust_coop_budget() {
+        use futures_util::FutureExt;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        // try_send spends no budget; the awaited recv does.
+        tx.try_send(()).unwrap();
+        while rx.recv().now_or_never().is_some() {
+            tx.try_send(()).unwrap();
+        }
+    }
+
     async fn press_open(state: &mut StructuredViewState) {
         accept_choice(state, &mut None).await;
     }
@@ -3063,6 +3077,7 @@ mod tests {
 
             // Queued before Enter, as the biased loop leaves it.
             tx.send(queued).await.unwrap();
+            exhaust_coop_budget().await;
             press_open(&mut state).await;
             assert!(!state.snapshot_fresh);
             assert_open_refused(&state, &hook);
@@ -3076,12 +3091,13 @@ mod tests {
         let hook = OpenHook::new(&dir);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let mut state = offline_state();
-        state.ws = Some(crate::acp::client::WsHandle::for_test(rx));
+        state.ws = Some(crate::acp::client::WsHandle::for_test_with(rx));
         apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
         assert!(state.snapshot_fresh);
         open_url_picker(&mut state);
 
         drop(tx);
+        exhaust_coop_budget().await;
         press_open(&mut state).await;
         assert!(state.ws.is_none());
         assert!(!state.snapshot_fresh);
@@ -3121,7 +3137,7 @@ mod tests {
         for (harmless, turn_ends) in [(0, true), (WS_COALESCE_MAX, false)] {
             let (tx, rx) = tokio::sync::mpsc::channel(WS_COALESCE_MAX + 4);
             let mut state = offline_state();
-            state.ws = Some(crate::acp::client::WsHandle::for_test(rx));
+            state.ws = Some(crate::acp::client::WsHandle::for_test_with(rx));
             apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
             open_url_picker(&mut state);
             state.transcript.turn_active = turn_ends;
@@ -3129,10 +3145,7 @@ mod tests {
                 tx.send(turn_frame(seq as u64 + 2)).await.unwrap();
             }
             tx.send(Err(WsError::Transport)).await.unwrap();
-            // Sending spent tokio's cooperative budget, which would make a
-            // ready recv report pending.
-            tokio::task::yield_now().await;
-
+            exhaust_coop_budget().await;
             press_open(&mut state).await;
             assert!(state.snapshot_fresh, "the invalidation is still queued");
             assert_open_refused(&state, &hook);
