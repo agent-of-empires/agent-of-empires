@@ -295,7 +295,7 @@ A Contribution under `agent_integrations` that gives one tool its launch command
 _Avoid_: agent integration (for the entry), AgentDef
 
 **Agent integration plugin**:
-A Plugin that contributes one or more Agent declarations together with the agent-side extension they install and the Plugin worker that supplies what static fields cannot, such as a launch wrapper.
+A Plugin that contributes one or more Agent declarations, plus, where the provider needs them, the agent-side extension they install and a Plugin worker for what static fields cannot express. A plugin that declares only launch detail needs neither: a launch makes no worker call, so dynamic launch logic lives in the executable the declaration's `command` names.
 _Avoid_: agent plugin, agent support
 
 **Capability**:

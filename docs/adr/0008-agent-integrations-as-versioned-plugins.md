@@ -69,6 +69,12 @@ provider code lives once that hole is closed.
 - **A provider that needs more than data ships its own executable.** A launch
   declaration whose `command` names a program the plugin builds can wrap itself,
   so dynamic launch logic has a home that needs no host call and no new field.
+  The launch resolves that executable the way it resolves any other command,
+  from `PATH` and the session's directory, and never against the plugin
+  directory, whose `.aoe-build/` holds worker entrypoints instead. So the
+  plugin installs the program somewhere the launch can find it and names that
+  place in the command: a leading `PATH=` assignment, which the manifest
+  grammar allows, or an absolute path.
 - When a provider needs behaviour no field expresses, core adds a contract field
   and bumps `api_version`. It does not add a branch keyed on a tool name.
 - **Retirement is per provider and follows its declaration:** a host release
@@ -114,8 +120,9 @@ provider code lives once that hole is closed.
 - Retiring a provider's core code is a breaking change for anyone who assumed
   the tool worked without its plugin. A release that retires one says so, and
   the bundled fallback stays the only guaranteed offline support.
-- Pane detection kept in core for a provider without a plugin is a fallback, so
-  it is deleted with that provider's plugin rather than preserved for parity.
+- Pane detection stays in core as the fallback for a declaration that is
+  missing, disabled or unusable, so retiring a provider's core path deletes its
+  provider-specific launch and capture code and leaves that fallback in place.
 - [`docs/development/adding-agents.md`](../development/adding-agents.md)
   describes the plugin path. Its core checklist is for a bundled fallback, not
   for new support.
