@@ -5603,6 +5603,7 @@ mod tests {
             "default",
         )
         .unwrap();
+        let original_id = test_helpers::pane_field(pane.name(), "#{session_id}");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let child = loop {
             if let Some(pid) = std::fs::read_to_string(home.path().join("proof-child"))
@@ -5632,14 +5633,20 @@ mod tests {
             i32::try_from(child).unwrap(),
             "fixture must leave a reparented member in a different process group"
         );
-        while utils::probe_pane(pane.name()) != utils::PaneProbe::Missing {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "original tmux pane still present"
+        let removed = tmux_query_command()
+            .args(["kill-session", "-t", &original_id])
+            .output()
+            .unwrap();
+        if !removed.status.success() {
+            assert_eq!(
+                utils::probe_pane(pane.name()),
+                utils::PaneProbe::Missing,
+                "{removed:?}"
             );
-            std::thread::sleep(Duration::from_millis(10));
         }
+        test_helpers::settle_server();
         pane.create(cwd, Some("exec sleep 60"), "default").unwrap();
+        assert!(crate::process::process_executing(child).unwrap());
         assert!(AgentStop::prepare(id, title, false)
             .unwrap()
             .kill()

@@ -461,14 +461,8 @@ impl Instance {
         let container = self.running_stop_container()?;
         self.capture_poller.stop();
         let prime = self.prime_runtime();
-        let guest_absent = match prime.and_then(|runtime| runtime.container.as_ref()) {
-            Some(guest) => !guest.transport.container_exists(&guest.id)?,
-            None => false,
-        };
         let mut retired_prime = false;
-        if let Some(runtime) =
-            prime.filter(|runtime| !guest_absent && runtime.verify_stopped().is_ok())
-        {
+        if let Some(runtime) = prime.filter(|runtime| runtime.verify_stopped().is_ok()) {
             retired_prime = match &runtime.container {
                 Some(guest) => !guest.transport.container_running(&guest.id)?,
                 None => match std::fs::symlink_metadata(&runtime.directory) {
@@ -478,6 +472,13 @@ impl Instance {
                 },
             };
         }
+        let guest_absent = match prime
+            .filter(|_| !retired_prime)
+            .and_then(|runtime| runtime.container.as_ref())
+        {
+            Some(guest) => !guest.transport.container_exists(&guest.id)?,
+            None => false,
+        };
         let sandbox_pi = self.is_sandboxed() && self.uses_pi_session_sidecar();
         let mut flush_failed =
             !sandbox_pi && !guest_absent && !retired_prime && self.flush_before_stop(storage)?;
@@ -701,7 +702,13 @@ mod tests {
             &program,
             r#"#!/bin/sh
 case "$*" in
-    'container inspect -f {{.State.Running}} pinned-id') cat state ;;
+    'container inspect -f {{.State.Running}} pinned-id' | 'container inspect pinned-id')
+        if [ -f absent ]; then
+            echo 'Error: No such container: pinned-id' >&2
+            exit 1
+        fi
+        if [ "$2" = inspect ] && [ "$3" = -f ]; then cat state; fi
+        ;;
     'logs pinned-id') echo 'Error: container not found: pinned-id' >&2; exit 1 ;;
     'inspect pinned-id') echo '[]' ;;
     'stop pinned-id')
@@ -758,17 +765,20 @@ esac
             }),
         )
         .unwrap();
-        std::fs::write(
-            prime.proof_path.as_ref().unwrap(),
-            serde_json::json!({
-                "route": prime.proof_route().unwrap(),
-                "processes": [],
-                "settled": true,
-                "epoch": "retired-guest"
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let write_proof = |settled| {
+            std::fs::write(
+                prime.proof_path.as_ref().unwrap(),
+                serde_json::json!({
+                    "route": prime.proof_route().unwrap(),
+                    "processes": [],
+                    "settled": settled,
+                    "epoch": "retired-guest"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_proof(true);
         retired.active_execution = Some(ActiveExecution {
             launch_id: "retired-prime".into(),
             binding: crate::session::ExecutionBinding {
@@ -780,7 +790,7 @@ esac
                 filesystem: "container".into(),
                 exported_default_store: None,
             },
-            capture: Some(CaptureContext::PrimeStatus(prime)),
+            capture: Some(CaptureContext::PrimeStatus(prime.clone())),
             container: None,
             container_cwd: None,
         });
@@ -788,6 +798,14 @@ esac
             retired.stop_resources_locked(&storage, false).unwrap(),
             StopTerminalOutcome::AlreadyStopped
         );
+        write_proof(false);
+        std::fs::write(home.path().join("absent"), "").unwrap();
+        assert_eq!(
+            retired.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::Stopped
+        );
+        prime.verify_stopped().unwrap();
+        std::fs::remove_file(home.path().join("absent")).unwrap();
         let mut apple = row.clone();
         apple.sandbox_pin.as_mut().unwrap().runtime.kind =
             crate::session::ContainerRuntimeName::AppleContainer;
