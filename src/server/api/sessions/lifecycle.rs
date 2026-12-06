@@ -2608,6 +2608,36 @@ struct ReplacedArgument {
     previous: String,
 }
 
+/// Put back the arguments a restart replaced when that restart's launch fails before it
+/// creates a pane, taking the admitted values from the row as the restart left it.
+fn restore_replaced_arguments(
+    started: &mut Instance,
+    generation: u64,
+    store: &dyn crate::session::SessionStore,
+) {
+    let replaced_extra_args = started
+        .replaced_extra_args
+        .take()
+        .map(|previous| ReplacedArgument {
+            admitted: started.extra_args.clone(),
+            previous,
+        });
+    let replaced_command = started
+        .replaced_command
+        .take()
+        .map(|previous| ReplacedArgument {
+            admitted: started.command.clone(),
+            previous,
+        });
+    restore_undelivered_arguments(
+        started,
+        replaced_extra_args,
+        replaced_command,
+        generation,
+        store,
+    );
+}
+
 /// Put back the arguments a restart replaced when the launch it admitted never created a pane.
 ///
 /// Nothing delivered that prompt, so the row keeps describing the launch its conversation
@@ -4063,6 +4093,10 @@ async fn prepare_agent_session_inner(
         started.command_replaced = replaced_command;
         started.replaced_command = superseded_command;
         let store: &dyn crate::session::SessionStore = &native;
+        let reservation_generation = started.lifecycle_generation;
+        // Everything from here to the pane runs after the row recorded the replaced arguments,
+        // so a failure must put them back: nothing delivered that prompt and a retry of the
+        // same restart still owes it.
         if worker_restart.as_ref().is_some_and(|body| {
             body.discard_sandbox_container
                 || body
@@ -4070,17 +4104,28 @@ async fn prepare_agent_session_inner(
                     .as_ref()
                     .is_some_and(|tool| *tool != instance.tool)
         }) {
-            started.discard_reserved_restart_container(store, started.lifecycle_generation)?;
+            if let Err(error) =
+                started.discard_reserved_restart_container(store, reservation_generation)
+            {
+                restore_replaced_arguments(&mut started, reservation_generation, store);
+                return Err(error);
+            }
         }
-        let generation = started.prepare_reserved_launch_hooks(
+        let generation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
             crate::session::LaunchReservation {
-                generation: started.lifecycle_generation,
+                generation: reservation_generation,
                 title_lock,
                 lifecycle_lock,
             },
-        )?;
+        ) {
+            Ok(generation) => generation,
+            Err(error) => {
+                restore_replaced_arguments(&mut started, reservation_generation, store);
+                return Err(error);
+            }
+        };
         drop(identity);
         Ok(Some((
             generation,
