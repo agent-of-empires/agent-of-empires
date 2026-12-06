@@ -40,8 +40,8 @@ fn print_status(profile: &str) -> Result<()> {
         println!("Agent hooks: approved for this installation");
     } else {
         println!("Agent hooks: not approved");
-        println!("  Run `aoe hooks approve` to let AoE write them, or accept the");
-        println!("  dialog the TUI shows when you create a host session.");
+        println!("  Run `aoe hooks approve`, answer the `aoe serve` prompt, or click Allow");
+        println!("  in the TUI or web dashboard when a launch asks.");
     }
     print_disclosure(profile);
     Ok(())
@@ -62,6 +62,110 @@ fn approve(profile: &str) -> Result<()> {
     println!();
     println!("✓ Agent hooks approved for this installation");
     Ok(())
+}
+
+/// Built-in, custom and plugin-declared agents, once each.
+fn tool_names<'a>(
+    config: &'a crate::session::config::Config,
+    declared_tools: &'a [String],
+) -> Vec<&'a str> {
+    let mut names = crate::agents::agent_names();
+    names.extend(config.session.custom_agents.keys().map(String::as_str));
+    names.extend(declared_tools.iter().map(String::as_str));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Whether any agent this profile can launch would get hooks written.
+fn installs_hooks(profile: &str) -> bool {
+    let profile = crate::session::config::effective_profile(profile);
+    let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    let declared_tools =
+        crate::plugin::agent_integration::hook_declaring_tools(&crate::plugin::registry());
+    collect_disclosures(&config, tool_names(&config, &declared_tools))
+        .0
+        .iter()
+        .any(|(_, disclosure)| !disclosure.settings_paths.is_empty())
+}
+
+/// How long the `aoe serve` question waits before starting without an answer.
+const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
+/// unapproved hooks, and returns whether the user accepted. Enter accepts; end of input
+/// or no answer within 30 seconds declines, and the web can still approve later.
+/// It asks only when stdin is a terminal this process holds the foreground of, where a
+/// read can't stop it with SIGTTIN, and the question goes to stderr, which must be a
+/// terminal too, so `> log` can't hide it. An unreadable config skips the question rather
+/// than stopping `aoe serve`. The caller records an approval after startup migrations,
+/// which may still have to move legacy app state.
+pub fn offer_approval(profile: &str) -> Result<bool> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal()
+        || !std::io::stderr().is_terminal()
+        || !crate::process::stdin_terminal_is_foreground()
+        || approved().unwrap_or(true)
+        || !installs_hooks(profile)
+    {
+        return Ok(false);
+    }
+    eprint!(
+        "Let aoe add agent hooks to your agents' settings so it can tell when a session \
+         needs you? (`aoe hooks status` lists the files) [Y/n] "
+    );
+    std::io::stderr().flush()?;
+    let read_line = || {
+        let mut line = String::new();
+        let read = std::io::stdin().lock().read_line(&mut line)?;
+        Ok((read > 0).then_some(line))
+    };
+    let answer = await_answer(
+        crate::process::stdin_readable_within,
+        read_line,
+        PROMPT_TIMEOUT,
+    )?;
+    match answer {
+        Answer::EndOfInput => eprintln!(),
+        Answer::TimedOut => {
+            eprintln!();
+            eprintln!(
+                "No answer after {} seconds, so aoe starts without agent hooks for now. \
+                 Run `aoe hooks approve` to allow them.",
+                PROMPT_TIMEOUT.as_secs()
+            );
+        }
+        Answer::Accepted | Answer::Declined => {}
+    }
+    Ok(answer == Answer::Accepted)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    Declined,
+    EndOfInput,
+    TimedOut,
+}
+
+/// Reads the answer only once `readable` reports input within `timeout`, so no read is
+/// left pending on the terminal after a timeout, where it would take keystrokes meant for
+/// whatever runs there next.
+fn await_answer(
+    readable: impl FnOnce(std::time::Duration) -> std::io::Result<bool>,
+    read_line: impl FnOnce() -> std::io::Result<Option<String>>,
+    timeout: std::time::Duration,
+) -> Result<Answer> {
+    if !readable(timeout)? {
+        return Ok(Answer::TimedOut);
+    }
+    Ok(match read_line()? {
+        Some(line) if matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") => {
+            Answer::Accepted
+        }
+        Some(_) => Answer::Declined,
+        None => Answer::EndOfInput,
+    })
 }
 
 /// The disclosure of every tool that installs hooks or declares a trust file, and
@@ -111,13 +215,8 @@ fn print_disclosure(profile: &str) {
     let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
     let declared_tools =
         crate::plugin::agent_integration::hook_declaring_tools(&crate::plugin::registry());
-    let mut tool_names = crate::agents::agent_names();
-    tool_names.extend(config.session.custom_agents.keys().map(String::as_str));
-    tool_names.extend(declared_tools.iter().map(String::as_str));
-    tool_names.sort_unstable();
-    tool_names.dedup();
-
-    let (disclosures, unresolved) = collect_disclosures(&config, tool_names);
+    let (disclosures, unresolved) =
+        collect_disclosures(&config, tool_names(&config, &declared_tools));
 
     let status_hooks_active = disclosures
         .iter()
@@ -129,12 +228,12 @@ fn print_disclosure(profile: &str) {
         println!("No agent under this profile installs hooks, so there is nothing to");
         println!("approve.");
     } else if status_hooks_active {
-        println!("AoE installs agent hooks into each agent's own config. The status");
-        println!("hooks detect session status (running/waiting/idle); the identity hooks");
+        println!("AoE installs agent hooks into each agent's own config. Some hooks");
+        println!("detect session status (running/waiting/idle); the identity hooks");
         println!("record the conversation id native resume needs.");
     } else {
-        println!("No status hook survives this profile, so AoE installs only the");
-        println!("identity hooks native resume needs.");
+        println!("No hook that detects session status survives this profile, so AoE");
+        println!("installs only the identity hooks native resume needs.");
     }
     println!();
     println!("Profile: {profile}");
@@ -248,6 +347,24 @@ fn print_disclosure(profile: &str) {
 mod tests {
     use super::*;
     use crate::session::test_support::EnvGuard;
+
+    #[test]
+    fn the_serve_question_reads_an_answer_and_gives_up_after_its_timeout() {
+        let timeout = std::time::Duration::from_secs(5);
+        let answer = |line: Option<&str>| {
+            let line = line.map(str::to_owned);
+            await_answer(|waited| Ok(waited == timeout), move || Ok(line), timeout).unwrap()
+        };
+        assert_eq!(answer(Some("\n")), Answer::Accepted);
+        assert_eq!(answer(Some(" Yes\n")), Answer::Accepted);
+        assert_eq!(answer(Some("n\n")), Answer::Declined);
+        assert_eq!(answer(None), Answer::EndOfInput);
+
+        // Nobody typed: nothing reads the terminal, so no read outlives the question.
+        let waited =
+            await_answer(|_| Ok(false), || panic!("no read after a timeout"), timeout).unwrap();
+        assert_eq!(waited, Answer::TimedOut);
+    }
 
     #[test]
     #[serial_test::serial(shell_env)]

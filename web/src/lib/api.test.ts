@@ -963,6 +963,29 @@ describe("shared sidebar writes", () => {
   });
 });
 
+describe("approveAgentHooks", () => {
+  it.each([
+    ["approved", new Response(null, { status: 204 }), null],
+    [
+      "an elevation refusal, by status and code",
+      new Response('{"error":"elevation_required"}', {
+        status: 403,
+        headers: { "AoE-Error-Code": "elevation_required" },
+      }),
+      "Confirm your passphrase, then allow again.",
+    ],
+    ["another refusal", new Response('{"message":"read-only"}', { status: 403 }), "read-only"],
+    [
+      "a refusal with no message",
+      new Response("", { status: 500 }),
+      "Couldn't allow agent hooks (server returned 500).",
+    ],
+  ])("reports %s", async (_name, response, error) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.approveAgentHooks()).toBe(error);
+  });
+});
+
 describe("createGroup", () => {
   it("reports the refusal's status and error code, and a network failure as status 0", async () => {
     fetchSpy.mockResolvedValueOnce(

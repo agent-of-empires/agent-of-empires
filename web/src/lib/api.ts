@@ -2413,6 +2413,23 @@ export async function signOutAllDevices(): Promise<boolean> {
   }
 }
 
+/**
+ * `aoe hooks approve` from the dashboard. Resolves to null once approved, or the sentence to show;
+ * on `elevation_required` the passphrase prompt opens and the sentence asks for a retry.
+ */
+export async function approveAgentHooks(): Promise<string | null> {
+  try {
+    const res = await fetch("/api/hooks/approve", { method: "POST" });
+    if (res.ok) return null;
+    if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required")
+      return "Confirm your passphrase, then allow again.";
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    return rawMessage(payload) || `Couldn't allow agent hooks (server returned ${res.status}).`;
+  } catch {
+    return "Couldn't reach the server.";
+  }
+}
+
 // --- Wizard APIs ---
 
 /** Null when the request failed, so callers can tell "no agents" from "unknown". */
@@ -3841,7 +3858,7 @@ export interface SetupStatus {
   steps: SetupStep[];
   /** Where the first session starts, from this wizard or the TUI welcome. */
   project_path?: string;
-  /** Agent hooks are approved; only the Daemon host grants that (`aoe hooks approve`). */
+  /** Agent hooks are approved (`aoe hooks approve`, the TUI, or {@link approveAgentHooks}). */
   agent_hooks_acknowledged: boolean;
   tmux: boolean;
   git: boolean;

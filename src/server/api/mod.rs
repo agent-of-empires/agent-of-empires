@@ -96,7 +96,7 @@ pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
-pub use setup::{get_setup, get_setup_runtimes, patch_setup};
+pub use setup::{approve_agent_hooks, get_setup, get_setup_runtimes, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
 };
@@ -654,7 +654,11 @@ mod tests {
                 "sandbox_image_dismiss",
             ],
         ),
-        ("setup.rs", include_str!("setup.rs"), &["patch_setup"]),
+        (
+            "setup.rs",
+            include_str!("setup.rs"),
+            &["approve_agent_hooks", "patch_setup"],
+        ),
         (
             "sandbox_login.rs",
             include_str!("sandbox_login.rs"),

@@ -31,6 +31,7 @@ import { SANDBOX_IMAGE_PULLED_EVENT, SANDBOX_IMAGE_PULL_STARTED_EVENT } from "..
 import { RUNNING_RECHECK_MS } from "../useSandboxImageRowStatus";
 
 const createSession = vi.fn();
+const approveAgentHooks = vi.fn();
 const onOpenSettingsTab = vi.fn();
 const reviewCreationTrust = vi.fn();
 const FINGERPRINT = {
@@ -74,6 +75,7 @@ vi.mock("../../../lib/api", () => ({
     ],
   }),
   createSession: (...args: unknown[]) => createSession(...args),
+  approveAgentHooks: () => approveAgentHooks(),
   reviewCreationTrust: (...args: unknown[]) => reviewCreationTrust(...args),
 }));
 
@@ -2074,6 +2076,52 @@ describe("SessionWizard create failures", () => {
     vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
     return renderWizard({ path: "/tmp/proj", tool: "claude", sandboxEnabled: true });
   };
+
+  it.each([
+    { approved: true, launches: 2 },
+    { approved: false, launches: 1 },
+  ])(
+    "Allow and launch approves the hooks, then relaunches only once approved ($approved)",
+    async ({ approved, launches }) => {
+      createSession.mockResolvedValueOnce(failure("agent_hooks_not_approved", "starting", "not approved"));
+      if (approved) createSession.mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+      approveAgentHooks.mockResolvedValueOnce(approved ? null : "Confirm your passphrase, then allow again.");
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await launch();
+      expect((await screen.findByTestId("create-failure")).textContent).toContain("Allow agent hooks to launch");
+      fireEvent.click(screen.getByTestId("create-failure-allow_hooks"));
+      await waitFor(() => expect(approveAgentHooks).toHaveBeenCalledOnce());
+      await act(async () => {});
+      expect(createSession).toHaveBeenCalledTimes(launches);
+    },
+  );
+
+  it.each([
+    ["a second click", 2],
+    ["closing", 1],
+    ["an edit", 1],
+  ])(
+    "Allow and launch approves once, and with %s during the approval sends %i creates in all",
+    async (during, creates) => {
+      createSession.mockResolvedValueOnce(failure("agent_hooks_not_approved", "starting", "not approved"));
+      let approve!: (error: string | null) => void;
+      approveAgentHooks.mockReturnValueOnce(new Promise((r) => (approve = r)));
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await launch();
+      const allow = (await screen.findByTestId("create-failure-allow_hooks")) as HTMLButtonElement;
+      fireEvent.click(allow);
+      await waitFor(() => expect(approveAgentHooks).toHaveBeenCalledOnce());
+      if (during === "a second click") {
+        fireEvent.click(allow);
+        expect(allow.disabled).toBe(true);
+      } else if (during === "closing") cleanup();
+      else fireEvent.click(screen.getByRole("switch", { name: "Yolo mode" }));
+      await act(async () => approve(null));
+      await act(async () => {});
+      expect(approveAgentHooks).toHaveBeenCalledOnce();
+      expect(createSession).toHaveBeenCalledTimes(creates);
+    },
+  );
 
   it("Retry asks the Container runtime again and, still down, makes Launch without Sandbox the way forward", async () => {
     createSession.mockResolvedValueOnce(UNAVAILABLE);

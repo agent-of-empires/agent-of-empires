@@ -91,6 +91,33 @@ pub(super) struct SupervisorSignals {
     pub(super) xpc_service_name: Option<std::ffi::OsString>,
 }
 
+/// Whether reading stdin's terminal won't stop this process with SIGTTIN: it is in the
+/// terminal's foreground process group. False when stdin is no terminal.
+pub(crate) fn stdin_terminal_is_foreground() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::stdin_terminal_is_foreground()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        true
+    }
+}
+
+/// Whether stdin has input, or its end, within `timeout`, so a read then won't block on a
+/// terminal in canonical mode, which hands over whole lines.
+pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::stdin_readable_within(timeout)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = timeout;
+        Ok(true)
+    }
+}
+
 /// The service manager or container init that owns this process, if any, so a
 /// server must stay in the foreground rather than detach from it.
 pub(crate) fn supervisor() -> Option<&'static str> {

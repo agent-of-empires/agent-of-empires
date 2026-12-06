@@ -34,4 +34,4 @@ Today almost every mutating CLI command writes `sessions.json`, tmux, worktrees 
 - Once auto-start lands, ADR 0003's three disk read paths are removed, and a CLI that cannot reach the Daemon hard fails.
 - `require_daemon` stops refusing to spawn; the TUI's confirm-before-start prompt for structured views is replaced by the shared auto-start.
 - `aoe daemon start|stop|status|restart` verbs and launchd/systemd service units are low-priority follow-ups.
-- Running `init` and `hooks approve` against a remote Daemon is left to the remote registry work in #2734.
+- Running `init` and `hooks approve` against a remote Daemon is left to the remote registry work in #2734. The dashboard already approves hooks through the elevated `POST /api/hooks/approve`.
