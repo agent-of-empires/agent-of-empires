@@ -50,7 +50,7 @@ const SCHEMA = [
     widget: { kind: "select", options: ["file", "stdout"].map((v) => ({ value: v, label: v })) },
     restart: true,
     summary:
-      "The console only works when you run aoe serve in a terminal. The terminal app and the background Daemon always use the file.",
+      "The console only works when aoe serve stays in the foreground: with --foreground, or under a service manager or container. The terminal app and the background Daemon always use the file.",
   },
   {
     section: "logging",
