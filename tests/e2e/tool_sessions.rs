@@ -1187,7 +1187,8 @@ done
         Ok((pid, name.to_owned()))
     };
     let resume = h.terminal_resume_sequence();
-    h.send_keys_unfenced("Enter");
+    // Tab attaches tmux; Enter opens live mode.
+    h.send_keys_unfenced("Tab");
     let attached = wait_until(
         Duration::from_secs(10),
         Duration::from_millis(20),
