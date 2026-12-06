@@ -9,12 +9,14 @@ use super::launch::{apply_mode, set_spawn_model};
 use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, ResetSessionOutcome};
+use crate::acp::acp_client::{
+    AcpClient, AcpError, CancelClaim, CancelOutcome, ResetSessionOutcome, StopClaim,
+};
 use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::runner_lifecycle::WorkerPhase;
-use crate::acp::state::Event;
+use crate::acp::state::{Event, TurnIdentity};
 
 impl<S: BroadcastSink> Supervisor<S> {
     /// Wait until the session's worker is installed; false once no resume is
@@ -480,12 +482,25 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
-    /// Cancel the current turn; an already-exited agent has no turn to cancel.
+    /// Cancel the current turn, or only the turn `expect` names. An
+    /// already-exited agent or missing worker has no turn left: `Stale` for a
+    /// named turn; an unconditional cancel is a no-op success when the agent
+    /// exited and `UnknownSession` when there is no worker.
     pub async fn cancel_prompt(
         &self,
         session_id: &str,
+        expect: Option<TurnIdentity>,
+    ) -> Result<CancelOutcome, SupervisorError> {
+        self.cancel_prompt_with_intent(session_id, expect, None)
+            .await
+    }
+
+    pub(crate) async fn cancel_prompt_with_intent(
+        &self,
+        session_id: &str,
+        expect: Option<TurnIdentity>,
         host_prompt_intent: Option<uuid::Uuid>,
-    ) -> Result<(), SupervisorError> {
+    ) -> Result<CancelOutcome, SupervisorError> {
         debug!(target: "acp.supervisor", session = %session_id, "turn cancel requested");
         if let Some(intent) = host_prompt_intent {
             use crate::acp::acp_client::InitialPromptCancellation;
@@ -510,8 +525,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 | InitialPromptCancellation::BeforePublication => {
                     Err(SupervisorError::Superseded(session_id.to_owned()))
                 }
-                InitialPromptCancellation::Pending { seq } => {
-                    self.publish_initial_stopped(
+                InitialPromptCancellation::Pending { seq } => self
+                    .publish_initial_stopped(
                         session_id,
                         Arc::downgrade(&client),
                         epoch,
@@ -519,21 +534,48 @@ impl<S: BroadcastSink> Supervisor<S> {
                         seq,
                     )
                     .await
-                }
+                    .map(|()| CancelOutcome::Requested),
                 InitialPromptCancellation::ConsumerWillSettle
-                | InitialPromptCancellation::Issued => Ok(()),
+                | InitialPromptCancellation::Issued => Ok(CancelOutcome::Requested),
             };
         }
         let client = match self.ready_client(session_id).await {
-            Ok(client) => client,
             Err(SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning)) => {
-                return Ok(())
+                return Ok(if expect.is_some() {
+                    CancelOutcome::Stale
+                } else {
+                    CancelOutcome::Requested
+                });
             }
-            Err(error) => return Err(error),
+            Err(SupervisorError::UnknownSession(_)) if expect.is_some() => {
+                return Ok(CancelOutcome::Stale);
+            }
+            client => client?,
         };
-        match client.cancel_prompt().await {
-            Ok(()) | Err(AcpError::AgentExited | AcpError::NotRunning) => Ok(()),
+        match client.cancel_prompt(expect).await {
+            Ok(outcome) => Ok(outcome),
+            Err(AcpError::AgentExited) if expect.is_some() => Ok(CancelOutcome::Stale),
+            Err(AcpError::NotRunning) if expect.is_some() && client.turns().current() != expect => {
+                Ok(CancelOutcome::Stale)
+            }
+            Err(AcpError::AgentExited | AcpError::NotRunning) if expect.is_none() => {
+                Ok(CancelOutcome::Requested)
+            }
             Err(e) => Err(SupervisorError::Acp(e)),
+        }
+    }
+
+    /// Claim the live turn `expected` for a stop. A session with no worker has
+    /// no turn left, so the claim is `Stale`. The returned guard releases a
+    /// `Proceed` claim unless the stop calls `keep` on it.
+    pub async fn claim_stop(
+        &self,
+        session_id: &str,
+        expected: TurnIdentity,
+    ) -> (CancelClaim, StopClaim) {
+        match self.client_for_session(session_id).await {
+            Ok(client) => client.turns().claim_stop(expected),
+            Err(_) => (CancelClaim::Stale, StopClaim::default()),
         }
     }
 
@@ -780,6 +822,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_without_a_worker_is_stale_only_when_a_turn_is_named() {
+        let sup = Supervisor::new(VecSink::new());
+        let named = TurnIdentity {
+            generation: 1,
+            ordinal: 1,
+        };
+        assert!(matches!(
+            sup.cancel_prompt("s-gone", Some(named)).await,
+            Ok(CancelOutcome::Stale)
+        ));
+        assert!(matches!(
+            sup.cancel_prompt("s-gone", None).await,
+            Err(SupervisorError::UnknownSession(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn requests_racing_a_force_stop_teardown_are_not_faults() {
         let sup = Supervisor::new(VecSink::new());
         sup.test_install_handle(
@@ -791,8 +850,22 @@ mod tests {
         .await;
 
         assert!(
-            sup.cancel_prompt("s-3401", None).await.is_ok(),
-            "the turn a cancel would have ended is already over"
+            matches!(
+                sup.cancel_prompt("s-3401", None).await,
+                Ok(CancelOutcome::Requested)
+            ),
+            "an unconditional cancel never reports a stale target"
+        );
+        let named = TurnIdentity {
+            generation: 1,
+            ordinal: 1,
+        };
+        assert!(
+            matches!(
+                sup.cancel_prompt("s-3401", Some(named)).await,
+                Ok(CancelOutcome::Stale)
+            ),
+            "the turn a named cancel would have ended is already over"
         );
         assert!(
             matches!(

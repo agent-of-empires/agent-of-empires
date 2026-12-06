@@ -8,6 +8,9 @@ use crate::daemon::PromptAttachmentRef;
 
 use super::delete::DeleteSessionOutcome;
 use super::reset::ResetSessionOutcome;
+use super::turns::CancelOutcome;
+use super::AcpError;
+use crate::acp::state::TurnIdentity;
 
 /// The actual command lane retains admission across every queue wait.
 pub(super) struct QueuedClientCmd {
@@ -206,7 +209,12 @@ impl From<Vec<ContentBlock>> for PromptInput {
 pub(super) enum ClientCmd {
     Prompt(PromptInput),
     InitialPromptIntent(InitialPromptIntent),
-    Cancel,
+    /// `session/cancel`. With `expect`, only that turn is cancelled; the
+    /// check runs where the cancel executes, before any effect.
+    Cancel {
+        expect: Option<TurnIdentity>,
+        respond_to: oneshot::Sender<Result<CancelOutcome, AcpError>>,
+    },
     CancelInitialPrompt {
         id: uuid::Uuid,
         expected: crate::acp::establishment::NativeOperationCorrelation,

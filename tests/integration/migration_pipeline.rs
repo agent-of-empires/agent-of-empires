@@ -165,8 +165,12 @@ fn load_app_dir(app: &Path) -> Result<serde_json::Value> {
         let (rows, groups) = Storage::new_unwatched(profile)?.load_with_groups()?;
         profiles.insert(profile.into(), json!({"rows": rows, "groups": groups}));
     }
-    let store = EventStore::open(&app.join("acp_events.db"), 500)?;
-    let events = store.replay_from(STRUCTURED_SESSION, 0);
+    let store = EventStore::open(&app.join("acp_events.db"), 500, Default::default())?;
+    let events: Vec<_> = store
+        .replay_from(STRUCTURED_SESSION, 0)?
+        .into_iter()
+        .map(|row| json!({"seq": row.seq, "event": row.event}))
+        .collect();
     let conn = rusqlite::Connection::open(app.join("acp_events.db"))?;
     let limits: Vec<(String, i64, bool)> = conn
         .prepare("SELECT window_kind, limited_until_ms, estimated FROM acp_account_limits ORDER BY window_kind")?

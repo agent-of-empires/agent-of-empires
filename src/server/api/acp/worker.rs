@@ -1299,9 +1299,24 @@ async fn validate_restart_agent(
     Ok(())
 }
 
+async fn begin_stop_effects(
+    state: &AppState,
+    id: &str,
+) -> crate::acp::supervisor::StopRequestGuard {
+    let request = state
+        .acp_supervisor
+        .begin_stop_request(id, "user_stopped", None, false)
+        .await;
+    state.acp_supervisor.cancel_restart_request(id).await;
+    request
+}
+
+/// Stop the structured worker. `?if_turn_seq=n` stops only while the turn that
+/// began at event `n` is still running; otherwise it is a 409 `stale_target`.
 pub async fn shutdown_acp(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::extract::Query(condition): axum::extract::Query<TurnCondition>,
 ) -> impl IntoResponse {
     if let Some(resp) = read_only_block(&state) {
         return resp;
@@ -1334,17 +1349,46 @@ pub async fn shutdown_acp(
             if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            let stop_request = state
-                .acp_supervisor
-                .begin_stop_request(&id, "user_stopped", None, false)
-                .await;
-            let cancelled_target = stop_request.cancelled_target();
-            state.acp_supervisor.cancel_restart_request(&id).await;
-            let Some(_submission) = state
-                .session_service
-                .prompt_submission_for_session(&id)
-                .await
-            else {
+            // A conditional stop claims its turn under the submission guard, as
+            // `POST /stop` does, so a named cancel that holds the guard is never
+            // answered `cancelling` by a claim that may yet be refused.
+            let conditional = condition.if_turn_seq.is_some();
+            let held = if conditional {
+                let Some(held) = state
+                    .session_service
+                    .prompt_submission_for_session(&id)
+                    .await
+                else {
+                    return session_not_found();
+                };
+                Some(held)
+            } else {
+                None
+            };
+            let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
+                Ok(claim) => claim,
+                Err(resp) => return resp,
+            };
+            // Cancelling pending launches and restarts cannot be undone. A conditional
+            // stop leaves that to its retirement, which runs after the worker capture
+            // has confirmed the turn, so a refused stop cancels nothing.
+            let (_stop_request, cancelled_target) = if conditional {
+                (None, false)
+            } else {
+                let request = begin_stop_effects(&state, &id).await;
+                let cancelled = request.cancelled_target();
+                (Some(request), cancelled)
+            };
+            let submission = match held {
+                Some(held) => Some(held),
+                None => {
+                    state
+                        .session_service
+                        .prompt_submission_for_session(&id)
+                        .await
+                }
+            };
+            let Some(_submission) = submission else {
                 return if cancelled_target {
                     StatusCode::NO_CONTENT.into_response()
                 } else {
@@ -1363,14 +1407,20 @@ pub async fn shutdown_acp(
             if !instance.is_structured() {
                 return not_structured_response();
             }
+            // A newer turn may have replaced the claimed one.
+            if !stop_claim.holds() {
+                return stale_target_response(&state, &id).await;
+            }
             match crate::server::api::sessions::stop_structured_with_commit(
                 &state,
                 instance.source_profile,
                 &id,
+                stop_claim.probe(),
             )
             .await
             {
                 Ok(()) => {
+                    stop_claim.keep();
                     tracing::info!(
                         target: "session.stop",
                         session = %id,
@@ -2393,9 +2443,13 @@ mod tests {
                     crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record),
                 )
                 .await;
-            let response = shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response();
+            let response = shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .into_response();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             let exit = tokio::time::timeout(std::time::Duration::from_secs(5), runner.wait())
                 .await
@@ -2489,7 +2543,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), gate.arrived).await.unwrap().unwrap();
                 let storage = Storage::open_unwatched("test").unwrap();
                 let expected_status = if retire {
-                    let response = shutdown_acp(State(state.clone()), Path(id.clone())).await.into_response();
+                    let response = shutdown_acp(State(state.clone()), Path(id.clone()), axum::extract::Query(Default::default())).await.into_response();
                     assert_eq!(response.status(), StatusCode::NO_CONTENT);
                     assert!(!crate::acp::runner_lifecycle::SystemProcessControl::default().is_alive(original));
                     Status::Stopped
@@ -2583,9 +2637,13 @@ mod tests {
             let request_state = state.clone();
             let id = row.id.clone();
             let request = tokio::spawn(async move {
-                shutdown_acp(State(request_state), Path(id))
-                    .await
-                    .into_response()
+                shutdown_acp(
+                    State(request_state),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
             });
             let change = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
                 .await
@@ -2743,10 +2801,14 @@ mod tests {
         row.resume_intent = crate::session::ResumeIntent::Use("retained-explicit-resume".into());
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let stopped = Storage::open_unwatched("default")
@@ -2795,7 +2857,13 @@ mod tests {
             let owner = state.clone();
             let id = row.id.clone();
             stopping = Some(tokio::spawn(async move {
-                shutdown_acp(State(owner), Path(id)).await.into_response()
+                shutdown_acp(
+                    State(owner),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
             }));
             tokio::time::timeout_at(deadline, lease.cancellation().cancelled())
                 .await
@@ -2851,10 +2919,14 @@ mod tests {
         row.status = Status::Running;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let observed = Storage::open_unwatched("default")
@@ -2863,10 +2935,14 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let newer = Storage::open_unwatched("default")
@@ -3057,17 +3133,25 @@ mod tests {
         row.status = Status::Running;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::CONFLICT
         );
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path("missing-stop-target".into()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path("missing-stop-target".into()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NOT_FOUND
         );
         let retained = Storage::open_unwatched("default")
@@ -3096,10 +3180,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NOT_FOUND
         );
         assert!(!state
@@ -3648,9 +3736,13 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&body).starts_with("restart_in_progress:"));
 
-        let stopped = shutdown_acp(State(Arc::clone(&state)), Path(id.clone()))
-            .await
-            .into_response();
+        let stopped = shutdown_acp(
+            State(Arc::clone(&state)),
+            Path(id.clone()),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
         let restart_response = tokio::time::timeout(std::time::Duration::from_secs(1), restarting)
             .await
@@ -3735,7 +3827,11 @@ mod tests {
 
         let stopped = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            shutdown_acp(State(Arc::clone(&state)), Path(id.clone())),
+            shutdown_acp(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                axum::extract::Query(Default::default()),
+            ),
         )
         .await
         .expect("DELETE cancels launch before waiting on the submission guard")
@@ -3770,9 +3866,13 @@ mod tests {
             code: crate::daemon::ReloadFailureCode::Metadata,
             profiles: Vec::new(),
         };
-        let response = shutdown_acp(State(Arc::clone(&state)), Path(id))
-            .await
-            .into_response();
+        let response = shutdown_acp(
+            State(Arc::clone(&state)),
+            Path(id),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!pending.cancellation().is_cancelled());
     }
@@ -3837,7 +3937,15 @@ mod tests {
         let stopping = {
             let state = Arc::clone(&state);
             let id = id.clone();
-            tokio::spawn(async move { shutdown_acp(State(state), Path(id)).await.into_response() })
+            tokio::spawn(async move {
+                shutdown_acp(
+                    State(state),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
+            })
         };
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(1), claims.recv())
@@ -4030,10 +4138,14 @@ mod tests {
         assert!(commands.lock().unwrap().contains(&"shutdown"));
 
         assert_eq!(
-            shutdown_acp(State(Arc::clone(&state)), Path(id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let restart_response = tokio::time::timeout(std::time::Duration::from_secs(1), restarting)
@@ -5016,6 +5128,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         inst.source_profile = "default".to_string();
         let id = inst.id.clone();
@@ -5126,6 +5239,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let id = inst.id.clone();
         let state = seeded_state(inst).await;
@@ -5265,6 +5379,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             inst
         };
@@ -5374,6 +5489,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             let id = inst.id.clone();
             let state = seeded_state(inst).await;
@@ -5486,6 +5602,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             let id = inst.id.clone();
             let state = seeded_state(inst).await;
@@ -5573,6 +5690,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let id = inst.id.clone();
         let state = seeded_state(inst).await;
@@ -5648,6 +5766,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let id = inst.id.clone();
         let state = seeded_state(inst).await;

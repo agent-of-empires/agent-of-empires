@@ -2191,11 +2191,15 @@ Resolve a pending approval (default: allow). Use --always for a session-scoped a
 
 Cancel the in-flight prompt for an agent session
 
-**Usage:** `aoe acp cancel <SESSION>`
+**Usage:** `aoe acp cancel [OPTIONS] <SESSION>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Acp session id
+
+###### **Options:**
+
+* `--if-turn-seq <SEQ>` — Cancel only if the turn that began at this event seq is still running (the `turn_seq` of the session state); otherwise exit nonzero and change nothing. The Daemon checks the turn before it forwards the cancel, so a turn that ends and is replaced during that write can still receive it
 
 
 

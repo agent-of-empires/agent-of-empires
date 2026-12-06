@@ -33,7 +33,7 @@ use super::{
     lock_recover, BroadcastSink, ChannelSink, Launcher, ResumeKind, ResumeReservation,
     SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, SpawnConfig, TestRunner};
+use crate::acp::acp_client::{AcpClient, SpawnConfig, TestRunner, TurnTracker};
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::EventStore;
@@ -193,6 +193,25 @@ impl<S: BroadcastSink> Supervisor<S> {
         respawn.epoch()
     }
 
+    /// The turn tracker of an installed fake worker.
+    pub(crate) async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
+        let client = self
+            .client_for_session(session_id)
+            .await
+            .expect("worker installed");
+        Arc::clone(client.turns())
+    }
+
+    /// A fake worker whose runner write fails for every named cancel.
+    pub(crate) async fn test_insert_worker_cancel_write_fails(
+        &self,
+        row: &crate::session::Instance,
+    ) {
+        let (client, _tx) =
+            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{}", row.id)));
+        self.test_install_native_fixture(row, client).await;
+    }
+
     /// A fake worker whose command loop records every command it receives.
     pub(crate) async fn test_insert_worker_cmd_recording(
         &self,
@@ -224,12 +243,16 @@ impl<S: BroadcastSink> Supervisor<S> {
             AcpSessionId(format!("acp-{}", row.id)),
             Arc::clone(&prompts),
         );
+        self.test_install_native_fixture(row, client).await;
+        prompts
+    }
+
+    async fn test_install_native_fixture(&self, row: &crate::session::Instance, client: AcpClient) {
         client.test_observe_native_ready();
         let lease = self
             .test_install_handle(&row.id, client, WorkerKind::Stdio, None)
             .await;
         self.test_bind_native_scope(&lease, row);
-        prompts
     }
 
     pub(crate) async fn test_install_attached(&self, session_id: &str, identity: RunnerIdentity) {
@@ -618,6 +641,7 @@ pub(super) fn sandbox_info() -> crate::session::SandboxInfo {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     }
 }
 

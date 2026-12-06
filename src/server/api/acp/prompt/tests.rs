@@ -32,6 +32,17 @@ async fn seed_native_row(state: &Arc<AppState>) {
     crate::server::test_support::refresh_canonical_metadata_for_test(state).await;
 }
 
+async fn bind_turn_fixture(state: &AppState, id: &str) {
+    let supervisor = &state.acp_supervisor;
+    let lease = supervisor.running_lease(id).expect("fixture installed");
+    let instances = state.instances.read().await;
+    let row = instances
+        .iter()
+        .find(|row| row.id == id)
+        .expect("fixture row");
+    supervisor.test_bind_native_scope(&lease, row);
+}
+
 async fn structured_state(id: &str, idle: bool) -> Arc<AppState> {
     let state =
         crate::server::test_support::build_test_app_state(vec![structured_instance(id, idle)]);
@@ -588,6 +599,430 @@ async fn cancel_waits_for_an_in_flight_prompt_submission() {
     tokio::time::timeout(Duration::from_secs(10), cancel)
         .await
         .expect("cancel must finish once the guard drops");
+}
+
+/// A session whose log holds a running turn that began at seq 2.
+async fn state_with_live_turn(id: &str) -> Arc<AppState> {
+    state_with_turn(id, 1, 7).await
+}
+
+async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppState> {
+    let state = structured_state(id, false).await;
+    seed_turn(&state, id, generation, ordinal);
+    state
+}
+
+fn seed_turn(state: &AppState, id: &str, generation: u64, ordinal: u64) {
+    crate::acp::event_store::test_support::record_projection(
+        &state.acp_event_store,
+        id,
+        1,
+        [
+            Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                text: "go".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                synthesized: false,
+                origin_plugin: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
+            },
+            Event::TurnStarted {
+                generation,
+                ordinal,
+            },
+        ],
+    );
+}
+
+async fn json_body(response: Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn if_turn_seq(seq: u64) -> axum::body::Bytes {
+    serde_json::to_vec(&serde_json::json!({ "if_turn_seq": seq }))
+        .unwrap()
+        .into()
+}
+
+/// A cancel or stop naming a turn that is not the live one is a 409
+/// `stale_target` that reaches nothing: no worker is asked and no event lands.
+#[tokio::test]
+async fn conditional_cancel_and_stop_refuse_a_turn_that_is_not_live() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stale-target".to_string();
+    let state = state_with_live_turn(&id).await;
+    let before = state.acp_event_store.highest_seq(&id).unwrap();
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+            .await
+            .into_response(),
+        acp_cancel_turn(State(state.clone()), Path((id.clone(), 1)))
+            .await
+            .into_response(),
+        crate::server::api::stop_session(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+            .await
+            .into_response(),
+        shutdown_acp(
+            State(state.clone()),
+            Path(id.clone()),
+            axum::extract::Query(super::TurnCondition {
+                if_turn_seq: Some(1),
+            }),
+        )
+        .await
+        .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            crate::daemon::ApiErrorCode::StaleTarget.as_str()
+        );
+        let body = json_body(response).await;
+        assert_eq!(body["error"], "stale_target");
+        assert_eq!(body["turn_seq"], 2);
+        assert_eq!(body["highest_seq"], before);
+    }
+    assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), before);
+    assert!(!published(&state, &id, |e| matches!(
+        e,
+        Event::CancelRequested { .. }
+    )));
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stale stop leaves a pending restart alone"
+    );
+}
+
+/// A stop that fails or is dropped releases its claim, so a later conditional
+/// cancel of the same turn still reaches the agent.
+#[tokio::test]
+async fn a_stop_that_did_not_land_releases_its_turn_claim() {
+    use crate::acp::acp_client::CancelClaim;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-released-claim".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    bind_turn_fixture(&state, &id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    seed_turn(&state, &id, live.generation, live.ordinal);
+
+    let claim = super::claim_turn_for_stop(&state, &id, Some(2))
+        .await
+        .unwrap_or_else(|_| panic!("the live turn is claimable"));
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::InProgress);
+    drop(claim);
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::Proceed);
+
+    let kept = super::claim_turn_for_stop(&state, &id, Some(2))
+        .await
+        .unwrap_or_else(|_| panic!("a cancelling turn is still claimable"));
+    kept.keep();
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::InProgress);
+}
+
+/// A turn that ends while a conditional stop waits for the submission guard
+/// still refuses with a 409, and the stop has cancelled no pending restart.
+#[tokio::test]
+async fn a_conditional_stop_cancels_nothing_when_its_turn_ends_during_the_submission_wait() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-submission-wait".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    bind_turn_fixture(&state, &id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+    let submission = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+        .expect("seeded session must admit a submission");
+    let mut claims = state.session_service.watch_submission_claims();
+
+    let stop = tokio::spawn(shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    ));
+    // The stop claimed its turn before it queued for the submission guard.
+    let reached = tokio::time::timeout(Duration::from_secs(10), claims.recv())
+        .await
+        .expect("the stop reaches the submission claim");
+    assert_eq!(reached.as_deref(), Some(id.as_str()));
+    turns.begin_for_test();
+    drop(submission);
+
+    let response = tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the stop finishes once the guard drops")
+        .unwrap()
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stale stop leaves a pending restart alone"
+    );
+}
+
+/// A conditional stop queued for the submission guard has not claimed its turn,
+/// so a named cancel of that turn is not answered `cancelling` by a stop that
+/// may yet be refused, and the refused stop restores the phase it found.
+#[tokio::test]
+async fn a_conditional_stop_claims_its_turn_only_under_the_submission_guard() {
+    use crate::acp::acp_client::CancelClaim;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-claim-order".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    bind_turn_fixture(&state, &id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let submission = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+        .expect("seeded session must admit a submission");
+    let mut claims = state.session_service.watch_submission_claims();
+
+    let stop = tokio::spawn(shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    ));
+    let reached = tokio::time::timeout(Duration::from_secs(10), claims.recv())
+        .await
+        .expect("the stop reaches the submission claim");
+    assert_eq!(reached.as_deref(), Some(id.as_str()));
+    // The cancel that holds the guard is not shadowed by the queued stop.
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::Proceed);
+    drop(submission);
+
+    // The fake worker has no lease, so the capture refuses the stop.
+    let response = tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the stop finishes once the guard drops")
+        .unwrap()
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        turns.is_cancelling(live),
+        "a refused stop restores the phase the cancel left, not Stopping"
+    );
+}
+
+/// A turn the claim accepts but the captured worker does not own is refused at
+/// the capture, and the stop has cancelled no pending restart by then.
+#[tokio::test]
+async fn a_conditional_stop_refused_at_the_worker_capture_cancels_nothing() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-capture".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    bind_turn_fixture(&state, &id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+
+    // The claim holds, but the fake worker has no lease, so the capture refuses.
+    let response = shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::StaleTarget.as_str()
+    );
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stop refused at the capture leaves a pending restart alone"
+    );
+}
+
+/// A turn that already ended leaves no token to match.
+#[tokio::test]
+async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-ended-turn".to_string();
+    let state = state_with_live_turn(&id).await;
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            3,
+            &Event::Stopped {
+                reason: "end_turn".into(),
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let response = acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(2))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = json_body(response).await;
+    assert_eq!(body["turn_seq"], serde_json::Value::Null);
+    assert_eq!(body["highest_seq"], 3);
+}
+
+/// With no worker, a matching token passes the gate and the supervisor answers
+/// it as a stale target; an unconditional cancel is a 404. A body that is not
+/// JSON is a 400.
+#[tokio::test]
+async fn cancel_body_is_optional_and_a_matching_token_passes_the_gate() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-cancel-body".to_string();
+    let state = state_with_live_turn(&id).await;
+    for (body, expected) in [
+        (axum::body::Bytes::new(), StatusCode::NOT_FOUND),
+        (axum::body::Bytes::from_static(b"{}"), StatusCode::NOT_FOUND),
+        (if_turn_seq(2), StatusCode::CONFLICT),
+    ] {
+        let response = acp_cancel(State(state.clone()), Path(id.clone()), body)
+            .await
+            .into_response();
+        assert_eq!(response.status(), expected);
+    }
+    let response = acp_cancel(
+        State(state.clone()),
+        Path(id),
+        axum::body::Bytes::from_static(b"not json"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A named cancel whose runner write fails is a retryable 503, never the 409
+/// that says the turn is gone: the turn is still live.
+#[tokio::test]
+async fn a_named_cancel_whose_runner_write_fails_is_a_503_not_a_stale_target() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-cancel-write-fails".to_string();
+    let state = established_prompt_state(&id).await;
+    state
+        .acp_supervisor
+        .test_insert_worker_cancel_write_fails(&state.instances.read().await[0])
+        .await;
+    let live = state.acp_supervisor.test_turns(&id).await.begin_for_test();
+    seed_turn(&state, &id, live.generation, live.ordinal);
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(2))
+            .await
+            .into_response(),
+        acp_cancel_turn(State(state.clone()), Path((id.clone(), 2)))
+            .await
+            .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).starts_with("worker_not_ready"),
+            "{body:?}"
+        );
+    }
+}
+
+/// A misspelled condition is refused, never downgraded to an unconditional
+/// cancel or stop of whichever turn is live.
+#[tokio::test]
+async fn a_misspelled_turn_condition_is_refused_and_leaves_the_turn_live() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-misspelled-condition".to_string();
+    let state = state_with_live_turn(&id).await;
+    let before = state.acp_event_store.highest_seq(&id).unwrap();
+    let body = || axum::body::Bytes::from_static(br#"{"ifTurnSeq":2}"#);
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), body())
+            .await
+            .into_response(),
+        crate::server::api::stop_session(State(state.clone()), Path(id.clone()), body())
+            .await
+            .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let uri: axum::http::Uri = "/acp?ifTurnSeq=2".parse().unwrap();
+    assert!(axum::extract::Query::<super::TurnCondition>::try_from_uri(&uri).is_err());
+    assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), before);
+    assert_eq!(
+        state
+            .session_service
+            .fold_control_state(&id)
+            .await
+            .unwrap()
+            .turn_seq,
+        Some(2)
+    );
 }
 
 /// #3859: both turn-starting handlers claim the submission guard before they

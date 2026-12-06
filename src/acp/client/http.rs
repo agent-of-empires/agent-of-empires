@@ -119,6 +119,8 @@ pub enum HttpError {
     Transport,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
+    #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
+    NamedCancelNotFound(String),
     #[error("approval already resolved")]
     ApprovalGone,
     #[error("daemon is read-only (started with --read-only); request refused")]
@@ -127,12 +129,26 @@ pub enum HttpError {
     LocalPluginSourceRequired,
     #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host")]
     PluginPreviewFailed,
+    #[error("plugin id uses a reserved namespace (aoe.* / agent-of-empires.*) and is not featured-verified; only a featured-verified plugin may claim one")]
+    PluginReservedNamespace,
+    #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it")]
+    PluginVersionUnpinned,
+    #[error("plugin source tree does not match its pinned featured release; the release may have been replaced")]
+    PluginTreeHashMismatch,
     #[error("another plugin operation is running; wait for its outcome and inspect the plugin state before submitting again")]
     PluginJobActive,
     #[error("plugin is already installed; run `aoe plugin update <id>` or `aoe plugin uninstall <id>` on the same Daemon endpoint")]
     PluginAlreadyInstalled,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
+    #[error(
+        "that turn is no longer running (current turn_seq: {}, highest_seq: {highest_seq}); nothing was changed",
+        turn_seq.map_or_else(|| "none".to_string(), |s| s.to_string())
+    )]
+    StaleTarget {
+        turn_seq: Option<u64>,
+        highest_seq: u64,
+    },
     #[error("reviving the session is required to accept this prompt; retry without --no-revive")]
     RevivalRequired,
     #[error("Auto-name skipped: the session changed or no title could be applied")]
@@ -666,24 +682,70 @@ impl HttpClient {
         serde_json::from_str(&text).map_err(|_| HttpError::Transport)
     }
 
-    /// `POST /api/sessions/{id}/acp/cancel`.
-    pub async fn cancel(
+    pub async fn cancel_host_prompt(
         &self,
         session_id: &str,
         host_prompt_intent: Option<uuid::Uuid>,
-    ) -> Result<(), HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/acp/cancel",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
+    ) -> Result<String, HttpError> {
+        self.cancel_with_intent(session_id, None, host_prompt_intent)
+            .await
+    }
+
+    /// `POST /api/sessions/{id}/acp/cancel`. With `if_turn_seq` the cancel
+    /// applies only while that turn is live, else [`HttpError::StaleTarget`].
+    /// Returns the daemon's disposition, `requested` when it names none.
+    pub async fn cancel(
+        &self,
+        session_id: &str,
+        if_turn_seq: Option<u64>,
+    ) -> Result<String, HttpError> {
+        self.cancel_with_intent(session_id, if_turn_seq, None).await
+    }
+
+    async fn cancel_with_intent(
+        &self,
+        session_id: &str,
+        if_turn_seq: Option<u64>,
+        host_prompt_intent: Option<uuid::Uuid>,
+    ) -> Result<String, HttpError> {
+        // A named cancel has its own route: a Daemon that predates it answers 404
+        // instead of cancelling whatever turn is live.
+        let url = match if_turn_seq {
+            Some(seq) => format!(
+                "{}/api/sessions/{}/acp/cancel/{seq}",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            ),
+            None => format!(
+                "{}/api/sessions/{}/acp/cancel",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            ),
+        };
         let mut request = self.http.post(&url);
         if let Some(id) = host_prompt_intent {
             request = request.json(&serde_json::json!({"host_prompt_intent": id}));
         }
         let res = self.execute(request).await?;
-        check_status(res, session_id)?;
-        Ok(())
+        if res.status() == StatusCode::CONFLICT
+            && crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
+                == Some(crate::daemon::ApiErrorCode::StaleTarget)
+        {
+            let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
+            return Err(HttpError::StaleTarget {
+                turn_seq: body["turn_seq"].as_u64(),
+                highest_seq: body["highest_seq"].as_u64().unwrap_or(0),
+            });
+        }
+        if if_turn_seq.is_some() && res.status() == StatusCode::NOT_FOUND {
+            return Err(HttpError::NamedCancelNotFound(session_id.to_owned()));
+        }
+        let res = check_status(res, session_id)?;
+        let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
+        Ok(body["disposition"]
+            .as_str()
+            .unwrap_or("requested")
+            .to_owned())
     }
 
     /// `POST /api/sessions/{id}/acp/spawn`: start the worker, resuming the stored conversation.
@@ -1459,6 +1521,9 @@ fn classify_code(
         (_, Some(ApiErrorCode::ReadOnly)) => HttpError::ReadOnly,
         (_, Some(ApiErrorCode::LocalPluginSourceRequired)) => HttpError::LocalPluginSourceRequired,
         (_, Some(ApiErrorCode::PluginPreviewFailed)) => HttpError::PluginPreviewFailed,
+        (_, Some(ApiErrorCode::PluginReservedNamespace)) => HttpError::PluginReservedNamespace,
+        (_, Some(ApiErrorCode::PluginVersionUnpinned)) => HttpError::PluginVersionUnpinned,
+        (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
@@ -1484,6 +1549,73 @@ mod tests {
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
+    }
+
+    /// A named cancel goes to its own route, never the unconditional one, so a
+    /// Daemon without it cannot cancel the wrong turn; a stale turn maps to its
+    /// own error.
+    #[tokio::test]
+    async fn named_cancel_uses_its_own_route_and_maps_stale_target() {
+        use axum::{
+            extract::Path, http::StatusCode, response::IntoResponse, routing::post, Router,
+        };
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (plain, named) = (paths.clone(), paths.clone());
+        let app = Router::new()
+            .route(
+                "/api/sessions/{id}/acp/cancel",
+                post(move || async move {
+                    plain.lock().unwrap().push("plain".into());
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(serde_json::json!({"disposition": "cancelling"})),
+                    )
+                }),
+            )
+            .route(
+                "/api/sessions/{id}/acp/cancel/{seq}",
+                post(move |Path((_, seq)): Path<(String, u64)>| async move {
+                    named.lock().unwrap().push(format!("named {seq}"));
+                    (
+                        StatusCode::CONFLICT,
+                        [("aoe-error-code", "stale_target")],
+                        axum::Json(serde_json::json!({
+                            "error": "stale_target", "turn_seq": 9, "highest_seq": 12
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("cancel-token"))).unwrap();
+
+        assert_eq!(client.cancel("abc", None).await.unwrap(), "cancelling");
+        let stale = client.cancel("abc", Some(4)).await.unwrap_err();
+        assert!(matches!(
+            stale,
+            HttpError::StaleTarget {
+                turn_seq: Some(9),
+                highest_seq: 12
+            }
+        ));
+        assert_eq!(*paths.lock().unwrap(), ["plain", "named 4"]);
+
+        // A daemon without the named route answers 404; that is not "no such session".
+        let older = Router::new().route(
+            "/api/sessions/{id}/acp/cancel",
+            post(|| async { StatusCode::ACCEPTED }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let older_server = tokio::spawn(async move { axum::serve(listener, older).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("cancel-token"))).unwrap();
+        let missing = client.cancel("abc", Some(4)).await.unwrap_err();
+        assert!(matches!(missing, HttpError::NamedCancelNotFound(_)));
+        assert!(missing.to_string().contains("aoe serve --restart"));
+        older_server.abort();
+        server.abort();
     }
 
     #[tokio::test]
@@ -2657,6 +2789,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, code) in [
             (502, "preview_failed"),
+            (502, "plugin_reserved_namespace"),
+            (502, "plugin_version_unpinned"),
+            (502, "plugin_tree_hash_mismatch"),
             (409, "plugin_job_active"),
             (409, "plugin_already_installed"),
             (502, "plugin_already_installed"),
@@ -2701,6 +2836,17 @@ mod tests {
                 | (409, "plugin_already_installed", HttpError::PluginAlreadyInstalled) => {}
                 (502, "plugin_already_installed", HttpError::Server { body, .. }) => {
                     assert!(body.is_empty());
+                }
+                // Each refusal keeps its own reason, so the Client never falls
+                // back to the generic "check GitHub access" preview hint.
+                (502, "plugin_reserved_namespace", HttpError::PluginReservedNamespace) => {
+                    assert!(error.to_string().contains("reserved namespace"));
+                }
+                (502, "plugin_version_unpinned", HttpError::PluginVersionUnpinned) => {
+                    assert!(error.to_string().contains("not pinned"));
+                }
+                (502, "plugin_tree_hash_mismatch", HttpError::PluginTreeHashMismatch) => {
+                    assert!(error.to_string().contains("does not match its pinned"));
                 }
                 other => panic!("unexpected refusal classification: {other:?}"),
             }

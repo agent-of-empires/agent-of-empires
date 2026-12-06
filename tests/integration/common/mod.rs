@@ -18,16 +18,6 @@ pub fn tmux_socket() -> PathBuf {
     path
 }
 
-/// `Ok(())` when the structured view shim can be spawned; otherwise a reason
-/// callers print before skipping. Panics instead under `AOE_REQUIRE_TOOLS=1`.
-pub fn shim_ready() -> Result<(), String> {
-    let ready = shim_check();
-    if let Err(reason) = &ready {
-        agent_of_empires::test_require::fail_if_required(reason);
-    }
-    ready
-}
-
 /// Point `HOME` (and `XDG_CONFIG_HOME`) at a fresh temp dir; drop the guard to
 /// restore. `set_var` is not thread-safe, so callers must be `#[serial]`.
 ///

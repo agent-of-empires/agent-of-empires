@@ -72,4 +72,5 @@ export const ACP_EVENT_TAGS: Record<AcpEventTag, true> = {
   WorkflowRunStarted: true,
   WorkflowRunProgress: true,
   WorkflowRunFinished: true,
+  TurnStarted: true,
 };

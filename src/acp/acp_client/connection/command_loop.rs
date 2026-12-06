@@ -28,6 +28,7 @@ use crate::acp::acp_client::config_options::{
 };
 use crate::acp::acp_client::control::DaemonControlClient;
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
+use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::errors::{acp_internal_error, public_error_message};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
@@ -35,6 +36,7 @@ use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
 use crate::acp::acp_client::session_identity::{spawn_native_request, OrderedRequestResult};
+use crate::acp::acp_client::turns::CancelOutcome;
 use crate::acp::establishment::{
     EstablishmentTarget, NativeEstablishmentReceipt, NativeOperationCorrelation,
     NativeRequestContext, NativeRequestScope,
@@ -228,6 +230,13 @@ pub(super) fn require_operation(
     }
     Ok(())
 }
+/// A named cancel whose control write failed: the turn is still live, so the
+/// caller is told the worker is not ready, never that the turn is gone.
+pub(super) fn control_write_failed(error: &agent_client_protocol::Error) -> AcpError {
+    warn!(target: "acp.protocol", %error, "named session/cancel was not written to the runner");
+    AcpError::NotRunning
+}
+
 impl Session {
     pub(super) async fn send_cancel(
         &self,
@@ -454,8 +463,10 @@ impl Session {
             ClientCmd::CancelChild { respond_to, .. } => {
                 let _ = respond_to.send(false);
             }
+            ClientCmd::Cancel { respond_to, .. } => {
+                let _ = respond_to.send(Err(AcpError::NotRunning));
+            }
             ClientCmd::Prompt(_)
-            | ClientCmd::Cancel
             | ClientCmd::InitialPromptIntent(_)
             | ClientCmd::CancelInitialPrompt { .. }
             | ClientCmd::SetMode(_)
@@ -573,6 +584,7 @@ impl Session {
                         }
                     } => {
                         let grace = cancel_grace.expect("armed cancellation deadline");
+                        let owner = shared.turns.current();
                         let publication = shared.state.publication.lock().await;
                         if shared.terminal_claim.current_turn() != grace.turn
                             || shared.terminal_claim.claimed()
@@ -609,6 +621,7 @@ impl Session {
                         }
                         drop(publication);
                         if published {
+                            shared.turns.end(owner);
                             break;
                         }
                         continue;
@@ -701,27 +714,39 @@ impl Session {
                         };
                     let _ = respond_to.send(sent);
                 }
-                ClientCmd::Cancel => {
+                ClientCmd::Cancel { expect, respond_to } => {
                     if let Err(error) =
                         require_operation(&scope, correlation, self.control.is_some())
                     {
-                        debug!(target: "acp.protocol", %error, "cancel not issued");
+                        let _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
-                    let adopted = self.shared.adopted_turn_active.load(Ordering::Acquire)
-                        && self.shared.prompt_in_flight.load(Ordering::Acquire);
-                    let grace = if adopted {
-                        let turn = self.shared.terminal_claim.current_turn();
+                    if expect.is_some() && shared.terminal_claim.claimed() {
+                        let _ = respond_to.send(Ok(CancelOutcome::Stale));
+                        continue;
+                    }
+                    if let Some(outcome) = shared.turns.begin_cancel(expect).refusal() {
+                        let _ = respond_to.send(Ok(outcome));
+                        continue;
+                    }
+                    let claimed = shared.turns.current();
+                    let adopted = shared.adopted_turn_active.load(Ordering::Acquire)
+                        && shared.prompt_in_flight.load(Ordering::Acquire);
+                    let turn = shared.terminal_claim.current_turn();
+                    let mut grace = None;
+                    if adopted && expect.is_none() {
                         match self.request_cancel(&scope, turn).await {
-                            Ok(grace) => Some(grace),
+                            Ok(armed) => grace = Some(armed),
                             Err(_) => continue,
                         }
-                    } else {
-                        None
-                    };
+                    }
                     if let Err(error) = self.send_cancel(scope.clone()).await {
-                        warn!(target: "acp.protocol", %error, "idle cancel failed");
+                        shared.turns.release_cancel(claimed);
+                        let _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
+                    }
+                    if adopted && expect.is_some() && shared.turns.current() == claimed {
+                        grace = self.request_cancel(&scope, turn).await.ok();
                     }
                     if let Some((deadline, newly_armed)) = grace {
                         if newly_armed {
@@ -742,11 +767,13 @@ impl Session {
                             )
                             .await;
                         }
+                        let _ = respond_to.send(Ok(CancelOutcome::Requested));
                         continue;
                     }
-                    if self.stand_down_idle_completion(&scope) {
+                    if shared.turns.current() == claimed && self.stand_down_idle_completion(&scope)
+                    {
                         let sender = scoped_sender(&self.shared, self.control.is_some(), &scope);
-                        publish_scoped(
+                        if publish_scoped(
                             &self.shared,
                             self.control.is_some(),
                             &scope,
@@ -756,8 +783,12 @@ impl Session {
                             },
                             true,
                         )
-                        .await;
+                        .await
+                        {
+                            shared.turns.end(claimed);
+                        }
                     }
+                    let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
                 ClientCmd::ForceStop => {
                     if require_operation(&scope, correlation, self.control.is_some()).is_err()
@@ -884,6 +915,8 @@ impl Session {
             return false;
         }
         shared.expire_silent_subagents(now_ms()).await;
+        // Before the idle fire resets tracking, after which a new turn may arm.
+        let owner = shared.turns.current();
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
             shared.aoe.leases.working(now_ms()),
@@ -908,14 +941,17 @@ impl Session {
             if !shared.terminal_claim.claim_failed() {
                 return false;
             }
-            shared
+            if shared
                 .emit_while_available([
                     Event::RateLimit { info },
                     Event::Stopped {
                         reason: "rate_limited".into(),
                     },
                 ])
-                .await;
+                .await
+            {
+                shared.turns.end(owner);
+            }
             return true;
         }
         if !shared.terminal_claim.claim() {
@@ -928,11 +964,14 @@ impl Session {
             reason,
             "between-prompt idle watchdog: synthesizing Stopped for completed turn"
         );
-        shared
+        if shared
             .emit_while_available([Event::Stopped {
                 reason: reason.into(),
             }])
-            .await;
+            .await
+        {
+            shared.turns.end(owner);
+        }
         false
     }
 

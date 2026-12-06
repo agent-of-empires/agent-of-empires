@@ -225,7 +225,9 @@ function ModelDropdown({ option, pending, onSelect, lockedReason, modelDefault }
     }
     const items = Array.from(
       menuRef.current?.querySelectorAll<HTMLButtonElement>(
-        '[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]',
+        query.trim()
+          ? '[role="menuitem"]:not(:disabled)'
+          : '[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]',
       ) ?? [],
     );
     const currentIndex = query.trim() ? -1 : items.findIndex((item) => item === currentOptionRef.current);
