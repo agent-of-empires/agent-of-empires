@@ -231,8 +231,20 @@ jobs:
             shasum -a 256 -c "$f"
           done
 
+      # A newer tag may have been published while this run was in flight; do not
+      # move /releases/latest back to an older one.
       - name: Publish release
-        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest="$MAKE_LATEST"
+        run: |
+          set -euo pipefail
+          make_latest="$MAKE_LATEST"
+          if [ "$make_latest" = true ]; then
+            current="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            if [ -n "$current" ] && [ "$current" != "$TAG" ] \
+              && [ "$(printf '%s\n%s\n' "$current" "$TAG" | sort -V | tail -1)" = "$current" ]; then
+              make_latest=false
+            fi
+          fi
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest="$make_latest"
 
   publish-clawhub:
     name: Publish to ClawHub
