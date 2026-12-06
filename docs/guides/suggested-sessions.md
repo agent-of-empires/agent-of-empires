@@ -138,7 +138,7 @@ Strict mode moves the letters by Home's rule: a bare letter takes Shift, and a S
 | Space | Space | Mark or unmark the item. Enter then starts every marked item one after another; a failure does not stop the rest, and one needing a hooks review stays on its row |
 | `a` | `A` | Turn auto start on or off for the item's kind. Turning it on asks first |
 | `z` | `Z` | Dismiss until its trigger changes, or restore |
-| `X` | `Ctrl+Shift+X` | Dismiss forever, through later triggers. Press it, then Enter to confirm |
+| `X` | `Ctrl+F` | Dismiss forever, through later triggers. Press it, then Enter to confirm |
 | `d` | `D` | Show or hide dismissed items |
 | `t` | `T` | Turn on pre-trust, on a Session blocked on folder trust |
 | `h` | `H` | Show or hide the Suggested row on Home (the **Show in the sidebar** setting). The pane stays open until Esc |

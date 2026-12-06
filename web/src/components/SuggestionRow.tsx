@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import { failureText, lockTitle, STALE_REASON } from "../lib/suggestionPlan";
 import { updateSuggestionPrefs, type SuggestionResult } from "../lib/api";
@@ -265,6 +265,25 @@ function MoreMenu({
   );
 }
 
+/** "Forever" unmounts once the dismissal is permanent. When that button held the
+ * keyboard, `fallback` takes its place; a user who focused elsewhere keeps it. */
+function useForeverHandoff(fallback: RefObject<HTMLButtonElement | null>) {
+  const owed = useRef(false);
+  // After every render, so a fallback the request in flight has disabled takes the
+  // focus once that request lets go of it. The moment to focus arrives with the
+  // request's answer, not with a key or click this component can handle.
+  useEffect(() => {
+    if (!owed.current) return;
+    fallback.current?.focus();
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- focus follows the request's answer
+    if (document.activeElement === fallback.current) owed.current = false;
+  });
+  /** Wrap the button's `onClick`: records whether it is the focused control. */
+  return (event: { currentTarget: Element }) => {
+    owed.current = document.activeElement === event.currentTarget;
+  };
+}
+
 /** Start plus the dismiss (or, for a dismissed item, restore) button. */
 export function SuggestionActions({
   dismissed = false,
@@ -286,6 +305,8 @@ export function SuggestionActions({
 }: ActionsProps) {
   const disabled = busy || readOnly || offline;
   const label = dismissed ? "Restore" : "Dismiss";
+  const restoreRef = useRef<HTMLButtonElement>(null);
+  const rememberForeverFocus = useForeverHandoff(restoreRef);
   if (started && !dismissed) {
     return (
       <>
@@ -349,7 +370,10 @@ export function SuggestionActions({
           type="button"
           aria-label="Dismiss forever"
           title="Dismiss forever, even when its trigger changes"
-          onClick={onDismissForever}
+          onClick={(event) => {
+            rememberForeverFocus(event);
+            onDismissForever();
+          }}
           disabled={disabled}
           className={`${TAP} inline-flex h-8 items-center justify-center rounded-md px-3 text-xs text-text-secondary hover:bg-surface-700/50 disabled:opacity-50`}
         >
@@ -359,6 +383,7 @@ export function SuggestionActions({
       {!readOnly && (
         <button
           type="button"
+          ref={restoreRef}
           aria-label={label}
           title={dismissed ? label : "Dismiss until this trigger changes"}
           onClick={onToggleDismiss}
@@ -460,6 +485,8 @@ export function UndoBar({
   stopLabel?: string;
 }) {
   const [stopped, setStopped] = useState(false);
+  const undoRef = useRef<HTMLButtonElement>(null);
+  const rememberForeverFocus = useForeverHandoff(undoRef);
   return (
     <div className="mt-2 flex w-max max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-surface-800 px-3 py-1.5 text-[13px] text-text-secondary">
       {stopped ? (
@@ -483,7 +510,13 @@ export function UndoBar({
       ) : (
         <>
           <span className="max-w-full truncate">Dismissed &ldquo;{title}&rdquo;.</span>
-          <button type="button" onClick={onUndo} disabled={disabled} className={`${BUTTON_INLINE} flex-none`}>
+          <button
+            type="button"
+            ref={undoRef}
+            onClick={onUndo}
+            disabled={disabled}
+            className={`${BUTTON_INLINE} flex-none`}
+          >
             Undo
           </button>
           {onDismissForever && !permanent && (
@@ -492,7 +525,10 @@ export function UndoBar({
               <button
                 type="button"
                 aria-label="Dismiss forever, even when its trigger changes"
-                onClick={onDismissForever}
+                onClick={(event) => {
+                  rememberForeverFocus(event);
+                  onDismissForever();
+                }}
                 disabled={disabled}
                 className={`${BUTTON_INLINE} flex-none`}
                 title="Dismiss forever, even when its trigger changes"

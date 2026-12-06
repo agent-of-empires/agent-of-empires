@@ -829,11 +829,19 @@ impl SuggestionsView {
         store.failed = Some((key, message));
     }
 
-    /// Ends an ask the user left open, for when the list loses the keys.
-    pub(super) fn clear_forever_pending(&mut self) {
-        if self.forever_pending.take().is_some() {
+    /// Takes an armed permanent dismissal with the notice that asks for its
+    /// Enter, so a key that ends the ask cannot leave the ask's text behind.
+    fn take_forever_pending(&mut self) -> Option<(ItemKey, Option<Origin>, Instant)> {
+        let pending = self.forever_pending.take();
+        if pending.is_some() {
             self.notice = None;
         }
+        pending
+    }
+
+    /// Ends an ask the user left open, for when the list loses the keys.
+    pub(super) fn clear_forever_pending(&mut self) {
+        self.take_forever_pending();
     }
 
     pub(super) fn set_notice(&mut self, message: impl Into<String>) {
@@ -969,9 +977,9 @@ impl SuggestionsView {
             self.help = false;
             return SuggestionsAction::Continue;
         }
-        // Any key but the confirming `X` cancels a permanent dismissal in waiting,
+        // Any key but the confirming Enter cancels a permanent dismissal in waiting,
         // including one this mode does not bind.
-        let forever_pending = self.forever_pending.take();
+        let forever_pending = self.take_forever_pending();
         let Some(code) = self.unstrict(key) else {
             return SuggestionsAction::Continue;
         };
@@ -1206,24 +1214,25 @@ impl SuggestionsView {
             KeyCode::Char(c @ ('E' | 'D' | 'H' | 'R' | 'T' | 'Z' | 'A')) => {
                 Some(KeyCode::Char(c.to_ascii_lowercase()))
             }
-            // `Ctrl+X` dismisses the update bar, so dismiss forever takes the
-            // shifted chord, which arrives as an uppercase char.
-            KeyCode::Char('X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            // `Ctrl+X` dismisses the update bar, and a terminal on the legacy
+            // encoding sends the same byte for `Ctrl+Shift+X`, so dismiss forever
+            // takes `Ctrl+F` instead.
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(KeyCode::Char('X'))
             }
-            KeyCode::Char('x' | 'X') => None,
+            KeyCode::Char('x' | 'X' | 'f' | 'F') => None,
             KeyCode::Char('e' | 'd' | 'h' | 'r' | 't' | 'z' | 'a' | 'N') => None,
             code => Some(code),
         }
     }
 
     /// How a key reads in the current mode: `z` shows as `Z`, `N` and `X` as
-    /// `Ctrl+N` and `Ctrl+Shift+X` in strict mode.
+    /// `Ctrl+N` and `Ctrl+F` in strict mode.
     fn key_label(&self, c: char) -> String {
         match (self.strict, c) {
             (false, c) => c.to_string(),
             (true, 'N') => "Ctrl+N".to_string(),
-            (true, 'X') => "Ctrl+Shift+X".to_string(),
+            (true, 'X') => "Ctrl+F".to_string(),
             (true, c) => c.to_ascii_uppercase().to_string(),
         }
     }
@@ -4463,11 +4472,12 @@ mod tests {
     fn a_key_this_mode_leaves_unbound_cancels_the_confirmation() {
         let (mut view, mut store, requests) = forever_rig(false);
         view.strict = true;
-        let ctrl_x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::CONTROL);
+        let forever = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
         let at = Instant::now();
-        view.handle_key(ctrl_x, None, &mut store, at);
+        view.handle_key(forever, None, &mut store, at);
         assert!(view.forever_pending.is_some());
-        // Bare x is unbound here, so it cancels rather than leaves the ask armed.
+        // Bare x is unbound here, so it cancels rather than leaves the ask armed,
+        // and takes the ask's text with it.
         view.handle_key(
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
             None,
@@ -4475,7 +4485,8 @@ mod tests {
             at + Duration::from_millis(10),
         );
         assert!(view.forever_pending.is_none());
-        view.handle_key(ctrl_x, None, &mut store, at + Duration::from_millis(20));
+        assert!(view.notice.is_none(), "{:?}", view.notice);
+        view.handle_key(forever, None, &mut store, at + Duration::from_millis(20));
         assert!(
             requests.try_recv().is_err(),
             "the confirmation started over"
@@ -4488,24 +4499,34 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_spells_dismiss_forever_with_ctrl_shift_x() {
+    fn strict_mode_spells_dismiss_forever_with_ctrl_f() {
         let mut view = SuggestionsView::empty();
         view.strict = true;
         let code = |code, modifiers| view.unstrict(KeyEvent::new(code, modifiers));
         assert_eq!(
-            code(KeyCode::Char('X'), KeyModifiers::CONTROL),
+            code(KeyCode::Char('f'), KeyModifiers::CONTROL),
             Some(KeyCode::Char('X'))
         );
-        assert_eq!(
-            code(KeyCode::Char('x'), KeyModifiers::CONTROL),
-            None,
-            "Ctrl+X belongs to the update bar"
-        );
+        for x in [
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::CONTROL),
+        ] {
+            assert_eq!(view.unstrict(x), None, "Ctrl+X belongs to the update bar");
+        }
         assert_eq!(code(KeyCode::Char('X'), KeyModifiers::SHIFT), None);
         assert_eq!(
             code(KeyCode::Char('Z'), KeyModifiers::SHIFT),
             Some(KeyCode::Char('z')),
             "a plain shifted letter still dismisses the trigger"
+        );
+        assert_eq!(
+            view.key_label('X'),
+            "Ctrl+F",
+            "the label names a key every terminal can send"
         );
     }
 

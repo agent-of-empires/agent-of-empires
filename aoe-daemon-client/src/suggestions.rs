@@ -327,8 +327,9 @@ impl DaemonClient {
         .await
     }
 
-    /// `POST /api/suggestions/{dismiss,undismiss}`. `scope` is sent on dismiss
-    /// only: undismiss restores the item whichever way it was hidden.
+    /// `POST /api/suggestions/{dismiss,undismiss}`. `scope` is sent only for a
+    /// trigger dismissal: undismiss restores the item whichever way it was hidden,
+    /// and a missing `scope` means a permanent dismissal.
     pub async fn set_suggestion_dismissed(
         &self,
         expected_profile: Option<&str>,
@@ -344,11 +345,11 @@ impl DaemonClient {
             "provider_id": provider_id,
             "id": id,
         });
-        if dismissed {
+        // A permanent dismissal is the default, and an older Daemon rejects a
+        // field it does not know, so `scope` travels only when it says something.
+        if dismissed && scope == DismissScope::Trigger {
             body["scope"] = scope.as_str().into();
-            if scope == DismissScope::Trigger {
-                body["trigger"] = trigger.into();
-            }
+            body["trigger"] = trigger.into();
         }
         self.suggestion_post(&format!("suggestions/{verb}"), body)
             .await

@@ -765,7 +765,7 @@ Suggestions are stored per profile. The routes below list and act on them; only 
 | `POST /api/suggestions/refresh` | none | `{ ok, notified }` |
 | `POST /api/suggestions/checks/run` | none | `{ ok, notified }` |
 | `POST /api/suggestions/push` | `{ title, prompt, reason?, project?, id?, pushed_by? }` | `{ ok, id }`; adds or replaces a built-in `builtin.agent` item. Used by `aoe suggest` and the `suggest_session` MCP tool |
-| `POST /api/suggestions/dismiss` | `{ provider_id, id, scope?: "item" \| "trigger", trigger? }` | `{ ok }`; with `scope: "trigger"`, a `trigger` that no longer matches the stored occurrence fails with 409 `stale_suggestion` |
+| `POST /api/suggestions/dismiss` | `{ provider_id, id, scope?: "item" \| "trigger", trigger? }` | `{ ok }`; an omitted `scope` is `"item"`. When `scope` is `"trigger"` and `trigger` is sent, a value that no longer matches the stored occurrence fails with 409 `stale_suggestion` and stores nothing |
 | `POST /api/suggestions/undismiss` | `{ provider_id, id }` | `{ ok }` |
 | `PATCH /api/suggestions/sources` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }` |
 | `PATCH /api/suggestions/prefs` | any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_enabled }` | `{ ok }` |

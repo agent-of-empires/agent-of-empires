@@ -718,8 +718,14 @@ describe("SuggestionsView", () => {
   it("makes a dismissed row permanent from the dismissed list", async () => {
     dismissSuggestion.mockResolvedValue(ok);
     await open(snapshot({ items: [{ ...item, dismissed: true }] }), { initialDismissed: true });
-    fireEvent.click(await screen.findByRole("button", { name: "Dismiss forever" }));
+    const forever = await screen.findByRole("button", { name: "Dismiss forever" });
+    forever.focus();
+    fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true, dismissal: "item" }] }));
+    fireEvent.click(forever);
     await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "item", undefined));
+    // The button that had focus unmounts; Restore takes it rather than the body.
+    const restore = await screen.findByRole("button", { name: "Restore" });
+    await waitFor(() => expect(document.activeElement).toBe(restore));
   });
 
   it("hides Forever on a dismissal that is already permanent", async () => {
@@ -728,16 +734,23 @@ describe("SuggestionsView", () => {
     expect(screen.queryByRole("button", { name: "Dismiss forever" })).toBeNull();
   });
 
-  it("drops Dismiss forever from the undo bar once the dismissal is permanent", async () => {
+  it("makes the undo bar's dismissal permanent and leaves Undo in reach", async () => {
     dismissSuggestion.mockResolvedValue(ok);
+    restoreSuggestion.mockResolvedValue(ok);
     await open(snapshot());
     fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
-    expect(await screen.findByText(/Dismissed/)).toBeTruthy();
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "trigger", undefined));
     const forever = screen.getByRole("button", { name: "Dismiss forever, even when its trigger changes" });
+    forever.focus();
     fireEvent.click(forever);
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Dismiss forever, even when its trigger changes" })).toBeNull(),
-    );
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "item", undefined));
+    // A permanent dismissal drops the offer, not the bar: Undo still restores the
+    // item, and it takes the focus the unmounted button held.
+    const undo = screen.getByRole("button", { name: "Undo" });
+    expect(screen.queryByRole("button", { name: "Dismiss forever, even when its trigger changes" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(undo));
+    fireEvent.click(undo);
+    await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "issue-1"));
   });
 
   describe("edge states", () => {

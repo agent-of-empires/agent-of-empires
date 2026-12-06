@@ -221,33 +221,30 @@ pub(crate) fn prune_trigger_dismissals(
     provider_id: &str,
     items: &[&Suggestion],
 ) -> rusqlite::Result<()> {
-    let pending: HashMap<String, String> = conn
-        .prepare(
-            "SELECT item_id, trigger FROM suggestion_dismissals
-             WHERE profile = ?1 AND provider_id = ?2 AND trigger <> ''",
-        )?
-        .query_map(params![profile, provider_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    if pending.is_empty() {
+    if items.is_empty() {
         return Ok(());
     }
-    let current: HashMap<&str, String> = items
-        .iter()
-        .filter(|item| pending.contains_key(&item.id))
-        .map(|item| (item.id.as_str(), trigger_hash(item)))
-        .collect();
-    for (id, trigger) in pending {
-        let Some(hash) = current.get(id.as_str()) else {
+    // One keyed lookup per published item, so the work tracks what the provider
+    // publishes rather than the dismissal history it keeps.
+    let mut stored = conn.prepare_cached(
+        "SELECT trigger FROM suggestion_dismissals
+         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND trigger <> ''",
+    )?;
+    let mut clear = conn.prepare_cached(
+        "DELETE FROM suggestion_dismissals
+         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND trigger <> ''",
+    )?;
+    for item in items {
+        let Some(trigger) = stored
+            .query_row(params![profile, provider_id, item.id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        else {
             continue;
         };
-        if hash != &trigger {
-            conn.execute(
-                "DELETE FROM suggestion_dismissals
-                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND trigger <> ''",
-                params![profile, provider_id, id],
-            )?;
+        if trigger != trigger_hash(item) {
+            clear.execute(params![profile, provider_id, item.id])?;
         }
     }
     Ok(())

@@ -2506,6 +2506,11 @@ impl HomeView {
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('k' | 'K'))
         {
+            // The pane never sees this key, so a half-done permanent dismissal ends
+            // here instead of outliving the palette.
+            if let Some(view) = &mut self.suggestions_view {
+                view.clear_forever_pending();
+            }
             if let Some(selected) = self
                 .suggestions_view
                 .as_ref()
