@@ -2345,7 +2345,7 @@ impl Default for SessionConfig {
 }
 
 fn default_narrow_breakpoint() -> u16 {
-    crate::tui::responsive::STACKED_BREAKPOINT
+    80
 }
 
 fn default_split_terminal_height_percent() -> u16 {
@@ -5748,6 +5748,13 @@ mod tests {
         assert!(session.confirm_before_quit, "confirm_before_quit (#1569)");
         assert!(session.confirm_delete, "confirm_delete (#3364)");
         assert!(session.host_tab_title, "host_tab_title (#3444)");
+    }
+
+    #[test]
+    fn narrow_breakpoint_defaults_to_80_when_omitted() {
+        let session: SessionConfig = toml::from_str("").unwrap();
+        assert_eq!(session.narrow_breakpoint, 80);
+        assert_eq!(SessionConfig::default().narrow_breakpoint, 80);
     }
 
     /// A non-empty `agent_command_override` wins, an empty one falls through to
