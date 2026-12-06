@@ -28,8 +28,8 @@ use super::acp_client::{AcpClient, AcpError, SpawnConfig};
 use super::agent_registry::AgentRegistry;
 pub use super::runner_lifecycle::ResumeKind;
 use super::runner_lifecycle::{
-    Lease, LifecycleTable, ProcessControl, RunnerIdentity, SystemProcessControl, WorkerPhase,
-    WorkerStart,
+    Lease, LifecycleTable, ProcessControl, RunnerIdentity, StopTerminal, SystemProcessControl,
+    WorkerPhase, WorkerStart,
 };
 use super::state::{AcpSessionId, Event};
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
@@ -91,7 +91,18 @@ impl SeqCounter {
 }
 type SharedSet = Arc<std::sync::Mutex<HashSet<String>>>;
 
-type RestartRequests = Arc<std::sync::Mutex<HashMap<String, (u64, CancellationToken)>>>;
+type RestartRequests = Arc<
+    std::sync::Mutex<
+        HashMap<
+            String,
+            (
+                u64,
+                CancellationToken,
+                crate::acp::acp_client::CarriedPrompts,
+            ),
+        >,
+    >,
+>;
 type SpawnRequests = Arc<std::sync::Mutex<SpawnRequestState>>;
 
 #[derive(Default)]
@@ -270,6 +281,11 @@ pub struct Supervisor<S: BroadcastSink> {
     /// Explicit restart requests currently operating on each session.
     restart_requests: RestartRequests,
     next_restart_request_id: AtomicU64,
+    /// Sessions owing a `Stopped` whose append failed with no lease to carry
+    /// the debt; the periodic teardown pass retries them. The flag marks a
+    /// settle in flight, so one consumer owns each. Never held across another
+    /// lock.
+    orphan_stops: Arc<std::sync::Mutex<HashMap<String, bool>>>,
     spawn_requests: SpawnRequests,
     next_spawn_request_id: AtomicU64,
     next_stop_request_id: AtomicU64,
@@ -288,6 +304,15 @@ pub struct Supervisor<S: BroadcastSink> {
     agent_key_gate: std::sync::Mutex<Option<test_support::AgentKeyGate>>,
     #[cfg(test)]
     prompt_publish_gate: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// Runs once right after a stop empties the carried prompts.
+    #[cfg(test)]
+    carried_cleared_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between a Restart's carrier snapshot and its transfer.
+    #[cfg(test)]
+    carrier_snapshot_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs after a failed inline Stopped write, before its claim is reopened.
+    #[cfg(test)]
+    claim_reopen_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Build-stale sessions draining a turn before the reconciler respawns them.
     respawn_pending: SharedSet,
     /// Sessions parked on a compatibility rejection, keyed to the failing binary.
@@ -320,6 +345,7 @@ pub(crate) struct RestartRequestGuard {
     session_id: String,
     request_id: u64,
     cancellation: CancellationToken,
+    carried: crate::acp::acp_client::CarriedPrompts,
     requests: RestartRequests,
 }
 
@@ -416,7 +442,7 @@ impl Drop for RestartRequestGuard {
         let mut requests = lock_recover(&self.requests);
         if requests
             .get(&self.session_id)
-            .is_some_and(|(request_id, _)| *request_id == self.request_id)
+            .is_some_and(|(request_id, ..)| *request_id == self.request_id)
         {
             requests.remove(&self.session_id);
         }
@@ -434,6 +460,11 @@ impl RestartRequestGuard {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Prompts this restart hands to its replacement worker.
+    pub(crate) fn carried(&self) -> &crate::acp::acp_client::CarriedPrompts {
+        &self.carried
     }
 }
 
@@ -579,6 +610,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             ))),
             restart_requests: Arc::default(),
             next_restart_request_id: AtomicU64::new(1),
+            orphan_stops: Arc::default(),
             spawn_requests: Arc::default(),
             next_spawn_request_id: AtomicU64::new(1),
             next_stop_request_id: AtomicU64::new(1),
@@ -594,6 +626,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             agent_key_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             prompt_publish_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            carried_cleared_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            carrier_snapshot_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            claim_reopen_hook: std::sync::Mutex::new(None),
             respawn_pending: Arc::default(),
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),
@@ -712,6 +750,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.startup_failures).remove(session_id);
         lock_recover(&self.respawned_in_place).remove(session_id);
         lock_recover(&self.retired_through).remove(session_id);
+        lock_recover(&self.orphan_stops).remove(session_id);
         Ok(())
     }
 
@@ -851,12 +890,51 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
     ) -> StopRequestGuard {
+        self.begin_stop_request_with(
+            session_id,
+            reason,
+            expected_lease,
+            captured,
+            StopTerminal::Publish,
+        )
+        .await
+    }
+
+    pub(super) async fn begin_stop_request_with(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected_lease: Option<&Lease>,
+        captured: bool,
+        terminal: StopTerminal,
+    ) -> StopRequestGuard {
         self.begin_stop_request_with_pending_cancellation(
             session_id,
             reason,
             expected_lease,
             captured,
             true,
+            None,
+            terminal,
+        )
+        .await
+    }
+
+    /// A Restart's stop. A cancelled respawn's carried prompts move to the
+    /// restart in the same step as the cancel, before the drain can clear them.
+    pub(crate) async fn begin_restart_stop_request(
+        &self,
+        session_id: &str,
+        restart: &RestartRequestGuard,
+    ) -> StopRequestGuard {
+        self.begin_stop_request_with_pending_cancellation(
+            session_id,
+            "user_stopped",
+            None,
+            false,
+            true,
+            Some(restart.carried()),
+            StopTerminal::Publish,
         )
         .await
     }
@@ -874,6 +952,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             true,
             false,
+            None,
+            StopTerminal::Publish,
         )
         .await
     }
@@ -923,6 +1003,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn begin_stop_request_with_pending_cancellation(
         &self,
         session_id: &str,
@@ -930,6 +1011,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         cancel_pending: bool,
+        carry_to: Option<&crate::acp::acp_client::CarriedPrompts>,
+        terminal: StopTerminal,
     ) -> StopRequestGuard {
         let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
         stop_request.cancelled_pending = {
@@ -955,7 +1038,33 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let was_cancelled = lifecycle
                     .current_lease(session_id)
                     .is_some_and(|lease| lifecycle.cancel_requested(&lease).is_some());
-                lifecycle.request_stop(session_id, reason) && !was_cancelled
+                // Moved prompts end on the replacement, so this stop owes no Stopped.
+                let carried = carry_to.and_then(|_| {
+                    lifecycle
+                        .current_lease(session_id)
+                        .and_then(|lease| lease.carried_prompts())
+                        .filter(|carried| !carried.is_empty())
+                });
+                let original_terminal = terminal;
+                let terminal = if carried.is_some() {
+                    StopTerminal::Handoff
+                } else {
+                    terminal
+                };
+                let cancelled = lifecycle.request_stop(session_id, reason, terminal);
+                #[cfg(test)]
+                if let Some(hook) = self.carrier_snapshot_hook.lock().unwrap().take() {
+                    hook();
+                }
+                if let (true, Some(carry_to), Some(carried)) = (cancelled, carry_to, carried) {
+                    let moved = carried.take();
+                    if moved.is_empty() {
+                        // The worker drained the carrier first: nothing ends the turn.
+                        lifecycle.request_stop(session_id, reason, original_terminal);
+                    }
+                    carry_to.extend(moved);
+                }
+                cancelled && !was_cancelled
             } else {
                 false
             }
@@ -1010,11 +1119,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let request_id = self.next_restart_request_id.fetch_add(1, Ordering::Relaxed);
         let cancellation = CancellationToken::new();
-        requests.insert(session_id.to_string(), (request_id, cancellation.clone()));
+        let carried = crate::acp::acp_client::CarriedPrompts::default();
+        requests.insert(
+            session_id.to_string(),
+            (request_id, cancellation.clone(), carried.clone()),
+        );
         Ok(RestartRequestGuard {
             session_id: session_id.to_string(),
             request_id,
             cancellation,
+            carried,
             requests: Arc::clone(&self.restart_requests),
         })
     }
@@ -1022,7 +1136,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Serialize with resume admission, then cancel any restart that has not settled yet.
     pub(crate) async fn cancel_restart_request(&self, session_id: &str) {
         let _workers = self.workers.lock().await;
-        if let Some((_, cancellation)) = lock_recover(&self.restart_requests).get(session_id) {
+        if let Some((_, cancellation, _)) = lock_recover(&self.restart_requests).get(session_id) {
             cancellation.cancel();
         }
     }
