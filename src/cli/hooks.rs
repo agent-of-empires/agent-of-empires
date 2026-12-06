@@ -95,35 +95,41 @@ const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
 /// unapproved hooks, and returns whether the user accepted. Enter accepts; end of input
 /// or no answer within 30 seconds declines, and the web can still approve later.
-/// An unreadable config skips the question rather than stopping `aoe serve`, and so does
-/// a terminal this process doesn't hold the foreground of, where a read stops it with
-/// SIGTTIN. The caller records an approval after startup migrations, which may still have
-/// to move legacy app state.
+/// It asks only when stdin is a terminal this process holds the foreground of, where a
+/// read can't stop it with SIGTTIN, and the question goes to stderr, which must be a
+/// terminal too, so `> log` can't hide it. An unreadable config skips the question rather
+/// than stopping `aoe serve`. The caller records an approval after startup migrations,
+/// which may still have to move legacy app state.
 pub fn offer_approval(profile: &str) -> Result<bool> {
     use std::io::{BufRead, IsTerminal, Write};
     if !std::io::stdin().is_terminal()
+        || !std::io::stderr().is_terminal()
         || !crate::process::stdin_terminal_is_foreground()
         || approved().unwrap_or(true)
         || !installs_hooks(profile)
     {
         return Ok(false);
     }
-    print!(
+    eprint!(
         "Let aoe add agent hooks to your agents' settings so it can tell when a session \
          needs you? (`aoe hooks status` lists the files) [Y/n] "
     );
-    std::io::stdout().flush()?;
+    std::io::stderr().flush()?;
     let read_line = || {
         let mut line = String::new();
         let read = std::io::stdin().lock().read_line(&mut line)?;
         Ok((read > 0).then_some(line))
     };
-    let answer = await_answer(read_line, PROMPT_TIMEOUT)?;
+    let answer = await_answer(
+        crate::process::stdin_readable_within,
+        read_line,
+        PROMPT_TIMEOUT,
+    )?;
     match answer {
-        Answer::EndOfInput => println!(),
+        Answer::EndOfInput => eprintln!(),
         Answer::TimedOut => {
-            println!();
-            println!(
+            eprintln!();
+            eprintln!(
                 "No answer after {} seconds, so aoe starts without agent hooks for now. \
                  Run `aoe hooks approve` to allow them.",
                 PROMPT_TIMEOUT.as_secs()
@@ -142,27 +148,23 @@ enum Answer {
     TimedOut,
 }
 
-/// Reads the answer on its own thread, so a terminal nobody types into can't hold up
-/// startup. A timed-out read is left blocked; it ends with the process.
+/// Reads the answer only once `readable` reports input within `timeout`, so no read is
+/// left pending on the terminal after a timeout, where it would take keystrokes meant for
+/// whatever runs there next.
 fn await_answer(
-    read_line: impl FnOnce() -> std::io::Result<Option<String>> + Send + 'static,
+    readable: impl FnOnce(std::time::Duration) -> std::io::Result<bool>,
+    read_line: impl FnOnce() -> std::io::Result<Option<String>>,
     timeout: std::time::Duration,
 ) -> Result<Answer> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(read_line());
-    });
-    Ok(match receiver.recv_timeout(timeout) {
-        Ok(Ok(Some(line))) => {
-            if matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") {
-                Answer::Accepted
-            } else {
-                Answer::Declined
-            }
+    if !readable(timeout)? {
+        return Ok(Answer::TimedOut);
+    }
+    Ok(match read_line()? {
+        Some(line) if matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") => {
+            Answer::Accepted
         }
-        Ok(Ok(None)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Answer::EndOfInput,
-        Ok(Err(error)) => return Err(error.into()),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Answer::TimedOut,
+        Some(_) => Answer::Declined,
+        None => Answer::EndOfInput,
     })
 }
 
@@ -348,24 +350,20 @@ mod tests {
 
     #[test]
     fn the_serve_question_reads_an_answer_and_gives_up_after_its_timeout() {
+        let timeout = std::time::Duration::from_secs(5);
         let answer = |line: Option<&str>| {
             let line = line.map(str::to_owned);
-            await_answer(move || Ok(line), std::time::Duration::from_secs(5)).unwrap()
+            await_answer(|waited| Ok(waited == timeout), move || Ok(line), timeout).unwrap()
         };
         assert_eq!(answer(Some("\n")), Answer::Accepted);
         assert_eq!(answer(Some(" Yes\n")), Answer::Accepted);
         assert_eq!(answer(Some("n\n")), Answer::Declined);
         assert_eq!(answer(None), Answer::EndOfInput);
 
-        // A terminal nobody types into: the read never returns while the test holds it.
-        let (hold, held) = std::sync::mpsc::channel::<()>();
-        let never = move || {
-            let _ = held.recv();
-            Ok(None)
-        };
-        let waited = await_answer(never, std::time::Duration::from_millis(20)).unwrap();
+        // Nobody typed: nothing reads the terminal, so no read outlives the question.
+        let waited =
+            await_answer(|_| Ok(false), || panic!("no read after a timeout"), timeout).unwrap();
         assert_eq!(waited, Answer::TimedOut);
-        drop(hold);
     }
 
     #[test]
