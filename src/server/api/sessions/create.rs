@@ -1740,23 +1740,37 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
-
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
     //
     // Such a view is a default rather than a request, so the adapter fallback below treats
     // it as a preference.
-    let implicit_view = body.view.is_none();
+    // The bundled agent is an ACP registry entry with no terminal UI, so its view is never
+    // a fallback-eligible default.
+    let bundled = body.tool == crate::acp::quickstart::BUNDLED_AGENT;
+    let implicit_view = body.view.is_none() && !bundled;
     if body.view.is_none() {
-        body.view = Some(resolve_omitted_view(&body, validation_profile).await);
+        body.view = Some(if bundled {
+            crate::session::View::Structured
+        } else {
+            resolve_omitted_view(&body, validation_profile).await
+        });
     }
-
-    if !validate_session_tool_identity(
-        &body.tool,
-        validation_profile,
-        std::path::Path::new(&body.path),
-    ) {
+    if bundled && body.view != Some(crate::session::View::Structured) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!("{} runs only in Structured view", body.tool),
+        );
+    }
+    if !bundled
+        && !validate_session_tool_identity(
+            &body.tool,
+            validation_profile,
+            std::path::Path::new(&body.path),
+        )
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "validation_failed",
