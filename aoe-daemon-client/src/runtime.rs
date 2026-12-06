@@ -31,6 +31,7 @@ pub enum SessionMutation {
     AbandonPurge(super::AbandonPurgeBody),
     Archive(super::UpdateArchiveBody),
     Access,
+    InputRecency(super::InputRecencyBody),
     Pin(super::UpdatePinBody),
     Group(super::UpdateGroupBody),
     Notifications(super::UpdateNotificationsBody),
@@ -40,7 +41,8 @@ pub enum SessionMutation {
 }
 
 impl SessionMutation {
-    pub(crate) fn route(&self) -> &'static str {
+    /// Path suffix for this session mutation.
+    pub fn route(&self) -> &'static str {
         match self {
             Self::Start(_) => "start",
             Self::Restart(_) => "restart",
@@ -49,6 +51,7 @@ impl SessionMutation {
             Self::AbandonPurge(_) => "purge/abandon",
             Self::Archive(_) => "archive",
             Self::Access => "access",
+            Self::InputRecency(_) => "input-recency",
             Self::Pin(_) => "pin",
             Self::Group(_) => "group",
             Self::Notifications(_) => "notifications",

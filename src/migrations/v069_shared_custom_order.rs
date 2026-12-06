@@ -49,6 +49,12 @@ pub fn run() -> Result<()> {
     run_in(&crate::session::get_app_dir()?, Pass::Upgrade)
 }
 
+/// A v069 marker from the ACP train leaves the old Custom-order inputs in place.
+/// Do not restart the upgrade when upstream already recorded a deferred recovery.
+pub(super) fn reconcile() -> Result<()> {
+    run_in(&crate::session::get_app_dir()?, Pass::Reconcile)
+}
+
 /// Seed the order of profiles the upgrade skipped, once they read again.
 pub(super) fn recover() -> Result<()> {
     run_in(&crate::session::get_app_dir()?, Pass::Recovery)
@@ -57,6 +63,7 @@ pub(super) fn recover() -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
     Upgrade,
+    Reconcile,
     /// Adds the rows a skipped profile owes to the order the upgrade wrote.
     Recovery,
 }
@@ -73,6 +80,9 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
     let pending_path = app_dir.join(PENDING_FILE);
     let pending_file = read_if_present(&pending_path)?;
     let mut pending_lines = pending_file.as_deref().map(str::lines);
+    if pass == Pass::Reconcile && pending_file.is_some() {
+        return Ok(());
+    }
     let pending = pending_lines
         .as_mut()
         .and_then(Iterator::next)
@@ -165,16 +175,23 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
         .and_then(|state| state.get(LEGACY_SORT_KEY))
         .and_then(toml::Value::as_str)
         .map(str::to_owned);
+    let ordering_path = app_dir.join("workspace-ordering.json");
+    if pass == Pass::Reconcile
+        && in_state.is_none()
+        && to_strip.is_empty()
+        && (web_repositories.is_empty() || ordering_path.symlink_metadata().is_ok())
+    {
+        return Ok(());
+    }
     // A retried upgrade finds the marker gone but the sort still pending.
     let legacy_sort = match pass {
-        Pass::Upgrade => in_state
+        Pass::Upgrade | Pass::Reconcile => in_state
             .clone()
             .or(pending)
             .or_else(|| sort_left_by_v068(state.as_ref())),
         Pass::Recovery => pending.clone(),
     };
 
-    let ordering_path = app_dir.join("workspace-ordering.json");
     let read = read_if_present(&ordering_path).and_then(|content| {
         if content.is_none() {
             // A link to a missing directory cannot be seeded, and replacing it would lose it.
@@ -192,7 +209,7 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
         Ok(ordering) => ordering.unwrap_or_default(),
         Err(error) => {
             warn!(target: "migrations.v069", path = %ordering_path.display(), %error, "Preserved an unreadable shared order; repair it and run aoe migrate");
-            if pass == Pass::Upgrade {
+            if pass != Pass::Recovery {
                 let sort = legacy_sort.as_deref().unwrap_or_default();
                 crate::session::atomic_write(
                     &pending_path,
@@ -228,13 +245,13 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
     ] {
         let next = match (pass, &owed, &seeding) {
             (pass, None, None)
-                if (pass == Pass::Upgrade || unclassified.contains(&name))
+                if (pass != Pass::Recovery || unclassified.contains(&name))
                     && current.is_empty() =>
             {
                 seeds.push(name);
                 seeded
             }
-            (Pass::Upgrade, None, None) => continue,
+            (Pass::Upgrade | Pass::Reconcile, None, None) => continue,
             (_, None, Some(seeding)) if seeding.contains(&name) => {
                 seeds.push(name);
                 add_missing(current, &seeded)
@@ -307,6 +324,12 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
 /// pick while its key remains, else Custom only when that was the TUI's sort.
 fn sort_left_by_v068(state: Option<&toml::Table>) -> Option<String> {
     let state = state?;
+    if matches!(
+        state.get("sort_order").and_then(toml::Value::as_str),
+        Some("newest" | "name")
+    ) {
+        return None;
+    }
     let web = state
         .get("web_ui_state")
         .and_then(|web| web.get(WEB_SORT_KEY))

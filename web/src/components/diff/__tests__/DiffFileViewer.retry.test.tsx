@@ -84,11 +84,11 @@ describe("DiffFileViewer retry focus", () => {
     fireEvent.click(retry);
 
     const status = await screen.findByRole("status");
-    expect(document.activeElement).toBe(status);
+    await waitFor(() => expect(document.activeElement).toBe(status));
 
     resolveSecond(null);
     const again = await screen.findByRole("button", { name: "Retry" });
-    expect(document.activeElement).toBe(again);
+    await waitFor(() => expect(document.activeElement).toBe(again));
     expect(spy).toHaveBeenCalledTimes(2);
   });
 
@@ -104,8 +104,11 @@ describe("DiffFileViewer retry focus", () => {
         <DiffFileViewer sessionId="s1" filePath="a.ts" />
       </>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
-    await screen.findByRole("status");
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    retry.focus();
+    fireEvent.click(retry);
+    const status = await screen.findByRole("status");
+    await waitFor(() => expect(document.activeElement).toBe(status));
     const other = screen.getByTestId("other");
     other.focus();
 

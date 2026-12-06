@@ -116,21 +116,23 @@ pub struct WsHandle {
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
-    /// A handle that never yields a frame, for views that only need a live
-    /// connection to exist.
+    /// Keeps the frame channel open until shutdown without yielding a frame.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
-        let (_frame_tx, frame_rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let _drop_guard = shutdown.clone().drop_guard();
+        let token = shutdown.clone();
+        let task = tokio::spawn(async move {
+            token.cancelled().await;
+            drop(tx);
+        });
         Self {
-            rx: frame_rx,
-            task: tokio::spawn(std::future::pending()),
+            rx,
+            task,
+            _drop_guard: shutdown.clone().drop_guard(),
             shutdown,
-            _drop_guard,
         }
     }
-
     pub async fn recv(&mut self) -> Option<Result<WsMessage, WsError>> {
         self.rx.recv().await
     }

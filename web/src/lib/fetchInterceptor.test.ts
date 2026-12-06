@@ -314,13 +314,13 @@ describe("installFetchErrorToasts", () => {
     );
 
     it.each(["/api/login", "/not-api"])("a 401 on %s fires no token event", async (path) => {
-      await install();
-      original.mockResolvedValue(json(401, { error: "unauthorized" }));
-      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
-      await window.fetch(path);
-      expect(onExpired).not.toHaveBeenCalled();
-      if (path === "/not-api") expect(clearToken).not.toHaveBeenCalled();
-    });
+    await install();
+    original.mockResolvedValue(json(401, { error: "unauthorized" }));
+    const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+    await window.fetch(path);
+    expect(onExpired).not.toHaveBeenCalled();
+    if (path === "/not-api") expect(clearToken).not.toHaveBeenCalled();
+  });
 
     it.each<[Response, number]>([
       [json(403, { error: "elevation_required" }), 1],
