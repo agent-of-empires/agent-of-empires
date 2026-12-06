@@ -2604,10 +2604,14 @@ pub(super) fn account_swap_refusal(
 /// Put back the arguments a restart replaced when the launch it admitted never started.
 ///
 /// Nothing delivered that prompt, so the row keeps describing the launch its conversation
-/// last ran with and a retry of the same restart still owes it.
+/// last ran with and a retry of the same restart still owes it. The write is conditional on
+/// `generation` owning the row and still carrying `admitted`, because hooks run without the
+/// lifecycle lock: a superseded launch must not overwrite a newer restart's arguments.
 fn restore_undelivered_extra_args(
     started: &mut Instance,
     previous: String,
+    admitted: String,
+    generation: u64,
     store: &dyn crate::session::SessionStore,
 ) {
     started.extra_args = previous;
@@ -2619,7 +2623,9 @@ fn restore_undelivered_extra_args(
             .iter_mut()
             .find(|row| row.id == id)
             .ok_or_else(|| anyhow::anyhow!("the restarted session is gone"))?;
-        row.extra_args.clone_from(&restored);
+        if row.lifecycle_generation == generation && row.extra_args == admitted {
+            row.extra_args.clone_from(&restored);
+        }
         Ok(())
     }) {
         tracing::warn!(target: "session.restart", session = %id, %error, "could not restore the arguments a failed launch never delivered");
@@ -4111,6 +4117,8 @@ async fn prepare_agent_session_inner(
         Ok(Ok(Some((generation, mut started, native, hooks, conversation_carry)))) => {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 use crate::session::SessionStore;
+                let last_start = started.last_start_time;
+                let admitted = started.extra_args.clone();
                 let outcome = started.finish_reserved_launch(
                     &native,
                     size,
@@ -4126,11 +4134,21 @@ async fn prepare_agent_session_inner(
                     generation,
                     hooks,
                 );
+                // A launch that failed after it started may have delivered its prompt already,
+                // so only one that never got a pane puts the arguments back.
                 match started.replaced_extra_args.take() {
-                    // The launch delivered the prompt it admitted.
-                    _ if outcome.is_ok() => started.extra_args_replaced = false,
-                    Some(previous) => restore_undelivered_extra_args(&mut started, previous, &native),
-                    None => {}
+                    Some(previous)
+                        if outcome.is_err() && started.last_start_time == last_start =>
+                    {
+                        restore_undelivered_extra_args(
+                            &mut started,
+                            previous,
+                            admitted,
+                            generation,
+                            &native,
+                        )
+                    }
+                    _ => started.extra_args_replaced = false,
                 }
                 let title = crate::session::acquire_session_title_lock(&started.id)?;
                 let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
