@@ -309,6 +309,7 @@ impl Instance {
         probe: &resume::LaunchProbe,
         sandbox_prior: Option<&resume::LaunchSandboxSnapshot>,
     ) -> Result<()> {
+        let birth_proven = probe.probe_birth().unwrap_or(false);
         let (status, unproven_birth) = storage.update(|rows, _| {
             let row = rows
                 .iter_mut()
@@ -323,7 +324,7 @@ impl Instance {
                 generation,
                 &probe.expected,
                 sandbox_prior,
-                probe.pane.is_some(),
+                birth_proven,
             );
             Ok((row.status, row.unproven_native_birth_generation))
         })?;
@@ -1650,7 +1651,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn indeterminate_release_clears_native_birth_marker_only_with_pane_proof() {
+    fn indeterminate_release_retains_birth_marker_without_a_matching_live_pane() {
         use crate::session::{LegacyToolIdentity, LegacyToolObservation, TmuxServerIdentity};
 
         let root = tempfile::tempdir().unwrap();
@@ -1711,7 +1712,7 @@ mod tests {
                 .release_indeterminate_launch(&storage, generation, &probe, None)
                 .unwrap();
 
-            let expected = (!proved).then_some(generation);
+            let expected = Some(generation);
             assert_eq!(instance.unproven_native_birth_generation, expected);
             assert_eq!(
                 storage.load().unwrap()[0].unproven_native_birth_generation,

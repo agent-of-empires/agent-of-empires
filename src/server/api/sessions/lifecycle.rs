@@ -4058,6 +4058,7 @@ async fn prepare_agent_session_inner(
         let reservation = started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
+            discard_sandbox_container,
             crate::session::LaunchReservation {
                 generation: started.lifecycle_generation,
                 revival,

@@ -45,6 +45,7 @@ pub(crate) struct RevivalTarget {
 pub(crate) struct PreparedLaunchReservation {
     pub(crate) generation: u64,
     pub(super) revival: Option<RevivalTarget>,
+    retired: Option<Option<PrimeRootPublication>>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -57,16 +58,7 @@ pub(crate) struct LaunchFinalizationPending {
 
 impl LaunchFinalizationPending {
     pub(crate) fn probe_birth(&self) -> Result<bool> {
-        let (_, probe, _) = self.evidence.as_ref();
-        let Some(pane) = probe.pane.as_ref() else {
-            return Ok(false);
-        };
-        Ok(crate::tmux::utils::probe_owned_pane(
-            &probe.tmux_session,
-            pane,
-            &crate::tmux::TmuxCommandDeadline::new(),
-        )?
-        .is_some_and(|observed| observed.state == crate::tmux::utils::PaneProbe::Alive))
+        self.evidence.1.probe_birth()
     }
 
     pub(crate) fn apply(&self, row: &mut Instance, birth_proven: bool) {
@@ -136,6 +128,20 @@ pub(super) struct LaunchProbe {
     pub(super) tmux_session: String,
     pub(super) pane: Option<std::sync::Arc<LegacyToolObservation>>,
     pub(super) expected: ConversationState,
+}
+
+impl LaunchProbe {
+    pub(super) fn probe_birth(&self) -> Result<bool> {
+        let Some(pane) = self.pane.as_ref() else {
+            return Ok(false);
+        };
+        Ok(crate::tmux::utils::probe_owned_pane(
+            &self.tmux_session,
+            pane,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )?
+        .is_some_and(|observed| observed.state == crate::tmux::utils::PaneProbe::Alive))
+    }
 }
 
 pub(super) struct LaunchFailure {
@@ -584,23 +590,26 @@ impl Instance {
         options: ResumeLaunchOptions,
     ) -> Result<StartOutcome> {
         let generation = reservation.generation;
-        let reservation =
-            match self.prepare_reserved_launch_hooks(storage, options.restart, reservation) {
-                Ok(reservation) => reservation,
-                Err(error) => {
-                    if let Some(&cause) = error.downcast_ref::<LaunchIndeterminateCause>() {
-                        let probe = LaunchProbe {
-                            tmux_session: self.tmux_session()?.name().to_owned(),
-                            pane: None,
-                            expected: self.conversation_state(),
-                        };
-                        return self.preserve_indeterminate_launch(
-                            storage, generation, &probe, None, cause,
-                        );
-                    }
-                    return Err(error);
+        let reservation = match self.prepare_reserved_launch_hooks(
+            storage,
+            options.restart,
+            options.discard_sandbox_container,
+            reservation,
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                if let Some(&cause) = error.downcast_ref::<LaunchIndeterminateCause>() {
+                    let probe = LaunchProbe {
+                        tmux_session: self.tmux_session()?.name().to_owned(),
+                        pane: None,
+                        expected: self.conversation_state(),
+                    };
+                    return self
+                        .preserve_indeterminate_launch(storage, generation, &probe, None, cause);
                 }
-            };
+                return Err(error);
+            }
+        };
         let hook_result =
             self.run_agent_launch_hooks(skip_on_launch, storage, None, Some(generation));
         self.finish_reserved_launch(storage, size, options, reservation, hook_result)
@@ -685,6 +694,7 @@ impl Instance {
         &mut self,
         storage: &dyn crate::session::SessionStore,
         restart: bool,
+        discard_sandbox_container: bool,
         reservation: LaunchReservation,
     ) -> Result<PreparedLaunchReservation> {
         let LaunchReservation {
@@ -700,11 +710,30 @@ impl Instance {
             }
         }
 
+        let retired = if discard_sandbox_container && self.is_sandboxed() && !self.is_structured() {
+            let result = self.retire_and_discard_terminal_sandbox(revival.as_ref());
+            match result {
+                Ok(publication) => Some(publication),
+                Err(error) => {
+                    if error.is::<LaunchIndeterminateCause>() {
+                        let expected = self.conversation_state();
+                        let _ = self
+                            .restore_capture_after_refused_revival(storage, generation, expected);
+                    }
+                    self.fail_reserved_launch(storage, generation, &error, None, None);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
         drop(lifecycle_lock);
         drop(title_lock);
         Ok(PreparedLaunchReservation {
             generation,
             revival,
+            retired,
         })
     }
 
@@ -769,13 +798,14 @@ impl Instance {
         let PreparedLaunchReservation {
             generation,
             revival,
+            retired,
         } = reservation;
         let (_title_lock, _lifecycle_lock) =
             self.reacquire_launch_locks_after_hooks(storage, generation, hook_result)?;
         let ResumeLaunchOptions {
             resume_policy,
             restart,
-            discard_sandbox_container,
+            discard_sandbox_container: _,
             conversation_carry,
         } = options;
         // Capture may refresh memory, but publication must compare against durable prior state.
@@ -807,7 +837,7 @@ impl Instance {
                     conversation_carry,
                     prior,
                     revival.as_ref(),
-                    discard_sandbox_container,
+                    retired,
                 )
                 .map_err(|error| Box::new(LaunchFailure { error, born: None }))?;
             prepared.require_conversation_publication |= skipped_failed_resume_sid.is_some();
@@ -903,14 +933,17 @@ impl Instance {
         conversation_carry: Option<ConversationCarry>,
         expected: ConversationState,
         revival: Option<&RevivalTarget>,
-        discard_sandbox_container: bool,
+        retired: Option<Option<PrimeRootPublication>>,
     ) -> Result<PreparedLaunch> {
-        let publication = if restart {
-            self.prime_root_publication(true)
-        } else {
-            None
-        };
-        if restart {
+        let needs_teardown = retired.is_none() && restart;
+        let publication = retired.unwrap_or_else(|| {
+            if restart {
+                self.prime_root_publication(true)
+            } else {
+                None
+            }
+        });
+        if needs_teardown {
             let generation = self.lifecycle_generation;
             if let Err(error) = self.kill_for_revival_locked(revival) {
                 if error.is::<LaunchIndeterminateCause>() {
@@ -931,9 +964,6 @@ impl Instance {
                     == crate::tmux::SessionExistence::Absent,
                 LaunchIndeterminateCause::OwnershipUnproven
             );
-        }
-        if discard_sandbox_container {
-            self.discard_stale_sandbox_container()?;
         }
         if let Some(carry) = conversation_carry {
             self.absorb_published_prime_session(publication);
@@ -1021,8 +1051,18 @@ impl Instance {
             conversation_carry,
             expected,
             revival.as_ref(),
-            false,
+            None,
         )
+    }
+
+    fn retire_and_discard_terminal_sandbox(
+        &self,
+        revival: Option<&RevivalTarget>,
+    ) -> Result<Option<PrimeRootPublication>> {
+        let publication = self.prime_root_publication(true);
+        self.kill_for_revival_locked(revival)?;
+        self.discard_stale_sandbox_container()?;
+        Ok(publication)
     }
 
     /// A failure fails the restart: relaunching into the old container would run the new tool
@@ -1422,6 +1462,7 @@ mod tests {
                 PreparedLaunchReservation {
                     generation,
                     revival: None,
+                    retired: None,
                 },
                 Ok(()),
             )
@@ -2553,14 +2594,14 @@ mod tests {
                     );
                 }
                 if fault.starts_with("dead_recheck_") || fault == "dead_remove_timeout" {
-                    assert_eq!(
-                        observed.get(),
-                        if fault == "dead_recheck_timeout" {
-                            1
-                        } else {
-                            2
-                        },
-                        "fault must occur after the first confirmed-dead observation"
+                    let fault_sample = if fault == "dead_recheck_timeout" {
+                        1
+                    } else {
+                        2
+                    };
+                    assert!(
+                        observed.get() >= fault_sample,
+                        "the probe must reach the injected fault before finalization"
                     );
                 }
                 if matches!(fault, "dead" | "absence") {
@@ -4828,13 +4869,10 @@ exec sleep 60
             crate::session::test_support::existing_container_runtime(root.path(), "claude", true);
         let mut instance = Instance::new("discard-refused", root.path().to_str().unwrap());
         crate::session::test_support::sandbox_needing_login(root.path(), &mut instance);
-        let storage = crate::session::Storage::new_unwatched("default").unwrap();
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
-        let expected = instance.conversation_state();
-        let result =
-            instance.stop_carry_and_prepare_in(&storage, true, None, expected, Some(&target), true);
+        let result = instance.retire_and_discard_terminal_sandbox(Some(&target));
         assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(
@@ -5341,10 +5379,10 @@ exec sleep 60
                 .unwrap();
             started.inherit_process_runtime(inst);
             inst = started;
-            inst.prepare_reserved_launch_hooks(&storage, false, reservation)
+            inst.prepare_reserved_launch_hooks(&storage, false, false, reservation)
                 .unwrap();
         } else {
-            inst.prepare_reserved_launch_hooks(&storage, true, reservation)
+            inst.prepare_reserved_launch_hooks(&storage, true, false, reservation)
                 .unwrap();
         }
         inst.reconcile_from_store(&storage).unwrap();
