@@ -15,8 +15,17 @@ export interface StoredDraft {
 }
 
 // Probe results and one-off choices describe the moment, not what the user wanted. Environment
-// values can hold secrets, which stay out of browser storage.
-const NOT_DRAFTED = new Set(["pathIsGitRepo", "pullLatestImage", "importAcpSessionId", "extraEnv", "hookEnv"]);
+// values, extra args and a command override can carry secrets (tokens, keys), which stay out of
+// browser storage.
+const NOT_DRAFTED = new Set([
+  "pathIsGitRepo",
+  "pullLatestImage",
+  "importAcpSessionId",
+  "extraEnv",
+  "hookEnv",
+  "extraArgs",
+  "commandOverride",
+]);
 
 // A model and effort belong to an agent, and choosing an agent resets them, so the agent goes first.
 const AGENT_SCOPED = new Set(["agentModel", "agentEffort"]);

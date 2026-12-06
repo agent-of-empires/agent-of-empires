@@ -7,20 +7,24 @@ import { initialData } from "./wizardReducer";
 
 afterEach(() => localStorage.clear());
 
-it("keeps environment values out of storage, saved or left by an older draft", () => {
+it("keeps environment values, extra args and a command override out of storage, saved or left by an older draft", () => {
   const data = {
     ...initialData,
     initialPrompt: "hi",
     extraEnv: ["API_KEY=secret"],
-    hookEnv: ["TOKEN=x"],
+    hookEnv: ["TOKEN=secret"],
+    extraArgs: "--api-key secret",
+    commandOverride: "claude --token secret",
   };
-  saveDraft(data, ["initialPrompt", "extraEnv", "hookEnv"], null);
-  expect(localStorage.getItem(SESSION_DRAFT_KEY)).not.toContain("secret");
+  saveDraft(data, ["initialPrompt", "extraEnv", "hookEnv", "extraArgs", "commandOverride"], null);
+  expect(JSON.parse(localStorage.getItem(SESSION_DRAFT_KEY)!)).toEqual([["initialPrompt", "hi"]]);
 
   localStorage.setItem(
     SESSION_DRAFT_KEY,
     JSON.stringify([
       ["extraEnv", ["API_KEY=secret"]],
+      ["extraArgs", "--api-key secret"],
+      ["commandOverride", "claude --token secret"],
       ["yoloMode", true],
     ]),
   );
