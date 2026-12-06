@@ -111,8 +111,6 @@ pub(crate) struct PrimeObservation {
     pub session_file: Option<PathBuf>,
     pub cwd: String,
     active_session_id: String,
-    rlm_depth: u64,
-    attached_clients: u64,
     worker_state: String,
     lifecycle: String,
     activity: String,
@@ -152,22 +150,32 @@ fn parse_foreground_observation(bytes: &[u8]) -> Result<Option<PrimeObservation>
         .get_mut("sessions")
         .and_then(Value::as_array_mut)
         .context("missing Prime session list")?;
-    let mut roots = rows.iter_mut().filter(|row| {
-        row.get("rlmDepth").and_then(Value::as_u64) == Some(0)
-            && row
-                .get("attachedClients")
-                .and_then(Value::as_u64)
-                .is_some_and(|n| n > 0)
-    });
-    let Some(root) = roots.next() else {
+    let mut root = None;
+    for row in rows {
+        let depth = row
+            .get("rlmDepth")
+            .and_then(Value::as_u64)
+            .context("invalid Prime session rlmDepth")?;
+        if depth != 0 {
+            continue;
+        }
+        let clients = row
+            .get("attachedClients")
+            .and_then(Value::as_u64)
+            .context("invalid Prime session attachedClients")?;
+        if clients > 0 {
+            anyhow::ensure!(
+                root.replace(row).is_none(),
+                "Prime foreground root could not be established"
+            );
+        }
+    }
+    let Some(root) = root else {
         return Ok(None);
     };
     let root: PrimeObservation = serde_json::from_value(std::mem::take(root))?;
     anyhow::ensure!(
-        roots.next().is_none()
-            && root.rlm_depth == 0
-            && root.attached_clients > 0
-            && root.worker_state == "ready"
+        root.worker_state == "ready"
             && root.lifecycle != "recovering"
             && !root.active_session_id.is_empty()
             && !root.cwd.is_empty()
@@ -1857,6 +1865,14 @@ printf '{"failed":[]}\n'
                 "{field}"
             );
         }
+        for field in ["rlmDepth", "attachedClients"] {
+            let mut malformed = row.clone();
+            malformed[field] = serde_json::json!("1");
+            let bytes = serde_json::to_vec(&serde_json::json!({"sessions":[malformed]})).unwrap();
+            assert!(parse_foreground_observation(&bytes).is_err(), "{field}");
+        }
+        let detached = br#"{"sessions":[{"rlmDepth":1},{"rlmDepth":0,"attachedClients":0}]}"#;
+        assert!(parse_foreground_observation(detached).unwrap().is_none());
         let mut peer = row.clone();
         peer["sessionId"] = serde_json::json!("peer-root");
         peer["activeSessionId"] = serde_json::json!("peer-address");

@@ -370,7 +370,13 @@ impl Instance {
         // The ancillary sessions run their own processes, so they are reaped
         // even when the agent kill fails: short-circuiting leaks a shell per
         // failed kill. The agent failure is what the caller reports.
-        let agent = self.kill_locked();
+        let agent = (if self.is_structured() {
+            Ok(false)
+        } else {
+            crate::tmux::AgentStop::settle_pending(&self.id)
+                .context("Terminal stop retirement remains unproven")
+        })
+        .and_then(|_| self.kill_locked());
         let ancillary = self.kill_ancillary_tmux_sessions_locked();
         let scope = self.release_scope();
         let stopped = match (agent, ancillary) {
@@ -458,7 +464,8 @@ impl Instance {
         use crate::daemon::StopTerminalOutcome;
 
         let pane = crate::tmux::AgentStop::prepare(&self.id, &self.title, shared_tmux_suffix)?;
-        let container = self.running_stop_container()?;
+        // An unresolved container does not prevent teardown of the verified host resources.
+        let container = self.running_stop_container();
         self.capture_poller.stop();
         let prime = self.prime_runtime();
         let retired_prime = prime.map_or(Ok(false), |runtime| runtime.route_disposed())?;
@@ -480,7 +487,7 @@ impl Instance {
             native.map_or(Ok(()), |runtime| runtime.cleanup()),
         )?;
         let retired_scope = self.release_scope_with_effect()?;
-        let outcome = if let Some((runtime, id)) = container {
+        let outcome = if let Some((runtime, id)) = container? {
             runtime.stop_container(id)?;
             anyhow::ensure!(
                 !runtime.container_running(id)?,
@@ -535,9 +542,7 @@ impl Instance {
                 let container = crate::containers::DockerContainer::from_session_id(&self.id);
                 let runtime =
                     crate::containers::RuntimeExecutionSnapshot::capture(container.runtime())?;
-                if !runtime.verify_container_id(id)? {
-                    return Ok(None);
-                }
+                runtime.verify_immutable_container_id(id)?;
                 (Cow::Owned(runtime), id)
             }
             (None, None, None) => {
@@ -729,7 +734,7 @@ mod tests {
 cd -- "$(dirname -- "$0")" || exit 2
 case "$*" in
     'container inspect -f {{.State.Running}} pinned-id' | 'container inspect pinned-id' | 'container inspect -f {{.Id}} pinned-id')
-        if [ -f absent ]; then
+        if [ -f absent ] || [ "${DOCKER_HOST-}" = 'unix:///wrong-aoe-endpoint.sock' ]; then
             echo 'Error: No such container: pinned-id' >&2
             exit 1
         fi
@@ -740,10 +745,13 @@ case "$*" in
         ;;
     'logs pinned-id') echo 'Error: container not found: pinned-id' >&2; exit 1 ;;
     'inspect pinned-id') echo '[]' ;;
+    'container inspect aoe-sandbox-'*) ;;
+    'exec pinned-id sh -c if '*) printf absent ;;
     'stop pinned-id')
         echo "$*" >> calls
         if [ ! -f keep-running ]; then echo false > state; fi
         ;;
+    'stop aoe-sandbox-'*) echo "$*" >> calls ;;
     *) exit 2 ;;
 esac
 "#,
@@ -762,7 +770,10 @@ esac
                 cwd: home.path().into(),
                 endpoint: "fixture".into(),
                 local_mounts: true,
-                routing: Vec::new(),
+                routing: vec![(
+                    "DOCKER_HOST".into(),
+                    Some("unix:///var/run/docker.sock".into()),
+                )],
                 global_arguments: Vec::new(),
             },
             container_id: "pinned-id".into(),
@@ -868,7 +879,7 @@ esac
             "DOCKER_CERT_PATH",
         ])
         .and_set("DOCKER_HOST", "unix:///var/run/docker.sock");
-        row.sandbox_pin = None;
+        let original = row.sandbox_pin.take().unwrap();
         row.sandbox_info.as_mut().unwrap().container_id = Some("pinned-id".into());
         std::fs::remove_file(home.path().join("keep-running")).unwrap();
         let observed_id = home.path().join("observed-id");
@@ -888,7 +899,11 @@ esac
             "stop pinned-id\nstop pinned-id\nstop pinned-id\n"
         );
 
-        std::fs::write(home.path().join("absent"), "").unwrap();
+        let _wrong_endpoint = crate::session::test_support::EnvGuard::set(&[(
+            "DOCKER_HOST",
+            "unix:///wrong-aoe-endpoint.sock",
+        )]);
+        std::fs::write(&state, "true").unwrap();
         let pane = row.tmux_session().unwrap();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
         pane.create(
@@ -897,17 +912,36 @@ esac
             "default",
         )
         .unwrap();
-        assert_eq!(
-            row.stop_resources_locked(&storage, false).unwrap(),
-            StopTerminalOutcome::Stopped
+        let error = row.stop_resources_locked(&storage, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the original sandbox may still be running"),
+            "{error:#}"
         );
         assert_eq!(
             crate::tmux::utils::probe_pane(pane.name()),
             crate::tmux::utils::PaneProbe::Missing
         );
+        assert!(original
+            .runtime
+            .container_running(&original.container_id)
+            .unwrap());
+
+        row.sandbox_info.as_mut().unwrap().container_id = None;
+        let error = row.stop_resources_locked(&storage, false).unwrap_err();
         assert_eq!(
-            std::fs::read_to_string(calls).unwrap(),
+            error.to_string(),
+            "Sandbox container ownership is unresolved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
             "stop pinned-id\nstop pinned-id\nstop pinned-id\n"
+        );
+
+        write_proof(true);
+        assert_eq!(
+            retired.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::StoppedWithContainer,
+            "a disposed Prime route does not block stopping its still-running guest"
         );
     }
 

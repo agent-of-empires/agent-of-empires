@@ -1072,74 +1072,171 @@ pub(crate) fn agent_session_belongs_to_marked(
 }
 
 pub(crate) struct AgentStop<'a> {
-    slot: crate::session::LockedDataFile,
-    pending: Option<AgentRetirement>,
-    target: Option<AgentStopTarget>,
     selection: (&'a str, &'a str, bool),
+    target: Option<AgentStopTarget>,
+    had_pending: bool,
 }
 
 impl<'a> AgentStop<'a> {
+    /// The caller holds the instance lifecycle lock through `kill`.
     pub(crate) fn prepare(
         id: &'a str,
         title: &'a str,
         shared_suffix: bool,
     ) -> anyhow::Result<Self> {
         crate::session::validate_instance_id(id)?;
-        let directory = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
-        directory.require_owned_directory()?;
-        let slot = crate::session::LockedDataFile::lock(
-            directory.bind_file(std::ffi::OsStr::new(&format!(".terminal-stop-{id}.json")))?,
-        )?;
-        let pending = slot
-            .read()?
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?;
-        let target = if pending.is_some() {
+        let (_, journal, _) = AgentRetirementJournal::open()?;
+        let had_pending = journal.index(id).is_some();
+        let target = if had_pending {
             None
         } else {
             agent_session_to_stop(id, title, shared_suffix)?
         };
         Ok(Self {
-            slot,
-            pending,
-            target,
             selection: (id, title, shared_suffix),
+            target,
+            had_pending,
         })
     }
 
     pub(crate) fn kill(self) -> anyhow::Result<bool> {
-        let Self {
-            slot,
-            pending,
-            target,
-            selection: (id, title, shared_suffix),
-        } = self;
-        let finish = |mut pending: AgentRetirement| -> anyhow::Result<()> {
-            let persist =
-                |pending: &AgentRetirement| slot.replace_and_sync(&serde_json::to_vec(pending)?);
-            persist(&pending)?;
-            pending.finish(persist)?;
-            slot.remove_and_sync()?;
-            refresh_session_cache();
-            Ok(())
-        };
-        let retried = pending.is_some();
-        let target = if let Some(pending) = pending {
-            finish(pending)?;
+        let (id, title, shared_suffix) = self.selection;
+        let retried = self.had_pending && Self::settle_pending(id)?;
+        let target = if self.had_pending {
             agent_session_to_stop(id, title, shared_suffix)?
         } else {
-            target
+            self.target
         };
         let selected = target.is_some();
         if let Some(target) = target {
-            finish(target.capture_retirement()?)?;
+            finish_agent_retirement(id, target.capture_retirement()?, false)?;
         }
         Ok(retried || selected)
     }
+
+    /// Settle only the recorded incarnation under its instance lifecycle lock.
+    pub(crate) fn settle_pending(id: &str) -> anyhow::Result<bool> {
+        let (_, mut journal, _) = AgentRetirementJournal::open()?;
+        let Some(index) = journal.index(id) else {
+            return Ok(false);
+        };
+        finish_agent_retirement(id, journal.entries.swap_remove(index).retirement, true)?;
+        Ok(true)
+    }
+}
+
+fn finish_agent_retirement(
+    id: &str,
+    mut retirement: AgentRetirement,
+    already_pending: bool,
+) -> anyhow::Result<()> {
+    let mut previous = retirement.clone();
+    AgentRetirementJournal::replace(id, already_pending.then_some(&previous), Some(&previous))?;
+    retirement.finish(|updated| {
+        AgentRetirementJournal::replace(id, Some(&previous), Some(updated))?;
+        previous.clone_from(updated);
+        Ok(())
+    })?;
+    AgentRetirementJournal::replace(id, Some(&previous), None)?;
+    refresh_session_cache();
+    Ok(())
+}
+
+const TERMINAL_RETIREMENTS: &str = "terminal-retirements.json";
+const TERMINAL_RETIREMENT_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentRetirementEntry {
+    instance_id: String,
+    retirement: AgentRetirement,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentRetirementJournal {
+    version: u32,
+    entries: Vec<AgentRetirementEntry>,
+}
+
+impl AgentRetirementJournal {
+    fn open() -> anyhow::Result<(crate::session::LockedDataFile, Self, bool)> {
+        let directory = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
+        directory.require_owned_directory()?;
+        let target = directory.bind_file(TERMINAL_RETIREMENTS.as_ref())?;
+        let file = crate::session::LockedDataFile::lock(target)?;
+        let content = file.read()?;
+        let journal = if let Some(content) = content.as_deref() {
+            let journal: Self = serde_json::from_str(content)?;
+            anyhow::ensure!(
+                journal.version == TERMINAL_RETIREMENT_VERSION,
+                "Unsupported Terminal retirement journal version"
+            );
+            let mut ids = HashSet::with_capacity(journal.entries.len());
+            for entry in &journal.entries {
+                crate::session::validate_instance_id(&entry.instance_id)?;
+                entry.retirement.validate()?;
+                anyhow::ensure!(
+                    ids.insert(&entry.instance_id),
+                    "Duplicate Terminal retirement owner"
+                );
+            }
+            journal
+        } else {
+            Self {
+                version: TERMINAL_RETIREMENT_VERSION,
+                entries: Vec::new(),
+            }
+        };
+        Ok((file, journal, content.is_some()))
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| entry.instance_id == id)
+    }
+
+    fn replace(
+        id: &str,
+        expected: Option<&AgentRetirement>,
+        replacement: Option<&AgentRetirement>,
+    ) -> anyhow::Result<()> {
+        let (file, mut journal, existed) = Self::open()?;
+        let index = journal.index(id);
+        anyhow::ensure!(
+            index.map(|index| &journal.entries[index].retirement) == expected,
+            "Terminal retirement changed before publication or acknowledgement"
+        );
+        if existed {
+            file.require_writable_existing()?;
+        }
+        match (index, replacement) {
+            (Some(index), Some(retirement)) => {
+                retirement.validate()?;
+                journal.entries[index].retirement.clone_from(retirement);
+            }
+            (None, Some(retirement)) => {
+                retirement.validate()?;
+                journal.entries.push(AgentRetirementEntry {
+                    instance_id: id.to_owned(),
+                    retirement: retirement.clone(),
+                });
+            }
+            (Some(index), None) => {
+                journal.entries.swap_remove(index);
+            }
+            (None, None) => unreachable!("acknowledging a current retirement"),
+        }
+        if journal.entries.is_empty() {
+            file.remove_and_sync()
+        } else {
+            file.replace_and_sync(&serde_json::to_vec(&journal)?)
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentRetirement {
     target: AgentStopTarget,
@@ -1150,19 +1247,49 @@ struct AgentRetirement {
 }
 
 impl AgentRetirement {
-    fn finish(&mut self, persist: impl Fn(&Self) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    fn validate(&self) -> anyhow::Result<()> {
+        let server = &self.target.server;
+        let pid = if self.pid.is_empty() {
+            None
+        } else {
+            Some(self.pid.parse::<u32>()?)
+        };
         anyhow::ensure!(
             has_numeric_tmux_id(&self.target.session_id, '$')
                 && has_numeric_tmux_id(&self.pane, '%')
-                && (self.pid.is_empty() || self.pid.bytes().all(|byte| byte.is_ascii_digit()))
-                && std::path::Path::new(&self.target.server.socket).is_absolute(),
+                && self.pid.bytes().all(|byte| byte.is_ascii_digit())
+                && pid.is_none_or(|pid| pid > 0 && i32::try_from(pid).is_ok())
+                && std::path::Path::new(&server.socket).is_absolute()
+                && server.pid > 0
+                && i32::try_from(server.pid).is_ok()
+                && !server.birth.boot_id.is_empty()
+                && !server.birth.start_id.is_empty()
+                && (self.tree.is_some() || !self.session_leader),
             "Invalid Terminal retirement identity"
         );
         if let Some(tree) = self.tree.as_ref() {
             anyhow::ensure!(
-                tree.boot_identity() == self.target.server.birth.boot_id,
+                tree.boot_identity() == server.birth.boot_id,
                 "Terminal retirement boot mismatch"
             );
+            use anyhow::Context;
+            tree.validate(pid.context("Terminal retirement lacks its original process ID")?)?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        mut persist: impl FnMut(&Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if let Some(tree) = self.tree.as_ref() {
+            let effect = format!(
+                "set-option -p -t {} remain-on-exit on ; display-message -p aoe-agent-stop",
+                self.pane
+            );
+            // The receipt is already durable. A missing or replaced pane must not
+            // prevent retirement of the original, captured process identities.
+            self.target.guard(&self.pane, &self.pid, true, &effect)?;
             let mut captured =
                 crate::process::CapturedProcessTree::resume(tree.clone(), self.pid.parse()?)?;
             captured.settle_terminal(self.session_leader, |receipt| {
@@ -1175,7 +1302,7 @@ impl AgentRetirement {
         let deadline = Instant::now() + Duration::from_secs(1);
         let server = &self.target.server;
         loop {
-            if self.target.guard(&self.pane, &self.pid, "1", &effect)?
+            if self.target.guard(&self.pane, &self.pid, false, &effect)?
                 || !ToolSession::session_present_at(
                     &server.socket,
                     server.pid,
@@ -1242,7 +1369,7 @@ fn agent_session_to_stop(
     Ok(selected.map(|session_id| AgentStopTarget { server, session_id }))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentStopTarget {
     server: crate::session::TmuxServerIdentity,
@@ -1346,13 +1473,6 @@ impl AgentStopTarget {
             .map(crate::process::CapturedProcessTree::is_terminal_leader)
             .transpose()?
             .unwrap_or(false);
-        let effect = format!(
-            "set-option -p -t {pane} remain-on-exit on ; display-message -p aoe-agent-stop"
-        );
-        anyhow::ensure!(
-            self.guard(pane, pane_pid, dead, &effect)?,
-            "Captured agent pane changed before retirement"
-        );
         Ok(AgentRetirement {
             target: self,
             pane: pane.to_owned(),
@@ -1362,25 +1482,32 @@ impl AgentStopTarget {
         })
     }
 
-    fn guard(&self, pane: &str, pane_pid: &str, dead: &str, effect: &str) -> anyhow::Result<bool> {
+    fn guard(
+        &self,
+        pane: &str,
+        pane_pid: &str,
+        allow_live: bool,
+        effect: &str,
+    ) -> anyhow::Result<bool> {
         let server = &self.server;
         if !crate::process::process_birth_is_live(server.pid, &server.birth)? {
             return Ok(false);
         }
         let pid_matches = format!("#{{==:#{{pane_pid}},{pane_pid}}}");
-        let pid_matches = if dead == "1" {
-            // tmux 3.8 hides the PID once it closes the dead pane's PTY.
-            format!("#{{||:{pid_matches},#{{==:#{{pane_pid}},}}}}")
+        // tmux 3.8 can omit the PID after closing the dead pane's PTY.
+        let dead_matches = format!(
+            "#{{&&:#{{==:#{{pane_dead}},1}},#{{||:{pid_matches},#{{==:#{{pane_pid}},}}}}}}"
+        );
+        let pane_matches = if allow_live {
+            format!("#{{||:{dead_matches},#{{&&:#{{==:#{{pane_dead}},0}},{pid_matches}}}}}")
         } else {
-            pid_matches
+            dead_matches
         };
         let condition = format!(
             concat!(
                 "#{{&&:#{{==:#{{pid}},{server_pid}}},",
                 "#{{&&:#{{==:#{{session_id}},{sid}}},",
-                "#{{&&:#{{==:#{{pane_id}},{pane}}},",
-                "#{{&&:{pid_matches},#{{==:#{{pane_dead}},{dead}}}",
-                "}}",
+                "#{{&&:#{{==:#{{pane_id}},{pane}}},{pane_matches}",
                 "}}",
                 "}}",
                 "}}"
@@ -1388,8 +1515,7 @@ impl AgentStopTarget {
             server_pid = server.pid,
             sid = self.session_id,
             pane = pane,
-            pid_matches = pid_matches,
-            dead = dead,
+            pane_matches = pane_matches,
         );
         let mut command = tmux_query_command_for_socket(&server.socket);
         command.args(["if-shell", "-t", pane, "-F", &condition, effect]);
@@ -5639,10 +5765,33 @@ mod tests {
     #[serial_test::serial]
     fn terminal_stop_retry_retires_debt_before_stopping_the_current_agent() {
         test_helpers::require_tmux!();
+        for purge in [false, true] {
+            assert_terminal_retirement_retry(purge);
+        }
+    }
+
+    fn assert_terminal_retirement_retry(purge: bool) {
+        use crate::session::{
+            deletion::{execute_deletion, DeletionDisposition, DeletionRequest},
+            Instance, Storage,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RetireChild(crate::process::CapturedProcessTree);
+        impl Drop for RetireChild {
+            fn drop(&mut self) {
+                let _ = self.0.settle(Duration::ZERO);
+            }
+        }
+
         let home = crate::session::test_support::isolate_app_dir();
         let cwd = home.path().to_str().unwrap();
-        let id = "a1b2c3d4aaaabbbb";
-        let title = "Stop retry";
+        let mut row = Instance::new("Stop retry", cwd);
+        row.source_profile = "default".into();
+        row.terminal_scopes = Some(Vec::new());
+        let id = row.id.as_str();
+        let title = row.title.as_str();
+        let storage = Storage::new_unwatched("default").unwrap();
         let pane = Session::from_name(&Session::generate_name(id, title));
         let _pane = TmuxTestSession::from_name(pane.name());
         pane.create(
@@ -5663,6 +5812,8 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "child did not start");
             std::thread::sleep(Duration::from_millis(10));
         };
+        let _child = RetireChild(crate::process::CapturedProcessTree::capture(child).unwrap());
+        let lifecycle = storage.acquire_instance_lifecycle_lock(id).unwrap();
         let stop = AgentStop::prepare(id, title, false).unwrap();
         crate::process::FAIL_CAPTURED_TREE_AFTER_ROOT.set(true);
         assert!(stop
@@ -5671,6 +5822,10 @@ mod tests {
             .to_string()
             .contains("injected retirement proof failure"));
         assert!(crate::process::process_executing(child).unwrap());
+        drop(lifecycle);
+        let app = crate::session::get_app_dir().unwrap();
+        let (_, journal, _) = AgentRetirementJournal::open().unwrap();
+        assert!(journal.index(id).is_some());
         #[cfg(unix)]
         assert_eq!(
             nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(
@@ -5695,12 +5850,110 @@ mod tests {
         test_helpers::settle_server();
         pane.create(cwd, Some("exec sleep 60"), "default").unwrap();
         assert!(crate::process::process_executing(child).unwrap());
-        assert!(AgentStop::prepare(id, title, false)
-            .unwrap()
-            .kill()
-            .unwrap());
+        let ledger = app.join(TERMINAL_RETIREMENTS);
+        if purge {
+            crate::session::purge_owners::initialize(&app).unwrap();
+            tool_retirement::initialize(&app).unwrap();
+            storage
+                .update(|rows, _| {
+                    rows.push(row.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let mut request = DeletionRequest {
+                session_id: id.to_owned(),
+                instance: row.clone(),
+                delete_worktree: false,
+                delete_branch: false,
+                delete_sandbox: false,
+                force_delete: false,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+            let pending = std::fs::read(&ledger).unwrap();
+            std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let refused = execute_deletion(request.clone());
+            assert_eq!(
+                refused.disposition,
+                DeletionDisposition::Failed,
+                "{refused:?}"
+            );
+            assert!(refused
+                .errors
+                .iter()
+                .any(|error| error.contains("Terminal stop retirement")));
+            assert_eq!(std::fs::read(&ledger).unwrap(), pending);
+            assert!(crate::process::process_executing(child).unwrap());
+
+            request.instance = storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|instance| instance.id == id)
+                .expect("unproven debt must retain its row");
+            std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let result = execute_deletion(request);
+            assert!(result.success, "{result:?}");
+            assert_eq!(result.disposition, DeletionDisposition::Removed);
+            assert!(storage
+                .load()
+                .unwrap()
+                .iter()
+                .all(|instance| instance.id != id));
+        } else {
+            let _lifecycle = storage.acquire_instance_lifecycle_lock(id).unwrap();
+            assert!(AgentStop::prepare(id, title, false)
+                .unwrap()
+                .kill()
+                .unwrap());
+        }
         assert!(!crate::process::process_executing(child).unwrap());
         assert_eq!(utils::probe_pane(pane.name()), utils::PaneProbe::Missing);
+        assert!(!ledger.exists());
+        assert!(!app.join(format!("..terminal-stop-{id}.json.lock")).exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_stop_keeps_custody_when_the_pane_exits_before_the_guard() {
+        test_helpers::require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "a1b2c3d4aaaabbbb";
+        let title = "Stop during exit";
+        let session = Session::from_name(&Session::generate_name(id, title));
+        let _session = TmuxTestSession::from_name(session.name());
+        session
+            .create(
+                home.path().to_str().unwrap(),
+                Some("exec /bin/sh -c 'read -r line'"),
+                "default",
+            )
+            .unwrap();
+        let target = agent_session_to_stop(id, title, false).unwrap().unwrap();
+        let pane = test_helpers::pane_field(session.name(), "#{pane_id}");
+        let pid = test_helpers::pane_field(session.name(), "#{pane_pid}");
+        for args in [
+            ["set-option", "-p", "-t", &pane, "remain-on-exit", "on"].as_slice(),
+            ["send-keys", "-t", &pane, "Enter"].as_slice(),
+        ] {
+            assert!(tmux_query_command()
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while test_helpers::pane_field(session.name(), "#{pane_dead}") != "1" {
+            assert!(std::time::Instant::now() < deadline, "pane did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let effect = format!(
+            "kill-session -t {} ; display-message -p aoe-agent-stop",
+            target.session_id
+        );
+        assert!(target.guard(&pane, &pid, true, &effect).unwrap());
+        assert_eq!(utils::probe_pane(session.name()), utils::PaneProbe::Missing);
     }
 
     #[test]

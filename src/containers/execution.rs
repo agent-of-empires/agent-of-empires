@@ -160,21 +160,24 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
-    pub(crate) fn verify_container_id(&self, id: &str) -> anyhow::Result<bool> {
+    pub(crate) fn verify_immutable_container_id(&self, id: &str) -> anyhow::Result<()> {
         let runtime = self.runtime();
-        if runtime.kind == RuntimeKind::AppleContainer && !self.container_exists(id)? {
-            return Ok(false);
-        }
+        anyhow::ensure!(
+            runtime.kind != RuntimeKind::AppleContainer,
+            "An Apple sandbox requires a pinned runtime or launch identity"
+        );
         let observed = match runtime.inspect_container_id_with_command(id, &mut self.command(&[])) {
             Ok(observed) => observed,
-            Err(super::error::DockerError::ContainerNotFound(_)) => return Ok(false),
+            Err(super::error::DockerError::ContainerNotFound(_)) => anyhow::bail!(
+                "Recorded sandbox container is missing from the current runtime; the original sandbox may still be running"
+            ),
             Err(error) => return Err(error.into()),
         };
         anyhow::ensure!(
             observed == id,
             "sandbox container ID does not match the recorded ID"
         );
-        Ok(true)
+        Ok(())
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {

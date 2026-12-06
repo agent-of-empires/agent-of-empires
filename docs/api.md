@@ -1432,11 +1432,20 @@ reserves the current lifecycle generation under lock before stopping resources.
 An older Daemon cannot receive an unguarded stop from the CLI.
 The local CLI also refuses to stop when it and the Daemon use different tmux
 sockets.
+CityHall refuses `POST /api/sessions/{id}/stop-terminal`.
 
 The Daemon stops owned resources even if the row already says `Stopped`, and
 preserves the final conversation for resume. Incomplete teardown is an error,
 not a successful stop. A successful response includes the runtime cursor and
 one of `already_stopped`, `stopped` or `stopped_with_container`.
+
+The dashboard and TUI use `POST /api/sessions/{id}/stop`. For Terminal rows,
+both routes use the same verified teardown and can stop live resources even
+when the row says `Stopped`. The Structured stop and turn condition are unchanged.
+If the Daemon cannot verify a sandbox container's identity, it does not stop
+that container by name. It can stop the agent pane without confirming that the
+container stopped.
+
 If stop may have taken effect but the final state cannot be confirmed, the
 Daemon returns `503 outcome_unconfirmed`. Check canonical state before retrying.
 

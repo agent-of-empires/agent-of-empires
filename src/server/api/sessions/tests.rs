@@ -2253,7 +2253,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
 
 #[tokio::test]
 #[serial_test::serial]
-async fn terminal_stop_cleans_a_live_agent_even_when_the_row_is_stopped() -> anyhow::Result<()> {
+async fn terminal_stop_routes_share_teardown_but_keep_their_receipts() -> anyhow::Result<()> {
     use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
     use tower::ServiceExt;
 
@@ -2326,10 +2326,10 @@ async fn terminal_stop_cleans_a_live_agent_even_when_the_row_is_stopped() -> any
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
 
     let app = crate::server::test_support::build_router_for_test(state.clone());
-    let request = |epoch: Option<&str>, profile: &str| {
+    let request = |route: &str, epoch: Option<&str>, body: axum::body::Body| {
         let mut request = axum::http::Request::builder()
             .method("POST")
-            .uri(format!("/api/sessions/{id}/stop-terminal"))
+            .uri(format!("/api/sessions/{id}/{route}"))
             .header("host", "localhost")
             .header("content-type", "application/json")
             .extension(axum::extract::ConnectInfo(
@@ -2340,11 +2340,14 @@ async fn terminal_stop_cleans_a_live_agent_even_when_the_row_is_stopped() -> any
         if let Some(epoch) = epoch {
             request = request.header(RUNTIME_EPOCH_HEADER, epoch);
         }
-        request
-            .body(axum::body::Body::from(
-                serde_json::json!({"expected_profile": profile}).to_string(),
-            ))
-            .unwrap()
+        request.body(body).unwrap()
+    };
+    let fenced_request = |epoch, profile: &str| {
+        request(
+            "stop-terminal",
+            epoch,
+            axum::body::Body::from(serde_json::json!({"expected_profile": profile}).to_string()),
+        )
     };
     let snapshot = state.runtime.publish(&state).await?;
     let epoch = snapshot.value.cursor.epoch.as_str();
@@ -2365,7 +2368,10 @@ async fn terminal_stop_cleans_a_live_agent_even_when_the_row_is_stopped() -> any
         (Some(epoch), "other-profile", "stale_target"),
     ] {
         let before = std::fs::read(storage.sessions_path())?;
-        let response = app.clone().oneshot(request(request_epoch, profile)).await?;
+        let response = app
+            .clone()
+            .oneshot(fenced_request(request_epoch, profile))
+            .await?;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
         assert_untouched(before);
@@ -2375,7 +2381,10 @@ async fn terminal_stop_cleans_a_live_agent_even_when_the_row_is_stopped() -> any
         Ok(())
     })?;
     let before = std::fs::read(storage.sessions_path())?;
-    let response = app.oneshot(request(Some(epoch), "default")).await?;
+    let response = app
+        .clone()
+        .oneshot(fenced_request(Some(epoch), "default"))
+        .await?;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(response.headers()[ERROR_CODE_HEADER], "stale_target");
     assert_untouched(before);
@@ -2384,14 +2393,13 @@ async fn terminal_stop_cleans_a_live_agent_even_when_the_row_is_stopped() -> any
         Ok(())
     })?;
 
-    for _ in 0..2 {
-        let response = stop_session(
-            State(state.clone()),
-            Path(id.clone()),
-            axum::body::Bytes::new(),
-        )
-        .await
-        .into_response();
+    for fenced in [false, true] {
+        let request = if fenced {
+            fenced_request(Some(epoch), "default")
+        } else {
+            request("stop", None, axum::body::Body::empty())
+        };
+        let response = app.clone().oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             crate::tmux::utils::probe_pane(pane.name()),
@@ -2408,6 +2416,19 @@ async fn terminal_stop_cleans_a_live_agent_even_when_the_row_is_stopped() -> any
                 .and_then(|binding| binding.transcript_path.as_deref()),
             Some(transcript.as_path())
         );
+        let (parts, body) = response.into_parts();
+        assert_eq!(parts.headers[RUNTIME_EPOCH_HEADER], epoch);
+        let body = axum::body::to_bytes(body, 64 * 1024).await?;
+        if fenced {
+            assert_eq!(
+                serde_json::from_slice::<crate::daemon::StopTerminalOutcome>(&body)?,
+                crate::daemon::StopTerminalOutcome::AlreadyStopped
+            );
+        } else {
+            let session: serde_json::Value = serde_json::from_slice(&body)?;
+            assert_eq!(session["id"], id.as_str());
+            assert!(session.get("outcome").is_none());
+        }
     }
     Ok(())
 }

@@ -395,8 +395,7 @@ fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow:
         state.acp_event_store.delete_session(&instance.id);
     }
     prune_unused_session_locks(&state, &instance.id);
-    crate::session::deletion::cleanup_abandoned_session(instance);
-    Ok(())
+    crate::session::deletion::cleanup_abandoned_session(instance)
 }
 
 /// Retry every committed purge whose row was removed before cleanup could be
