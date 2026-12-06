@@ -1269,7 +1269,7 @@
         "web/src/components/settings/useSuggestionsSnapshot.ts",
         "web/src/lib/suggestionTemplate.ts"
       ],
-      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row. Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it."
+      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row with both caps: items per refresh and Sessions in flight per Project (SuggestionsSettings.test.tsx). Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it."
     },
     {
       "id": "settings.advanced-fold",

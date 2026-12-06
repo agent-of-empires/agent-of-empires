@@ -306,19 +306,24 @@ describe("SuggestionsSettings", () => {
       expect(dialog.textContent).toContain("right away");
       expect(/YOLO mode/.test(dialog.textContent ?? "")).toBe(yolo);
       fireEvent.change(within(dialog).getByLabelText("Auto start limit per refresh"), { target: { value: "5" } });
+      fireEvent.change(within(dialog).getByLabelText("Auto start in-flight limit per Project"), {
+        target: { value: "2" },
+      });
       fireEvent.click(within(dialog).getByRole("button", { name: "Turn on auto start" }));
-      await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5));
+      await waitFor(() =>
+        expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2),
+      );
     }
   });
 
   it("a kind with auto start on says so on its row", async () => {
     const snap = snapshot();
-    snap.providers[0]!.sources[0]!.auto_start = { cap: 3 };
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 2 };
     api.fetchSuggestions.mockResolvedValue(snap);
     api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
     api.fetchAgents.mockResolvedValue([]);
     render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
-    expect(await screen.findByText("Auto start · up to 3 per refresh")).toBeTruthy();
+    expect(await screen.findByText("Auto start · up to 3 per refresh, 2 in flight per Project")).toBeTruthy();
   });
 
   it("the Agent kind has no auto start switch", async () => {
@@ -331,7 +336,7 @@ describe("SuggestionsSettings", () => {
   it("a kind with auto start on shows its limit and turns off at once", async () => {
     api.putSuggestionAutoStart.mockResolvedValue(ok);
     const snap = snapshot();
-    snap.providers[0]!.sources[0]!.auto_start = { cap: 3 };
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 3 };
     api.fetchSuggestions.mockResolvedValue(snap);
     api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
     api.fetchAgents.mockResolvedValue([]);
@@ -340,8 +345,9 @@ describe("SuggestionsSettings", () => {
     const toggle = await screen.findByRole("switch", { name: "Auto start" });
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect((screen.getByLabelText("Auto start limit per refresh") as HTMLSelectElement).value).toBe("3");
+    expect((screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement).value).toBe("3");
     fireEvent.click(toggle);
-    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3));
+    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3, 3));
   });
 
   it("a preset with no prompt uses the plugin's, and typing one replaces it", async () => {

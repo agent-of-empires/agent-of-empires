@@ -216,6 +216,7 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              provider_id TEXT NOT NULL,
              criterion   TEXT NOT NULL,
              cap         INTEGER NOT NULL,
+             in_flight   INTEGER NOT NULL DEFAULT 3,
              PRIMARY KEY (profile, provider_id, criterion)
          );
          CREATE TABLE IF NOT EXISTS suggestion_auto_started (

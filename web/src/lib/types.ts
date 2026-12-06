@@ -646,8 +646,8 @@ export interface SuggestionSource {
   enabled: boolean;
   /** Placeholder names every item of this criterion carries. */
   variables: string[];
-  /** Set when open items of this kind start on their own, at most `cap` per refresh. */
-  auto_start?: { cap: number } | null;
+  /** Set when open items of this kind start on their own: at most `cap` per refresh, and `in_flight` running at once in any one Project. */
+  auto_start?: { cap: number; in_flight: number } | null;
 }
 
 /** How a kind starts a Session. `prompt` is a template with `{variables}` filled from each item; null uses the plugin's own prompt. */

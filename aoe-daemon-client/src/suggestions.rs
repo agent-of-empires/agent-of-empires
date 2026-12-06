@@ -76,7 +76,7 @@ pub struct Provider {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Source {
     pub criterion: String,
-    /// Set (to the cap) when open items of this kind start on their own.
+    /// Set to `{ cap, in_flight }` when open items of this kind start on their own.
     #[serde(default)]
     pub auto_start: Option<serde_json::Value>,
 }

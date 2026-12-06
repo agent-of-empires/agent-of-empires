@@ -1399,11 +1399,15 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
     for (what, mut body) in [
         ("cap 0", on.clone()),
         ("cap 11", on.clone()),
+        ("in_flight 0", on.clone()),
+        ("in_flight 11", on.clone()),
         ("unknown kind", on.clone()),
     ] {
         match what {
             "cap 0" => body["cap"] = json!(0),
             "cap 11" => body["cap"] = json!(11),
+            "in_flight 0" => body["in_flight"] = json!(0),
+            "in_flight 11" => body["in_flight"] = json!(11),
             _ => body["criterion"] = json!("nope"),
         }
         let (status, code, _) = put(body).await;
@@ -1421,7 +1425,7 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
 
     let (status, _, body) = put(on).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["auto_start"], json!({ "cap": 3 }));
+    assert_eq!(body["auto_start"], json!({ "cap": 3, "in_flight": 3 }));
 
     // No project is linked to the repo: it stays a suggestion and says why.
     f.seed_item("a", Some("acme/web"), "42");
@@ -1429,7 +1433,7 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert_eq!(
         snapshot["providers"][0]["sources"][0]["auto_start"],
-        json!({ "cap": 3 })
+        json!({ "cap": 3, "in_flight": 3 })
     );
     let note = items_by_id(&snapshot)["a"]["auto_note"]
         .as_str()
@@ -1535,7 +1539,17 @@ async fn auto_start_is_refused_for_the_agent_provider() {
     );
     // A stored switch is ignored by the sweep: the item gets no note at all.
     f.host.with_suggestions_db(|conn, profile| {
-        crate::plugin::suggestions::set_auto_start(conn, profile, agent, "agent", Some(3)).unwrap();
+        crate::plugin::suggestions::set_auto_start(
+            conn,
+            profile,
+            agent,
+            "agent",
+            Some(crate::plugin::suggestions::AutoStart {
+                cap: 3,
+                in_flight: 3,
+            }),
+        )
+        .unwrap();
     });
     let (status, _, _) = f
         .call(
@@ -1571,7 +1585,10 @@ async fn auto_start_waits_for_the_provider_switch_and_stays_out_of_cityhall() {
                 profile,
                 PROVIDER,
                 "assigned",
-                Some(3),
+                Some(crate::plugin::suggestions::AutoStart {
+                    cap: 3,
+                    in_flight: 3,
+                }),
             )
             .unwrap();
             if switch_off {
@@ -1702,4 +1719,102 @@ async fn auto_start_attempts_each_item_once_and_stops_at_the_cap() {
         .unwrap()
     });
     assert_eq!(attempted, 3);
+}
+
+/// A kind's per-refresh cap bounds one refresh; the in-flight limit bounds how
+/// many of its Sessions run in one Project at a time, across refreshes.
+#[tokio::test]
+#[serial_test::serial]
+async fn auto_start_stops_at_the_in_flight_limit_of_a_project() {
+    let f = fixture();
+    for id in ["a", "b", "running"] {
+        f.seed_item(id, Some("acme/web"), "42");
+    }
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    // An agent that does not exist makes every create fail the same way.
+    f.host.with_suggestions_db(|conn, profile| {
+        let mut preset = crate::plugin::suggestions::default_preset(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile),
+        );
+        preset.agent = "no-such-agent".into();
+        crate::plugin::suggestions::set_preset(conn, profile, PROVIDER, "assigned", &preset)
+            .unwrap();
+        // "running" was auto started by an earlier pass and still holds its link.
+        crate::plugin::suggestions::claim_auto(conn, profile, PROVIDER, "running").unwrap();
+        conn.execute(
+            "INSERT INTO suggestion_links (profile, provider_id, item_id, holder, pending)
+             VALUES (?1, ?2, 'running', 's-running', 0)",
+            [profile, PROVIDER],
+        )
+        .unwrap();
+    });
+    // The Project path the create uses, which is what a started Session records.
+    let (_, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({ "provider_id": PROVIDER, "id": "running" }),
+        )
+        .await;
+    let project = prepared["project"]["path"].as_str().unwrap().to_string();
+    let mut live = crate::session::Instance::new("running", &project);
+    live.id = "s-running".into();
+    live.status = crate::session::Status::Running;
+    f.state.instances.write().await.push(live);
+    f.call(
+        Method::PUT,
+        "/api/suggestions/auto-start",
+        json!({
+            "provider_id": PROVIDER,
+            "criterion": "assigned",
+            "enabled": true,
+            "cap": 5,
+            "in_flight": 1,
+        }),
+    )
+    .await;
+
+    super::suggestions::sweep_auto_start(&f.state).await;
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let items = items_by_id(&snapshot);
+    for id in ["a", "b"] {
+        let note = items[id]["auto_note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("limit of 1 in flight in that Project"),
+            "{id}: {note}"
+        );
+    }
+    let attempted = |f: &Fixture| -> i64 {
+        f.host.with_suggestions_db(|conn, _| {
+            conn.query_row("SELECT COUNT(*) FROM suggestion_auto_started", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        })
+    };
+    assert_eq!(attempted(&f), 1, "only the seeded pass was attempted");
+
+    // Parking that Session frees the Project's slot at the next pass.
+    f.state.instances.write().await[0].archive();
+    super::suggestions::sweep_auto_start(&f.state).await;
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let notes: Vec<String> = items_by_id(&snapshot)
+        .into_values()
+        .filter_map(|item| item["auto_note"].as_str().map(String::from))
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .filter(|note| note.starts_with("Auto start failed"))
+            .count()
+            == 2,
+        "{notes:?}"
+    );
+    assert_eq!(attempted(&f), 3);
 }

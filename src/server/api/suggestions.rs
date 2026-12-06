@@ -101,6 +101,9 @@ pub struct AutoStartBody {
     enabled: bool,
     /// Items one refresh may start; the default when omitted.
     cap: Option<u32>,
+    /// Sessions this kind may have running in one Project at once; the default
+    /// when omitted.
+    in_flight: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -570,6 +573,17 @@ pub async fn put_suggestion_auto_start(
             format!("cap must be between 1 and {}", suggestions::MAX_CAP),
         );
     }
+    let in_flight = body.in_flight.unwrap_or(suggestions::DEFAULT_IN_FLIGHT);
+    if !(1..=suggestions::MAX_IN_FLIGHT).contains(&in_flight) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!(
+                "in_flight must be between 1 and {}",
+                suggestions::MAX_IN_FLIGHT
+            ),
+        );
+    }
     let stored = {
         let (host, provider_id, criterion) = (
             host.clone(),
@@ -583,7 +597,8 @@ pub async fn put_suggestion_auto_start(
                     profile,
                     &provider_id,
                     &criterion,
-                    body.enabled.then_some(cap),
+                    body.enabled
+                        .then_some(suggestions::AutoStart { cap, in_flight }),
                 )
             })
         })
@@ -600,7 +615,9 @@ pub async fn put_suggestion_auto_start(
             Json(json!({
                 "provider_id": body.provider_id,
                 "criterion": body.criterion,
-                "auto_start": body.enabled.then(|| json!({ "cap": cap })),
+                "auto_start": body
+                    .enabled
+                    .then(|| json!({ "cap": cap, "in_flight": in_flight })),
             }))
             .into_response()
         }
