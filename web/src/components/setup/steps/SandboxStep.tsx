@@ -99,8 +99,8 @@ export function SandboxStep({ schema, values, onSaveField }: Props) {
           schema={schema}
           values={values}
           onSaveField={onSaveField}
-          onlyFields={none ? ["enabled_by_default"] : ["enabled_by_default", "default_image"]}
-          hideKeys
+          onlyFields={["enabled_by_default"]}
+          compact
         />
       </div>
     </>

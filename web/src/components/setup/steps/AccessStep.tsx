@@ -46,22 +46,15 @@ function PushRow() {
   );
 }
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="px-4 py-2.5 flex items-center gap-6">
-      <span className="w-32 text-sm text-text-secondary">{label}</span>
-      <span className="font-mono text-sm text-text-primary truncate">{children}</span>
-    </div>
-  );
-}
-
 function signIn(about: ServerAbout | null): string {
-  if (!about) return "Unknown";
-  if (about.passphrase_enabled) return "Passphrase required";
-  return about.auth_required ? "Token in the URL" : "None";
+  if (!about) return "";
+  if (about.passphrase_enabled) return ", behind a passphrase";
+  return about.auth_required ? ", signed in by the token in its URL" : ", with no sign-in";
 }
 
 export function AccessStep({ status, about, schema, values, onSaveField }: Props) {
+  const origin = window.location.origin;
+  const tunnel = status.access.tunnel_url;
   return (
     <>
       <Section title="Notifications">
@@ -74,27 +67,28 @@ export function AccessStep({ status, about, schema, values, onSaveField }: Props
               values={values}
               onSaveField={onSaveField}
               onlyFields={["notify_on_waiting", "notify_on_idle", "notify_on_error"]}
-              hideKeys
+              compact
             />
           </div>
         </div>
       </Section>
-      <Section title="How this dashboard is reached" action={<span className="text-xs text-text-dim">Read only</span>}>
-        <div className={PANEL}>
-          <Row label="This address">{window.location.origin}</Row>
-          {status.access.tunnel_url && <Row label="Tunnel">{status.access.tunnel_url}</Row>}
-          <Row label="Sign-in">{signIn(about)}</Row>
-        </div>
-        <p className="text-xs text-text-dim">
+      <Section title="Access">
+        <p className="text-sm text-text-secondary">
+          You're on <span className="font-mono text-text-primary">{origin}</span>
+          {signIn(about)}.{" "}
+          {tunnel && tunnel !== origin && (
+            <>
+              Remotely it's at <span className="font-mono text-text-primary">{tunnel}</span>.{" "}
+            </>
+          )}
           <a
             href="https://www.agent-of-empires.com/guides/web-dashboard/"
             target="_blank"
             rel="noreferrer"
             className="text-brand-500 underline"
           >
-            How to access from your phone
-          </a>{" "}
-          Change these with <span className="font-mono">aoe serve</span> flags.
+            Open it from your phone
+          </a>
         </p>
       </Section>
     </>
