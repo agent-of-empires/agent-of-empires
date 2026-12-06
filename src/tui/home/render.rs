@@ -5012,9 +5012,20 @@ impl HomeView {
     fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let key = Style::default().fg(theme.accent).bold();
         let hint = Style::default().fg(theme.hint);
-        let share = [Span::styled("+", key), Span::styled(" share", hint)];
+        // A key Home binds elsewhere is not offered; its label stays clickable.
+        let answer = |c: char, label: &'static str| {
+            if self.home_takes_char(c) {
+                vec![Span::styled(label, key)]
+            } else {
+                vec![
+                    Span::styled(c.to_string(), key),
+                    Span::styled(format!(" {label}"), hint),
+                ]
+            }
+        };
+        let share = answer('+', "share");
         let separator = Span::styled(" · ", hint);
-        let decline = [Span::styled("-", key), Span::styled(" no", hint)];
+        let decline = answer('-', "no");
         let answers =
             share.iter().chain(&decline).map(Span::width).sum::<usize>() + separator.width();
         // A narrow row keeps both answers visible over the full question.

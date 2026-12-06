@@ -938,6 +938,15 @@ impl HomeView {
     }
 
     /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
+    /// Whether a bare `c` runs something on Home first, so the usage-counts line can't
+    /// offer it as an answer.
+    pub(super) fn home_takes_char(&self, c: char) -> bool {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        self.match_tool_hotkey(&key).is_some()
+            || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
+                .is_some()
+    }
+
     pub fn handle_telemetry_ask_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;

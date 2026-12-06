@@ -1733,6 +1733,34 @@ fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
     }
 }
 
+/// A `[keybinds]` entry on `-` keeps the key, so the line drops its `-` hint and the
+/// `no` label still answers on a click.
+#[test]
+#[serial]
+fn telemetry_ask_omits_a_key_hint_home_binds_elsewhere() {
+    use crate::tui::home::keybinds;
+    let mut env = create_test_env_with_sessions(1);
+    let config = crate::session::Config {
+        keybinds: [("delete".to_string(), vec!["-".to_string()])].into(),
+        ..Default::default()
+    };
+    let (keymap, warnings) = keybinds::from_config(&config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    keybinds::install(keymap);
+    env.view.ask_telemetry();
+    let shown = render_home_to_string(&mut env.view, 120, 24);
+    let row = shown
+        .lines()
+        .find(|line| line.contains("Share anonymous usage counts?"))
+        .unwrap();
+    assert!(row.contains("+ share · no"), "{row}");
+    let (opt_in, no) = env.view.telemetry_ask_targets[1];
+    assert!(!opt_in);
+    assert!(env.view.handle_telemetry_ask_click(no.x, no.y));
+    assert!(!env.view.telemetry_ask);
+    keybinds::install(keybinds::Keymap::default());
+}
+
 /// The line is answered only while it is on screen: live send relays `+` and `-` to the
 /// agent, so it hides the line, and keys ignore a line that was not drawn.
 #[test]
