@@ -1554,6 +1554,24 @@ describe("createSession errors", () => {
     expect(init?.body).toBeUndefined();
   });
 
+  it("sends both auto start limits on the switch", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.putSuggestionAutoStart("acme.sugg", "assigned", true, 5, 2)).toEqual({
+      ok: true,
+      data: undefined,
+    });
+    const [url, init] = fetchSpy.mock.calls.at(-1)!;
+    expect(url).toBe("/api/suggestions/auto-start");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(init?.body as string)).toEqual({
+      provider_id: "acme.sugg",
+      criterion: "assigned",
+      enabled: true,
+      cap: 5,
+      in_flight: 2,
+    });
+  });
+
   describe("startSuggestions", () => {
     const items = [
       { provider_id: "acme.sugg", id: "i1" },
