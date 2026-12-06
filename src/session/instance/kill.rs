@@ -241,8 +241,11 @@ impl Instance {
         )?
         .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
         anyhow::ensure!(
-            observation.exclusive
-                && state.is_none_or(|state| state == observation.state)
+            observation.exclusive,
+            LaunchIndeterminateCause::NonExclusivePane
+        );
+        anyhow::ensure!(
+            state.is_none_or(|state| state == observation.state)
                 && matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
             LaunchIndeterminateCause::OwnershipUnproven
         );
@@ -781,10 +784,12 @@ mod tests {
             .capture_revival_target()
             .unwrap()
             .expect("linked-window fixture must expose its actual original pane");
-        let result = instance.kill_for_revival_locked(Some(&captured));
-        assert!(
-            result.is_err(),
-            "revival must not kill the process shared by another session: {result:?}"
+        let error = instance
+            .kill_for_revival_locked(Some(&captured))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchIndeterminateCause>(),
+            Some(&LaunchIndeterminateCause::NonExclusivePane)
         );
         assert!(owner_session.exists_live());
         assert!(alias_session.exists_live());

@@ -90,6 +90,7 @@ pub enum LaunchIndeterminateCause {
     ObservationFailed,
     StabilizationExpired,
     OwnershipUnproven,
+    NonExclusivePane,
 }
 
 impl LaunchIndeterminateCause {
@@ -99,6 +100,7 @@ impl LaunchIndeterminateCause {
             Self::ObservationFailed => "observation_failed",
             Self::StabilizationExpired => "stabilization_expired",
             Self::OwnershipUnproven => "ownership_unproven",
+            Self::NonExclusivePane => "non_exclusive_pane",
         }
     }
 
@@ -108,6 +110,7 @@ impl LaunchIndeterminateCause {
             Self::ObservationFailed => "Agent readiness is unknown because tmux observation failed. Runtime and conversation preserved. Inspect the existing pane and restore tmux access before retrying; no input was sent.",
             Self::StabilizationExpired => "Agent readiness was not established within the observation window. Runtime and conversation preserved. Inspect the existing pane before retrying; no input was sent.",
             Self::OwnershipUnproven => "Agent readiness is unknown because launch ownership changed or could not be proved. Runtime and conversation preserved. Refresh and inspect the current pane before retrying; no input was sent.",
+            Self::NonExclusivePane => "This tmux session has extra windows or panes, or shares a linked window. Revival left it untouched. Inspect the session; use Stop, then Start if you intend to stop it.",
         }
     }
 }
