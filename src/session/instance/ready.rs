@@ -320,21 +320,43 @@ impl Instance {
             let ready = self
                 .pane_is_ready_before(pane, true, &tmux_deadline)
                 .map_err(|error| self.probe_failure_cause(error))?;
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(LaunchIndeterminateCause::StabilizationExpired);
+            match readiness_retry_delay(
+                ready,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )? {
+                Some(delay) => std::thread::sleep(delay),
+                None => return Ok(()),
             }
-            if ready {
-                return Ok(());
-            }
-            std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
         }
     }
+}
+
+fn readiness_retry_delay(
+    ready: bool,
+    remaining: std::time::Duration,
+) -> Result<Option<std::time::Duration>, LaunchIndeterminateCause> {
+    if ready {
+        return Ok(None);
+    }
+    if remaining.is_zero() {
+        return Err(LaunchIndeterminateCause::StabilizationExpired);
+    }
+    Ok(Some(remaining.min(std::time::Duration::from_millis(50))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_completed_readiness_probe_is_accepted_at_the_deadline() {
+        let boundary = std::time::Duration::ZERO;
+        assert!(matches!(readiness_retry_delay(true, boundary), Ok(None)));
+        assert!(matches!(
+            readiness_retry_delay(false, boundary),
+            Err(LaunchIndeterminateCause::StabilizationExpired)
+        ));
+    }
 
     #[test]
     fn test_ensure_pane_ready_bails_on_creating() {

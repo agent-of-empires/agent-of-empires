@@ -574,6 +574,8 @@ impl SessionStore for NativeSessionStore {
         work.spawn("lifecycle reservation release", async move {
             let mut namespace = namespace;
             let source = Arc::new((self, id));
+            let mut delay = std::time::Duration::from_secs(1);
+            let mut reported = false;
             loop {
                 let fresh_namespace = if namespace.is_none() {
                     Some(source.0.state.profile_namespace.clone().read_owned().await)
@@ -591,7 +593,10 @@ impl SessionStore for NativeSessionStore {
                 match result {
                     Ok(Ok(())) => break,
                     Ok(Err(error)) => {
-                        tracing::warn!(target: "session.lifecycle", %error, "native reservation release failed");
+                        if !reported {
+                            tracing::warn!(target: "session.lifecycle", %error, "native reservation release failed");
+                            reported = true;
+                        }
                         if !retry {
                             break;
                         }
@@ -603,8 +608,9 @@ impl SessionStore for NativeSessionStore {
                 }
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
+                delay = (delay * 2).min(std::time::Duration::from_secs(60));
             }
         });
     }
