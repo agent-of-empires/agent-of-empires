@@ -6265,27 +6265,37 @@ async fn create_takes_the_bundled_agent_only_in_structured_view() {
     let _home = crate::session::test_support::isolate_app_dir();
     let project = tempfile::tempdir().unwrap();
     let state = crate::server::test_support::build_test_app_state(Vec::new());
+    // An omitted view opens Structured for it rather than the profile's default.
     for (view, refused_as) in [
-        ("terminal", Some("aoe-agent runs only in Structured view")),
-        ("structured", None),
+        (
+            Some("terminal"),
+            Some("aoe-agent runs only in Structured view"),
+        ),
+        (Some("structured"), None),
+        (None, None),
     ] {
-        let (status, json) = post_create(
-            &state,
-            serde_json::json!({
-                "path": project.path().to_string_lossy(),
-                "tool": "aoe-agent",
-                "title": "bundled",
-                "view": view,
-            }),
-        )
-        .await;
+        let mut body = serde_json::json!({
+            "path": project.path().to_string_lossy(),
+            "tool": "aoe-agent",
+            "title": "bundled",
+        });
+        if let Some(view) = view {
+            body["view"] = view.into();
+        }
+        let (status, json) = post_create(&state, body).await;
         match refused_as {
             Some(message) => {
                 assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
                 assert_eq!(json["message"], message);
             }
-            // No adapter is installed here, so only the identity check is in question.
-            None => assert_ne!(json["message"], "Unknown agent 'aoe-agent'", "{json}"),
+            // No adapter is installed here, so only the view and identity checks are in question.
+            None => {
+                assert_ne!(json["message"], "Unknown agent 'aoe-agent'", "{json}");
+                assert_ne!(
+                    json["message"], "aoe-agent runs only in Structured view",
+                    "{json}"
+                );
+            }
         }
     }
 }
