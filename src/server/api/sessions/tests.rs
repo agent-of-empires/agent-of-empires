@@ -12579,6 +12579,7 @@ async fn a_link_records_whether_start_or_the_wizard_made_it() {
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: StartedVia::Start(Some("the preset prompt".to_string())),
+            auto_criterion: None,
         },
     )
     .await;
@@ -12741,6 +12742,7 @@ async fn a_conflict_names_the_holder_only_where_the_caller_can_see_it() {
                 Some(&origin),
                 "new",
                 crate::plugin::suggestions::StartedVia::Wizard,
+                None,
             )
             .await
             .err()

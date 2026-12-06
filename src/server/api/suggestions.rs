@@ -990,6 +990,17 @@ pub async fn start_suggestion(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
+    start_suggestion_with(&state, body, None).await
+}
+
+/// `POST /api/suggestions/start`. `auto_criterion` names the kind whose auto
+/// start asked for it, and the link records it so the kind's limit keeps
+/// counting the Session after its item stops being published.
+pub(super) async fn start_suggestion_with(
+    state: &Arc<AppState>,
+    body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
+    auto_criterion: Option<String>,
+) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
     }
@@ -1101,7 +1112,7 @@ pub async fn start_suggestion(
     };
     let reference = uuid::Uuid::new_v4().to_string();
     let response = super::sessions::create_session_with(
-        state,
+        state.clone(),
         false,
         &reference,
         false,
@@ -1110,6 +1121,7 @@ pub async fn start_suggestion(
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
+            auto_criterion,
         },
     )
     .await;

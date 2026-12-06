@@ -161,8 +161,11 @@ pub(crate) fn link_session_on(host: &PluginHost, id: &str, session_id: &str) {
             profile,
             PROVIDER,
             id,
-            session_id,
-            crate::plugin::suggestions::StartedVia::Wizard,
+            crate::plugin::suggestions::Start {
+                session_id,
+                via: crate::plugin::suggestions::StartedVia::Wizard,
+                auto_criterion: None,
+            },
             &|_| false,
         )
         .unwrap();
@@ -1782,27 +1785,22 @@ async fn auto_start_counts_the_session_it_starts_and_holds_the_next_candidate() 
             .unwrap()
         })
     };
-    let recorded = |host: &PluginHost| -> Vec<(String, String)> {
-        host.with_suggestions_db(|conn, profile| {
-            let mut recorded: Vec<(String, String)> =
-                store::auto_sessions(conn, profile, PROVIDER, "assigned")
-                    .unwrap()
-                    .into_iter()
-                    .collect();
-            recorded.sort();
-            recorded
-        })
+    let recorded = |host: &PluginHost| -> Vec<String> {
+        let mut sessions: Vec<String> = host
+            .with_suggestions_db(|conn, profile| {
+                store::auto_started_sessions(conn, profile, PROVIDER, "assigned")
+            })
+            .unwrap()
+            .into_iter()
+            .collect();
+        sessions.sort();
+        sessions
     };
 
     super::suggestions::sweep_auto_start(&state).await;
     let started = recorded(&host);
-    assert_eq!(started.len(), 1, "one Session started, one recorded");
-    assert_eq!(
-        std::fs::canonicalize(&started[0].1).unwrap(),
-        std::fs::canonicalize(&repo_path).unwrap(),
-        "counted under the Project it was admitted for"
-    );
-    let session_id = started[0].0.clone();
+    assert_eq!(started.len(), 1, "one Session started, one attributed");
+    let session_id = started[0].clone();
     assert!(
         state
             .instances
@@ -1827,11 +1825,21 @@ async fn auto_start_counts_the_session_it_starts_and_holds_the_next_candidate() 
         "the candidate behind the one this sweep started is held by it"
     );
 
-    // The next refresh counts the recorded Session, and archiving it frees the
-    // slot. Its own path is a worktree, so only the recorded Project can key it.
+    // The next refresh counts that Session, and archiving it frees the slot. It
+    // runs in a worktree, so only the repo it was started from can key it.
     let mut live = crate::session::Instance::new("live", "/tmp/aoe-worktree/first");
     live.id = session_id.clone();
     live.status = crate::session::Status::Running;
+    live.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "b".into(),
+        main_repo_path: std::fs::canonicalize(&repo_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        managed_by_aoe: false,
+        created_at: crate::time::Timestamp::now(),
+        base_branch: None,
+    });
     {
         let mut instances = state.instances.write().await;
         instances.retain(|i| i.id != session_id);
@@ -1910,21 +1918,39 @@ async fn the_in_flight_limit_holds_one_project_and_not_another() {
         store::set_preset(conn, profile, PROVIDER, "assigned", &preset).unwrap();
         // An earlier pass auto started this kind in the first Project. Its item is
         // no longer published, and the Session runs in a worktree there, so only
-        // the Project recorded at admission can key it.
-        store::record_auto_session(
+        // the repo it was started from can key it.
+        store::claim_link(
             conn,
             profile,
             PROVIDER,
-            "assigned",
+            "gone-from-the-publication",
+            store::Start {
+                session_id: "s-running",
+                via: store::StartedVia::Start(None),
+                auto_criterion: Some("assigned"),
+            },
+            &|_| false,
+        )
+        .unwrap();
+        store::settle_link(
+            conn,
+            profile,
+            PROVIDER,
             "gone-from-the-publication",
             "s-running",
-            &project,
         )
         .unwrap();
     });
     let mut live = crate::session::Instance::new("running", "/tmp/aoe-worktree/running");
     live.id = "s-running".into();
     live.status = crate::session::Status::Running;
+    live.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "b".into(),
+        main_repo_path: project.clone(),
+        managed_by_aoe: false,
+        created_at: crate::time::Timestamp::now(),
+        base_branch: None,
+    });
     f.state.instances.write().await.push(live);
     f.call(
         Method::PUT,
@@ -1958,11 +1984,13 @@ async fn the_in_flight_limit_holds_one_project_and_not_another() {
         "the Project with a free slot still starts: {}",
         note("b")
     );
-    let recorded: i64 = f.host.with_suggestions_db(|conn, _| {
-        conn.query_row("SELECT COUNT(*) FROM suggestion_auto_sessions", [], |r| {
-            r.get(0)
-        })
+    let attributed: i64 = f.host.with_suggestions_db(|conn, _| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM suggestion_links WHERE auto_criterion IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
         .unwrap()
     });
-    assert_eq!(recorded, 1, "only the seeded Session is recorded");
+    assert_eq!(attributed, 1, "only the seeded Session is attributed");
 }

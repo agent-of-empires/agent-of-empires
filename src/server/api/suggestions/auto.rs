@@ -5,7 +5,7 @@
 //! An item is started only when the Start button would need nothing from the
 //! user: one linked project, no hooks review, no YOLO preset. Anything else stays a suggestion
 //! with a note. Each item is attempted at most once; see `plugin::suggestions::auto`.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -109,22 +109,26 @@ fn needs_nothing(
     Ok(path.to_string())
 }
 
-/// In-flight Sessions of `sessions` (Session id to the Project it was admitted
-/// for), counted per that Project. A Session the daemon no longer runs, or one
-/// parked by the user, holds no slot. The Project is the one admission used, so
-/// a worktree Session counts under the Project that started it.
+/// The Sessions in `sessions` that are in flight, counted per Project: a
+/// worktree Session under the repo it was started from, any other under its own
+/// path. A Session the daemon no longer runs, or one parked by the user, holds
+/// no slot.
 fn in_flight_per_project(
-    sessions: &HashMap<String, String>,
+    sessions: &HashSet<String>,
     instances: &[crate::session::Instance],
 ) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for instance in instances {
-        let Some(project) = sessions.get(&instance.id) else {
+        if !sessions.contains(&instance.id) || !instance.counts_toward_plugin_session_cap() {
             continue;
-        };
-        if instance.counts_toward_plugin_session_cap() {
-            *counts.entry(project.clone()).or_insert(0) += 1;
         }
+        let project = instance
+            .worktree_info
+            .as_ref()
+            .map_or(instance.project_path.as_str(), |worktree| {
+                worktree.main_repo_path.as_str()
+            });
+        *counts.entry(project.to_string()).or_insert(0) += 1;
     }
     counts
 }
@@ -264,7 +268,7 @@ async fn sweep_criterion(
     let mut running = {
         let (provider_id, criterion) = (provider.id.clone(), criterion.to_string());
         let started = run(host, move |conn, profile| {
-            suggestions::auto_sessions(conn, profile, &provider_id, &criterion).ok()
+            suggestions::auto_started_sessions(conn, profile, &provider_id, &criterion).ok()
         })
         .await
         .flatten()
@@ -324,8 +328,8 @@ async fn sweep_criterion(
             continue;
         }
         *remaining -= 1;
-        let response = start_suggestion(
-            State(state.clone()),
+        let response = super::start_suggestion_with(
+            state,
             Ok(Json(StartBody {
                 expected_profile: None,
                 provider_id: provider.id.clone(),
@@ -334,28 +338,12 @@ async fn sweep_criterion(
                 approve_hooks: false,
                 review_fingerprint: None,
             })),
+            Some(criterion.to_string()),
         )
         .await;
         if response.status() == StatusCode::CREATED {
-            let (_, started) = super::response_json(response).await;
             if let Some(path) = project {
-                *running.entry(path.clone()).or_insert(0) += 1;
-                if let Some(session_id) = started["session_id"].as_str().map(String::from) {
-                    let (provider_id, kind, item_id) =
-                        (provider.id.clone(), criterion.to_string(), item.id.clone());
-                    run(host, move |conn, profile| {
-                        suggestions::record_auto_session(
-                            conn,
-                            profile,
-                            &provider_id,
-                            &kind,
-                            &item_id,
-                            &session_id,
-                            &path,
-                        )
-                    })
-                    .await;
-                }
+                *running.entry(path).or_insert(0) += 1;
             }
             tracing::debug!(
                 target: "plugin.suggestions",

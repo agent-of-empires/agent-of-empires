@@ -202,6 +202,7 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              pending     INTEGER NOT NULL,
              started_via TEXT NOT NULL DEFAULT 'wizard',
              started_prompt TEXT,
+             auto_criterion TEXT,
              PRIMARY KEY (profile, provider_id, item_id)
          );
          CREATE TABLE IF NOT EXISTS suggestion_provider_prefs (
@@ -225,15 +226,6 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              item_id     TEXT NOT NULL,
              failure     TEXT,
              PRIMARY KEY (profile, provider_id, item_id)
-         );
-         CREATE TABLE IF NOT EXISTS suggestion_auto_sessions (
-             profile      TEXT NOT NULL,
-             provider_id  TEXT NOT NULL,
-             criterion    TEXT NOT NULL,
-             item_id      TEXT NOT NULL,
-             session_id   TEXT NOT NULL,
-             project_path TEXT NOT NULL,
-             PRIMARY KEY (profile, session_id)
          );
          CREATE TABLE IF NOT EXISTS suggestion_auto_skips (
              profile     TEXT NOT NULL,
@@ -409,7 +401,7 @@ mod tests {
             "INSERT INTO suggestion_dismissals (profile, provider_id, item_id) VALUES ('p', 'acme.github', 'a');
              INSERT INTO suggestion_presets VALUES ('p', 'acme.github', 'assigned', '{}');
              INSERT INTO suggestion_mappings VALUES ('p', 'acme.github', 'k', '[]');
-             INSERT INTO suggestion_links VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard', NULL);",
+             INSERT INTO suggestion_links VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard', NULL, NULL);",
         )
         .unwrap();
         init(&conn).unwrap();
