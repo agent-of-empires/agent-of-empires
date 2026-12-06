@@ -89,14 +89,23 @@ fn installs_hooks(profile: &str) -> bool {
         .any(|(_, disclosure)| !disclosure.settings_paths.is_empty())
 }
 
+/// How long the `aoe serve` question waits before starting without an answer.
+const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
 /// unapproved hooks, and returns whether the user accepted. Enter accepts; end of input
-/// declines, and the web can still approve later. An unreadable config skips the question
-/// rather than stopping `aoe serve`. The caller records an approval after startup
-/// migrations, which may still have to move legacy app state.
+/// or no answer within [`PROMPT_TIMEOUT`] declines, and the web can still approve later.
+/// An unreadable config skips the question rather than stopping `aoe serve`, and so does
+/// a terminal this process doesn't hold the foreground of, where a read stops it with
+/// SIGTTIN. The caller records an approval after startup migrations, which may still have
+/// to move legacy app state.
 pub fn offer_approval(profile: &str) -> Result<bool> {
     use std::io::{BufRead, IsTerminal, Write};
-    if !std::io::stdin().is_terminal() || approved().unwrap_or(true) || !installs_hooks(profile) {
+    if !std::io::stdin().is_terminal()
+        || !crate::process::stdin_terminal_is_foreground()
+        || approved().unwrap_or(true)
+        || !installs_hooks(profile)
+    {
         return Ok(false);
     }
     print!(
@@ -104,15 +113,57 @@ pub fn offer_approval(profile: &str) -> Result<bool> {
          needs you? (`aoe hooks status` lists the files) [Y/n] "
     );
     std::io::stdout().flush()?;
-    let mut answer = String::new();
-    if std::io::stdin().lock().read_line(&mut answer)? == 0 {
-        println!();
-        return Ok(false);
+    let read_line = || {
+        let mut line = String::new();
+        let read = std::io::stdin().lock().read_line(&mut line)?;
+        Ok((read > 0).then_some(line))
+    };
+    let answer = await_answer(read_line, PROMPT_TIMEOUT)?;
+    match answer {
+        Answer::EndOfInput => println!(),
+        Answer::TimedOut => {
+            println!();
+            println!(
+                "No answer after {} seconds, so aoe starts without agent hooks for now. \
+                 Run `aoe hooks approve` to allow them.",
+                PROMPT_TIMEOUT.as_secs()
+            );
+        }
+        Answer::Accepted | Answer::Declined => {}
     }
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "" | "y" | "yes"
-    ))
+    Ok(answer == Answer::Accepted)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    Declined,
+    EndOfInput,
+    TimedOut,
+}
+
+/// Reads the answer on its own thread, so a terminal nobody types into can't hold up
+/// startup. A timed-out read is left blocked; it ends with the process.
+fn await_answer(
+    read_line: impl FnOnce() -> std::io::Result<Option<String>> + Send + 'static,
+    timeout: std::time::Duration,
+) -> Result<Answer> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read_line());
+    });
+    Ok(match receiver.recv_timeout(timeout) {
+        Ok(Ok(Some(line))) => {
+            if matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") {
+                Answer::Accepted
+            } else {
+                Answer::Declined
+            }
+        }
+        Ok(Ok(None)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Answer::EndOfInput,
+        Ok(Err(error)) => return Err(error.into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Answer::TimedOut,
+    })
 }
 
 /// The disclosure of every tool that installs hooks or declares a trust file, and
@@ -294,6 +345,28 @@ fn print_disclosure(profile: &str) {
 mod tests {
     use super::*;
     use crate::session::test_support::EnvGuard;
+
+    #[test]
+    fn the_serve_question_reads_an_answer_and_gives_up_after_its_timeout() {
+        let answer = |line: Option<&str>| {
+            let line = line.map(str::to_owned);
+            await_answer(move || Ok(line), std::time::Duration::from_secs(5)).unwrap()
+        };
+        assert_eq!(answer(Some("\n")), Answer::Accepted);
+        assert_eq!(answer(Some(" Yes\n")), Answer::Accepted);
+        assert_eq!(answer(Some("n\n")), Answer::Declined);
+        assert_eq!(answer(None), Answer::EndOfInput);
+
+        // A terminal nobody types into: the read never returns while the test holds it.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let never = move || {
+            let _ = held.recv();
+            Ok(None)
+        };
+        let waited = await_answer(never, std::time::Duration::from_millis(20)).unwrap();
+        assert_eq!(waited, Answer::TimedOut);
+        drop(hold);
+    }
 
     #[test]
     #[serial_test::serial(shell_env)]
