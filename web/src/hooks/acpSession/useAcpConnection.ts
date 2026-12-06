@@ -15,6 +15,8 @@ import { listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
 import { fetchOlderPage, fetchReplay } from "./replay";
+import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
+import { clearProtocolReloadGuard, reloadOnProtocolMismatch } from "./protocolRefusal";
 import { cacheGet } from "./stateCache";
 
 export type ConnectionStatus = "connecting" | "open" | "closed" | "error";
@@ -40,6 +42,7 @@ type ServerMessage =
   | AcpFrame
   | { kind: "lagged"; skipped?: number }
   | { kind: "heartbeat" }
+  | { kind: "protocol"; version?: number }
   | {
       kind: "reduced_state";
       state?: ReducedState;
@@ -337,23 +340,23 @@ export function useAcpConnection(
         if (!isCurrentDial()) return;
         if (replay.delivered()) setReplayedWhileDown(true);
         const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&projection=web`;
+        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&projection=web&protocol=${RUNTIME_PROTOCOL_VERSION}`;
         const ws = new WebSocket(url, acpSocketProtocols());
         wsRef.current = ws;
+        let opened = false;
         const handshakeTimer = setTimeout(() => {
-          if (!isCurrentDial() || ws.readyState !== WebSocket.CONNECTING) return;
+          if (!isCurrentDial() || opened) return;
           ws.onclose = null;
           closeQuietly(ws);
           wsRef.current = null;
           setStatus("closed");
           scheduleReconnect();
         }, ACP_DIAL_TIMEOUT_MS);
-        ws.onopen = () => {
+        // The socket counts as open only once the daemon's hello names this bundle's protocol.
+        const markOpen = () => {
           clearTimeout(handshakeTimer);
-          if (!isCurrentDial()) {
-            closeQuietly(ws);
-            return;
-          }
+          opened = true;
+          clearProtocolReloadGuard();
           setStatus("open");
           setHasEverOpened(true);
           setReplayedWhileDown(false);
@@ -362,21 +365,51 @@ export function useAcpConnection(
           setReconnecting(false);
           setRetryCount(0);
         };
+        ws.onopen = () => {
+          if (!isCurrentDial()) closeQuietly(ws);
+        };
         ws.onerror = () => {
           if (isCurrentDial()) setStatus("error");
         };
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
+          if (!opened) void reloadOnProtocolMismatch();
           setStatus("closed");
           wsRef.current = null;
           scheduleReconnect();
         };
+        let refused = false;
+        const refuse = () => {
+          refused = true;
+          closeQuietly(ws);
+        };
         ws.onmessage = (ev) => {
-          if (!isCurrentDial()) return;
+          if (!isCurrentDial() || refused) return;
+          let data: ServerMessage;
+          try {
+            data = JSON.parse(ev.data) as ServerMessage;
+          } catch {
+            // An unparseable first frame is not a hello; later malformed frames are ignored.
+            if (!opened) refuse();
+            return;
+          }
+          if (!opened) {
+            // A peer that sends anything but a matching hello is a different protocol; the close probes it.
+            if (
+              typeof data === "object" &&
+              data !== null &&
+              "kind" in data &&
+              data.kind === "protocol" &&
+              data.version === RUNTIME_PROTOCOL_VERSION
+            )
+              markOpen();
+            else refuse();
+            return;
+          }
           lastServerMsgRef.current = Date.now();
           try {
-            handleMessage(JSON.parse(ev.data) as ServerMessage);
+            handleMessage(data);
           } catch {
             // Ignore malformed frames.
           }
