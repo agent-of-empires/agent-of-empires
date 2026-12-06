@@ -114,7 +114,7 @@ pub fn bundled_ready(app_dir: Option<&Path>) -> bool {
 /// How long a request path reuses [`bundled_ready`]'s answer, which may run Node.
 const BUNDLED_READY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// [`bundled_ready`] for the app dir, remembered for [`BUNDLED_READY_TTL`] so each agent list
+/// [`bundled_ready`] for the app dir, remembered for 30 seconds so each agent list
 /// or setup read doesn't probe Node again.
 pub fn bundled_ready_cached() -> bool {
     use std::sync::Mutex;
