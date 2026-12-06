@@ -144,6 +144,14 @@ Selecting a target neither recovers nor deletes the original native history.
 
 Renaming or moving a pane does not close it. If the original agent or detached work might still be running, settle that exact execution before selecting a new target. AoE refuses when it cannot verify that retrying is safe.
 
+Older pending switches may have neither a pane receipt nor a pre-launch
+inventory. AoE cannot retry those switches in place, even if the configured
+tmux socket is now empty. Keep the original session and its history. Identify
+and stop the original execution, including detached work, using independent
+evidence. Only then open a separate session and select the original native
+conversation from its verified store. If you cannot verify shutdown, leave the
+switch pending and do not resume the conversation elsewhere.
+
 An explicit pin or fork that migration left unqualified resumes against the store current configuration resolves. Agents that resolve their store or transcript before that check still refuse, for the reasons listed in [Supported managed contexts](#supported-managed-contexts). An armed pin is the exception to the rule above: no capture qualifies the binding it names.
 
 An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. A spent pin follows the `Default` failed-probe policy above. An agent without such a publisher keeps its persistent `Use` pin armed, including after a failed probe; that pin remains retryable without another assertion. Each retry still validates the resolved execution context and any qualified binding. A dispatched fork is spent whether or not it resumes, except that a fork whose agent mints the child stays pending until that child is captured, so a retried start forks the parent again. `set-session-id` is the only way to assert a store without launching:

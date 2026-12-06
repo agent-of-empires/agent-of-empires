@@ -2667,7 +2667,7 @@ async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
         if let Some(launch) = pending.launch.as_ref() {
             let socket = launch.receipt.as_ref().map(|receipt| receipt.server.socket.as_str())
                     .or_else(|| launch.birth_inventory.as_ref().map(|inventory| inventory.socket()))
-                    .context("terminal handoff has no captured physical socket; restore its original ownership evidence")?;
+                    .context("terminal handoff has neither a pane receipt nor a pre-launch inventory; no target was changed. Verify the original execution independently and recover the conversation in a separate session")?;
             let complete = crate::tmux::utils::capture_pane_birth_inventory(
                 Some(socket),
                 &crate::tmux::TmuxCommandDeadline::new(),
@@ -3414,6 +3414,35 @@ mod session_mutation_tests {
             .unwrap();
         assert!(set_session_id(profile, args()).await.is_err());
         assert_eq!(stored(&storage, &id).lifecycle_generation, 2);
+        for stage in [
+            TerminalHandoffStage::TerminalLaunchOwed,
+            TerminalHandoffStage::ProjectionCleanupOwed,
+        ] {
+            storage
+                .update(|rows, _| {
+                    let row = &mut rows[0];
+                    let conversation = serde_json::to_value(row.conversation_state())?;
+                    row.view = crate::session::View::Terminal;
+                    let handoff = row.terminal_handoff.as_mut().unwrap();
+                    handoff.stage = stage;
+                    handoff.launch = Some(serde_json::from_value(serde_json::json!({
+                        "generation": handoff.generation,
+                        "prior": conversation,
+                        "launched": conversation,
+                        "capture_started_at": null,
+                        "omp_capture_metadata": null,
+                        "confirm_desired_conversation": false,
+                    }))?);
+                    Ok(())
+                })
+                .unwrap();
+            let before = std::fs::read(storage.sessions_path()).unwrap();
+            let error = set_session_id(profile, args()).await.unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("neither a pane receipt nor a pre-launch inventory"));
+            assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        }
     }
 
     #[tokio::test]
