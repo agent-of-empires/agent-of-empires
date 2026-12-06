@@ -12,6 +12,9 @@ import { reportError } from "../lib/toastBus";
  */
 export const SETUP_READ_DEADLINE_MS = 10_000;
 
+/** Outlasts the Daemon's cached agent probes (60 s for an absent Agent, 30 s for the bundled one). */
+export const AGENT_RECHECK_MS = 65_000;
+
 export function useSetupStatus(enabled: boolean | null) {
   const [status, setStatus] = useState<SetupStatus | null | undefined>(undefined);
 
@@ -45,15 +48,23 @@ export function useSetupStatus(enabled: boolean | null) {
     };
   }, [enabled, refresh]);
 
-  // An Agent installed in a terminal meanwhile is only seen on a new read.
+  // An Agent installed in a terminal meanwhile is only seen on a new read. The Daemon may
+  // answer from a cached probe, so a return to the tab also reads once more after it expires.
   const waitingOnAgent = !!enabled && !!status && !status.finished && !status.agent_installed;
   useEffect(() => {
     if (!waitingOnAgent) return;
+    let recheck: ReturnType<typeof setTimeout> | undefined;
     const onVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
+      clearTimeout(recheck);
+      if (document.visibilityState !== "visible") return;
+      void refresh();
+      recheck = setTimeout(() => void refresh(), AGENT_RECHECK_MS);
     };
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    return () => {
+      clearTimeout(recheck);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [waitingOnAgent, refresh]);
 
   return { status: enabled === false ? null : status, refresh };

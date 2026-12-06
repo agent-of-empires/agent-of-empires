@@ -5,7 +5,7 @@ import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { notifySettingsChanged } from "../../lib/settingsEvents";
 import { toastBus } from "../../lib/toastBus";
-import { SETUP_READ_DEADLINE_MS, useFirstSessionOpen, useSetupStatus } from "../useSetupStatus";
+import { AGENT_RECHECK_MS, SETUP_READ_DEADLINE_MS, useFirstSessionOpen, useSetupStatus } from "../useSetupStatus";
 
 const server = setupServer();
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
@@ -36,6 +36,28 @@ it("re-reads an agentless first run when the tab comes back", async () => {
   agent = true;
   act(() => void document.dispatchEvent(new Event("visibilitychange")));
   await waitFor(() => expect(result.current.status?.agent_installed).toBe(true));
+});
+
+it("reads once more after the Daemon's cached probe expires, when the return read was still negative", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let agent = false;
+  let reads = 0;
+  server.use(
+    http.get("*/api/setup", () => {
+      reads++;
+      return HttpResponse.json(status(agent));
+    }),
+  );
+  const { result } = renderHook(() => useSetupStatus(true));
+  await waitFor(() => expect(result.current.status?.agent_installed).toBe(false));
+  // Installed, but the read on return answers from the Daemon's cache.
+  act(() => void document.dispatchEvent(new Event("visibilitychange")));
+  await waitFor(() => expect(reads).toBe(2));
+  expect(result.current.status?.agent_installed).toBe(false);
+  agent = true;
+  act(() => vi.advanceTimersByTime(AGENT_RECHECK_MS));
+  await waitFor(() => expect(result.current.status?.agent_installed).toBe(true));
+  expect(reads).toBe(3);
 });
 
 it("a failed reload keeps the last status", async () => {
