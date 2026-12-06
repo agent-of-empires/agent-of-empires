@@ -1,11 +1,9 @@
-//! Migration v075: attribute the Sessions earlier builds started on their own.
-//! v074 gave each auto start switch a per-Project in-flight limit, but nothing
-//! recorded which kind started a Session, so an upgrade would count none of the
-//! Sessions already running until the next auto start. The attribution is
-//! adopted once from what those builds counted: a link whose item the attempt
-//! ledger shows as tried and not failed. An adopted row has no Project path,
-//! because the path a start was admitted under was never stored; its Session is
-//! counted under its own path instead.
+//! Migration v075: attribute the Sessions a build without attribution started.
+//! Nothing recorded which kind auto started a Session, so an upgrade would count
+//! none of the ones already running. Adopt them once from the attempt ledger: a
+//! link whose item it shows as tried and not failed. An adopted row has no
+//! Project path, which was never stored, so its Session counts under its own
+//! path.
 
 use anyhow::Result;
 use rusqlite::Connection;

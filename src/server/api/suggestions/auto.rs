@@ -299,14 +299,13 @@ async fn sweep_criterion(
             }
         }
     };
-    let (mut running, gone) = {
+    let gone = {
         let instances = state.instances.read().await;
-        let gone = started
+        started
             .iter()
             .filter(|start| !start.pending && !instances.iter().any(|i| i.id == start.session_id))
             .map(|start| start.session_id.clone())
-            .collect::<Vec<_>>();
-        (in_flight_per_project(&started, &instances), gone)
+            .collect::<Vec<_>>()
     };
     if !gone.is_empty() {
         run(host, move |conn, profile| {
@@ -314,6 +313,9 @@ async fn sweep_criterion(
         })
         .await;
     }
+    // What this pass starts itself, since a publish is not due before these
+    // creates land.
+    let mut reserved: HashMap<String, usize> = HashMap::new();
     let remaining = allowance.left((provider.id.clone(), criterion.to_string()), cap);
     for item in candidates {
         let checked = {
@@ -332,10 +334,18 @@ async fn sweep_criterion(
         let mut project = None;
         let skip = match checked {
             Ok(Ok(path)) => {
-                let count = running.entry(path.clone()).or_insert(0);
+                // Read at each admission: a Session that started running while
+                // this pass awaited a create holds a slot too.
+                let held = {
+                    let instances = state.instances.read().await;
+                    in_flight_per_project(&started, &instances)
+                        .get(&path)
+                        .copied()
+                        .unwrap_or(0)
+                } + reserved.get(&path).copied().unwrap_or(0);
                 if *remaining == 0 {
                     Some(format!("the limit of {cap} per refresh was reached"))
-                } else if *count >= in_flight_limit as usize {
+                } else if held >= in_flight_limit as usize {
                     Some(format!(
                         "the limit of {in_flight_limit} in flight in that Project was reached"
                     ))
@@ -382,7 +392,7 @@ async fn sweep_criterion(
         let status = response.status();
         if status == StatusCode::CREATED {
             if let Some(path) = project {
-                *running.entry(path).or_insert(0) += 1;
+                *reserved.entry(path).or_insert(0) += 1;
             }
             tracing::debug!(
                 target: "plugin.suggestions",
@@ -394,7 +404,7 @@ async fn sweep_criterion(
         // still holds its slot; only a refusal leaves nothing behind.
         if !status.is_client_error() {
             if let Some(path) = project {
-                *running.entry(path).or_insert(0) += 1;
+                *reserved.entry(path).or_insert(0) += 1;
             }
         }
         let (code, reason) = failure(response).await;
