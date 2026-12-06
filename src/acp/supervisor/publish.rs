@@ -3,7 +3,7 @@
 use tracing::info;
 
 use super::{
-    publish_next_persisted, publish_with_next_seq, BroadcastSink, PromptDisposition,
+    publish_next_persisted, publish_with_next_seq, BroadcastSink, Persisted, PromptDisposition,
     PublishedPrompt, SeqMap, Supervisor, WorkerKind,
 };
 use crate::acp::approvals::ApprovalDecision;
@@ -46,6 +46,49 @@ impl<S: BroadcastSink> Supervisor<S> {
         cause: Option<StartupCause>,
     ) {
         self.publish_next(session_id, &Event::AgentStartupError { message, cause });
+    }
+
+    /// Allocate a startup error's seq and queue it while `claim` holds, checked under the
+    /// session's counter lock; `None` if it no longer does. The claim is released once the seq is
+    /// allocated, and queueing can wait on a full write queue. The receipt waits for the store,
+    /// which refuses the error if a purge retired this counter's life meanwhile.
+    pub(crate) fn queue_startup_error_for(
+        &self,
+        session_id: &str,
+        message: String,
+        cause: Option<StartupCause>,
+        claim: crate::server::acp_events::StartupErrorClaim<'_>,
+    ) -> Option<Persisted> {
+        let event = Event::AgentStartupError { message, cause };
+        #[cfg(test)]
+        super::sink::blocking_io(|| {
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#fetch"
+            ))
+        });
+        let counter = super::session_seq(&self.next_seqs, session_id);
+        super::sink::blocking_io(|| {
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#counter"
+            ));
+            let mut last = super::lock_recover(&counter.next);
+            let owned = claim.owned()?;
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#allocate"
+            ));
+            let seq = counter.allocate(&mut last);
+            drop(owned);
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#queue"
+            ));
+            Some(
+                self.sink
+                    .queue_persisted_in_life(session_id, seq, &event, counter.life),
+            )
+        })
     }
 
     /// The startup error of a launch held for the sandbox login: the instruction, and the
