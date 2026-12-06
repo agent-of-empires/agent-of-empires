@@ -1526,6 +1526,9 @@ pub struct SessionResponse {
     /// Code's "auto mode on". Absent when the agent has no mode line or it isn't on screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_mode: Option<String>,
+    /// Whether the agent's detection manifest declares a mode line; omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_line: bool,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -1966,6 +1969,13 @@ mod tests {
         assert_eq!(row.acp_worker_state, AcpWorkerState::Absent);
         assert_eq!(row.acp_worker_start, None);
         assert_eq!(row.agent_mode, None);
+        assert!(!row.mode_line);
+        let mut row = row;
+        for (mode_line, sent) in [(false, None), (true, Some(true))] {
+            row.mode_line = mode_line;
+            let json = serde_json::to_value(&row).unwrap();
+            assert_eq!(json.get("mode_line").and_then(|v| v.as_bool()), sent);
+        }
         let json = serde_json::to_string(&row).unwrap();
         assert!(!json.contains("acp_worker_start"));
         assert!(!json.contains("agent_mode"));

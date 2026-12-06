@@ -19,9 +19,11 @@ chrome = [
 ]
 
 # The mode footer under the input box: `⏵⏵ auto mode on (shift+tab to cycle) · ← for agents`. The label
-# ends at " on"; a footer with no label (`⏸ shift+tab to cycle`) reads as no mode.
+# ends at " on", and `short` drops " mode on" or " on"; a footer with no label (`⏸ shift+tab to cycle`)
+# reads as no mode. The hint is Claude's own key hint, in either form it prints.
 [mode]
-line = '^(?:\x{23F5}\x{23F5}|\x{23F8})\s+(?P<label>[^(\x{00B7}]*?\son)(?:\s|$)'
+line = '^(?:\x{23F5}\x{23F5}|\x{23F8})\s+(?P<label>(?P<short>[^(\x{00B7}]*?)(?:\smode)?\son)(?:\s|$)'
+hint = '\s*(?:\x{00B7}\s*shift\+tab to cycle|\(shift\+tab to cycle\))'
 
 # The terminal title Claude publishes over OSC: a braille or half-circle spinner
 # frame while a turn runs, a static glyph when it is over.

@@ -122,10 +122,30 @@ fn styled_lines(capture: &str) -> Vec<(String, Vec<Cell>)> {
     lines
 }
 
+/// One capture's input line, with the box's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptRead {
+    pub line: InputLine,
+    /// The typed text for a `Draft`: rows joined by `\n`, continuation indents stripped.
+    /// Empty otherwise.
+    pub text: String,
+}
+
+impl PromptRead {
+    pub const UNKNOWN: Self = Self {
+        line: InputLine::Unknown,
+        text: String::new(),
+    };
+}
+
+pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
+    read(prompt, capture).line
+}
+
 /// The box is the last two rules starting at column 0, with `prompt` on the row below the top
 /// one. Every row a person types is indented, so typed text cannot pass for either; any other
 /// layout is `Unknown`.
-pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
+pub(super) fn read(prompt: &Regex, capture: &str) -> PromptRead {
     let lines = styled_lines(capture);
     let mut rules = lines
         .iter()
@@ -134,32 +154,65 @@ pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
         .filter(|(_, (text, _))| super::region::line_is_horizontal_rule(text.trim_end()))
         .map(|(row, _)| row);
     let (Some(bottom), Some(top)) = (rules.next(), rules.next()) else {
-        return InputLine::Unknown;
+        return PromptRead::UNKNOWN;
     };
     // Adjacent rules leave no row for the prompt.
     if bottom == top + 1 {
-        return InputLine::Unknown;
+        return PromptRead::UNKNOWN;
     }
     let (text, cells) = &lines[top + 1];
     let Some(glyph) = prompt.find(text) else {
-        return InputLine::Unknown;
+        return PromptRead::UNKNOWN;
     };
-    let glyph = text[..glyph.end()].chars().count();
+    let glyph_end = glyph.end();
+    let glyph = text[..glyph_end].chars().count();
     let cells = cells[glyph..]
         .iter()
         .chain(lines[top + 2..bottom].iter().flat_map(|(_, c)| c));
     let mut coloured = false;
+    let mut typed = false;
     for cell in cells {
         match cell {
-            Cell::Typed => return InputLine::Draft,
+            Cell::Typed => {
+                typed = true;
+                break;
+            }
             Cell::Coloured => coloured = true,
             Cell::Blank | Cell::Faint => {}
         }
     }
-    if coloured {
+    let line = if typed {
+        InputLine::Draft
+    } else if coloured {
         InputLine::Unknown
     } else {
         InputLine::Empty
+    };
+    // The glyph and one space lead the first row; later rows are indented to match.
+    let first = text[glyph_end..].strip_prefix(char::is_whitespace);
+    let first = first.unwrap_or(&text[glyph_end..]);
+    let indent = glyph + 1;
+    let rows = std::iter::once(first).chain(lines[top + 2..bottom].iter().map(|(row, _)| {
+        let strip: usize = row
+            .chars()
+            .take(indent)
+            .take_while(|c| c.is_whitespace())
+            .map(char::len_utf8)
+            .sum();
+        &row[strip..]
+    }));
+    let boxed = rows.map(str::trim_end).collect::<Vec<_>>().join("\n");
+    let boxed = boxed.trim_end();
+    match line {
+        InputLine::Draft => PromptRead {
+            line,
+            text: boxed.to_string(),
+        },
+        InputLine::Empty => PromptRead {
+            line,
+            text: String::new(),
+        },
+        InputLine::Unknown => PromptRead::UNKNOWN,
     }
 }
 
@@ -239,6 +292,41 @@ mod tests {
             crate::tmux::detect::input_line("codex", &format!("{RULE}\n❯ typed\n{RULE}")),
             InputLine::Unknown,
             "an agent without an input_line table"
+        );
+
+        let read = |capture: &str| crate::tmux::detect::prompt_read("claude", capture);
+        let fixture = |name: &str| {
+            std::fs::read_to_string(format!("{FIXTURES}/claude-{name}.ans"))
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        use InputLine::{Draft, Empty};
+        for (name, line, text) in [
+            ("draft-single", Draft, "half typed"),
+            ("draft-multi", Draft, "line one\nline two"),
+            ("draft-blank-first", Draft, "\nsecond line"),
+            ("draft-ends-bare-prompt", Draft, "keep this\n❯"),
+            // Faint text is no draft, whether a suggestion or the example placeholder.
+            ("ghost-postturn", Empty, ""),
+            ("ghost-after-ctrl-c", Empty, ""),
+            ("ghost-placeholder", Empty, ""),
+            ("empty-0s", Empty, ""),
+        ] {
+            let got = read(&fixture(name));
+            assert_eq!((got.line, got.text.as_str()), (line, text), "{name}");
+        }
+        let wrapped = read(&fixture("draft-wrapped")).text;
+        assert!(
+            wrapped.ends_with("word\nword word word word word word word tail"),
+            "the continuation row loses its indent: {wrapped:?}"
+        );
+        assert_eq!(
+            read(&format!("{RULE}\n❯\u{a0}  lead\n    deeper\n{RULE}")).text,
+            "  lead\n  deeper",
+            "a person's own indent stays"
+        );
+        assert_eq!(
+            crate::tmux::detect::prompt_read("codex", &fixture("ghost-postturn")),
+            PromptRead::UNKNOWN
         );
     }
 }
