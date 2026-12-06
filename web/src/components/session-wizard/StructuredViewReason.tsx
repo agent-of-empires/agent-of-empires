@@ -14,6 +14,8 @@ export function StructuredViewReason({
   installable = false,
   canFix,
   onOpenSettings,
+  installing = false,
+  installError = null,
   onInstall,
 }: {
   block: StructuredBlock;
@@ -25,20 +27,14 @@ export function StructuredViewReason({
   /** False on read-only and CityHall dashboards. */
   canFix: boolean;
   onOpenSettings: () => void;
-  /** Installs the adapter; resolves to null once installed. */
-  onInstall?: () => Promise<InstallAdapterFailure | null>;
+  /** The caller owns the install, so its progress outlives this component. */
+  installing?: boolean;
+  /** The last install's failure, null while none has failed. */
+  installError?: InstallAdapterFailure | null;
+  /** Starts the adapter install. */
+  onInstall?: () => void;
 }) {
   const [showInstall, setShowInstall] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [installError, setInstallError] = useState<InstallAdapterFailure | null>(null);
-  const install = async () => {
-    if (!onInstall) return;
-    setInstalling(true);
-    setInstallError(null);
-    const error = await onInstall();
-    setInstalling(false);
-    setInstallError(error);
-  };
   const fix = (() => {
     if (!canFix) return null;
     if (block === "not_allowed")
@@ -58,7 +54,7 @@ export function StructuredViewReason({
           title={installCommand}
           // aria-disabled, not disabled: a disabled button drops keyboard focus mid-install.
           aria-disabled={installing}
-          onClick={() => !installing && void install()}
+          onClick={() => !installing && onInstall()}
         >
           {installing ? "Installing…" : "Install it"}
         </button>

@@ -10,6 +10,7 @@ import type {
   ProjectOverrides,
 } from "../../lib/types";
 import { setAgentNames } from "../../lib/agentDisplayName";
+import type { InstallAdapterFailure } from "../../lib/api";
 import {
   fetchProfileAgents,
   fetchGroups,
@@ -648,8 +649,10 @@ export function SessionWizard({
     const delay = setTimeout(() => setFetchProjectKey(projectKey), PROJECT_FETCH_DELAY_MS);
     return () => clearTimeout(delay);
   }, [projectKey]);
-  // Bumped after an adapter install so the agent list re-reads `acp_installed`.
+  // Bumped after an adapter install so the agent list re-reads `acp_installed`; until that
+  // answers, the list is stale and Launch waits.
   const [agentsReload, setAgentsReload] = useState(0);
+  const [agentsStale, setAgentsStale] = useState(false);
   const { agents, agentsStatus } = useMemo(
     () => agentsView(state, agentsKey, projectKey),
     [state, agentsKey, projectKey],
@@ -665,6 +668,7 @@ export function SessionWizard({
         if (Array.isArray(list)) {
           // The app-wide names describe the served profile; the project doesn't change them.
           if (agentsProfile === servedProfile) setAgentNames(list);
+          setAgentsStale(false);
           const stored = storedToolRef.current;
           storedToolRef.current = null;
           const resetTool =
@@ -680,6 +684,7 @@ export function SessionWizard({
           });
         }
         const missing = list === "profile_not_found";
+        setAgentsStale(false);
         dispatch({ type: "AGENTS_FAILED", agentsFor: agentsKey, missing });
         if (!missing) retry = setTimeout(() => load(attempt + 1), Math.min(1000 * 2 ** attempt, 15000));
       });
@@ -796,8 +801,17 @@ export function SessionWizard({
   // Counts Agent and View picks, so a finished install knows whether the user chose since.
   const viewChoices = useRef(0);
   const refocusView = useRef(false);
-  // The View picked during an install, a re-pick of the shown one included.
-  const installViewPick = useRef<boolean | null>(null);
+  // The last View pick, a re-pick of the shown one included, numbered so each install
+  // sees only the picks made since it started.
+  const viewPicks = useRef(0);
+  const lastViewPick = useRef<{ seq: number; structured: boolean } | null>(null);
+  const noteViewPick = (structured: boolean) => {
+    lastViewPick.current = { seq: ++viewPicks.current, structured };
+  };
+  // Per Agent, so folding More options or switching Agents keeps an install's progress.
+  const [adapterInstalls, setAdapterInstalls] = useState<
+    Record<string, { pending: boolean; error: InstallAdapterFailure | null }>
+  >({});
   const handleChange = useCallback((field: string, value: unknown) => {
     if (field === "sandboxEnabled" || field === "useWorktree" || field === "useWorkspace") directEdits.current[field]++;
     if (field === "tool" || field === "useStructuredView") viewChoices.current++;
@@ -1415,7 +1429,8 @@ export function SessionWizard({
   // A scratch session has no project whose overrides could be unknown.
   const projectUnresolved = registryUnresolved && !d.scratch && !d.importAcpSessionId;
   // Only the Yolo row needs the agent list, and a name-only form has none.
-  const formReady = defaultsReady && (nameOnly || agentsStatus === "ready") && !profileSwitching && !projectUnresolved;
+  const formReady =
+    defaultsReady && (nameOnly || agentsStatus === "ready") && !agentsStale && !profileSwitching && !projectUnresolved;
   const canResend = launchEligible(d, { ready: formReady, offline, nameOnly });
   const canResendRef = useRef(canResend);
   useEffect(() => {
@@ -1432,7 +1447,28 @@ export function SessionWizard({
   // `agents` is the list loaded for the selected Profile and project, whose hooks `acp_create_ready` counts.
   const adapterMissing = acpCapable && acpAdapterMissing(selectedAgent, d);
   // Until the agent list answers, the view is unknown: show neither a terminal guess nor a block.
-  const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
+  const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed" || agentsStale);
+  const installAdapter = async (tool: string) => {
+    if (adapterInstalls[tool]?.pending) return;
+    const settle = (error: InstallAdapterFailure | null) =>
+      setAdapterInstalls((all) => ({ ...all, [tool]: { pending: false, error } }));
+    setAdapterInstalls((all) => ({ ...all, [tool]: { pending: true, error: null } }));
+    const choices = viewChoices.current;
+    const picks = viewPicks.current;
+    const switches = profileSwitchRef.current;
+    const error = await installAgentAdapter(tool);
+    settle(error);
+    if (error !== null) return;
+    refocusView.current = true;
+    setAgentsStale(true);
+    setAgentsReload((n) => n + 1);
+    // A Profile or Agent picked meanwhile keeps its own View; a View picked meanwhile wins.
+    if (dataRef.current.tool !== tool || profileSwitchRef.current !== switches) return;
+    setMoreOpen(true);
+    const pick = lastViewPick.current;
+    if (pick && pick.seq > picks) handleChange("useStructuredView", pick.structured);
+    else if (viewChoices.current === choices) handleChange("useStructuredView", true);
+  };
   const structuredOnly = selectedAgent?.structured_only === true;
   const structuredOn = acpCapable && !adapterMissing && (d.useStructuredView || structuredOnly);
   const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
@@ -1478,7 +1514,11 @@ export function SessionWizard({
       (d.sandboxEnabled && state.dockerChecked && !!sandboxBlocked) ||
       (d.useWorktree && !!worktreeBlocked) ||
       // Structured view is one click away, so first-run users see the offer.
-      (structuredBlocked === "adapter_missing" && canFixStructuredView && selectedAgent?.acp_installable === true) ||
+      (defaultsReady &&
+        d.structuredViewOffered &&
+        structuredBlocked === "adapter_missing" &&
+        canFixStructuredView &&
+        selectedAgent?.acp_installable === true) ||
       agentsStatus === "missing");
   if (needsHiddenRow !== hiddenRowNeeded) {
     setHiddenRowNeeded(needsHiddenRow);
@@ -1691,10 +1731,10 @@ export function SessionWizard({
               groupRef={viewGroupRef}
               value={structuredOn || (viewPending && d.useStructuredView) ? "structured" : "terminal"}
               onChange={(v) => {
-                installViewPick.current = v === "structured";
+                noteViewPick(v === "structured");
                 handleChange("useStructuredView", v === "structured");
               }}
-              onRepick={(v) => (installViewPick.current = v === "structured")}
+              onRepick={(v) => noteViewPick(v === "structured")}
               options={[
                 {
                   value: "structured",
@@ -1728,23 +1768,9 @@ export function SessionWizard({
                       onClose();
                       onOpenSettingsTab("structured-view", "acp.allowed_agents");
                     }}
-                    onInstall={async () => {
-                      const tool = d.tool;
-                      const choices = viewChoices.current;
-                      installViewPick.current = null;
-                      const error = await installAgentAdapter(tool);
-                      if (error === null) {
-                        refocusView.current = true;
-                        setAgentsReload((n) => n + 1);
-                        // A View picked during the install wins; an Agent picked keeps its own View.
-                        const picked = installViewPick.current;
-                        if (dataRef.current.tool === tool) {
-                          if (picked !== null) handleChange("useStructuredView", picked);
-                          else if (viewChoices.current === choices) handleChange("useStructuredView", true);
-                        }
-                      }
-                      return error;
-                    }}
+                    installing={adapterInstalls[d.tool]?.pending === true}
+                    installError={adapterInstalls[d.tool]?.error ?? null}
+                    onInstall={() => void installAdapter(d.tool)}
                   />
                 )
               }
