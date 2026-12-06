@@ -42,7 +42,7 @@ fn migrate_database(path: &Path) -> Result<()> {
         )
         .context("tag retained elicitations")?;
     if tagged > 0 {
-        info!(target: "migrations.v072", "Tagged {tagged} retained elicitation(s) as form mode");
+        info!(target: "migrations.v074", "Tagged {tagged} retained elicitation(s) as form mode");
     }
     Ok(())
 }
