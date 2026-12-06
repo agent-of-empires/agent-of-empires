@@ -405,8 +405,9 @@ describe("LiveTerminalView typing bar", () => {
 });
 
 /** A one-screen frame whose cursor sits at the end of `row`, the last line; `wrapAt` soft-wraps `row` there. */
+/** `row` may hold hard rows split by "\n"; `wrapAt` soft-wraps a single row. */
 function frameAt(row: string, cursor = true, wrapAt?: number): LiveFrame {
-  const lines = ["$ ssh build-01", ...(wrapAt ? [row.slice(0, wrapAt), row.slice(wrapAt)] : [row])];
+  const lines = ["$ ssh build-01", ...(wrapAt ? [row.slice(0, wrapAt), row.slice(wrapAt)] : row.split("\n"))];
   return {
     content: lines.join("\n") + "\n",
     lines,
@@ -479,8 +480,12 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
     const bar = await screen.findByRole("button", { name: "Message row title" });
     act(() => bar.click());
     const line = () => screen.queryByTestId("terminal-typing-line")?.textContent;
-    const typed = (data: string) => act(() => terminal.onTyped({ type: "edit", deleted: 0, data }));
-    // (case, the cursor line as typing begins, typed, the next cursor line, its soft-wrap column, the bar after)
+    // Text with a hard newline arrives as a paste, as Compose and the key row's Paste send it.
+    const typed = (data: string) =>
+      act(() =>
+        terminal.onTyped(data.includes("\n") ? { type: "paste", text: data } : { type: "edit", deleted: 0, data }),
+      );
+    // (case, the cursor line as typing begins, typed, the next cursor rows, its soft-wrap column, the bar after)
     const cases: [string, string, string, string, number | undefined, string][] = [
       [
         "a prompt wrapped over two rows",
@@ -514,6 +519,30 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
         "cafe\u0301 $ echo password:",
         undefined,
         "echo password:",
+      ],
+      [
+        "a hard-newline paste whose last line ends in password:",
+        "$ ",
+        "ls\necho password:",
+        "$ ls\necho password:",
+        undefined,
+        "2 lines · echo password:",
+      ],
+      [
+        "a hard-newline paste after a continuation prompt",
+        "$ ",
+        "ls\necho password:",
+        "$ ls\n> echo password:",
+        undefined,
+        "2 lines · echo password:",
+      ],
+      [
+        "a real prompt under a pasted command, with text pasted after it",
+        "$ ",
+        "sudo ls\nhunter2",
+        "$ sudo ls\n[sudo] password for kate:",
+        undefined,
+        "Hidden while a password is typed",
       ],
     ];
     for (const [name, before, text, row, wrapAt, shown] of cases) {
