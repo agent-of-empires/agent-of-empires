@@ -3908,6 +3908,41 @@ async fn prepare_agent_session_inner(
             moved
         } else {
             let store: &dyn crate::session::SessionStore = &native;
+            let observation = if worker_restart.is_none() {
+                let snapshot = store
+                    .load()?
+                    .into_iter()
+                    .find(|row| row.id == instance.id)
+                    .ok_or(LifecycleTargetError::Missing)?;
+                let observed = if !snapshot.is_structured()
+                    && !worker_state.cityhall_mode
+                    && snapshot.ensure_startable().is_ok()
+                    && !matches!(snapshot.status, Status::Creating | Status::Deleting)
+                    && !snapshot.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+                    && (preparation == AgentPreparation::Ensure
+                        || snapshot.status == Status::Stopped)
+                {
+                    Some(snapshot.capture_revival_target().and_then(|target| {
+                        if target.as_ref().is_some_and(|target| {
+                            target.state != crate::tmux::utils::PaneProbe::Dead
+                        }) {
+                            if super::ensure::ready_agent_session(&snapshot)?.is_some() {
+                                return Ok((None, true));
+                            }
+                            return Err(
+                                crate::session::LaunchIndeterminateCause::StabilizationExpired
+                                    .into(),
+                            );
+                        }
+                        Ok((target, false))
+                    }))
+                } else {
+                    None
+                };
+                Some((snapshot, observed))
+            } else {
+                None
+            };
             store.update(|rows, _| {
                 let row = rows
                     .iter_mut()
@@ -3948,19 +3983,28 @@ async fn prepare_agent_session_inner(
                     return Ok(None);
                 }
                 if !row.is_structured() {
-                    let observed = row.capture_revival_target()?;
-                    if let Some(target) = observed.as_ref() {
-                        if target.state != crate::tmux::utils::PaneProbe::Dead {
-                            if super::ensure::ready_agent_session(row)?.is_some() {
-                                return Ok(None);
-                            }
-                            return Err(
-                                crate::session::LaunchIndeterminateCause::StabilizationExpired
-                                    .into(),
-                            );
-                        }
+                    let (snapshot, observed) =
+                        observation.ok_or(crate::session::LifecycleReservationError::Superseded)?;
+                    anyhow::ensure!(
+                        row.created_at == snapshot.created_at
+                            && row.lifecycle_generation == snapshot.lifecycle_generation
+                            && row.title == snapshot.title
+                            && row.tool == snapshot.tool
+                            && row.command == snapshot.command
+                            && row.terminal_handoff.is_some()
+                                == snapshot.terminal_handoff.is_some()
+                            && row.unproven_native_birth_generation
+                                == snapshot.unproven_native_birth_generation
+                            && row.active_execution == snapshot.active_execution
+                            && snapshot.conversation_state().matches(row),
+                        crate::session::LifecycleReservationError::Superseded
+                    );
+                    let (target, ready) =
+                        observed.ok_or(crate::session::LifecycleReservationError::Superseded)??;
+                    if ready {
+                        return Ok(None);
                     }
-                    revival = observed;
+                    revival = target;
                 }
                 let generation = row.try_acquire_lifecycle_reservation(
                     LifecycleOperation::Launch,
@@ -4009,6 +4053,13 @@ async fn prepare_agent_session_inner(
                     .is_some_and(|tool| *tool != instance.tool)
         }) {
             started.discard_reserved_restart_container(store, started.lifecycle_generation)?;
+            if !started.is_structured() {
+                revival = started.refresh_revival_after_discard(
+                    store,
+                    started.lifecycle_generation,
+                    revival.as_ref(),
+                )?;
+            }
         }
         let reservation = started.prepare_reserved_launch_hooks(
             store,

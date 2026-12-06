@@ -503,7 +503,7 @@ impl Instance {
             return Ok(StartOutcome::Fresh);
         }
         self.ensure_startable()?;
-        let revival = match self.capture_revival_target() {
+        let mut revival = match self.capture_revival_target() {
             Ok(revival) => revival,
             Err(error) => {
                 return match error.downcast_ref::<LaunchIndeterminateCause>() {
@@ -570,6 +570,7 @@ impl Instance {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
                 return Err(error);
             }
+            revival = self.refresh_revival_after_discard(storage, generation, revival.as_ref())?;
         }
         self.resume_reserved_launch(
             storage,
@@ -672,6 +673,30 @@ impl Instance {
         if awaited && self.agent_session_id.is_some() {
             self.recovered_fork_child.clone_from(&self.agent_session_id);
         }
+    }
+
+    pub(crate) fn refresh_revival_after_discard(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        generation: u64,
+        prior: Option<&RevivalTarget>,
+    ) -> Result<Option<RevivalTarget>> {
+        let result = self.capture_revival_target().and_then(|target| {
+            anyhow::ensure!(
+                target
+                    .as_ref()
+                    .is_none_or(|current| prior.is_some_and(|prior| {
+                        current.pane.identity == prior.pane.identity
+                            && current.pane.server == prior.pane.server
+                    })),
+                "the pane changed after the sandbox container was discarded"
+            );
+            Ok(target)
+        });
+        if let Err(error) = &result {
+            self.fail_reserved_launch(storage, generation, error, None, None);
+        }
+        result.context("sandbox container was discarded before the pane could be rechecked")
     }
 
     pub(crate) fn discard_reserved_restart_container(
