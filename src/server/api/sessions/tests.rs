@@ -2253,6 +2253,167 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
 
 #[tokio::test]
 #[serial_test::serial]
+async fn terminal_stop_cleans_a_live_agent_even_when_the_row_is_stopped() -> anyhow::Result<()> {
+    use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
+    use tower::ServiceExt;
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let (_hook_guard, _hook_base, _hook_tmp) = crate::hooks::test_support::BaseGuard::ready();
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("stale stop status", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.status = Status::Stopped;
+    row.terminal_scopes = Some(Vec::new());
+    row.tool = "pi".into();
+    row.detect_as = "pi".into();
+    row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
+    let id = row.id.clone();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let launch = uuid::Uuid::new_v4().to_string();
+    let root = project.path().canonicalize()?;
+    let transcript = root.join(format!("latest_{sid}.jsonl"));
+    std::fs::write(
+        &transcript,
+        format!("{{\"type\":\"session\",\"id\":\"{sid}\"}}\n"),
+    )?;
+    crate::hooks::write_session_id_via_guard(&id, &sid, Some(&launch))?;
+    let hooks = crate::hooks::ensure_instance_dir_path(&id)?;
+    std::fs::write(
+        hooks.join(format!("session_path.{launch}")),
+        transcript.as_os_str().as_encoded_bytes(),
+    )?;
+    row.active_execution = Some(crate::session::ActiveExecution {
+        launch_id: launch,
+        binding: crate::session::ExecutionBinding {
+            agent: "pi".into(),
+            stores: vec![root.clone()],
+            configuration: Vec::new(),
+            cwd: root.clone(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: None,
+        },
+        capture: Some(crate::session::CaptureContext::Pi {
+            source: crate::session::SessionSidecarSource::HostHooks(hooks),
+            root,
+        }),
+        container: None,
+        container_cwd: None,
+    });
+    let pane = row.tmux_session()?;
+    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
+    pane.create(&row.project_path, Some("sleep 60"), "default")?;
+    assert_eq!(
+        crate::tmux::utils::probe_pane(pane.name()),
+        crate::tmux::utils::PaneProbe::Alive
+    );
+    let state = crate::server::test_support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    let storage = Storage::new("default", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+
+    let app = crate::server::test_support::build_router_for_test(state.clone());
+    let request = |epoch: Option<&str>, profile: &str| {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/stop-terminal"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ));
+        if let Some(epoch) = epoch {
+            request = request.header(RUNTIME_EPOCH_HEADER, epoch);
+        }
+        request
+            .body(axum::body::Body::from(
+                serde_json::json!({"expected_profile": profile}).to_string(),
+            ))
+            .unwrap()
+    };
+    let snapshot = state.runtime.publish(&state).await?;
+    let epoch = snapshot.value.cursor.epoch.as_str();
+    let assert_untouched = |before: Vec<u8>| {
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        assert_eq!(
+            crate::tmux::utils::probe_pane(pane.name()),
+            crate::tmux::utils::PaneProbe::Alive
+        );
+    };
+    for (request_epoch, profile, code) in [
+        (None, "default", "runtime_epoch_mismatch"),
+        (
+            Some("previous-daemon-lifetime"),
+            "default",
+            "runtime_epoch_mismatch",
+        ),
+        (Some(epoch), "other-profile", "stale_target"),
+    ] {
+        let before = std::fs::read(storage.sessions_path())?;
+        let response = app.clone().oneshot(request(request_epoch, profile)).await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
+        assert_untouched(before);
+    }
+    storage.update(|rows, _| {
+        rows[0].view = crate::session::View::Structured;
+        Ok(())
+    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let response = app.oneshot(request(Some(epoch), "default")).await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.headers()[ERROR_CODE_HEADER], "stale_target");
+    assert_untouched(before);
+    storage.update(|rows, _| {
+        rows[0].view = crate::session::View::Terminal;
+        Ok(())
+    })?;
+
+    for _ in 0..2 {
+        let response = stop_session(
+            State(state.clone()),
+            Path(id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            crate::tmux::utils::probe_pane(pane.name()),
+            crate::tmux::utils::PaneProbe::Missing
+        );
+        let row = &storage.load()?[0];
+        assert_eq!(row.status, Status::Stopped);
+        assert!(row.lifecycle_reservation.is_none());
+        assert_eq!(row.agent_session_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(row.pi_session_path.as_deref(), transcript.to_str());
+        assert_eq!(
+            row.agent_session_binding
+                .as_ref()
+                .and_then(|binding| binding.transcript_path.as_deref()),
+            Some(transcript.as_path())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Result<()> {
     use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
     use std::time::Duration;
@@ -8456,9 +8617,7 @@ async fn stop_session_clears_a_pending_plugin_revival() {
     let id = inst.id.clone();
     let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
 
-    // The stop commits through the store first, so the row it is about has to
-    // be there: `stop_with_commit` reserves and settles it on disk before the
-    // live row is adopted back.
+    // The structured stop adopts the committed row from disk.
     let storage = Storage::new("revival", state.file_watch.clone()).expect("storage");
     storage
         .update(|rows, _| {

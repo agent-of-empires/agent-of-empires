@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Args;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -140,9 +141,17 @@ impl PrimeObservation {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn foreground_observation(bytes: &[u8]) -> Option<PrimeObservation> {
-    let mut data: Value = serde_json::from_slice(bytes).ok()?;
-    let rows = data.get_mut("sessions")?.as_array_mut()?;
+    parse_foreground_observation(bytes).ok().flatten()
+}
+
+fn parse_foreground_observation(bytes: &[u8]) -> Result<Option<PrimeObservation>> {
+    let mut data: Value = serde_json::from_slice(bytes)?;
+    let rows = data
+        .get_mut("sessions")
+        .and_then(Value::as_array_mut)
+        .context("missing Prime session list")?;
     let mut roots = rows.iter_mut().filter(|row| {
         row.get("rlmDepth").and_then(Value::as_u64) == Some(0)
             && row
@@ -150,19 +159,22 @@ pub(crate) fn foreground_observation(bytes: &[u8]) -> Option<PrimeObservation> {
                 .and_then(Value::as_u64)
                 .is_some_and(|n| n > 0)
     });
-    let root: PrimeObservation = serde_json::from_value(std::mem::take(roots.next()?)).ok()?;
-    if roots.next().is_some()
-        || root.rlm_depth != 0
-        || root.attached_clients == 0
-        || root.worker_state != "ready"
-        || root.lifecycle == "recovering"
-        || root.active_session_id.is_empty()
-        || root.cwd.is_empty()
-        || !crate::session::capture::is_valid_session_id(&root.session_id)
-    {
-        return None;
-    }
-    Some(root)
+    let Some(root) = roots.next() else {
+        return Ok(None);
+    };
+    let root: PrimeObservation = serde_json::from_value(std::mem::take(root))?;
+    anyhow::ensure!(
+        roots.next().is_none()
+            && root.rlm_depth == 0
+            && root.attached_clients > 0
+            && root.worker_state == "ready"
+            && root.lifecycle != "recovering"
+            && !root.active_session_id.is_empty()
+            && !root.cwd.is_empty()
+            && crate::session::capture::is_valid_session_id(&root.session_id),
+        "Prime foreground root could not be established"
+    );
+    Ok(Some(root))
 }
 
 impl PrimeRuntime {
@@ -367,7 +379,7 @@ impl PrimeRuntime {
 
     pub(crate) fn observe(&self, fresh: bool) -> Option<Arc<PrimeObservation>> {
         self.validate().ok()?;
-        let mut cache = self.observation.try_lock().ok()?;
+        let mut cache = self.observation.try_lock()?;
         if cache.cleaned {
             return None;
         }
@@ -378,21 +390,33 @@ impl PrimeRuntime {
                 }
             }
         }
+        let observation = self.read_observation().ok().flatten();
+        cache.observation = Some((Instant::now(), observation.clone()));
+        observation
+    }
+
+    pub(crate) fn observe_for_stop(&self) -> Result<Option<Arc<PrimeObservation>>> {
+        self.validate()?;
+        let cache = self
+            .observation
+            .try_lock_for(Duration::from_secs(2))
+            .context("Prime observation did not become available")?;
+        anyhow::ensure!(!cache.cleaned, "Prime observation route was retired");
+        self.read_observation()
+    }
+
+    fn read_observation(&self) -> Result<Option<Arc<PrimeObservation>>> {
         let mut command = self.command(false);
         command
             .args(["list", "--json", "--socket"])
             .arg(self.socket());
-        let observation = crate::session::capture::run_with_timeout_limit(
+        let bytes = crate::session::capture::run_with_timeout_limit(
             command,
             Duration::from_secs(1),
             "Prime session observation",
             256 * 1024,
-        )
-        .ok()
-        .and_then(|bytes| foreground_observation(&bytes))
-        .map(Arc::new);
-        cache.observation = Some((Instant::now(), observation.clone()));
-        observation
+        )?;
+        Ok(parse_foreground_observation(&bytes)?.map(Arc::new))
     }
 
     fn control_path(&self) -> Result<&Path> {
@@ -915,12 +939,21 @@ done"#;
         Ok(())
     }
 
+    pub(crate) fn route_disposed(&self) -> Result<bool> {
+        if self.verify_stopped().is_err() {
+            return Ok(false);
+        }
+        if let Some(guest) = &self.container {
+            if !guest.transport.container_running(&guest.id)? {
+                return Ok(true);
+            }
+        }
+        Ok(!self.directory_exists(true)?)
+    }
+
     pub fn cleanup(&self) -> Result<()> {
         self.validate()?;
-        let mut state = self
-            .observation
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Prime observation lock poisoned"))?;
+        let mut state = self.observation.lock();
         if state.cleaned {
             return Ok(());
         }
@@ -1677,7 +1710,7 @@ printf '{"failed":[]}\n'
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let owner = std::thread::spawn(move || {
-            let _lock = observation.lock().unwrap();
+            let _lock = observation.lock();
             ready_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
         });
@@ -1708,7 +1741,7 @@ printf '{"failed":[]}\n'
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let owner = std::thread::spawn(move || {
-                let _state = observation.lock().unwrap();
+                let _state = observation.lock();
                 ready_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
             });
@@ -1829,6 +1862,43 @@ printf '{"failed":[]}\n'
         peer["activeSessionId"] = serde_json::json!("peer-address");
         let bytes = serde_json::to_vec(&serde_json::json!({"sessions":[row,peer]})).unwrap();
         assert!(foreground_observation(&bytes).is_none());
+        assert!(parse_foreground_observation(&bytes).is_err());
+        assert!(parse_foreground_observation(br#"{"sessions":[]}"#)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn terminal_stop_observation_has_a_bounded_contention_wait() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(directory.path());
+        let program = directory.path().join("prime");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+case "$1" in
+    list) printf '%s' '{"sessions":[]}' ;;
+    shutdown) printf '%s' '{"failed":[]}' ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = PrimeRuntime::new(program, directory.path().to_owned(), None).unwrap();
+        runtime.prepare().unwrap();
+        let _cleanup = PrimeCleanupGuard(Some(runtime.clone()), None);
+        let in_flight = runtime.observation.lock();
+        let started = Instant::now();
+        let error = runtime.observe_for_stop().unwrap_err();
+        assert!(started.elapsed() >= Duration::from_secs(1), "{error:#}");
+        assert!(error.to_string().contains("did not become available"));
+        drop(in_flight);
+        assert!(runtime.observe_for_stop().unwrap().is_none());
     }
     #[test]
     #[cfg(target_os = "linux")]

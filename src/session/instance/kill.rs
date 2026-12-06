@@ -1,21 +1,6 @@
 //! Tearing a session down.
 
 use super::*;
-pub(crate) struct PiSidecarUpdate {
-    session_id: Option<String>,
-    path: Option<String>,
-}
-
-impl PiSidecarUpdate {
-    pub(crate) fn apply(self, instance: &mut Instance) {
-        if let Some(id) = self.session_id {
-            instance.agent_session_id = Some(id);
-        }
-        if let Some(path) = self.path {
-            instance.pi_session_path = Some(path);
-        }
-    }
-}
 
 fn combine_teardown_results(pane: Result<()>, native: Result<()>) -> Result<()> {
     match (pane, native) {
@@ -32,8 +17,17 @@ impl Instance {
         &self,
         storage: &dyn crate::session::SessionStore,
     ) -> Option<SidWrite> {
+        let prime = self.prime_root_publication(true);
+        self.flush_observed_conversation(storage, prime)
+    }
+
+    fn flush_observed_conversation(
+        &self,
+        storage: &dyn crate::session::SessionStore,
+        prime: Option<crate::session::capture::PrimeRootPublication>,
+    ) -> Option<SidWrite> {
         let observation = if self.prime_runtime().is_some() {
-            match self.prime_root_publication(true)? {
+            match prime? {
                 crate::session::capture::PrimeRootPublication::Ready(id) => {
                     self.prime_root_observation(id)
                 }
@@ -130,28 +124,6 @@ impl Instance {
         } else {
             None
         }
-    }
-
-    pub(crate) fn read_pi_sidecar_update(&self) -> Option<PiSidecarUpdate> {
-        if !self.uses_pi_session_sidecar() {
-            return None;
-        }
-        let observation = self.pi_published_conversation(true)?;
-        let published = observation.sid;
-        let path = observation.pi_session_path;
-        if self.agent_session_id.as_deref() == Some(published.as_str()) {
-            if path.is_none() || path == self.pi_session_path {
-                return None;
-            }
-            return Some(PiSidecarUpdate {
-                session_id: None,
-                path,
-            });
-        }
-        Some(PiSidecarUpdate {
-            session_id: Some(published),
-            path,
-        })
     }
 
     pub(super) fn kill_clean_locked(&self) -> Result<()> {
@@ -478,23 +450,147 @@ impl Instance {
         }
     }
 
-    pub(crate) fn stop_resources_locked(&self) -> Result<()> {
-        self.kill_locked()?;
-        self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())
+    pub(crate) fn stop_resources_locked(
+        &self,
+        storage: &dyn crate::session::SessionStore,
+        shared_tmux_suffix: bool,
+    ) -> Result<crate::daemon::StopTerminalOutcome> {
+        use crate::daemon::StopTerminalOutcome;
+
+        let pane = crate::tmux::AgentStop::prepare(&self.id, &self.title, shared_tmux_suffix)?;
+        let container = self.running_stop_container()?;
+        self.capture_poller.stop();
+        let prime = self.prime_runtime();
+        let retired_prime = prime.map_or(Ok(false), |runtime| runtime.route_disposed())?;
+        let guest_absent = match prime
+            .filter(|_| !retired_prime)
+            .and_then(|runtime| runtime.container.as_ref())
+        {
+            Some(guest) => !guest.transport.container_exists(&guest.id)?,
+            None => false,
+        };
+        let pi = self.uses_pi_session_sidecar();
+        let mut flush_failed =
+            !pi && !guest_absent && !retired_prime && self.flush_before_stop(storage)?;
+        let native = prime.filter(|_| !retired_prime);
+        let pane = pane.kill();
+        let retired_pane = pane.as_ref().is_ok_and(|retired| *retired);
+        combine_teardown_results(
+            pane.map(drop),
+            native.map_or(Ok(()), |runtime| runtime.cleanup()),
+        )?;
+        let retired_scope = self.release_scope_with_effect()?;
+        let outcome = if let Some((runtime, id)) = container {
+            runtime.stop_container(id)?;
+            anyhow::ensure!(
+                !runtime.container_running(id)?,
+                "Sandbox container is still running"
+            );
+            StopTerminalOutcome::StoppedWithContainer
+        } else if retired_pane
+            || native.is_some()
+            || retired_scope
+            || self.status != Status::Stopped
+        {
+            StopTerminalOutcome::Stopped
+        } else {
+            StopTerminalOutcome::AlreadyStopped
+        };
+        if pi {
+            flush_failed |= matches!(
+                self.flush_published_conversation(storage),
+                Some(SidWrite::Failed | SidWrite::Skipped)
+            );
+        }
+        anyhow::ensure!(
+            !flush_failed,
+            "could not persist final conversation publication; hook evidence retained"
+        );
+        Ok(outcome)
+    }
+
+    fn running_stop_container(
+        &self,
+    ) -> Result<
+        Option<(
+            std::borrow::Cow<'_, crate::containers::RuntimeExecutionSnapshot>,
+            &str,
+        )>,
+    > {
+        use std::borrow::Cow;
+        let Some(info) = self.sandbox_info.as_ref().filter(|info| info.enabled) else {
+            return Ok(None);
+        };
+        let recorded = info.container_id.as_deref();
+        let launch = match &self.active_execution {
+            Some(active) => active.container.as_ref(),
+            None => self.sandbox_launch.as_ref().map(|launch| &launch.container),
+        };
+        let (runtime, id) = match (&self.sandbox_pin, launch, recorded) {
+            (Some(pin), _, Some(id)) if pin.container_id == id => (Cow::Borrowed(&pin.runtime), id),
+            (None, Some(launch), recorded) if recorded.is_none_or(|id| id == launch.id) => {
+                (Cow::Borrowed(&launch.runtime), launch.id.as_str())
+            }
+            (None, None, Some(id)) => {
+                let container = crate::containers::DockerContainer::from_session_id(&self.id);
+                let runtime =
+                    crate::containers::RuntimeExecutionSnapshot::capture(container.runtime())?;
+                runtime.verify_container_id(id)?;
+                (Cow::Owned(runtime), id)
+            }
+            (None, None, None) => {
+                let container = crate::containers::DockerContainer::from_session_id(&self.id);
+                anyhow::ensure!(
+                    !container.exists()?,
+                    "Sandbox container ownership is unresolved"
+                );
+                return Ok(None);
+            }
+            _ => anyhow::bail!("Sandbox container identity is unresolved"),
+        };
+        if let Some(launch) = launch {
+            anyhow::ensure!(
+                launch.id == id
+                    && launch.runtime.kind == runtime.kind
+                    && launch.runtime.endpoint == runtime.endpoint,
+                "Sandbox launch and pinned container disagree"
+            );
+        }
+        Ok(runtime.container_running(id)?.then_some((runtime, id)))
+    }
+
+    fn flush_before_stop(&self, storage: &dyn crate::session::SessionStore) -> Result<bool> {
+        let prime = if self.prime_runtime().is_some() {
+            self.prime_root_publication_for_stop()?
+        } else {
+            None
+        };
+        let failed = matches!(
+            self.flush_observed_conversation(storage, prime),
+            Some(SidWrite::Failed | SidWrite::Skipped)
+        );
+        anyhow::ensure!(
+            self.prime_runtime().is_none() || !failed,
+            "could not persist final conversation publication; native evidence retained"
+        );
+        Ok(failed)
     }
 
     /// Stops the session's scope, sweeping processes that escaped the pane.
     /// Structured sessions are released by the ACP teardown.
     pub(crate) fn release_scope(&self) -> Result<()> {
+        self.release_scope_with_effect().map(drop)
+    }
+
+    fn release_scope_with_effect(&self) -> Result<bool> {
         if self.is_structured() {
-            return Ok(());
+            return Ok(false);
         }
         let scopes = crate::process::systemd::resolve_unknown_scopes(
             &self.id,
             self.terminal_scopes.as_deref(),
         )?;
-        crate::process::systemd::retire_scopes(&self.id, &scopes)
+        crate::process::systemd::retire_scopes_with_effect(&self.id, &scopes)
     }
 
     /// Stop the session and its sandbox container under the same lifecycle
@@ -529,32 +625,21 @@ impl Instance {
                 current.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation),
                 "Session changed during stop; resources retained"
             );
-            let flushed = current.flush_published_conversation(&storage);
-            if current.prime_runtime().is_some()
-                && matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped))
-            {
-                anyhow::bail!(
-                    "could not persist final conversation publication; native evidence retained"
-                );
-            }
+            let retired_prime = current
+                .prime_runtime()
+                .map_or(Ok(false), |runtime| runtime.route_disposed())?;
+            let flush_failed = !retired_prime && current.flush_before_stop(&storage)?;
             current.kill_locked()?;
             current.release_scope()?;
-            let container_result = crate::session::worktree_edit::stop_sandbox_container(
+            crate::session::worktree_edit::stop_sandbox_container(
                 &current.id,
                 current.is_sandboxed(),
+            )?;
+            anyhow::ensure!(
+                !flush_failed,
+                "could not persist final conversation publication; hook evidence retained"
             );
-            match flushed {
-                Some(SidWrite::PinnedForeign) | Some(SidWrite::OwnershipConflict) => {
-                    container_result
-                }
-                Some(SidWrite::Applied) | None => container_result,
-                Some(SidWrite::Failed) | Some(SidWrite::Skipped) => {
-                    container_result?;
-                    anyhow::bail!(
-                        "could not persist final conversation publication; hook evidence retained"
-                    )
-                }
-            }
+            Ok(())
         })();
         match teardown {
             Ok(()) => {
@@ -587,8 +672,214 @@ impl Instance {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+
+    async fn stop_fixture_through_daemon(instance: &Instance) -> axum::http::StatusCode {
+        use axum::{
+            extract::{Path, State},
+            Json,
+        };
+
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let epoch = state
+            .runtime
+            .publish(&state)
+            .await
+            .unwrap()
+            .value
+            .cursor
+            .epoch
+            .clone();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, epoch.parse().unwrap());
+        crate::server::api::stop_terminal_session(
+            State(state),
+            Path(instance.id.clone()),
+            headers,
+            Json(crate::daemon::StopTerminalBody {
+                expected_profile: instance.source_profile.clone(),
+            }),
+        )
+        .await
+        .status()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn terminal_stop_only_stops_the_pinned_container_and_checks_that_it_stopped() {
+        use crate::daemon::StopTerminalOutcome;
+        use std::os::unix::fs::PermissionsExt;
+        crate::tmux::test_helpers::require_tmux!();
+
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let storage = crate::session::Storage::new_unwatched("sandbox-stop").unwrap();
+        let program = home.path().join("runtime");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+cd -- "$(dirname -- "$0")" || exit 2
+case "$*" in
+    'container inspect -f {{.State.Running}} pinned-id' | 'container inspect pinned-id')
+        if [ -f absent ]; then
+            echo 'Error: No such container: pinned-id' >&2
+            exit 1
+        fi
+        if [ "$2" = inspect ] && [ "$3" = -f ]; then cat state; fi
+        ;;
+    'container inspect -f {{.Id}} pinned-id') cat observed-id ;;
+    'logs pinned-id') echo 'Error: container not found: pinned-id' >&2; exit 1 ;;
+    'inspect pinned-id') echo '[]' ;;
+    'stop pinned-id')
+        echo "$*" >> calls
+        if [ ! -f keep-running ]; then echo false > state; fi
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut row = Instance::new("sandbox stop", home.path().to_str().unwrap());
+        row.status = Status::Stopped;
+        let mut info = super::super::test_helpers::test_sandbox("current-name", None);
+        info.container_id = Some("pinned-id".into());
+        row.sandbox_info = Some(info);
+        row.sandbox_pin = Some(crate::session::SandboxPin {
+            runtime: crate::containers::RuntimeExecutionSnapshot {
+                kind: crate::session::ContainerRuntimeName::Docker,
+                program,
+                cwd: home.path().into(),
+                endpoint: "fixture".into(),
+                local_mounts: true,
+                routing: Vec::new(),
+                global_arguments: Vec::new(),
+            },
+            container_id: "pinned-id".into(),
+        });
+        let state = home.path().join("state");
+        let calls = home.path().join("calls");
+        std::fs::write(&state, "invalid").unwrap();
+        assert!(row.stop_resources_locked(&storage, false).is_err());
+        assert!(!calls.exists(), "an unknown probe cannot authorize stop");
+        std::fs::write(&state, "true").unwrap();
+        assert_eq!(
+            row.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::StoppedWithContainer
+        );
+        assert_eq!(
+            row.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::AlreadyStopped
+        );
+
+        let mut retired = row.clone();
+        let pin = row.sandbox_pin.as_ref().unwrap();
+        let prime = crate::process::prime::PrimeRuntime::new(
+            "/prime-agent".into(),
+            "/workspace/agents".into(),
+            Some(crate::process::prime::PrimeContainer {
+                transport: pin.runtime.clone(),
+                id: pin.container_id.clone(),
+                cwd: "/workspace".into(),
+            }),
+        )
+        .unwrap();
+        let write_proof = |settled| {
+            std::fs::write(
+                prime.proof_path.as_ref().unwrap(),
+                serde_json::json!({
+                    "route": prime.proof_route().unwrap(),
+                    "processes": [],
+                    "settled": settled,
+                    "epoch": "retired-guest"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_proof(true);
+        retired.active_execution = Some(ActiveExecution {
+            launch_id: "retired-prime".into(),
+            binding: crate::session::ExecutionBinding {
+                agent: "prime-agent".into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: "/workspace".into(),
+                cwd_filesystem: "container".into(),
+                filesystem: "container".into(),
+                exported_default_store: None,
+            },
+            capture: Some(CaptureContext::PrimeStatus(prime.clone())),
+            container: None,
+            container_cwd: None,
+        });
+        assert_eq!(
+            retired.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::AlreadyStopped
+        );
+        write_proof(false);
+        std::fs::write(home.path().join("absent"), "").unwrap();
+        assert_eq!(
+            retired.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::Stopped
+        );
+        prime.verify_stopped().unwrap();
+        std::fs::remove_file(home.path().join("absent")).unwrap();
+        let mut apple = row.clone();
+        apple.sandbox_pin.as_mut().unwrap().runtime.kind =
+            crate::session::ContainerRuntimeName::AppleContainer;
+        assert_eq!(
+            apple.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::AlreadyStopped
+        );
+
+        std::fs::write(&state, "true").unwrap();
+        std::fs::write(home.path().join("keep-running"), "").unwrap();
+        assert!(row.stop_resources_locked(&storage, false).is_err());
+        row.sandbox_info.as_mut().unwrap().container_id = Some("replacement-id".into());
+        assert!(row.stop_resources_locked(&storage, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "stop pinned-id\nstop pinned-id\n"
+        );
+
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let runtime = &row.sandbox_pin.as_ref().unwrap().runtime;
+        std::os::unix::fs::symlink(&runtime.program, home.path().join("docker")).unwrap();
+        let _path = crate::session::test_support::path_prepended(home.path());
+        let _docker = crate::session::test_support::EnvGuard::unset(&[
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_TLS",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+        ])
+        .and_set("DOCKER_HOST", "unix:///var/run/docker.sock");
+        row.sandbox_pin = None;
+        row.sandbox_info.as_mut().unwrap().container_id = Some("pinned-id".into());
+        std::fs::remove_file(home.path().join("keep-running")).unwrap();
+        let observed_id = home.path().join("observed-id");
+        std::fs::write(&observed_id, "replacement-id").unwrap();
+        assert!(row.stop_resources_locked(&storage, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "stop pinned-id\nstop pinned-id\n"
+        );
+        std::fs::write(observed_id, "pinned-id").unwrap();
+        assert_eq!(
+            row.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::StoppedWithContainer
+        );
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            "stop pinned-id\nstop pinned-id\nstop pinned-id\n"
+        );
+    }
 
     /// Every sandboxed restart stops its launch in the container, found by its execution or by
     /// the record a launch with no execution left, also when its pane already died (the relaunch
@@ -971,11 +1262,20 @@ mod tests {
         );
     }
     #[cfg(unix)]
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn prime_stop_flushes_the_owned_root_before_disposal_and_retains_failed_publication_evidence() {
+    async fn prime_stop_flushes_the_owned_root_before_disposal_and_retains_failed_publication_evidence(
+    ) {
         use std::os::unix::fs::PermissionsExt;
-        for conflict in [false, true] {
+        crate::tmux::test_helpers::require_tmux!();
+        for (daemon, conflict, unavailable, status_only) in [
+            (false, false, false, false),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, true, true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
             let project = temp.path().join("project");
@@ -1003,7 +1303,8 @@ mod tests {
             let at_shutdown = temp.path().join("at-shutdown.json");
             let program = temp.path().join("native-prime");
             std::fs::write(&program, format!(
-                "#!/bin/sh\ncase \"$1\" in\nlist) printf '%s' {};;\nshutdown) cat {} > {}; printf '%s' '{{\"failed\":[]}}';;\n*) exit 2;;\nesac\n",
+                "#!/bin/sh\ncase \"$1\" in\nlist) {}; printf '%s' {};;\nshutdown) cat {} > {}; printf '%s' '{{\"failed\":[]}}';;\n*) exit 2;;\nesac\n",
+                if unavailable { "exit 17" } else { ":" },
                 crate::session::environment::shell_escape(&observation.to_string()),
                 crate::session::environment::shell_escape(storage.sessions_path().to_str().unwrap()),
                 crate::session::environment::shell_escape(at_shutdown.to_str().unwrap()),
@@ -1057,14 +1358,18 @@ mod tests {
             instance.active_execution = Some(ActiveExecution {
                 launch_id: uuid::Uuid::new_v4().to_string(),
                 binding,
-                capture: Some(CaptureContext::Prime {
-                    plan: crate::session::instance::PrimeAgentCapturePlan {
-                        store,
-                        session_dir: "sessions".into(),
-                        container_session_dir: sessions,
-                        container_cwd: project.to_str().unwrap().into(),
-                    },
-                    runtime: Some(runtime.clone()),
+                capture: Some(if status_only {
+                    CaptureContext::PrimeStatus(runtime.clone())
+                } else {
+                    CaptureContext::Prime {
+                        plan: crate::session::instance::PrimeAgentCapturePlan {
+                            store,
+                            session_dir: "sessions".into(),
+                            container_session_dir: sessions,
+                            container_cwd: project.to_str().unwrap().into(),
+                        },
+                        runtime: Some(runtime.clone()),
+                    }
                 }),
                 container: None,
                 container_cwd: None,
@@ -1075,9 +1380,20 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            let result = instance.stop();
-            if conflict {
-                assert!(result.is_err());
+            let stopped = if daemon {
+                let expected = if conflict || (unavailable && !status_only) {
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    axum::http::StatusCode::OK
+                };
+                let status = stop_fixture_through_daemon(&instance).await;
+                assert_eq!(status, expected);
+                status == axum::http::StatusCode::OK
+            } else {
+                instance.stop().is_ok()
+            };
+            if conflict || (unavailable && !status_only) {
+                assert!(!stopped);
                 assert!(
                     runtime.directory.exists(),
                     "failed persistence retains its observation route"
@@ -1088,26 +1404,126 @@ mod tests {
                 );
                 assert_eq!(
                     storage.load().unwrap()[0].resume_intent,
-                    ResumeIntent::Use(sid)
+                    if conflict {
+                        ResumeIntent::Use(sid)
+                    } else {
+                        ResumeIntent::Default
+                    }
                 );
                 runtime.cleanup().unwrap();
             } else {
-                result.unwrap();
+                assert!(stopped);
                 assert!(
                     !runtime.directory.exists(),
                     "the native route is actually disposed"
                 );
                 let before_cleanup: Vec<Instance> =
                     serde_json::from_slice(&std::fs::read(at_shutdown).unwrap()).unwrap();
-                assert_eq!(
-                    before_cleanup[0].agent_session_id.as_deref(),
-                    Some(sid.as_str())
-                );
+                let expected_sid = (!status_only).then_some(sid.as_str());
+                assert_eq!(before_cleanup[0].agent_session_id.as_deref(), expected_sid);
                 let stored = storage.load().unwrap();
-                assert_eq!(stored[0].agent_session_id.as_deref(), Some(sid.as_str()));
+                assert_eq!(stored[0].agent_session_id.as_deref(), expected_sid);
                 assert_eq!(stored[0].status, Status::Stopped);
+                if daemon {
+                    assert_eq!(
+                        stored[0].stop_resources_locked(&storage, false).unwrap(),
+                        crate::daemon::StopTerminalOutcome::AlreadyStopped
+                    );
+                }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn terminal_stop_flushes_pi_publication_written_during_sandbox_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::tmux::test_helpers::require_tmux!();
+
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _socket = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_TMUX_SOCKET",
+            home.path().join("tmux.sock").display().to_string(),
+        )]);
+        let mut row = Instance::new("sandbox Pi stop", home.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "pi".into();
+        row.status = Status::Idle;
+        let mut info = super::super::test_helpers::test_sandbox("current-name", None);
+        info.container_id = Some("pinned-id".into());
+        row.sandbox_info = Some(info);
+        super::super::test_helpers::admit_sandbox_fixture(&row);
+        row.mark_pi_extension_launched_for_test();
+        let Some(super::super::SessionSidecarSource::SandboxDir(sidecar)) = row.pi_sidecar_source()
+        else {
+            panic!("missing sandbox Pi sidecar");
+        };
+        let sid = "99999999-9999-4999-8999-999999999999";
+        let published_path = format!("/root/.pi/agent/sessions/time_{sid}.jsonl");
+        let transcript = sidecar
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("agent/sessions/time_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&sidecar).unwrap();
+        std::fs::write(
+            &transcript,
+            format!("{{\"type\":\"session\",\"id\":\"{sid}\"}}\n"),
+        )
+        .unwrap();
+        let program = home.path().join("runtime");
+        std::fs::write(
+            &program,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+    'container inspect -f {{{{.State.Running}}}} pinned-id')
+        if [ -f stopped ]; then echo false; else echo true; fi ;;
+    'stop pinned-id')
+        echo '{sid}' > '{sidecar}/session_id'
+        echo '{published_path}' > '{sidecar}/session_path'
+        touch stopped ;;
+    *) exit 2 ;;
+esac
+"#,
+                sidecar = sidecar.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        row.sandbox_pin = Some(crate::session::SandboxPin {
+            runtime: crate::containers::RuntimeExecutionSnapshot {
+                kind: crate::session::ContainerRuntimeName::Docker,
+                program,
+                cwd: home.path().into(),
+                endpoint: "fixture".into(),
+                local_mounts: true,
+                routing: Vec::new(),
+                global_arguments: Vec::new(),
+            },
+            container_id: "pinned-id".into(),
+        });
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            row.stop_resources_locked(&storage, false).unwrap(),
+            crate::daemon::StopTerminalOutcome::StoppedWithContainer
+        );
+        let saved = storage.load().unwrap().remove(0);
+        assert_eq!(saved.agent_session_id.as_deref(), Some(sid));
+        assert_eq!(
+            saved.pi_resumable_transcript().as_deref(),
+            Some(published_path.as_str())
+        );
     }
 
     #[test]
@@ -1192,9 +1608,9 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn failed_stop_publication_keeps_hook_evidence() {
+    async fn failed_stop_publication_keeps_hook_evidence() {
         let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -1254,6 +1670,14 @@ mod tests {
             .unwrap();
         crate::hooks::write_session_id_via_guard(&inst.id, sid, Some(&launch)).unwrap();
         assert!(sidecar.exists());
+        assert_eq!(
+            stop_fixture_through_daemon(&inst).await,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(
+            sidecar.exists(),
+            "Daemon stop must retain recovery evidence"
+        );
         assert!(inst.stop().is_err());
         assert!(sidecar.exists(), "stop must retain recovery evidence");
         assert_eq!(

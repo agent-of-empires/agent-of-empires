@@ -1183,7 +1183,37 @@ pub(crate) fn reset_sandbox_container(
         return Ok(());
     }
 
-    match crate::containers::DockerContainer::from_session_id(session_id).discard() {
+    let selected = storage
+        .load()?
+        .into_iter()
+        .find(|row| row.id == session_id)
+        .context("session disappeared before sandbox reset")?;
+    let pin = selected.sandbox_pin.as_ref();
+    let removed = if let Some(pin) = pin {
+        let info = selected
+            .sandbox_info
+            .as_ref()
+            .context("sandbox pin without sandbox info")?;
+        anyhow::ensure!(
+            info.container_id.as_deref() == Some(pin.container_id.as_str()),
+            "sandbox pin does not match the recorded container"
+        );
+        let removed =
+            pin.runtime
+                .release_stopped_slot(&info.container_name, &pin.container_id, true)?;
+        anyhow::ensure!(
+            !pin.runtime.container_exists(&pin.container_id)?,
+            "pinned sandbox container still exists"
+        );
+        if removed {
+            crate::containers::Teardown::Removed
+        } else {
+            crate::containers::Teardown::AlreadyGone
+        }
+    } else {
+        crate::containers::DockerContainer::from_session_id(session_id).discard()
+    };
+    match removed {
         crate::containers::Teardown::Removed => tracing::info!(
             target: "containers.runtime",
             session = %session_id,
@@ -1198,10 +1228,15 @@ pub(crate) fn reset_sandbox_container(
     let id = session_id.to_string();
     let cleared = storage.update(|instances, _groups| {
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+            anyhow::ensure!(
+                inst.sandbox_pin.as_ref() == pin,
+                "sandbox pin changed during reset"
+            );
             if let Some(sandbox) = inst.sandbox_info.as_mut() {
                 sandbox.container_id = None;
                 sandbox.container_workdir = None;
             }
+            inst.sandbox_pin = None;
         }
         Ok(())
     });

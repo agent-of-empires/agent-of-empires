@@ -691,11 +691,18 @@ pub(crate) fn retire_scopes(
     session_id: &str,
     scopes: &[crate::process::worker_registry::ScopeOwnership],
 ) -> anyhow::Result<()> {
+    retire_scopes_with_effect(session_id, scopes).map(drop)
+}
+
+pub(crate) fn retire_scopes_with_effect(
+    session_id: &str,
+    scopes: &[crate::process::worker_registry::ScopeOwnership],
+) -> anyhow::Result<bool> {
     #[cfg(test)]
     release_probe::observe(session_id);
-    scopes
-        .iter()
-        .try_for_each(|scope| retire_scope(session_id, scope))
+    scopes.iter().try_fold(false, |retired, scope| {
+        Ok(retire_scope_if_live(session_id, scope)? || retired)
+    })
 }
 /// Prove a captured scope empty without selecting any replacement by SID.
 pub(crate) fn scope_stopped(
@@ -856,8 +863,15 @@ pub(crate) fn retire_scope(
     session_id: &str,
     scope: &crate::process::worker_registry::ScopeOwnership,
 ) -> anyhow::Result<()> {
+    retire_scope_if_live(session_id, scope).map(drop)
+}
+
+fn retire_scope_if_live(
+    session_id: &str,
+    scope: &crate::process::worker_registry::ScopeOwnership,
+) -> anyhow::Result<bool> {
     if scope_stopped(session_id, scope)? {
-        return Ok(());
+        return Ok(false);
     }
     let crate::process::worker_registry::ScopeOwnership::Owned { unit } = scope else {
         unreachable!()
@@ -880,7 +894,7 @@ pub(crate) fn retire_scope(
         String::from_utf8_lossy(&output.stderr)
     );
     anyhow::ensure!(proven_empty, "captured scope is not empty after stop");
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1163,8 +1177,12 @@ esac
             std::fs::write(manager.path().join(&unit), b"active\n").unwrap();
             std::fs::write(manager.path().join(&unrelated), b"active\n").unwrap();
             assert!(!scope_stopped(id, &scope).unwrap(), "{mode}: starts active");
-            let result = retire_scope(id, &scope);
-            assert_eq!(result.is_ok(), succeeds, "{mode}: {result:?}");
+            let result = retire_scopes_with_effect(id, std::slice::from_ref(&scope));
+            assert_eq!(
+                result.as_ref().ok(),
+                succeeds.then_some(&true),
+                "{mode}: {result:?}"
+            );
             assert_eq!(
                 std::fs::read(manager.path().join(&unit)).unwrap(),
                 expected.as_bytes(),
@@ -1177,6 +1195,7 @@ esac
             );
             if succeeds {
                 assert!(scope_stopped(id, &scope).unwrap());
+                assert!(!retire_scopes_with_effect(id, std::slice::from_ref(&scope)).unwrap());
             }
         }
     }

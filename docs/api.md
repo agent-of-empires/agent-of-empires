@@ -1431,6 +1431,24 @@ A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /ap
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
+## Terminal session stop
+
+`aoe session stop` uses `POST /api/sessions/{id}/stop-terminal`. It selects the
+session in the profile named by `--profile` or `AGENT_OF_EMPIRES_PROFILE`, or
+in the Daemon's default profile if neither is set. It sends its runtime epoch with
+`expected_profile`. The Daemon refuses a changed epoch, profile or view. It
+reserves the current lifecycle generation under lock before stopping resources.
+An older Daemon cannot receive an unguarded stop from the CLI.
+The local CLI also refuses to stop when it and the Daemon use different tmux
+sockets.
+
+The Daemon stops owned resources even if the row already says `Stopped`, and
+preserves the final conversation for resume. Incomplete teardown is an error,
+not a successful stop. A successful response includes the runtime cursor and
+one of `already_stopped`, `stopped` or `stopped_with_container`.
+If stop may have taken effect but the final state cannot be confirmed, the
+Daemon returns `503 outcome_unconfirmed`. Check canonical state before retrying.
+
 ## Turn-conditioned cancel and stop
 
 `POST /api/sessions/{id}/acp/cancel` and `POST /api/sessions/{id}/stop` take an optional JSON body `{"if_turn_seq": n}`; `POST /api/sessions/{id}/acp/cancel/{n}` is the same conditional cancel as its own route, which the CLI uses so a daemon that predates it answers `404` instead of cancelling unconditionally. Only that route fails closed: a daemon that predates this change ignores the body on the other two routes and the query on `DELETE`, and acts unconditionally, so send a condition there only to a daemon that has this change. `DELETE /api/sessions/{id}/acp` takes it as `?if_turn_seq=n`. `n` is the seq of the `TurnStarted` event of the turn the caller saw. The action runs only while that turn is still the live one. Otherwise the answer is `409` with header `aoe-error-code: stale_target` and `{"error":"stale_target","turn_seq":null,"highest_seq":42,"message":"That turn is no longer running; nothing was changed"}` (`turn_seq` is the live turn's seq or `null`), and nothing was sent or stopped. A 409 can also mean the daemon has not yet folded an event the client already saw from the stream; retry the same target once if the turn still shows as running. Without the body the action is unconditional, as before.

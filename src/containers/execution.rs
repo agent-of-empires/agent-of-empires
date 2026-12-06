@@ -97,6 +97,14 @@ impl RuntimeExecutionSnapshot {
         command
     }
 
+    pub(crate) fn container_running(&self, id: &str) -> anyhow::Result<bool> {
+        let runtime = self.runtime();
+        if runtime.kind == RuntimeKind::AppleContainer && !self.container_exists(id)? {
+            return Ok(false);
+        }
+        Ok(runtime.is_container_running_with_command(id, &mut self.command(&[]))?)
+    }
+
     /// Stops container `id` on this endpoint; an absent container is already stopped.
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
         let runtime = self.runtime();
@@ -150,6 +158,17 @@ impl RuntimeExecutionSnapshot {
             Err(DockerError::ContainerNotFound(_)) => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(crate) fn verify_container_id(&self, id: &str) -> anyhow::Result<()> {
+        let observed = self
+            .runtime()
+            .inspect_container_id_with_command(id, &mut self.command(&[]))?;
+        anyhow::ensure!(
+            observed == id,
+            "sandbox container ID does not match the recorded ID"
+        );
+        Ok(())
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {

@@ -544,7 +544,7 @@ impl ToolSession {
         )
     }
 
-    fn session_present_at(
+    pub(super) fn session_present_at(
         socket: &str,
         server_pid: u32,
         session_id: &str,
