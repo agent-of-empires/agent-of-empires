@@ -788,6 +788,9 @@ mod tests {
             assert_eq!(body["error"], code);
         }
 
+        // The handler reads the agent policy from the user config.
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::isolate_home(home.path());
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let q = ImportableSessionsQuery {
             agent: "not-an-agent".into(),

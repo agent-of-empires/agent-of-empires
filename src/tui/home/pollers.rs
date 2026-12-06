@@ -253,7 +253,7 @@ impl HomeView {
     pub(super) fn start_suggestion(&mut self, start: Start) {
         match self.suggestion_dialog(start) {
             Ok(dialog) => {
-                self.suggestions_focused = false;
+                self.unfocus_suggestions();
                 self.new_dialog = Some(dialog);
             }
             Err(message) => {
