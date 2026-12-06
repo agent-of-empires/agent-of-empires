@@ -78,9 +78,9 @@ COMPLETION="$(aoe completion bash)" || fail "completion bash exited nonzero"
 
 PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 
-echo "== serve --daemon on 127.0.0.1:$PORT"
+echo "== serve on 127.0.0.1:$PORT"
 STARTED=1
-aoe serve --daemon --host 127.0.0.1 --port "$PORT" || fail "$NAME serve --daemon failed or timed out; may be the #6113 renamed-binary daemon bug"
+aoe serve --no-open --host 127.0.0.1 --port "$PORT" || fail "$NAME serve failed or timed out; may be the #6113 renamed-binary daemon bug"
 
 # `aoe url` succeeds once the daemon wrote its URL file; `--status` exits non-zero until it is up.
 END=$((SECONDS + DEADLINE_SECONDS))
