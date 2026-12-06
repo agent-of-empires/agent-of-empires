@@ -177,7 +177,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
@@ -219,7 +219,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - name: Cache tmux ${{ matrix.tmux }}
