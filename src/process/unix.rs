@@ -128,3 +128,9 @@ pub(crate) fn detach_daemon_stdin() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+pub(super) fn stdin_terminal_is_foreground() -> bool {
+    // SAFETY: tcgetpgrp only reads the terminal's process group; -1 on error never matches.
+    let foreground = unsafe { libc::tcgetpgrp(0) };
+    foreground == nix::unistd::getpgrp().as_raw()
+}
