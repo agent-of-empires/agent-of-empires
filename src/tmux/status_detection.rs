@@ -2838,6 +2838,43 @@ enter to select · esc to cancel";
     }
 
     #[test]
+    fn test_claude_background_work_survives_focus_mode_suffix() {
+        for (rule, status) in [
+            (
+                "background_agent_wait",
+                "✻ Waiting for 1 background agent to finish",
+            ),
+            (
+                "background_monitor",
+                "✻ Sautéed for 39s · 1 monitor still running",
+            ),
+            (
+                "background_mcp_task",
+                "✻ Ran 3 tools · 2 MCP tasks still running",
+            ),
+        ] {
+            for suffix in [
+                " · 1 message hidden (/focus to show)",
+                " · 3 messages hidden (/focus to show)",
+            ] {
+                let pane = format!(
+                    "{status}{suffix}\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ auto mode on (shift+tab to cycle) · ↓ to manage"
+                );
+                assert!(claude_rule_matches(rule, &pane), "{rule}: {pane}");
+                assert_eq!(
+                    detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                    Status::Running,
+                    "{rule}: {pane}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_claude_stuck_running_pane_recovers() {
         let pane = "\
 ✻ Cooked for 1m 58s · done 7:17 PM\n\

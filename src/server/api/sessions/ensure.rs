@@ -384,9 +384,14 @@ pub(super) async fn prepared_agent_target_response(
     outcome: Option<crate::session::StartOutcome>,
     prepared: Option<PreparedAgentTarget>,
 ) -> axum::response::Response {
-    if let Some(crate::session::StartOutcome::Indeterminate { cause }) = outcome {
-        return indeterminate_launch_response(cause);
-    }
+    use crate::session::StartOutcome;
+    let resume_outcome = match outcome {
+        None => None,
+        Some(StartOutcome::Resumed) => Some("resumed"),
+        Some(StartOutcome::Fresh) => Some("fresh"),
+        Some(StartOutcome::ResumeFailed { .. }) => Some("resume_failed"),
+        Some(StartOutcome::Indeterminate { cause }) => return indeterminate_launch_response(cause),
+    };
     let Some(PreparedAgentTarget {
         created_at,
         target,
@@ -431,18 +436,10 @@ pub(super) async fn prepared_agent_target_response(
         "profile": target.profile,
         "tmux_session": target.tmux_session,
         "physical": target.physical,
-        "status": if outcome.is_some() { "restarted" } else { "alive" },
+        "status": if resume_outcome.is_some() { "restarted" } else { "alive" },
     });
-    if let Some(outcome) = outcome {
-        body["resume_outcome"] = match outcome {
-            crate::session::StartOutcome::Resumed => "resumed",
-            crate::session::StartOutcome::Fresh => "fresh",
-            crate::session::StartOutcome::ResumeFailed { .. } => "resume_failed",
-            crate::session::StartOutcome::Indeterminate { cause } => {
-                return indeterminate_launch_response(cause);
-            }
-        }
-        .into();
+    if let Some(resume_outcome) = resume_outcome {
+        body["resume_outcome"] = resume_outcome.into();
     }
     crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(body))
 }
