@@ -311,12 +311,6 @@ pub struct SetupPatch {
     welcome_seen: Option<bool>,
 }
 
-/// A trimmed value, `None` when blank.
-fn cleared(value: String) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
-
 pub async fn patch_setup(
     State(state): State<Arc<AppState>>,
     body: Result<Json<SetupPatch>, axum::extract::rejection::JsonRejection>,
@@ -378,7 +372,7 @@ pub async fn patch_setup(
                 app.setup_banner_dismissed = dismissed;
             }
             if let Some(path) = patch.project_path {
-                app.setup_project_path = cleared(path);
+                app.setup_project_path = (!path.is_empty()).then_some(path);
             }
             if app.setup_finished || app.setup_deferred || patch.welcome_seen == Some(true) {
                 app.has_seen_welcome = true;
@@ -663,16 +657,16 @@ mod tests {
             ["worktrees"]
         );
 
-        // The first session's folder is trimmed, kept across unrelated patches, and cleared by
-        // a blank.
+        // The first session's folder is kept verbatim, across unrelated patches, until an empty
+        // string clears it.
         for (body, path) in [
             (
-                serde_json::json!({ "project_path": " /src/app " }),
-                Some("/src/app"),
+                serde_json::json!({ "project_path": "/tmp/demo " }),
+                Some("/tmp/demo "),
             ),
             (
                 serde_json::json!({ "banner_dismissed": false }),
-                Some("/src/app"),
+                Some("/tmp/demo "),
             ),
             (serde_json::json!({ "project_path": "" }), None),
         ] {
