@@ -1367,18 +1367,28 @@ impl AgentStopTarget {
         if !crate::process::process_birth_is_live(server.pid, &server.birth)? {
             return Ok(false);
         }
+        let pid_matches = format!("#{{==:#{{pane_pid}},{pane_pid}}}");
+        let pid_matches = if dead == "1" {
+            // tmux 3.8 hides the PID once it closes the dead pane's PTY.
+            format!("#{{||:{pid_matches},#{{==:#{{pane_pid}},}}}}")
+        } else {
+            pid_matches
+        };
         let condition = format!(
             concat!(
                 "#{{&&:#{{==:#{{pid}},{server_pid}}},",
                 "#{{&&:#{{==:#{{session_id}},{sid}}},",
-                "#{{&&:#{{==:#{{pane_pid}},{pane_pid}}},#{{==:#{{pane_dead}},{dead}}}",
+                "#{{&&:#{{==:#{{pane_id}},{pane}}},",
+                "#{{&&:{pid_matches},#{{==:#{{pane_dead}},{dead}}}",
+                "}}",
                 "}}",
                 "}}",
                 "}}"
             ),
             server_pid = server.pid,
             sid = self.session_id,
-            pane_pid = pane_pid,
+            pane = pane,
+            pid_matches = pid_matches,
             dead = dead,
         );
         let mut command = tmux_query_command_for_socket(&server.socket);
