@@ -2198,6 +2198,10 @@ impl CapturedProcessTree {
                 for handle in self.handles.iter().flatten() {
                     live |= !handle.exited()?;
                 }
+                // A slow census can cross the grace deadline with a pre-grace
+                // snapshot. Keep the last session anchor until a fresh census.
+                #[cfg(target_os = "macos")]
+                let session_escalation_due = session_leader && Instant::now() >= grace;
                 let (attested, changed) = if session_leader {
                     self.refresh_terminal_session(sid)?
                 } else {
@@ -2211,7 +2215,15 @@ impl CapturedProcessTree {
                     return Ok(());
                 }
                 observed_empty = empty;
-                if Instant::now() >= grace {
+                #[cfg(target_os = "linux")]
+                let escalate = Instant::now() >= grace;
+                #[cfg(target_os = "macos")]
+                let escalate = if session_leader {
+                    session_escalation_due && attested
+                } else {
+                    Instant::now() >= grace
+                };
+                if escalate {
                     #[cfg(target_os = "linux")]
                     if let Some(group) = &group {
                         if group.group_executing()? == Some(true) {
