@@ -156,6 +156,17 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
+        Some(ApiErrorCode::SessionRunning) =>
+            "Stop the session before renaming its worktree directory or branch".into(),
+        Some(ApiErrorCode::DuplicateSession) =>
+            "A session already exists with the same title and path".into(),
+        Some(ApiErrorCode::WorktreeTied) =>
+            "Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead".into(),
+        Some(ApiErrorCode::WorktreeNotManaged) =>
+            "This worktree is not managed by aoe; its workdir name cannot be edited".into(),
+        Some(ApiErrorCode::WorktreeNameUnchanged) => "The workdir name is unchanged".into(),
+        Some(ApiErrorCode::WorktreeEditConflict) if body.is_empty() =>
+            "The worktree directory or branch conflicts with the requested edit".into(),
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
@@ -699,13 +710,40 @@ impl DaemonClient {
         mutation: &SessionMutation,
         epoch: &str,
     ) -> Result<RuntimeCursor, DaemonClientError> {
+        self.request_mutation(self.session_mutation_request(session_id, mutation)?, epoch)
+            .await
+    }
+
+    pub async fn move_session_group(
+        &self,
+        session_id: &str,
+        destination: GroupLocation,
+        identifier: String,
+        epoch: &str,
+    ) -> Result<MutationReceipt<MoveSessionGroupOutcome>, DaemonClientError> {
+        let mutation = SessionMutation::Group(UpdateGroupBody::Move {
+            destination,
+            identifier,
+        });
+        self.request_mutation_with_outcome(
+            self.session_mutation_request(session_id, &mutation)?,
+            epoch,
+        )
+        .await
+    }
+
+    fn session_mutation_request(
+        &self,
+        session_id: &str,
+        mutation: &SessionMutation,
+    ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
         let url = format!(
             "{}/{}/{}",
             self.sessions_url,
             transport::path_segment(session_id)?,
             mutation.route(),
         );
-        let request = match mutation {
+        Ok(match mutation {
             SessionMutation::Start(body) => self
                 .http
                 .post(url)
@@ -721,8 +759,7 @@ impl DaemonClient {
             SessionMutation::Stop => self.http.post(url),
             SessionMutation::Access => self.http.patch(url),
             _ => self.http.patch(url).json(mutation),
-        };
-        self.request_mutation(request, epoch).await
+        })
     }
 
     pub async fn restore_session(

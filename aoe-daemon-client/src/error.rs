@@ -25,7 +25,7 @@ pub enum ApiErrorCode {
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
-    /// A turn-conditioned cancel or stop named a turn that is no longer the live one.
+    /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
@@ -59,8 +59,16 @@ pub enum ApiErrorCode {
     /// A Group created with `sessions` must name at least one Session.
     GroupSessionsRequired,
     SessionNotRunning,
+    SessionRunning,
+    DuplicateSession,
+    WorktreeTied,
+    WorktreeNotManaged,
+    WorktreeNameUnchanged,
+    WorktreeEditConflict,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// The terminal agent is showing a dialog of its own instead of accepting input.
+    AgentBlocked,
     SessionArchived,
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
@@ -138,7 +146,14 @@ impl ApiErrorCode {
             Self::GroupNotEmpty => "group_not_empty",
             Self::GroupSessionsRequired => "group_sessions_required",
             Self::SessionNotRunning => "session_not_running",
+            Self::SessionRunning => "session_running",
+            Self::DuplicateSession => "duplicate_session",
+            Self::WorktreeTied => "tied",
+            Self::WorktreeNotManaged => "worktree_not_managed",
+            Self::WorktreeNameUnchanged => "worktree_name_unchanged",
+            Self::WorktreeEditConflict => "worktree_edit_failed",
             Self::InputLineBusy => "input_line_busy",
+            Self::AgentBlocked => "agent_blocked",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
@@ -194,7 +209,12 @@ impl ApiErrorCode {
             | Self::PluginAlreadyInstalled
             | Self::GroupNotEmpty
             | Self::SessionNotRunning
+            | Self::SessionRunning
+            | Self::DuplicateSession
+            | Self::WorktreeTied
+            | Self::WorktreeEditConflict
             | Self::InputLineBusy
+            | Self::AgentBlocked
             | Self::SessionArchived
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
@@ -217,6 +237,8 @@ impl ApiErrorCode {
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::WorktreeNotManaged
+            | Self::WorktreeNameUnchanged
             | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
             | Self::UnknownAgent
@@ -311,7 +333,14 @@ impl ApiErrorCode {
             b"group_not_empty" => Self::GroupNotEmpty,
             b"group_sessions_required" => Self::GroupSessionsRequired,
             b"session_not_running" => Self::SessionNotRunning,
+            b"session_running" => Self::SessionRunning,
+            b"duplicate_session" => Self::DuplicateSession,
+            b"tied" => Self::WorktreeTied,
+            b"worktree_not_managed" => Self::WorktreeNotManaged,
+            b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
+            b"worktree_edit_failed" => Self::WorktreeEditConflict,
             b"input_line_busy" => Self::InputLineBusy,
+            b"agent_blocked" => Self::AgentBlocked,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
@@ -962,6 +991,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            AgentBlocked,
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
@@ -982,6 +1012,12 @@ mod tests {
             ProviderRejected,
             ProviderQueueFull,
             WorktreeRestoreFailed,
+            SessionRunning,
+            DuplicateSession,
+            WorktreeTied,
+            WorktreeNotManaged,
+            WorktreeNameUnchanged,
+            WorktreeEditConflict,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
             InvalidSnoozeDuration,
