@@ -49,7 +49,8 @@ fn setup_url(url: &str) -> Option<String> {
 trait HandoffHost {
     async fn save(&mut self, body: serde_json::Value) -> Result<(), String>;
     async fn dashboard_running(&mut self) -> bool;
-    /// Run `aoe` with `args` to completion; `Ok(false)` is a failed exit.
+    /// Run `aoe` with `args` to completion; `Ok(false)` is a failed exit. A supervisor
+    /// marker the TUI inherited is dropped, or `serve` would stay in the foreground.
     fn run_aoe(&mut self, args: &[&str]) -> std::io::Result<bool>;
     fn served_url(&mut self) -> Option<String>;
     fn open(&mut self, url: &str) -> bool;
@@ -74,10 +75,12 @@ impl HandoffHost for Terminal {
 
     fn run_aoe(&mut self, args: &[&str]) -> std::io::Result<bool> {
         let exe = std::env::current_exe()?;
-        Ok(std::process::Command::new(exe)
-            .args(args)
-            .status()?
-            .success())
+        let mut command = std::process::Command::new(exe);
+        command.args(args);
+        for marker in crate::process::SUPERVISOR_ENV_MARKERS {
+            command.env_remove(marker);
+        }
+        Ok(command.status()?.success())
     }
 
     /// The address a browser on this machine can open, as `aoe serve` picks it: a
