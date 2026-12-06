@@ -476,11 +476,11 @@ pub(crate) async fn spawn_structured_session(
         let title_refs: Vec<&str> = existing_titles.iter().map(String::as_str).collect();
         let branch_refs: Vec<&str> = existing_branches.iter().map(String::as_str).collect();
         // An untitled session is named after its first message, and its worktree branch after that.
-        let prompt_title = pending_initial_turn
+        if let Some(title) = pending_initial_turn
             .as_ref()
-            .and_then(|(text, _)| builder::untitled_prompt_title(&params, text, &title_refs));
-        if let Some(title) = &prompt_title {
-            params.title = title.clone();
+            .and_then(|(text, _)| builder::untitled_prompt_title(&params, text, &title_refs))
+        {
+            params.title = title;
         }
         let mut plan = builder::plan_instance(
             params,
@@ -491,8 +491,6 @@ pub(crate) async fn spawn_structured_session(
         )?;
         let instance = &mut plan.result.instance;
         instance.source_profile = profile.clone();
-        // Still an automatic title, so a smart rename may replace it.
-        instance.last_auto_title = prompt_title;
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
         instance.mcp_access = mcp_access.unwrap_or_default();
