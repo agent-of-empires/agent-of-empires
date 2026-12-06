@@ -32,11 +32,13 @@ pub(crate) fn default_preset(config: &Config) -> Preset {
         .default_tool
         .clone()
         .unwrap_or_else(|| "claude".to_string());
-    // Same rule as the web wizard; the spawn fills model and effort from `acp_defaults`.
-    let structured = matches!(
-        config.acp.structured_view,
-        StructuredView::Auto | StructuredView::Structured
-    ) && crate::session::builder::structured::tool_acp_capable(&agent, config);
+    // Same rule as the web wizard, including the Agent's own default view; the spawn
+    // fills model and effort from `acp_defaults`.
+    // A suggestion starts from the dashboard, where `auto` means Structured view.
+    let structured = config
+        .acp
+        .starts_structured_for(&agent, crate::session::config::AutoView::Structured)
+        && crate::session::builder::structured::tool_acp_capable(&agent, config);
     Preset {
         view: if structured {
             PresetView::Structured

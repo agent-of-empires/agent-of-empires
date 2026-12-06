@@ -462,6 +462,17 @@ pub struct AcpConfig {
         summary = "Auto preselects Structured view for new Sessions in the Web dashboard and Terminal view in the terminal app. Off removes Structured view from the new Session dialog and the view switch; you can still switch a Structured view Session to Terminal view."
     )]
     pub structured_view: StructuredView,
+    /// Agent names that open a new Session in Structured view whatever
+    /// `structured_view` says for the rest, so one Agent can be Structured
+    /// while the others keep their own view. `off` still hides Structured view
+    /// everywhere, and an Agent that cannot run it opens terminal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[setting(
+        label = "Agents that open in Structured view",
+        widget = "list",
+        summary = "New Sessions for these Agents start in Structured view; every other Agent follows the setting above."
+    )]
+    pub structured_view_agents: Vec<String>,
     /// Acp agent used when --agent is not specified (e.g. claude-code,
     /// codex). Absent means the built-in default, and a value here is a choice
     /// the setup quickstart keeps. Must name an agent that can start: `aoe-agent`
@@ -763,6 +774,7 @@ impl Default for AcpConfig {
     fn default() -> Self {
         Self {
             structured_view: StructuredView::default(),
+            structured_view_agents: Vec::new(),
             default_agent: None,
             restrict_agents: false,
             allowed_agents: Vec::new(),
@@ -2019,7 +2031,34 @@ impl AcpAgentDefaults {
     }
 }
 
+/// How a surface reads `structured_view = auto`: the web dashboard preselects
+/// Structured view, the terminal app and the command line preselect Terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoView {
+    Structured,
+    Terminal,
+}
+
 impl AcpConfig {
+    /// Whether a new Session for `tool` opens in Structured view: the Agent is
+    /// named in `structured_view_agents`, else `structured_view` decides, with
+    /// `auto` read as `auto`. `off` keeps Structured view hidden, so nothing
+    /// opens there. This is the view's default, not a request: a caller that
+    /// cannot run Structured view still opens terminal.
+    pub fn starts_structured_for(&self, tool: &str, auto: AutoView) -> bool {
+        let tool = tool.trim();
+        self.structured_view.is_offered()
+            && (self
+                .structured_view_agents
+                .iter()
+                .any(|agent| agent.trim() == tool)
+                || match self.structured_view {
+                    StructuredView::Structured => true,
+                    StructuredView::Auto => auto == AutoView::Structured,
+                    StructuredView::Off | StructuredView::Terminal => false,
+                })
+    }
+
     /// The agent name a structured-view spawn falls back to when nothing more
     /// specific applies. An absent value, or one a hand edit left blank (the
     /// settings layer rejects empty, a file edit does not), is the built-in
@@ -5469,6 +5508,48 @@ mod tests {
         assert_eq!(
             defaults.effort_for_model(Some("gpt-5")).as_deref(),
             Some("low")
+        );
+    }
+
+    /// An Agent's own opt-in opens Structured view; every other Agent keeps the
+    /// profile-wide setting, and `off` keeps Structured view hidden.
+    #[test]
+    fn acp_agent_default_view_outranks_the_profile_view() {
+        use super::AutoView;
+        let mut config = AcpConfig::default();
+        assert!(
+            !config.starts_structured_for("omp", AutoView::Terminal),
+            "auto is terminal in the terminal app"
+        );
+        assert!(
+            config.starts_structured_for("omp", AutoView::Structured),
+            "auto is structured in the web dashboard"
+        );
+        config.structured_view_agents = vec![" omp ".to_string()];
+        assert!(
+            config.starts_structured_for("omp", AutoView::Terminal),
+            "opted in"
+        );
+        assert!(
+            !config.starts_structured_for("claude", AutoView::Terminal),
+            "not opted in"
+        );
+
+        config.structured_view = StructuredView::Structured;
+        assert!(
+            config.starts_structured_for("claude", AutoView::Terminal),
+            "profile-wide default"
+        );
+        config.structured_view = StructuredView::Terminal;
+        assert!(
+            config.starts_structured_for("omp", AutoView::Terminal),
+            "the Agent still wins"
+        );
+
+        config.structured_view = StructuredView::Off;
+        assert!(
+            !config.starts_structured_for("omp", AutoView::Terminal),
+            "off offers no view"
         );
     }
 

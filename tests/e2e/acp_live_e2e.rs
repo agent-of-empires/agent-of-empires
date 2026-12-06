@@ -708,12 +708,15 @@ fn keyboard_confirmed_view_switch_fires_immediately() {
     require_node!();
     let mut h = structured_tui_harness("structured_switch");
     let project = h.project_path();
+    // The fixture defaults new Sessions to structured view, so the switch needs a
+    // terminal Session to start from.
     h.add_session(&[
         project.to_str().unwrap(),
         "-t",
         "switchme",
         "-c",
         "fake-agent",
+        "--terminal-view",
     ]);
 
     h.spawn_tui();

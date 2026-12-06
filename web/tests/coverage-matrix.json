@@ -2125,7 +2125,8 @@
         "web/src/components/session-wizard/profileDefaults.ts",
         "web/src/components/session-wizard/steps/AgentPanel.tsx",
         "web/src/components/session-wizard/wizardReducer.ts"
-      ]
+      ],
+      "notes": "acp.structured_view_agents names Agents whose new Sessions open in Structured view: the list outranks the profile-wide acp.structured_view for those Agents, every other Agent keeps the profile setting, and off still hides Structured view. Switching the Agent re-seeds the view unless the user chose one, including a project's Agent and a list arriving after the settings."
     },
     {
       "id": "wizard.profile-agent-defaults",

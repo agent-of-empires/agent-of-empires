@@ -280,9 +280,11 @@ pub struct CreateSessionBody {
     #[serde(default)]
     pub suggestion: Option<SuggestionOrigin>,
     pub profile: Option<String>,
-    /// Structured view requires an ACP-capable agent.
-    #[serde(default)]
-    pub view: crate::View,
+    /// An explicit view requires an ACP-capable agent. Omitted asks the Daemon for the
+    /// Agent's configured default view, which is terminal when that Agent cannot run
+    /// Structured view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<crate::View>,
     #[serde(default)]
     pub agent_name: Option<String>,
     #[serde(default)]

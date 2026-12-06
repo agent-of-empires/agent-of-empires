@@ -737,11 +737,13 @@ fn wizard_create_body(
         issue_text: data.issue_text.clone(),
         suggestion: data.suggestion.clone(),
         profile: Some(data.profile.clone()),
-        view: if data.structured {
+        // The dialog resolved this against the selected Agent's default view, so it is
+        // the view the user saw in the toggle.
+        view: Some(if data.structured {
             crate::session::View::Structured
         } else {
             crate::session::View::Terminal
-        },
+        }),
         agent_name,
         agent_model: None,
         agent_effort: None,
