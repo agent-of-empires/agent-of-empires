@@ -706,6 +706,31 @@ describe("SessionWizard rows", () => {
     expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
   });
 
+  it("an agents answer already in flight when an install finishes doesn't release Launch", async () => {
+    let settleClaude!: (v: InstallAdapterFailure | null) => void;
+    let settleCodex!: (v: InstallAdapterFailure | null) => void;
+    vi.mocked(installAgentAdapter)
+      .mockReturnValueOnce(new Promise((r) => (settleClaude = r)))
+      .mockReturnValueOnce(new Promise((r) => (settleCodex = r)));
+    const before = [unpinned("claude", "Claude Code"), unpinned("codex", "Codex")];
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce(before);
+    let inFlight!: (agents: AgentInfo[]) => void;
+    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (inFlight = r)));
+    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise(() => {}));
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    pickAgent(/^codex/i);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    await act(async () => settleClaude(null));
+    // The Codex install finishes first, so the answer to Claude's reload predates it.
+    await act(async () => {
+      settleCodex(null);
+      inFlight([agent("claude", { display_name: "Claude Code" }), unpinned("codex", "Codex")]);
+    });
+    const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
+    expect(launchButton.disabled, "a pre-install agent list released Launch").toBe(true);
+  });
+
   it("an install doesn't override the View of a Profile picked during it", async () => {
     onTestFinished(() => {
       vi.mocked(fetchSettings)

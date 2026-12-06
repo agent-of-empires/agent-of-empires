@@ -640,18 +640,21 @@ export function SessionWizard({
   // answers, the list is stale and Launch waits.
   const [agentsReload, setAgentsReload] = useState(0);
   const [agentsStale, setAgentsStale] = useState(false);
+  // Bumped with the reload, so an answer already in flight then is dropped as pre-install.
+  const agentsGeneration = useRef(0);
   const { agents, agentsStatus } = useMemo(
     () => agentsView(state, agentsKey, projectKey),
     [state, agentsKey, projectKey],
   );
   useEffect(() => {
     let alive = true;
+    const generation = agentsGeneration.current;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const scratch = fetchProjectKey === SCRATCH_PROJECT;
     const project = { path: scratch ? "" : fetchProjectKey, scratch };
     const load = (attempt: number) =>
       void fetchProfileAgents(agentsProfile || undefined, project).then((list) => {
-        if (!alive) return;
+        if (!alive || generation !== agentsGeneration.current) return;
         if (Array.isArray(list)) {
           // The app-wide names describe the served profile; the project doesn't change them.
           if (agentsProfile === servedProfile) setAgentNames(list);
@@ -1415,6 +1418,7 @@ export function SessionWizard({
     settle(error);
     if (error !== null) return;
     refocusView.current = true;
+    agentsGeneration.current++;
     setAgentsStale(true);
     setAgentsReload((n) => n + 1);
     // A Profile or Agent picked meanwhile keeps its own View; a View picked meanwhile wins.
