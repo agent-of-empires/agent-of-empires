@@ -29,8 +29,6 @@ export interface SessionResponse {
   group_path: string;
   sort_index?: number | null;
   tool: string;
-  /** The agent's manifest declares a mode line, so its own screen cycles the mode. */
-  mode_line?: boolean;
   status: SessionStatus;
   /** Worker auto-stopped for inactivity (resumable), unlike a deliberate Stop. */
   dormant: boolean;

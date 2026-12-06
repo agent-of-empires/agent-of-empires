@@ -8,6 +8,11 @@ import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
+
+/** The typing bar's padding above the screen edge with no key row under it, in pixels (index.css). */
+function typingBarEdgeGap(): number {
+  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap")) || 0;
+}
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
@@ -44,11 +49,6 @@ interface Props {
   /** Paired-terminal instance index for the tabbed terminal groups (#2437).
    *  Ignored for the agent surface; 0 is the primary paired shell. */
   terminalIndex?: number;
-}
-
-/** The typing bar's padding above the screen edge with no key row under it, in pixels (index.css). */
-function typingBarEdgeGap(): number {
-  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap")) || 0;
 }
 
 /** How long a blocked key's "Not sent" text holds; each further blocked key restarts it. */
@@ -263,20 +263,19 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [],
   );
+  const blockedReason = readOnly
+    ? "Not sent: this Daemon is read-only."
+    : notOwner
+      ? "Not sent. Take control to type."
+      : "Not sent: terminal not connected.";
   const noteBlocked = useCallback(() => {
-    setBlockedHold(
-      readOnly
-        ? "Not sent: this Daemon is read-only."
-        : notOwner
-          ? "Not sent. Take control to type."
-          : "Not sent: terminal not connected.",
-    );
+    setBlockedHold(blockedReason);
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = setTimeout(() => {
       holdTimerRef.current = null;
       setBlockedHold(null);
     }, BLOCKED_HOLD_MS);
-  }, [notOwner, readOnly]);
+  }, [blockedReason]);
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
     blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
@@ -734,13 +733,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       {keyRowShown && (
         <MobileTerminalToolbar
           keys={webSettings.mobileToolbarKeys}
-          disabled={!live.state.connected}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={!live.state.connected || !active}
           captureWriteAdmission={captureWriteAdmission}
           sendData={sendToolbarKeys}
           sendPaste={sendToolbarPaste}
           onCompose={openCompose}
           secretPrompt={typedLine.masked}
-          modeLine={session.mode_line === true}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
           compact={!keyboardOpen && !inputFocused}
@@ -757,6 +756,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           bottomInset={keyboardHeight}
           readOnly={readOnly}
           onSubmit={submitCompose}
+          notSentReason={blockedReason}
           onClose={closeCompose}
         />
       )}
