@@ -921,13 +921,11 @@ export function SessionWizard({
       dispatch({ type: "SUBMIT_ERROR", error: `Worktree unavailable: ${worktreeBlocked}. Turn it off to launch.` });
       return;
     }
+    const agent = agents.find((a) => a.name === d.tool);
     const body = {
       ...buildCreateRequest(
-        d,
-        structuredAvailable(
-          agents.find((a) => a.name === d.tool),
-          d,
-        ),
+        agent?.structured_only ? { ...d, useStructuredView: true } : d,
+        structuredAvailable(agent, d),
         {
           skipOnCreate,
           pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
@@ -1123,7 +1121,9 @@ export function SessionWizard({
   const acpCapable = isAcpEligible(selectedAgent);
   // `agents` is the list loaded for the selected Profile and project, whose hooks `acp_create_ready` counts.
   const adapterMissing = acpCapable && acpAdapterMissing(selectedAgent, d);
-  const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
+  // The bundled agent has no terminal UI, so it runs Structured whatever the stored choice.
+  const structuredOnly = selectedAgent?.structured_only === true;
+  const structuredOn = acpCapable && !adapterMissing && (d.useStructuredView || structuredOnly);
   const structuredBlocked = structuredBlock(selectedAgent, acpCapable, adapterMissing);
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
@@ -1297,14 +1297,16 @@ export function SessionWizard({
                 name: "Structured view",
                 disabled: !!structuredBlocked,
               },
-              { value: "terminal", label: "Terminal", name: "Terminal view" },
+              { value: "terminal", label: "Terminal", name: "Terminal view", disabled: structuredOnly },
             ]}
             summary={
               structuredBlocked
                 ? "Terminal view only"
-                : d.useStructuredView
-                  ? "plan, tool calls and diffs as cards"
-                  : "the Agent's own terminal UI"
+                : structuredOnly
+                  ? "Structured view only, it has no terminal UI"
+                  : d.useStructuredView
+                    ? "plan, tool calls and diffs as cards"
+                    : "the Agent's own terminal UI"
             }
             note={
               structuredBlocked && (

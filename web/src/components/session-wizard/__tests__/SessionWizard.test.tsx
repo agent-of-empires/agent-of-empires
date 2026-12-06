@@ -2726,6 +2726,22 @@ describe("SessionWizard View row", () => {
     expect(selected()).toBe("structured");
   });
 
+  it("the bundled agent runs Structured even after Terminal view was chosen, and launches Structured", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([...AGENTS, agent("aoe-agent", { structured_only: true })]);
+    renderWizard();
+    await waitFor(() => expect(selected()).toBe("structured"));
+    fireEvent.click(radio("Terminal view"));
+    expect(selected()).toBe("terminal");
+    pickAgent("aoe-agent");
+    await waitFor(() => expect(radio("Terminal view").disabled).toBe(true));
+    expect(selected()).toBe("structured");
+    expect(screen.getByTestId("wizard-view-row").textContent).toContain("Structured view only");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(payload().tool).toBe("aoe-agent");
+    expect(payload().view).toBe("structured");
+  });
+
   it("arrow keys move the selection and skip a disabled option", async () => {
     vi.mocked(fetchProfileAgents).mockResolvedValue(AGENTS);
     renderWizard();

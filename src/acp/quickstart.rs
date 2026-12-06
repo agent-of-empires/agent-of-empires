@@ -111,6 +111,42 @@ pub fn bundled_ready(app_dir: Option<&Path>) -> bool {
     app_dir.is_some_and(|app_dir| crate::acp::adapters::runtime_is_ready(app_dir, BUNDLED_AGENT))
 }
 
+/// How long a request path reuses [`bundled_ready`]'s answer, which may run Node.
+const BUNDLED_READY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [`bundled_ready`] for the app dir, remembered for [`BUNDLED_READY_TTL`] so each agent list
+/// or setup read doesn't probe Node again.
+pub fn bundled_ready_cached() -> bool {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static MEMO: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let fresh = MEMO
+        .lock()
+        .ok()
+        .and_then(|memo| *memo)
+        .filter(|(at, _)| at.elapsed() < BUNDLED_READY_TTL)
+        .map(|(_, ready)| ready);
+    if let Some(ready) = fresh {
+        return ready;
+    }
+    let ready = bundled_ready(crate::session::get_app_dir().ok().as_deref());
+    if let Ok(mut memo) = MEMO.lock() {
+        *memo = Some((Instant::now(), ready));
+    }
+    ready
+}
+
+/// Whether a New Session form offers the bundled agent, as the TUI's does: Structured view
+/// isn't off for the Profile, the ACP allowlist permits it, and `ready` (checked last, since
+/// it may run Node) says it can start a turn. It runs only in Structured view.
+pub fn bundled_offered(
+    config: &crate::session::config::Config,
+    policy: &crate::acp::agent_policy::AgentPolicy,
+    ready: impl FnOnce() -> bool,
+) -> bool {
+    config.acp.structured_view != StructuredView::Off && policy.allows(BUNDLED_AGENT) && ready()
+}
+
 /// What the quickstart will do, once detection is folded in with the user's
 /// existing configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
