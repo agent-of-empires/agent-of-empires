@@ -204,6 +204,17 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              started_prompt TEXT,
              PRIMARY KEY (profile, provider_id, item_id)
          );
+         CREATE TABLE IF NOT EXISTS suggestion_auto_sessions (
+             session_id   TEXT PRIMARY KEY,
+             profile      TEXT NOT NULL,
+             provider_id  TEXT NOT NULL,
+             item_id      TEXT NOT NULL,
+             criterion    TEXT NOT NULL,
+             -- The Project path the sweep admitted it under; absent on rows
+             -- adopted from a build that did not record one.
+             project_path TEXT,
+             pending      INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS suggestion_provider_prefs (
              profile     TEXT NOT NULL,
              provider_id TEXT NOT NULL,
@@ -225,15 +236,6 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              item_id     TEXT NOT NULL,
              failure     TEXT,
              PRIMARY KEY (profile, provider_id, item_id)
-         );
-         CREATE TABLE IF NOT EXISTS suggestion_auto_sessions (
-             profile      TEXT NOT NULL,
-             provider_id  TEXT NOT NULL,
-             criterion    TEXT NOT NULL,
-             item_id      TEXT NOT NULL,
-             session_id   TEXT NOT NULL,
-             project_path TEXT NOT NULL,
-             PRIMARY KEY (profile, session_id)
          );
          CREATE TABLE IF NOT EXISTS suggestion_auto_skips (
              profile     TEXT NOT NULL,

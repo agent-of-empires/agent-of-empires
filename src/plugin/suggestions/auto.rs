@@ -170,50 +170,54 @@ pub(crate) fn auto_candidates(
         .collect())
 }
 
-/// Records the Session an auto start created, with the Project it was admitted
-/// for. The row stands alone: it survives the item leaving the publication, and
-/// a Session started by hand is never one of these.
-pub(crate) fn record_auto_session(
-    conn: &Connection,
-    profile: &str,
-    provider_id: &str,
-    criterion: &str,
-    item_id: &str,
-    session_id: &str,
-    project_path: &str,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO suggestion_auto_sessions
-             (profile, provider_id, criterion, item_id, session_id, project_path)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            profile,
-            provider_id,
-            criterion,
-            item_id,
-            session_id,
-            project_path
-        ],
-    )?;
-    Ok(())
+/// A Session auto start created, and the Project path it was admitted under.
+#[derive(Debug)]
+pub(crate) struct AutoSession {
+    pub session_id: String,
+    /// `None` on a row adopted from a build that did not record it, which falls
+    /// back to the Session's own path.
+    pub project_path: Option<String>,
+    /// Set while the create that made it is still in flight.
+    pub pending: bool,
 }
 
-/// The Sessions auto start created for `criterion`, by Session id, with the
-/// Project each was admitted for, so the caller can count what is in flight.
+/// The Sessions auto start created for `criterion`. The attribution is keyed by
+/// Session, so one whose item stopped being published still counts, one a user
+/// started by hand is never among them, and one whose link a later start took
+/// over keeps counting.
 pub(crate) fn auto_sessions(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     criterion: &str,
-) -> rusqlite::Result<HashMap<String, String>> {
+) -> rusqlite::Result<Vec<AutoSession>> {
     conn.prepare(
-        "SELECT session_id, project_path FROM suggestion_auto_sessions
+        "SELECT session_id, project_path, pending FROM suggestion_auto_sessions
          WHERE profile = ?1 AND provider_id = ?2 AND criterion = ?3",
     )?
     .query_map(params![profile, provider_id, criterion], |row| {
-        Ok((row.get(0)?, row.get(1)?))
+        Ok(AutoSession {
+            session_id: row.get(0)?,
+            project_path: row.get(1)?,
+            pending: row.get(2)?,
+        })
     })?
     .collect()
+}
+
+/// Drops the attribution of Sessions the daemon no longer has.
+pub(crate) fn forget_auto_sessions(
+    conn: &Connection,
+    profile: &str,
+    session_ids: &[String],
+) -> rusqlite::Result<()> {
+    for session_id in session_ids {
+        conn.execute(
+            "DELETE FROM suggestion_auto_sessions WHERE profile = ?1 AND session_id = ?2",
+            params![profile, session_id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Adds each source's `auto_start` (`null` when off) and, to items auto start
@@ -355,9 +359,9 @@ mod tests {
         assert_eq!(candidates(&conn), ["open"]);
     }
 
-    /// What the sweep counts per Project: the Sessions auto start created for the
-    /// criterion, with the Project each was admitted for. A Session started by
-    /// hand is not one, and a recorded one still counts after its item is gone.
+    /// What the sweep counts: the Sessions auto start created for the criterion.
+    /// A Session started by hand is not one, and a counted one survives its item
+    /// leaving the publication.
     #[test]
     fn only_sessions_auto_start_created_hold_a_slot() {
         let conn = store();
@@ -370,29 +374,44 @@ mod tests {
                 item("other-kind", "quiet"),
             ],
         );
-        for (id, criterion, session) in [
-            ("auto", "assigned", "s-auto"),
-            ("other-kind", "quiet", "s-quiet"),
-        ] {
-            record_auto_session(&conn, "p", P, criterion, id, session, "/repo").unwrap();
-        }
+        let link = |id: &str, session: &str, criterion: Option<&str>| {
+            let auto = criterion.map(|criterion| AutoOrigin {
+                criterion: criterion.to_string(),
+                project_path: "/repos/acme".to_string(),
+            });
+            claim_link(
+                &conn,
+                "p",
+                P,
+                id,
+                Start {
+                    session_id: session,
+                    via: StartedVia::Start(None),
+                    auto_start: auto.as_ref(),
+                },
+                &|_| false,
+            )
+            .unwrap();
+        };
+        link("auto", "s-auto", Some("assigned"));
+        link("other-kind", "s-quiet", Some("quiet"));
         // A failure keeps its attempt, and the Session the user then starts by
         // hand is no auto start of this kind.
         claim_auto(&conn, "p", P, "by-hand").unwrap();
-        conn.execute(
-            "INSERT INTO suggestion_links (profile, provider_id, item_id, holder, pending)
-             VALUES ('p', ?1, 'by-hand', 's-hand', 0)",
-            [P],
-        )
-        .unwrap();
-        let sessions = auto_sessions(&conn, "p", P, "assigned").unwrap();
-        assert_eq!(
-            sessions,
-            HashMap::from([("s-auto".to_string(), "/repo".to_string())])
-        );
+        link("by-hand", "s-hand", None);
+        let sessions = auto_counted(&conn, "assigned");
+        assert_eq!(sessions, ["s-auto".to_string()]);
         // The provider stops publishing the item; its Session keeps the slot.
         publish(&conn, "p", &[]);
-        assert_eq!(auto_sessions(&conn, "p", P, "assigned").unwrap(), sessions);
+        assert_eq!(auto_counted(&conn, "assigned"), sessions);
+    }
+
+    fn auto_counted(conn: &Connection, criterion: &str) -> Vec<String> {
+        auto_sessions(conn, "p", P, criterion)
+            .unwrap()
+            .into_iter()
+            .map(|start| start.session_id)
+            .collect()
     }
 
     #[test]

@@ -61,10 +61,10 @@ AoE sweeps the kind as soon as you turn the switch on and again after each provi
 
 - are not stale or dismissed and have no Session linked yet,
 - resolve to exactly one Start project (a linked repo, a mapped Linear team or project, the Reminders plugin's Start project), need no hooks or MCP review, and use a preset with Yolo off,
-- land in a Project still under its in-flight limit: the Sessions auto start started there that are creating, starting or running (including one waiting on you) count, and an idle, stopped or archived Session frees its slot,
+- land in a Project still under its in-flight limit: the Sessions auto start started there that are creating, starting or running (including one waiting on you) count, and an idle, stopped, snoozed, trashed or archived Session frees its slot,
 - were never auto started before (each item is tried once, even if the start fails).
 
-Turning the switch on spends the current refresh's cap: a kind that has already started its cap since the last publish starts nothing more until the next one. Changing a cap of a kind that is already on does not sweep. A refresh does not raise the in-flight limit: a Project stays at its limit until one of those Sessions finishes, stops or is archived.
+Turning the switch on spends the current refresh's cap: a kind that has already started its cap since the last publish starts nothing more until the next one. Changing a cap of a kind that is already on does not sweep. A refresh does not raise the in-flight limit: a Project stays at its limit until one of those Sessions finishes, stops, is snoozed or trashed, or until you raise the limit. The next sweep reads the new count.
 
 Nothing starts for a provider that is switched off, and nothing starts when the daemon does not accept changes (not on a read-only dashboard or in CityHall mode). Items left alone show a "Not auto started: <reason>" note while the switch is on; turning it off clears it. A failed start keeps "Auto start failed: <reason>. Start it by hand." on the row until you turn the switch off, and is not retried.
 

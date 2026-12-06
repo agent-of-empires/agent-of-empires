@@ -85,6 +85,7 @@ mod v071_mcp_section;
 mod v072_default_instructions_sent;
 mod v073_suggestion_dismissal_trigger;
 mod v074_auto_start_in_flight;
+mod v075_auto_start_attribution;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -125,7 +126,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 74;
+const CURRENT_VERSION: u32 = 75;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -370,6 +371,11 @@ const MIGRATIONS: &[Migration] = &[
         v073_suggestion_dismissal_trigger::run,
     ),
     (74, "auto_start_in_flight", v074_auto_start_in_flight::run),
+    (
+        75,
+        "auto_start_attribution",
+        v075_auto_start_attribution::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
