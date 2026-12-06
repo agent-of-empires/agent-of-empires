@@ -3083,18 +3083,32 @@ fn seed_path(cwd: String, cwd_in_repo: bool, last_path: Option<String>) -> Optio
 }
 
 /// Project paths of `sessions`, most recently used first, once each. A worktree
-/// session counts as its main repo; scratch sessions have no project.
+/// session counts as its main repo and a workspace as its repos; scratch sessions
+/// have no project.
 fn recent_session_paths<'a>(sessions: impl IntoIterator<Item = &'a Instance>) -> Vec<String> {
     let mut sessions: Vec<&Instance> = sessions.into_iter().filter(|i| !i.scratch).collect();
     sessions.sort_by_key(|i| std::cmp::Reverse(i.last_accessed_at.unwrap_or(i.created_at)));
     let mut paths: Vec<String> = Vec::new();
     for inst in sessions {
-        let path = inst
-            .worktree_info
-            .as_ref()
-            .map_or(&inst.project_path, |wt| &wt.main_repo_path);
-        if !path.is_empty() && !paths.contains(path) {
-            paths.push(path.clone());
+        let session_paths: Vec<&String> = match (&inst.workspace_info, &inst.worktree_info) {
+            (Some(ws), _) => ws
+                .repos
+                .iter()
+                .map(|repo| {
+                    if repo.main_repo_path.is_empty() {
+                        &repo.source_path
+                    } else {
+                        &repo.main_repo_path
+                    }
+                })
+                .collect(),
+            (None, Some(wt)) => vec![&wt.main_repo_path],
+            (None, None) => vec![&inst.project_path],
+        };
+        for path in session_paths {
+            if !path.is_empty() && !paths.contains(path) {
+                paths.push(path.clone());
+            }
         }
     }
     paths
