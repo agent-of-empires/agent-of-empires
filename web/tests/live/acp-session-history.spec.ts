@@ -240,11 +240,18 @@ test("view switch preserves the claude conversation in both directions", async (
     title: "kc",
     import_acp_session_id: sid,
   });
-  expect(createRes.ok, `create failed: ${createRes.status}`).toBe(true);
+  expect(
+    createRes.ok,
+    `create failed: ${createRes.status} ${createRes.headers.get("aoe-error-code") ?? ""} ${createRes.ok ? "" : await createRes.text()}`,
+  ).toBe(true);
   const sessionId: string = (await createRes.json()).id;
   await expectReplay(sessionId);
 
-  expect((await postAcp(serve.baseUrl, sessionId, "/disable")).ok).toBe(true);
+  const disable = await postAcp(serve.baseUrl, sessionId, "/disable");
+  expect(
+    disable.ok,
+    `disable failed: ${disable.status} ${disable.headers.get("aoe-error-code") ?? ""} ${disable.ok ? "" : await disable.text()}`,
+  ).toBe(true);
   await expect
     .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.view === "structured", {
       timeout: 10_000,
