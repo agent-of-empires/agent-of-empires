@@ -11,6 +11,7 @@ import {
   type ServerAbout,
   type SettingsResponse,
   type SetupStatus,
+  type SetupStep,
   type SetupStepKey,
 } from "../../lib/api";
 import { configuredCount, firstOpenIndex, openRequiredStep, SETUP_STEP_INFO } from "../../lib/setup";
@@ -46,10 +47,15 @@ const RELOAD_FAILED = "Saved, but couldn't reload setup. Try again.";
 export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Props) {
   const steps = status.steps;
   const [params] = useSearchParams();
-  const [index, setIndex] = useState(() => {
+  // Held by key: a status refresh can add or drop Worktrees and Sandbox around it.
+  const [selected, setSelected] = useState(() => {
     const requested = steps.findIndex((s) => s.key === params.get("step"));
-    return requested >= 0 ? requested : firstOpenIndex(steps);
+    const at = requested >= 0 ? requested : firstOpenIndex(steps);
+    return { key: steps[at]?.key, at };
   });
+  const found = steps.findIndex((s) => s.key === selected.key);
+  // A step that stopped applying hands its place to the one that follows it.
+  const index = found >= 0 ? found : Math.max(0, Math.min(steps.length - 1, selected.at));
   const [schema, setSchema] = useState<SettingsFieldDescriptor[]>([]);
   const [schemaLoad, setSchemaLoad] = useState<TelemetryLoad>("loading");
   const [schemaChecks, setSchemaChecks] = useState(0);
@@ -167,10 +173,18 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
     return ok;
   };
 
-  const goTo = (i: number) => {
-    setIndex(Math.max(0, Math.min(steps.length - 1, i)));
+  const goTo = (i: number, list: SetupStep[] = steps) => {
+    const at = Math.max(0, Math.min(list.length - 1, i));
+    setSelected({ key: list[at]?.key, at });
     setError(null);
     setSheetOpen(false);
+  };
+
+  /** Past this step in the freshly read list, or finish when it was the last. */
+  const advance = async (current: SetupStatus) => {
+    const at = current.steps.findIndex((s) => s.key === step.key);
+    if (at === current.steps.length - 1) await finish(current);
+    else goTo(at >= 0 ? at + 1 : index, current.steps);
   };
 
   // With no repo to start in, the first session runs in a scratch folder.
@@ -180,7 +194,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
   const finish = async (current: SetupStatus, firstSession?: WizardPrefill) => {
     const open = openRequiredStep(current.steps);
     if (open) {
-      goTo(current.steps.indexOf(open));
+      goTo(current.steps.indexOf(open), current.steps);
       setError(`${SETUP_STEP_INFO[open.key].title} is required to start Sessions.`);
       return;
     }
@@ -241,8 +255,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         }
         current = (await refresh()) ?? current;
       }
-      if (last) await finish(current);
-      else goTo(index + 1);
+      await advance(current);
     });
 
   const skip = () =>
@@ -252,9 +265,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         setError(result.message ?? "Couldn't skip this step.");
         return;
       }
-      const current = (await refresh()) ?? status;
-      if (last) await finish(current);
-      else goTo(index + 1);
+      await advance((await refresh()) ?? status);
     });
 
   const leave = () =>

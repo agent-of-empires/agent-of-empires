@@ -222,6 +222,64 @@ it("Skip on the first-session step finishes setup without opening the form", asy
   expect(onLeave).toHaveBeenCalledWith(undefined);
 });
 
+const without = (current: SetupStatus, ...keys: SetupStepKey[]): SetupStatus => ({
+  ...current,
+  steps: current.steps.filter((s) => !keys.includes(s.key)),
+});
+
+it.each([
+  {
+    name: "a step dropped before it",
+    from: status(["agents"]),
+    to: without(status(["agents"]), "worktrees"),
+    on: "first_session",
+    shows: "First session",
+  },
+  {
+    name: "a step inserted before it",
+    from: without(status(["agents"]), "worktrees"),
+    to: status(["agents"]),
+    on: "sandbox",
+    shows: "Sandbox",
+  },
+  {
+    name: "the step itself dropped",
+    from: status(["agents"]),
+    to: without(status(["agents"]), "worktrees"),
+    on: "worktrees",
+    shows: "Sandbox",
+  },
+])("a status refresh with $name keeps the wizard on a step", async ({ from, to, on, shows }) => {
+  const page = (current: SetupStatus) => (
+    <MemoryRouter initialEntries={[`/setup?step=${on}`]}>
+      <SetupWizardPage status={current} about={null} profile="" refresh={async () => current} onLeave={vi.fn()} />
+    </MemoryRouter>
+  );
+  const { rerender } = render(page(from));
+  rerender(page(to));
+  expect(await screen.findByRole("heading", { name: shows })).toBeTruthy();
+});
+
+it("Next moves to a step the refresh after its save inserted", async () => {
+  const before = without(status(["agents"]), "worktrees");
+  const after = status(["agents"]);
+  function Harness() {
+    const [current, setCurrent] = useState(before);
+    const refresh = async () => {
+      setCurrent(after);
+      return after;
+    };
+    return <SetupWizardPage status={current} about={null} profile="" refresh={refresh} onLeave={vi.fn()} />;
+  }
+  render(
+    <MemoryRouter initialEntries={["/setup?step=project"]}>
+      <Harness />
+    </MemoryRouter>,
+  );
+  fireEvent.click(await enabled("Next"));
+  expect(await screen.findByRole("heading", { name: "Worktrees" })).toBeTruthy();
+});
+
 it("Next on the last configuration step keeps its defaults and moves to the first session", async () => {
   renderPage(status(["agents"]), "/setup?step=notifications");
   fireEvent.click(await enabled("Next"));
