@@ -553,6 +553,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             };
         }
         let client = match self.ready_client(session_id).await {
+            Err(SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning)) => {
+                return Ok(if expect.is_some() {
+                    CancelOutcome::Stale
+                } else {
+                    CancelOutcome::Requested
+                });
+            }
             Err(SupervisorError::UnknownSession(_)) if expect.is_some() => {
                 return Ok(CancelOutcome::Stale);
             }
@@ -561,7 +568,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         match client.cancel_prompt(expect).await {
             Ok(outcome) => Ok(outcome),
             Err(AcpError::AgentExited) if expect.is_some() => Ok(CancelOutcome::Stale),
-            Err(AcpError::AgentExited | AcpError::NotRunning) => Ok(CancelOutcome::Requested),
+            Err(AcpError::NotRunning) if expect.is_some() && client.turns().current() != expect => {
+                Ok(CancelOutcome::Stale)
+            }
+            Err(AcpError::AgentExited | AcpError::NotRunning) if expect.is_none() => {
+                Ok(CancelOutcome::Requested)
+            }
             Err(e) => Err(SupervisorError::Acp(e)),
         }
     }

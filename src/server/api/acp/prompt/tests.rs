@@ -1051,9 +1051,8 @@ async fn a_named_cancel_whose_runner_write_fails_is_a_503_not_a_stale_target() {
     let state = structured_state(&id, false).await;
     state
         .acp_supervisor
-        .test_insert_worker_cancel_write_fails(&id)
+        .test_insert_worker_cancel_write_fails(&state.instances.read().await[0])
         .await;
-    bind_turn_fixture(&state, &id).await;
     let live = state.acp_supervisor.test_turns(&id).await.begin_for_test();
     seed_turn(&state, &id, live.generation, live.ordinal);
     let responses = [
