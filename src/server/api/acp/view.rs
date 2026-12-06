@@ -829,8 +829,6 @@ async fn terminal_plan(
                 TerminalPlan::CommandDecides(Box::new(plan))
             }
         }
-        // The launch refuses an earlier conversation it cannot attest, after retirement, unless
-        // it adopts a live pane first.
         TerminalPlan::ResumesEarlier => {
             let mut instance = instance.clone();
             let launchable = tokio::task::spawn_blocking(move || {
@@ -1669,7 +1667,7 @@ async fn terminal_handoff_request(
             Ok(context) => context,
             Err(reason) => return terminal_refusal(reason, &agent),
         };
-        // The launch adopts a live Terminal pane before any container setup.
+        // Leave live panes untouched; reservation checks whether the switch can proceed.
         let adopts_live_pane = {
             let instance = instance.clone();
             tokio::task::spawn_blocking(move || {
@@ -1950,10 +1948,8 @@ fn drive_terminal_handoff(
                     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                         let mut held =
                             TerminalHandoff::new(native, launch_id.clone(), launch_driver);
-                        // The launch refuses the command's selector beside AoE's own conversation
-                        // on every retry, so a switch owed from before that refusal ends here. The
-                        // launch adopts a live pane before that check, so a kept one doesn't end,
-                        // and one tmux can't classify keeps the switch owed.
+                        // End an owed switch for a conflicting selector only when no live pane
+                        // remains and tmux can confirm that observation.
                         let ended = command_selector_conflicts(&row, false)
                             && match row.tmux_session() {
                                 Ok(pane) => match crate::tmux::utils::probe_pane(pane.name()) {

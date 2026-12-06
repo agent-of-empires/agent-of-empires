@@ -6,18 +6,22 @@ import { SidebarSuggestions } from "../sidebar/SidebarSuggestions";
 import { refreshSuggestions, updateSuggestionPrefs } from "../../lib/api";
 import type { SuggestionItem, SuggestionsSnapshot } from "../../lib/types";
 
-const { fetchSuggestions, startSuggestion, dismissSuggestion, fetchSuggestionProjects } = vi.hoisted(() => ({
-  fetchSuggestions: vi.fn(),
-  startSuggestion: vi.fn(),
-  dismissSuggestion: vi.fn(),
-  fetchSuggestionProjects: vi.fn(),
-}));
+const { fetchSuggestions, startSuggestion, dismissSuggestion, restoreSuggestion, fetchSuggestionProjects } = vi.hoisted(
+  () => ({
+    fetchSuggestions: vi.fn(),
+    startSuggestion: vi.fn(),
+    dismissSuggestion: vi.fn(),
+    restoreSuggestion: vi.fn(),
+    fetchSuggestionProjects: vi.fn(),
+  }),
+);
 
 vi.mock("../../lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/api")>()),
   fetchSuggestions,
   startSuggestion,
   dismissSuggestion,
+  restoreSuggestion,
   fetchSuggestionProjects,
   fetchAgents: () => Promise.resolve(null),
   fetchSuggestionPresets: () => Promise.resolve(null),
@@ -182,7 +186,7 @@ describe("SidebarSuggestions", () => {
       "Dismiss",
     ]);
     fireEvent.click(screen.getByRole("menuitem", { name: "Dismiss" }));
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", true));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "i1", "trigger", undefined));
   });
 
   it("a stale row has no \u25be menu, as on Home", async () => {

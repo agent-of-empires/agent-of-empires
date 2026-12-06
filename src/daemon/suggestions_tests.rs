@@ -83,11 +83,41 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
     let app = Router::new()
         .route("/api/suggestions/refresh", record(sent.clone()))
         .route("/api/suggestions/dismiss", record(sent.clone()))
+        .route("/api/suggestions/undismiss", record(sent.clone()))
         .route("/api/suggestions/prepare", record(sent));
     let (client, server) = serve(app).await;
     client.refresh_suggestions(Some("work")).await.unwrap();
     client
-        .set_suggestion_dismissed(Some("work"), "gh", "1", true)
+        .set_suggestion_dismissed(
+            Some("work"),
+            "gh",
+            "1",
+            true,
+            aoe_daemon_client::suggestions::DismissScope::Trigger,
+            Some("occurrence"),
+        )
+        .await
+        .unwrap();
+    client
+        .set_suggestion_dismissed(
+            Some("work"),
+            "gh",
+            "1",
+            true,
+            aoe_daemon_client::suggestions::DismissScope::Item,
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .set_suggestion_dismissed(
+            Some("work"),
+            "gh",
+            "1",
+            false,
+            aoe_daemon_client::suggestions::DismissScope::Item,
+            None,
+        )
         .await
         .unwrap();
     client
@@ -95,9 +125,28 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
         .await
         .unwrap();
     server.abort();
-    for _ in 0..3 {
-        assert_eq!(received.recv().await.unwrap()["expected_profile"], "work");
+    let mut bodies = Vec::new();
+    for _ in 0..5 {
+        bodies.push(received.recv().await.unwrap());
     }
+    for body in &bodies {
+        assert_eq!(body["expected_profile"], "work");
+    }
+    assert_eq!(bodies[1]["scope"], "trigger", "{bodies:?}");
+    assert_eq!(
+        bodies[1]["trigger"], "occurrence",
+        "the occurrence the list showed travels with the dismissal"
+    );
+    assert!(
+        bodies[2].get("scope").is_none() && bodies[2].get("trigger").is_none(),
+        "a permanent dismissal is the Daemon's default, and an older one rejects \
+         a field it does not know: {bodies:?}"
+    );
+    assert!(
+        bodies[3].get("scope").is_none(),
+        "undismiss restores whatever the scope"
+    );
+    assert!(bodies[3].get("trigger").is_none(), "{bodies:?}");
 }
 
 #[tokio::test]
