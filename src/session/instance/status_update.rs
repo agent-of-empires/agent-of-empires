@@ -1281,25 +1281,28 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[]);
-        let mut row = Instance::new("stopping", "/tmp");
-        row.status = Status::Running;
-        let name = tmux::Session::generate_name(&row.id, &row.title);
         let now = Timestamp::now();
-        row.try_acquire_lifecycle_reservation(
-            LifecycleOperation::Stop,
-            Instance::LIFECYCLE_RESERVATION_TTL,
-            now,
-        )
-        .unwrap();
+        for status in [Status::Starting, Status::Running] {
+            let mut row = Instance::new("stopping", "/tmp");
+            row.status = status;
+            let name = tmux::Session::generate_name(&row.id, &row.title);
+            row.try_acquire_lifecycle_reservation(
+                LifecycleOperation::Stop,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                now,
+            )
+            .unwrap();
 
-        row.update_status_once(None, Some(&name));
-        assert_eq!(row.status, Status::Running);
-        assert!(row.last_error.is_none());
+            row.update_status_once(None, Some(&name));
+            assert_eq!(row.status, status);
+            assert!(row.last_error.is_none());
 
-        row.lifecycle_reservation.as_mut().unwrap().at = now - Instance::LIFECYCLE_RESERVATION_TTL;
-        row.update_status_once(None, Some(&name));
-        assert_eq!(row.status, Status::Error);
-        assert!(crate::session::reports_tmux_session_gone(&row.last_error));
+            row.lifecycle_reservation.as_mut().unwrap().at =
+                now - Instance::LIFECYCLE_RESERVATION_TTL;
+            row.update_status_once(None, Some(&name));
+            assert_eq!(row.status, Status::Error);
+            assert!(crate::session::reports_tmux_session_gone(&row.last_error));
+        }
     }
 
     #[test]
@@ -2444,24 +2447,19 @@ provider_versions = ["^18"]
     fn reserved_launch_without_a_pane_reads_starting() {
         let _cache = force_session_absent();
         let now = Timestamp::now();
-        for (op, at, want) in [
-            (LifecycleOperation::Launch, now, Status::Starting),
-            (
-                LifecycleOperation::Launch,
-                now - Instance::LIFECYCLE_RESERVATION_TTL,
-                Status::Error,
-            ),
-            (LifecycleOperation::Stop, now, Status::Error),
+        for (at, want) in [
+            (now, Status::Starting),
+            (now - Instance::LIFECYCLE_RESERVATION_TTL, Status::Error),
         ] {
             let mut inst = Instance::new("reserved", "/tmp/reserved");
             inst.status = Status::Starting;
             inst.lifecycle_reservation = Some(LifecycleReservation {
-                op,
+                op: LifecycleOperation::Launch,
                 generation: inst.lifecycle_generation,
                 at,
             });
             inst.update_status_with_metadata(None, None);
-            assert_eq!(inst.status, want, "{op:?} at {at}");
+            assert_eq!(inst.status, want, "{at}");
         }
     }
 
