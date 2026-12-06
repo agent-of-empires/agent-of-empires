@@ -2213,9 +2213,9 @@ impl PluginManifest {
                     format!("agent_integrations[{i}].profile requires api_version >= 35"),
                 );
                 check(
-                    self.api_version >= 36 || profile.free_text_options.is_none(),
+                    self.api_version >= 38 || profile.free_text_options.is_none(),
                     format!(
-                        "agent_integrations[{i}].profile.free_text_options requires api_version >= 36"
+                        "agent_integrations[{i}].profile.free_text_options requires api_version >= 38"
                     ),
                 );
                 validate_agent_profile(i, profile, &mut check);
