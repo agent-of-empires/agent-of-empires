@@ -2086,7 +2086,7 @@ async fn create_session_delivers_an_omitted_views_prompt_in_the_opened_view() {
 
 /// The other half of the same create: an omitted view that opens Structured submits the prompt
 /// now that the view is known, instead of storing it with the create, and reports the dispatch.
-/// An unestablished worker refuses delivery; a failed launch can queue the prompt.
+/// An unresolved establishment refuses delivery without queuing a prompt.
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view() {
@@ -2105,11 +2105,7 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
     crate::session::Storage::new_unwatched("test").unwrap();
     test_support::seed_instances_on_disk_for_test("test", Vec::new());
 
-    // (case, the launcher the worker starts through, the delivery it decides)
-    for (case, succeeds, delivery) in [
-        ("unestablished", true, "failed"),
-        ("queued", false, "pending_initial_turn"),
-    ] {
+    for (case, succeeds) in [("unestablished", true), ("launch_failed", false)] {
         let state = test_support::build_test_app_state_impl(
             Vec::new(),
             vecs(&["localhost"]),
@@ -2146,36 +2142,31 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
             .unwrap();
         assert!(row.is_structured(), "{case}: {created}");
         assert!(row.pending_initial_turn.is_none(), "{case}: {created}");
-        assert_eq!(created["prompt_delivery"], delivery, "{case}: {created}");
-        let prompt = state
-            .acp_event_store
-            .replay_from(id, 0)
-            .into_iter()
-            .find_map(|(_, event)| match event {
-                crate::acp::Event::UserPromptSent { text, origin, .. } => Some((text, origin)),
-                _ => None,
-            });
-        assert_eq!(prompt, None, "{case}: {created}");
-        let queued = state.session_service.queued_prompts_snapshot(id).await;
-        if succeeds {
-            assert_eq!(created["prompt_sent"], false, "{case}: {created}");
-            assert_eq!(
-                created["prompt_error"], "The session's agent is not ready yet; try again shortly",
-                "{case}: {created}"
-            );
-            assert!(queued.is_empty(), "{case}: {created}");
-        } else {
-            assert_eq!(created["prompt_sent"], true, "{case}: {created}");
-            assert!(created["prompt_error"].is_null(), "{case}: {created}");
-            assert_eq!(
-                queued
-                    .iter()
-                    .map(|row| row.text.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["review the diff"],
-                "{case}: {created}"
-            );
-        }
+        assert_eq!(created["prompt_delivery"], "failed", "{case}: {created}");
+        assert!(
+            !state
+                .acp_event_store
+                .replay_from(id, 0)
+                .unwrap()
+                .iter()
+                .any(|row| matches!(row.event.as_ref(), crate::acp::Event::UserPromptSent { .. })),
+            "{case}: {created}"
+        );
+        assert_eq!(created["prompt_sent"], false, "{case}: {created}");
+        assert!(
+            created["prompt_error"].as_str().is_some_and(
+                |message| message.contains("Conversation establishment is unresolved")
+            ),
+            "{case}: {created}"
+        );
+        assert!(
+            state
+                .session_service
+                .queued_prompts_snapshot(id)
+                .await
+                .is_empty(),
+            "{case}: {created}"
+        );
     }
 }
 
