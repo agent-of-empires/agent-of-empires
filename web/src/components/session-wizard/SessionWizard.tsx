@@ -439,6 +439,8 @@ export function SessionWizard({
   const [plain] = useState(() => !prefill && !restore && !nameOnly);
   const [{ edits: draft, raw: loadedDraft }] = useState(() => (plain ? loadDraft() : { edits: [], raw: null }));
   const editedRef = useRef(new Set(draft.map(([field]) => field)));
+  // A restored draft closed untouched leaves storage alone: another tab may have saved a newer one.
+  const touchedRef = useRef(false);
   // The stored draft this form restored or saved; only that one is its to drop.
   const ownDraftRef = useRef(loadedDraft);
   const draftDoneRef = useRef(false);
@@ -516,9 +518,9 @@ export function SessionWizard({
     progressSeqRef.current.accepted = seq;
     return p;
   };
-  const backgroundPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const backgroundPollRef = useRef<{ timer?: ReturnType<typeof setTimeout> } | null>(null);
   const stopBackgroundPoll = () => {
-    if (backgroundPollRef.current) clearInterval(backgroundPollRef.current);
+    clearTimeout(backgroundPollRef.current?.timer);
     backgroundPollRef.current = null;
   };
   const [progressKey, setProgressKeyState] = useState<string | null>(null);
@@ -579,7 +581,7 @@ export function SessionWizard({
   useEffect(
     () => () => {
       // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-      if (plain && !draftDoneRef.current && !dataRef.current.importAcpSessionId)
+      if (plain && touchedRef.current && !draftDoneRef.current && !dataRef.current.importAcpSessionId)
         ownDraftRef.current = saveDraft(dataRef.current, editedRef.current, ownDraftRef.current);
     },
     [plain],
@@ -779,6 +781,7 @@ export function SessionWizard({
   const handleChange = useCallback((field: string, value: unknown) => {
     if (field === "sandboxEnabled" || field === "useWorktree" || field === "useWorkspace") directEdits.current[field]++;
     editedRef.current.add(field);
+    touchedRef.current = true;
     dispatch({ type: "SET_FIELD", field, value });
   }, []);
 
@@ -832,9 +835,18 @@ export function SessionWizard({
 
   // The Session the running create opened, which the wizard no longer waits on.
   const openedIdRef = useRef<string | null>(null);
+  // The request in flight, remembered once the Daemon names its Session: it has launched by then.
+  const sendingRef = useRef<{ body: CreateSessionRequest; tool: string } | null>(null);
+  const rememberLaunch = (body: CreateSessionRequest, tool: string) => {
+    if (isAcpCapable(agents.find((a) => a.name === tool)?.acp_capable)) safeSetItem(LAST_USED_TOOL_KEY, tool);
+    safeSetItem(LAST_USED_INSTRUCTION_KEY, body.custom_instruction ?? "");
+    if (body.scratch) safeSetItem(LAST_USED_PROJECT_KEY, LAST_PROJECT_SCRATCH);
+    else if (body.path.startsWith("/")) safeSetItem(LAST_USED_PROJECT_KEY, body.path);
+  };
   const openCreating = (id: string, key: string) => {
     // A naming answer that lands after the create settled would register an entry nothing removes.
     if (!onOpenCreating || backgroundRef.current || unmountedRef.current || progressKeyRef.current !== key) return;
+    if (sendingRef.current) rememberLaunch(sendingRef.current.body, sendingRef.current.tool);
     backgroundRef.current = true;
     openedIdRef.current = id;
     noteCreatingSession(id, {
@@ -993,6 +1005,7 @@ export function SessionWizard({
   };
 
   const sendCreate = async (body: CreateSessionRequest, tool: string, resume?: PendingCreate, sent?: WizardData) => {
+    sendingRef.current = { body, tool };
     // A create can be sent twice: once, then again after a review that asks for no trust.
     for (let resend = 0; ; resend++) {
       setUnknownOutcome(null);
@@ -1063,10 +1076,7 @@ export function SessionWizard({
       if (result.ok) {
         dispatch({ type: "SUBMIT_SUCCESS" });
         dropDraft();
-        if (isAcpCapable(agents.find((a) => a.name === tool)?.acp_capable)) safeSetItem(LAST_USED_TOOL_KEY, tool);
-        safeSetItem(LAST_USED_INSTRUCTION_KEY, body.custom_instruction ?? "");
-        if (body.scratch) safeSetItem(LAST_USED_PROJECT_KEY, LAST_PROJECT_SCRATCH);
-        else if (body.path.startsWith("/")) safeSetItem(LAST_USED_PROJECT_KEY, body.path);
+        rememberLaunch(body, tool);
         for (const w of result.session?.warnings ?? []) toastBus.handler?.error(w);
         // An empty image is the Daemon's default, which only the banner's status resolves.
         if (body.pull_latest_image) notifySandboxImagePulled(body.sandbox_image || undefined);
@@ -1197,13 +1207,22 @@ export function SessionWizard({
       // is the create's only poller once the form is gone: the opened Session's view reads it.
       const key = progressKeyRef.current;
       if (key) {
-        backgroundPollRef.current = setInterval(() => {
-          void fetchNewerProgress(key).then((p) => {
-            if (!p || !backgroundPollRef.current) return;
-            lastProgressRef.current = p;
-            if (openedIdRef.current) noteCreatingProgress(openedIdRef.current, p);
-          });
-        }, PROGRESS_POLL_MS);
+        // One request at a time, so a stalled Daemon never piles them up.
+        const poll: { timer?: ReturnType<typeof setTimeout> } = {};
+        backgroundPollRef.current = poll;
+        const next = () => {
+          poll.timer = setTimeout(() => {
+            void fetchNewerProgress(key).then((p) => {
+              if (backgroundPollRef.current !== poll) return;
+              if (p) {
+                lastProgressRef.current = p;
+                if (openedIdRef.current) noteCreatingProgress(openedIdRef.current, p);
+              }
+              next();
+            });
+          }, PROGRESS_POLL_MS);
+        };
+        next();
       }
       if (unknownOutcomeRef.current) releasePendingCreate(unknownOutcomeRef.current.body.idempotency_key);
     };
