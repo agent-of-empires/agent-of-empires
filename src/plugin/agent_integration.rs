@@ -891,7 +891,13 @@ pub(crate) fn owns_status(instance: &Instance, alias: &str) -> bool {
     }
     let registry = super::registry();
     match provider(&registry, &instance.tool) {
-        Ok(None) => alias != instance.tool && !matches!(provider(&registry, alias), Ok(None)),
+        Ok(None) if alias == instance.tool => false,
+        Ok(None) => match provider(&registry, alias) {
+            Ok(None) => false,
+            Ok(Some(_)) => true,
+            // Two claims on a custom wrapper's alias leave nothing to read.
+            Err(_) => custom_ownership(instance, &instance.tool) != CustomOwnership::Custom,
+        },
         // A custom wrapper under the plugin's name is a different program, so the pane decides.
         _ => custom_ownership(instance, &instance.tool) != CustomOwnership::Custom,
     }
@@ -2981,6 +2987,7 @@ oneshot_flag = "-p"
             CustomOwnership::Custom
         );
         assert_eq!(owned_status(&instance, false), None);
+        assert!(!owns_status(&instance, "shadow-agent"));
         assert!(!replies_configured(&instance));
 
         // An ambiguity on the detection alias alone leaves a readable wrapper
@@ -3002,6 +3009,7 @@ oneshot_flag = "-p"
             CustomOwnership::Custom
         );
         assert_eq!(owned_status(&wrapper, false), None);
+        assert!(!owns_status(&wrapper, "shadow-agent"));
     }
 
     /// Repo config cannot select a custom command, so a malformed one must not
