@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::acp::node::{NodeSource, ResolvedNode};
 
@@ -109,6 +109,26 @@ pub enum AdapterError {
     },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Each stream's last bytes kept in the log; lifecycle scripts can be verbose.
+const NPM_LOG_TAIL_BYTES: usize = 16 * 1024;
+
+fn log_npm_output(binary: &str, output: &std::process::Output) {
+    let tail = |raw: &[u8]| {
+        let text = String::from_utf8_lossy(raw);
+        let mut cut = text.len().saturating_sub(NPM_LOG_TAIL_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text[cut..].trim().to_string()
+    };
+    let (stdout, stderr) = (tail(&output.stdout), tail(&output.stderr));
+    if output.status.success() {
+        debug!(target: "acp.adapters", adapter = binary, %stdout, %stderr, "npm ci output");
+    } else {
+        warn!(target: "acp.adapters", adapter = binary, status = %output.status, %stdout, %stderr, "npm ci failed");
+    }
 }
 
 pub fn lookup(binary: &str) -> Option<&'static BundledAdapter> {
@@ -284,8 +304,17 @@ pub fn install(
     // node is reachable when it is not already on PATH.
     prepend_dir_to_path(&mut cmd, node.path.parent());
     let status = match timeout {
-        Some(limit) => crate::process::run_status_with_timeout_process_group(&mut cmd, limit, None)
-            .map(|status| status.ok_or(AdapterError::NpmTimedOut(limit))),
+        // The Daemon's install: npm's output goes to the aoe log, not the Daemon's stdio.
+        Some(limit) => crate::process::run_until_cancelled_process_group(
+            &mut cmd,
+            limit,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .map(|output| {
+            let output = output.ok_or(AdapterError::NpmTimedOut(limit))?;
+            log_npm_output(binary, &output);
+            Ok(output.status)
+        }),
         None => cmd.status().map(Ok),
     }
     .map_err(AdapterError::from)
