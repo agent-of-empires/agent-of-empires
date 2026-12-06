@@ -340,7 +340,7 @@ async fn run(
         run_startup_migrations(command_name, is_daemon_child, None).await?;
     }
 
-    // Skipped for the detached daemon child so `aoe serve --daemon` counts once.
+    // Skipped for the detached daemon child so a background `aoe serve` counts once.
     if !is_daemon_child {
         if let Some(name) = command_name {
             agent_of_empires::telemetry::track_cli_command(name).await;
@@ -516,7 +516,7 @@ async fn run(
 
 /// Advance the schema, or verify it where migrating is the parent's job.
 ///
-/// `is_daemon_child` is the detached `aoe serve --daemon` child: the parent
+/// `is_daemon_child` is the detached background `aoe serve` child: the parent
 /// already ran the migrations and is holding the daemon lifecycle transaction
 /// that this child is about to receive. A migration running here would race
 /// the parent on `.schema_version` and, for the one that writes the launch

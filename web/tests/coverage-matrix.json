@@ -5207,7 +5207,7 @@
       "risk": "low",
       "specs": ["src/components/__tests__/ProjectsSection.test.tsx", "src/lib/__tests__/registeredProjects.test.ts"],
       "components": ["web/src/components/ProjectsSection.tsx", "web/src/lib/registeredProjects.ts"],
-      "notes": "Under Repository the section is \"Projects, no sessions\" and lists unpinned Projects without a live group; Groups draws no repository headers, so it is \"Projects\" and lists every registered Project once, pinned or with live sessions included, a pinned row marked ◆ (#5065). Compact is \"Projects\" under either grouping."
+      "notes": "Under Repository the section is \"Projects, no sessions\" and lists unpinned Projects without a live group; Groups draws no repository headers, so it is \"Projects\" and lists every registered Project once, pinned or with live sessions included, a pinned row marked ◆ (#5065). Compact is \"Projects\" under either grouping. A Project row names its Shift+F10 menu shortcut through aria-keyshortcuts and announces no menu (aria-haspopup); a read-only row carries neither (#6555)."
     },
     {
       "id": "story.settings-paired-terminal-sizing",
