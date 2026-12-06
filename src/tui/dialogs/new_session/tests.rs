@@ -3133,6 +3133,26 @@ fn the_prompt_wraps_by_word_and_line_and_places_the_cursor_by_display_cells() {
     );
 }
 
+/// Opened outside a repo with nothing remembered, a suggestion that names its project lands on
+/// Prompt, so Enter launches its preset instead of reseeding the path's defaults.
+#[test]
+fn a_suggestion_with_a_project_keeps_its_preset_worktree() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let project = tempfile::tempdir().expect("project");
+    let mut dialog = single_tool_dialog();
+    dialog.path_required = true;
+    dialog.set_path(project.path().to_string_lossy().to_string());
+    dialog.set_preset(None, true, false, false);
+    dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
+    assert_eq!(dialog.focused_field, dialog.field_indices().prompt);
+    let _ = dialog.handle_key(key(KeyCode::Enter));
+    assert!(
+        dialog.worktree_enabled,
+        "Enter reseeded the preset Worktree"
+    );
+}
+
 #[test]
 fn an_unresolved_project_waits_for_a_path_before_submitting() {
     let mut dialog = single_tool_dialog();
