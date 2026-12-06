@@ -15,9 +15,14 @@ impl AgentPolicy {
             .flatten()
             .map(|c| c.acp)
             .unwrap_or_default();
+        Self::from_acp(&acp)
+    }
+
+    /// The policy an already loaded `[acp]` section sets.
+    pub fn from_acp(acp: &crate::session::config::AcpConfig) -> Self {
         Self {
             restrict: acp.restrict_agents,
-            allowed: acp.allowed_agents,
+            allowed: acp.allowed_agents.clone(),
         }
     }
 

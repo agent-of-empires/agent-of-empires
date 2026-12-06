@@ -999,6 +999,35 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
     }
 }
 
+/// The ACP allowlist that would refuse the bundled agent's launch keeps it out of the dialog.
+#[test]
+#[serial]
+fn the_new_session_dialog_leaves_out_a_bundle_the_allowlist_refuses() {
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    for (allowed, offered) in [("\"claude\"", false), ("\"aoe-agent\"", true)] {
+        // Bind the guard: `..` would drop it here and the write below would hit the real app dir.
+        let CreationTestEnv {
+            mut view,
+            _guard,
+            _temp,
+            ..
+        } = setup_creation_test_env();
+        view.bundled_ready = true;
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            format!("[acp]\nrestrict_agents = true\nallowed_agents = [{allowed}]\n"),
+        )
+        .unwrap();
+        let tools = view.dialog_tools();
+        assert_eq!(
+            tools.available_list().iter().any(|tool| tool == bundle),
+            offered,
+            "allowed_agents = [{allowed}]"
+        );
+    }
+}
+
 /// The bundled adapter is offered wherever it can run, beside native tools as
 /// well as instead of them, and the gate sees it: a host with only the bundle
 /// gets the dialog, not the setup pointer, seeded with the wizard's agent.
