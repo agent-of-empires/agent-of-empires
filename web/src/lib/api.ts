@@ -627,11 +627,8 @@ export function sessionRawFileUrl(id: string, filePath: string): string {
 // --- Settings ---
 
 /** Sections and fields come from the server schema (`SchemaSettings`, generated), so a name the
- *  server lacks fails to compile. `app_state`, `hooks` and plugin sections are outside the schema. */
+ *  server lacks fails to compile. `hooks` and plugin sections are outside the schema. */
 export type SettingsResponse = SchemaSettings & {
-  app_state?: {
-    has_seen_web_tour?: boolean;
-  };
   hooks?: HooksOverride;
 } & { [K in `plugin:${string}`]?: Record<string, unknown> };
 
@@ -1476,21 +1473,6 @@ export function updateTheme(patch: { name?: string; color_mode?: string }): Prom
   return announceOutcome(sendSave("/api/theme", jsonInit("PATCH", patch)));
 }
 
-/**
- * Marks the first-run dashboard tour as seen for this server. Single-purpose
- * endpoint (not PATCH /api/settings) so the cosmetic flag stays off the
- * passphrase/elevation wall. Returns false on read-only servers (403) or
- * network failure; callers treat that as nonfatal and suppress the tour in
- * memory for the current page.
- */
-export async function markWebTourSeen(): Promise<boolean> {
-  try {
-    return await fetchOk("/api/app-state/web-tour-seen", { method: "POST" });
-  } catch {
-    return false;
-  }
-}
-
 // --- Tips ---
 
 export interface TipDto {
@@ -1505,6 +1487,8 @@ export interface TipsResponse {
   enabled: boolean;
   /** Web-eligible tips in catalog order, each flagged with its seen state. */
   tips: TipDto[];
+  /** Sessions ever created, across profiles. */
+  sessions_created: number;
 }
 
 /** Fetch the web-surface tips and whether tips are enabled. Null on failure so
@@ -1513,8 +1497,8 @@ export function fetchTips(): Promise<TipsResponse | null> {
   return fetchJson<TipsResponse>("/api/tips");
 }
 
-/** Mark one tip seen (mark-seen-on-view). Best-effort; returns success. Mirrors
- *  {@link markWebTourSeen}: off the elevation wall, blocked on read-only. */
+/** Mark one tip seen (mark-seen-on-view). Best-effort; returns success. Off the
+ *  elevation wall, blocked on read-only. */
 export async function markTipSeen(id: string): Promise<boolean> {
   try {
     return await fetchOk("/api/app-state/tip-seen", jsonInit("POST", { id }));

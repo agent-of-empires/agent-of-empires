@@ -16,7 +16,6 @@ import {
 import { useWebSettings } from "../hooks/useWebSettings";
 import { SidebarCompactContext } from "../lib/sidebarCompact";
 import { useMediaQuery } from "../hooks/useMediaQuery";
-import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { useServerDown } from "../lib/connectionState";
 import { sessionNeedsAttention } from "../lib/sidebarSort";
 import { useUnreadIndicatorEnabled } from "../lib/unreadIndicator";
@@ -394,8 +393,6 @@ export function WorkspaceSidebar(props: Props) {
   return (
     <SidebarCompactContext.Provider value={compact}>
       <div
-        // A phone's list fills the screen, leaving the tour no room beside it, so its title takes the anchor.
-        {...(props.drawer ? {} : tourAnchor(TOUR_ANCHORS.sidebar))}
         role="navigation"
         aria-label="Sessions sidebar"
         tabIndex={-1}
@@ -431,13 +428,8 @@ export function WorkspaceSidebar(props: Props) {
               onPluginSortChange={props.onPluginSortChange}
               filterOpen={filterOpen}
               onToggleFilter={toggleFilter}
-              headingAnchored={!!props.drawer}
               onHome={props.onHome}
-              phoneMenu={
-                props.menuItems && (
-                  <OverflowMenu items={props.menuItems} phoneFloating triggerDataTour={TOUR_ANCHORS.topbarMore} />
-                )
-              }
+              phoneMenu={props.menuItems && <OverflowMenu items={props.menuItems} phoneFloating appMenu />}
             />
 
             {filterOpen && !compact && (
@@ -564,8 +556,10 @@ export function WorkspaceSidebar(props: Props) {
                   <FoldChevron
                     className={`shrink-0 transition-transform duration-75 ${sunkExpanded ? "" : "-rotate-90"}`}
                   />
-                  {/* The count and wide tracking do not fit the compact rail. */}
-                  <span className="truncate">Snoozed &amp; archived{compact ? "" : ` (${sunk.length})`}</span>
+                  {/* Only a folded section counts; the count does not fit the compact rail. */}
+                  <span className="truncate">
+                    Snoozed &amp; archived{compact || sunkExpanded ? "" : ` (${sunk.length})`}
+                  </span>
                 </button>
                 <div id={SUNK_ROWS} {...{ [ROWS]: "" }}>
                   {sunkExpanded && sunk.map((v) => <SessionRow key={v.key} {...ctx.rowProps(v)} indented />)}
@@ -646,7 +640,6 @@ export function WorkspaceSidebar(props: Props) {
           )}
           <button
             onClick={props.onSettings}
-            {...tourAnchor(TOUR_ANCHORS.sidebarSettings)}
             // A phone's row reads as Muse's: settings, search, then a new session.
             className="w-8 h-8 shrink-0 flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-surface-800/50 cursor-pointer rounded-md transition-colors max-md:-order-1 max-md:w-11 max-md:h-11 max-md:rounded-full max-md:float-control"
             title="Settings"
@@ -677,7 +670,6 @@ export function WorkspaceSidebar(props: Props) {
             <button
               type="button"
               onClick={openSearch}
-              {...tourAnchor(TOUR_ANCHORS.topbar)}
               data-testid="sidebar-search-pill"
               className="md:hidden flex-1 min-w-0 h-11 px-4 flex items-center gap-2 rounded-full float-control text-[15px] text-text-dim cursor-pointer active:scale-[0.98] transition-transform"
             >
@@ -692,7 +684,6 @@ export function WorkspaceSidebar(props: Props) {
               disabled={offline}
               aria-label="New session"
               title="New session"
-              {...tourAnchor(TOUR_ANCHORS.dashboardNewSession)}
               data-testid="sidebar-new-session-pill"
               className="md:hidden w-11 h-11 shrink-0 flex items-center justify-center rounded-full bg-text-primary text-surface-950 shadow-(--pill-shadow) cursor-pointer active:scale-95 transition-transform disabled:opacity-40"
             >

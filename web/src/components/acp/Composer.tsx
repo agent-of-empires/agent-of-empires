@@ -22,7 +22,6 @@ import {
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
-import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import { PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
 import {
@@ -212,7 +211,6 @@ export function Composer(props: Props) {
     <div className={wrapperLayout.className} style={wrapperLayout.style}>
       <div
         data-session-composer
-        {...tourAnchor(TOUR_ANCHORS.composer)}
         className={TRANSCRIPT_COLUMN}
         onDragOver={(e) => {
           if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault();

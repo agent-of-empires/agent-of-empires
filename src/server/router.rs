@@ -496,10 +496,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::dismiss_plugin_update).layer(read_only.clone()),
         )
         .route(
-            "/api/app-state/web-tour-seen",
-            post(api::mark_web_tour_seen),
-        )
-        .route(
             "/api/setup",
             get(api::get_setup)
                 .patch(api::patch_setup)

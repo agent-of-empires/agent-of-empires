@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { reportFeatureUse } from "../../lib/featureUse";
 import { DashboardSuggestions } from "../DashboardSuggestions";
 import { setServerDown } from "../../lib/connectionState";
+import { notifySuggestionsChanged } from "../../lib/suggestionEvents";
 import type { SuggestionItem, SuggestionsSnapshot } from "../../lib/types";
 
 const { fetchSuggestions, prepareSuggestion, refreshSuggestions, dismissSuggestion, startSuggestion, wide } =
@@ -50,6 +51,8 @@ const mk = (n: number, over: Partial<SuggestionItem> = {}): SuggestionItem => ({
   dismissed: false,
   ...over,
 });
+/** A dismissed item: once a suggestion has existed, the section stays to say why nothing shows. */
+const GONE = mk(9, { dismissed: true });
 const PREFS: SuggestionsSnapshot["prefs"] = {
   homepage: true,
   sidebar: false,
@@ -86,7 +89,7 @@ describe("DashboardSuggestions", () => {
 
   it("says when every installed provider is off, and turns them on in one click", async () => {
     const off: SuggestionsSnapshot = {
-      ...snap([]),
+      ...snap([GONE]),
       providers: [
         {
           id: "github",
@@ -116,7 +119,7 @@ describe("DashboardSuggestions", () => {
 
   it("read-only, the off note says where to turn a provider on instead of offering it", async () => {
     fetchSuggestions.mockResolvedValue({
-      ...snap([]),
+      ...snap([GONE]),
       providers: [
         {
           id: "github",
@@ -141,9 +144,13 @@ describe("DashboardSuggestions", () => {
     expect(screen.queryByRole("button", { name: /Turn/ })).toBeNull();
   });
 
-  it("shows a provider error instead of claiming there is nothing to suggest", async () => {
+  // An empty list still shows the error that explains it.
+  it.each([
+    ["a dismissed item", [GONE]],
+    ["no items", []],
+  ])("shows a provider error instead of claiming there is nothing to suggest, with %s", async (_name, items) => {
     fetchSuggestions.mockResolvedValue({
-      ...snap([]),
+      ...snap(items),
       providers: [
         {
           id: "github",
@@ -370,13 +377,39 @@ describe("DashboardSuggestions", () => {
     expect(screen.queryByText(/Dismissed/)).toBeNull();
   });
 
+  it.each<[string, SuggestionsSnapshot]>([
+    ["a provider is still getting its first results", snap([], "pending")],
+    ["a provider found nothing", snap([])],
+    [
+      "only the built-in agent provider is installed",
+      { ...snap([]), providers: [{ id: "builtin.agent", name: "Agent", status: "ok", enabled: true, sources: [] }] },
+    ],
+  ])("renders nothing until a first suggestion exists: %s", async (_label, snapshot) => {
+    fetchSuggestions.mockResolvedValue(snapshot);
+    const { container } = renderIt();
+    await waitFor(() => expect(fetchSuggestions).toHaveBeenCalled());
+    await act(async () => {});
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("stays shown, keeping focus on View all, when the last suggestion goes", async () => {
+    fetchSuggestions.mockResolvedValue(snap([mk(1)]));
+    renderIt();
+    const viewAll = await screen.findByRole("link", { name: "View all (1)" });
+    viewAll.focus();
+    fetchSuggestions.mockResolvedValue(snap([]));
+    act(() => notifySuggestionsChanged());
+    await waitFor(() => expect(screen.queryByText("Item 1")).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole("link", { name: "View all" }));
+  });
+
   it("shows the first-results note while a provider is pending and a refresh note when empty", async () => {
-    fetchSuggestions.mockResolvedValue(snap([], "pending"));
+    fetchSuggestions.mockResolvedValue(snap([GONE], "pending"));
     const { unmount } = renderIt();
     expect(await screen.findByText(/Getting your first suggestions from GitHub/)).toBeTruthy();
     unmount();
 
-    fetchSuggestions.mockResolvedValue(snap([]));
+    fetchSuggestions.mockResolvedValue(snap([GONE]));
     refreshSuggestions.mockResolvedValue(ok);
     renderIt();
     fireEvent.click(await screen.findByRole("button", { name: "Refresh" }));
@@ -431,6 +464,15 @@ describe("DashboardSuggestions", () => {
     expect(await screen.findByRole("button", { name: "Start" })).toBeTruthy();
   });
 
+  it("stays shown when Try again after a failed first load finds nothing yet", async () => {
+    fetchSuggestions.mockResolvedValueOnce(null).mockResolvedValue(snap([]));
+    renderIt();
+    const tryAgain = await screen.findByRole("button", { name: "Try again" });
+    tryAgain.focus();
+    fireEvent.click(tryAgain);
+    expect(await screen.findByRole("heading", { name: "Suggested sessions" })).toBeTruthy();
+  });
+
   it("shows the disconnected note and disables Start while offline", async () => {
     fetchSuggestions.mockResolvedValue(snap([mk(1)]));
     renderIt();
@@ -456,7 +498,7 @@ describe("DashboardSuggestions", () => {
 
   it("a failed refresh keeps Try again, which refreshes again", async () => {
     fetchSuggestions.mockResolvedValue({
-      ...snap([]),
+      ...snap([GONE]),
       providers: [
         {
           id: "github",
@@ -490,7 +532,7 @@ describe("DashboardSuggestions", () => {
   });
 
   it("clears a previous notice when Refresh starts", async () => {
-    fetchSuggestions.mockResolvedValue(snap([]));
+    fetchSuggestions.mockResolvedValue(snap([GONE]));
     refreshSuggestions
       .mockResolvedValueOnce({
         ok: false,
@@ -507,7 +549,7 @@ describe("DashboardSuggestions", () => {
 
   it("with only the built-in agent provider, explains how to get suggestions and offers a prompt", async () => {
     fetchSuggestions.mockResolvedValue({
-      ...snap([]),
+      ...snap([GONE]),
       providers: [
         {
           id: "builtin.agent",

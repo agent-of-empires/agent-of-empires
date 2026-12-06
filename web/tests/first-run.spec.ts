@@ -45,7 +45,7 @@ async function installFirstRunMocks(
   );
   await page.route(
     (url) => url.pathname === "/api/settings",
-    (r) => r.fulfill({ json: { app_state: { has_seen_web_tour: true } } }),
+    (r) => r.fulfill({ json: { app_state: {} } }),
   );
   await page.route(
     (url) => url.pathname === "/api/telemetry/status",
