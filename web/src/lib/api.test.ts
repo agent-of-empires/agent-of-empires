@@ -1423,6 +1423,12 @@ describe("installAgentAdapter", () => {
       { message: "npm ci failed.", retry: true },
     ],
     ["proxy timeout", new Response("", { status: 524 }), { message: "Server returned 524", retry: true }],
+    // The code decides, so the form offers the command to run by hand.
+    [
+      "failed Node download",
+      json({ error: "node_download_failed", message: "Couldn't download Node: fetch." }, 502),
+      { message: "Couldn't download Node: fetch.", retry: false },
+    ],
     [
       "stalled download or npm run",
       json({ error: "install_timeout", message: "`npm ci` did not finish within 180s." }, 504),

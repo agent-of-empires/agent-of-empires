@@ -2342,9 +2342,12 @@ export async function installAgentAdapter(agent: string): Promise<InstallAdapter
     if (ok) return null;
     const code = stringField(payload, "error");
     if (code === "elevation_required") return { message: "Confirm your passphrase, then install again.", retry: true };
-    // A proxy can time out a long install that then finishes, and a failed npm run may be
-    // transient; trying again is cheap once the adapter is current.
-    const retry = code === "install_failed" || status === 502 || status === 504 || status === 524;
+    // A failed npm run or a timeout may be transient, and a proxy (no error code) can time out
+    // a long install that then finishes; trying again is cheap once the adapter is current.
+    const retry =
+      code === "install_failed" ||
+      code === "install_timeout" ||
+      (!code && (status === 502 || status === 504 || status === 524));
     return { message: rawMessage(payload) || `Server returned ${status}`, retry };
   } catch {
     return { message: "Couldn't reach the server.", retry: true };
