@@ -2601,30 +2601,60 @@ pub(super) fn account_swap_refusal(
     }
 }
 
-/// Put back the arguments a restart replaced when the launch it admitted never started.
+/// One argument string a restart replaced, as the value the restart admitted and the one
+/// it superseded.
+struct ReplacedArgument {
+    admitted: String,
+    previous: String,
+}
+
+/// Put back the arguments a restart replaced when the launch it admitted never created a pane.
 ///
 /// Nothing delivered that prompt, so the row keeps describing the launch its conversation
-/// last ran with and a retry of the same restart still owes it. The write is conditional on
-/// `generation` owning the row and still carrying `admitted`, because hooks run without the
-/// lifecycle lock: a superseded launch must not overwrite a newer restart's arguments.
-fn restore_undelivered_extra_args(
+/// last ran with and a retry of the same restart still owes it. The writes are conditional on
+/// `generation` owning the row and the row still carrying `admitted`, because hooks run
+/// without the lifecycle lock: a superseded launch must not overwrite a newer restart's
+/// arguments.
+fn restore_undelivered_arguments(
     started: &mut Instance,
-    previous: String,
-    admitted: String,
+    replaced_extra_args: Option<ReplacedArgument>,
+    replaced_command: Option<ReplacedArgument>,
     generation: u64,
     store: &dyn crate::session::SessionStore,
 ) {
-    started.extra_args = previous;
+    if replaced_extra_args.is_none() && replaced_command.is_none() {
+        return;
+    }
+    if let Some(replaced) = &replaced_extra_args {
+        started.extra_args.clone_from(&replaced.previous);
+    }
+    if let Some(replaced) = &replaced_command {
+        started.command.clone_from(&replaced.previous);
+    }
     started.extra_args_replaced = false;
-    let restored = started.extra_args.clone();
+    started.command_replaced = false;
+    let restored_extra_args = started.extra_args.clone();
+    let restored_command = started.command.clone();
     let id = started.id.clone();
     if let Err(error) = store.update(|rows, _| {
         let row = rows
             .iter_mut()
             .find(|row| row.id == id)
             .ok_or_else(|| anyhow::anyhow!("the restarted session is gone"))?;
-        if row.lifecycle_generation == generation && row.extra_args == admitted {
-            row.extra_args.clone_from(&restored);
+        if row.lifecycle_generation != generation {
+            return Ok(());
+        }
+        if replaced_extra_args
+            .as_ref()
+            .is_some_and(|replaced| row.extra_args == replaced.admitted)
+        {
+            row.extra_args.clone_from(&restored_extra_args);
+        }
+        if replaced_command
+            .as_ref()
+            .is_some_and(|replaced| row.command == replaced.admitted)
+        {
+            row.command.clone_from(&restored_command);
         }
         Ok(())
     }) {
@@ -4013,17 +4043,25 @@ async fn prepare_agent_session_inner(
         }
         started.source_profile = native.storage().profile().to_owned();
         started.file_watch = Some(worker_state.file_watch.clone());
-        // A restart that replaces the arguments supplies a startup prompt the conversation
-        // has not received, so this launch must still deliver it. Only a launch that runs
-        // settles that: one that fails puts the replaced arguments back.
+        // A restart that replaces the arguments or the command supplies a startup prompt the
+        // conversation has not received, so this launch must still deliver it. Only a launch
+        // that creates its pane settles that: one that fails before that puts the replaced
+        // arguments back.
         let replaced_extra_args = worker_restart
             .as_ref()
             .and_then(|body| body.extra_args.as_ref())
             .is_some_and(|args| *args != outgoing.extra_args);
-        let superseded = replaced_extra_args.then(|| outgoing.extra_args.clone());
+        let replaced_command = worker_restart
+            .as_ref()
+            .and_then(|body| body.command_override.as_ref())
+            .is_some_and(|command| *command != outgoing.command);
+        let superseded_extra_args = replaced_extra_args.then(|| outgoing.extra_args.clone());
+        let superseded_command = replaced_command.then(|| outgoing.command.clone());
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
         started.extra_args_replaced = replaced_extra_args;
-        started.replaced_extra_args = superseded;
+        started.replaced_extra_args = superseded_extra_args;
+        started.command_replaced = replaced_command;
+        started.replaced_command = superseded_command;
         let store: &dyn crate::session::SessionStore = &native;
         if worker_restart.as_ref().is_some_and(|body| {
             body.discard_sandbox_container
@@ -4117,8 +4155,8 @@ async fn prepare_agent_session_inner(
         Ok(Ok(Some((generation, mut started, native, hooks, conversation_carry)))) => {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 use crate::session::SessionStore;
-                let last_start = started.last_start_time;
-                let admitted = started.extra_args.clone();
+                let admitted_extra_args = started.extra_args.clone();
+                let admitted_command = started.command.clone();
                 let outcome = started.finish_reserved_launch(
                     &native,
                     size,
@@ -4134,21 +4172,31 @@ async fn prepare_agent_session_inner(
                     generation,
                     hooks,
                 );
-                // A launch that failed after it started may have delivered its prompt already,
-                // so only one that never got a pane puts the arguments back.
-                match started.replaced_extra_args.take() {
-                    Some(previous)
-                        if outcome.is_err() && started.last_start_time == last_start =>
-                    {
-                        restore_undelivered_extra_args(
-                            &mut started,
+                if outcome.is_err() && !started.launch_created_pane {
+                    let replaced_extra_args = started
+                        .replaced_extra_args
+                        .take()
+                        .map(|previous| ReplacedArgument {
+                            admitted: admitted_extra_args,
                             previous,
-                            admitted,
-                            generation,
-                            &native,
-                        )
-                    }
-                    _ => started.extra_args_replaced = false,
+                        });
+                    let replaced_command =
+                        started.replaced_command.take().map(|previous| ReplacedArgument {
+                            admitted: admitted_command,
+                            previous,
+                        });
+                    restore_undelivered_arguments(
+                        &mut started,
+                        replaced_extra_args,
+                        replaced_command,
+                        generation,
+                        &native,
+                    );
+                } else {
+                    started.extra_args_replaced = false;
+                    started.command_replaced = false;
+                    started.replaced_extra_args = None;
+                    started.replaced_command = None;
                 }
                 let title = crate::session::acquire_session_title_lock(&started.id)?;
                 let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;

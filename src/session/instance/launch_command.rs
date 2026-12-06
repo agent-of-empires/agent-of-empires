@@ -1374,8 +1374,10 @@ impl Instance {
     /// replays a conversation which already received it. A declaration or override can carry
     /// the prompt in its own argv (`omp --model haiku 'review this patch'`), not only in
     /// `extra_args`, and the frozen command would otherwise send that turn again.
+    ///
+    /// A restart that replaced the command supplies a turn of its own, so it is kept.
     fn launch_base_command(&self, supplied: String) -> String {
-        if !self.conversation_state().replays_startup_prompt() {
+        if self.command_replaced || !self.conversation_state().replays_startup_prompt() {
             return supplied;
         }
         let stripped = self.effective_agent(|agent| {
@@ -4196,6 +4198,18 @@ sandbox = "unsupported"
         assert!(command.contains(&format!("--resume {sid}")), "{command}");
         assert!(command.contains("--model haiku"), "{command}");
         assert!(!command.contains("Reply with exactly"), "{command}");
+
+        // A restart that replaced the stored command supplies a turn of its own, which
+        // the resumed conversation has not received.
+        let mut supplied = stored.clone();
+        supplied.command_replaced = true;
+        let command = supplied
+            .prepare_launch_command(supplied.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(command.contains("Reply with exactly"), "{command}");
 
         let mut first = tool_instance("omp", project.to_str().unwrap());
         first.command = "omp --model haiku 'Reply with exactly: ok'".into();

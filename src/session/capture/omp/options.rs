@@ -352,6 +352,7 @@ const VALUELESS_FLAGS: &[&str] = &[
     "--no-title",
     "--auto-approve",
     "--yolo",
+    "--dangerously-skip-permissions",
     "--verbose",
     "--no-ui",
     "--wait-async",
@@ -523,9 +524,13 @@ mod tests {
             // `--restore` resumes like `--resume`, so a following flag survives.
             ("--restore --cwd /work 'reply ok'", "--restore --cwd /work"),
             ("--warn-cost 5 'reply ok'", "--warn-cost 5"),
-            // The managed policy's short model flag and its valueless switch.
+            // The managed policy's short model flag and its valueless switches.
             ("-m haiku 'reply ok'", "-m haiku"),
             ("--verbose 'reply ok'", "--verbose"),
+            (
+                "--dangerously-skip-permissions 'reply ok'",
+                "--dangerously-skip-permissions",
+            ),
             // Store flags take the next word even when it looks like a flag.
             ("--session-dir --model 'reply ok'", "--session-dir --model"),
             ("--cwd --model 'reply ok'", "--cwd --model"),

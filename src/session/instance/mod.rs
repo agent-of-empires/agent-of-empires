@@ -909,6 +909,21 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) replaced_extra_args: Option<String>,
 
+    /// Runtime-only, launch-scoped: a restart replaced the stored command, whose positional
+    /// words are input this launch still has to deliver.
+    #[serde(skip)]
+    pub(crate) command_replaced: bool,
+
+    /// Runtime-only, launch-scoped: the command the restart replaced, kept for the same
+    /// reason as `replaced_extra_args`.
+    #[serde(skip)]
+    pub(crate) replaced_command: Option<String>,
+
+    /// Runtime-only, launch-scoped: this launch created the pane that runs its command, so
+    /// its startup prompt may have been read already.
+    #[serde(skip)]
+    pub(crate) launch_created_pane: bool,
+
     /// Runtime-only: the child sid that settled a pending fork before the
     /// launch capture ran, so the resume policy does not drop it.
     #[serde(skip)]
