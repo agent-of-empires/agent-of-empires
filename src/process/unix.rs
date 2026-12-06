@@ -129,6 +129,23 @@ pub(crate) fn detach_daemon_stdin() -> std::io::Result<()> {
     Ok(())
 }
 
+pub(super) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
+    let mut event = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    loop {
+        // SAFETY: one valid pollfd for the duration of the call.
+        match unsafe { libc::poll(&mut event, 1, millis) } {
+            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            -1 => return Err(std::io::Error::last_os_error()),
+            ready => return Ok(ready > 0),
+        }
+    }
+}
+
 pub(super) fn stdin_terminal_is_foreground() -> bool {
     // SAFETY: tcgetpgrp only reads the terminal's process group; -1 on error never matches.
     let foreground = unsafe { libc::tcgetpgrp(0) };
