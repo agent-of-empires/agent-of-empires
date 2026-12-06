@@ -35,6 +35,7 @@ pub enum ApiErrorCode {
     ResumeFailed,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
+    StopFailed,
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
     PurgeFailed,
@@ -119,6 +120,7 @@ impl ApiErrorCode {
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
             Self::StartFailed => "start_failed",
+            Self::StopFailed => "stop_failed",
             Self::SandboxMigrationDeferred => "sandbox_migration_deferred",
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
             Self::PurgeFailed => "purge_failed",
@@ -246,7 +248,9 @@ impl ApiErrorCode {
             | Self::PluginVersionUnpinned
             | Self::PluginTreeHashMismatch => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::StartFailed | Self::StopFailed | Self::SandboxMigrationFailed => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
@@ -316,6 +320,7 @@ impl ApiErrorCode {
             b"creation_trust_changed" => Self::CreationTrustChanged,
             b"creation_cancelled" => Self::CreationCancelled,
             b"start_failed" => Self::StartFailed,
+            b"stop_failed" => Self::StopFailed,
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
             b"purge_failed" => Self::PurgeFailed,
@@ -960,6 +965,7 @@ mod tests {
             ProfileMismatch,
             PendingTargetGone,
             StartFailed,
+            StopFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
             PurgeFailed,

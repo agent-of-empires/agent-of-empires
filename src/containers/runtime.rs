@@ -286,8 +286,13 @@ impl ContainerRuntime {
                     return self.base.classify_probe_failure(&stderr);
                 }
 
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                Ok(stdout.trim() == "true")
+                match std::str::from_utf8(&output.stdout).map(str::trim) {
+                    Ok("true") => Ok(true),
+                    Ok("false") => Ok(false),
+                    _ => Err(DockerError::InspectFailed(
+                        "container inspect did not report a running state".into(),
+                    )),
+                }
             }
             RuntimeKind::AppleContainer => {
                 cmd.args(["inspect", name]);

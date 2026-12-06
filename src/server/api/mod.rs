@@ -87,8 +87,8 @@ pub use sessions::{
     select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
     session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
     set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
-    summarize_session, touch_session_access, trash_session, update_session_archive,
-    update_session_diff_base, update_session_group, update_session_ignored,
+    stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
     update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
     update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
 };

@@ -261,6 +261,30 @@ pub(crate) fn native_socket_locator() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+/// Whether this Client and its local Daemon resolve the same tmux socket.
+pub(crate) fn native_socket_matches(expected: &std::path::Path) -> bool {
+    native_socket_locator()
+        .is_some_and(|local| local == expected || same_socket_file(&local, expected))
+}
+
+fn same_socket_file(left: &std::path::Path, right: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let (Ok(left), Ok(right)) = (std::fs::metadata(left), std::fs::metadata(right)) else {
+            return false;
+        };
+        left.file_type().is_socket()
+            && right.file_type().is_socket()
+            && (left.dev(), left.ino()) == (right.dev(), right.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        false
+    }
+}
+
 fn tmux_query_command_for_socket(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args(["-S", socket, "-u"]);
@@ -1045,6 +1069,192 @@ pub(crate) fn agent_session_belongs_to_marked(
 ) -> bool {
     NameShape::agent(&id_suffix(session_id))
         .matches_marked(tmux_name, kind.map(SessionKind::as_marker))
+}
+
+pub(crate) fn agent_session_to_stop(
+    id: &str,
+    title: &str,
+    shared_suffix: bool,
+) -> anyhow::Result<Option<AgentStopTarget>> {
+    let live = match scan_live_sessions() {
+        LiveScan::NoServer => return Ok(None),
+        LiveScan::Unknown => anyhow::bail!("Cannot verify the agent's tmux session"),
+        LiveScan::Sessions(live) => live,
+    };
+    let derived = Session::generate_name(id, title);
+    let suffix = id_suffix(id);
+    let shape = NameShape::agent(&suffix);
+    let mut names = marked_names(&live)
+        .filter(|(name, marker)| shape.matches_marked(name, *marker))
+        .peekable();
+    if names.peek().is_none() {
+        anyhow::ensure!(
+            !live
+                .get(&derived)
+                .is_some_and(|session| session.kind.is_none()),
+            "The exact legacy tmux name could belong to an auxiliary terminal"
+        );
+        return Ok(None);
+    }
+    let server = ToolSession::server_identity()?;
+    let mut selected = None;
+    for (name, marker) in names {
+        let session_id = AgentStopTarget::capture_session_id(&server, name, marker)?;
+        match env::session_owner(
+            &mut tmux_query_command_for_socket(&server.socket),
+            &session_id,
+        )? {
+            Some(owner) if owner != id => continue,
+            None if shared_suffix => anyhow::bail!("Agent tmux session ownership is ambiguous"),
+            _ => {}
+        }
+        anyhow::ensure!(selected.is_none(), "Agent tmux session is ambiguous");
+        selected = Some(session_id);
+    }
+    anyhow::ensure!(
+        crate::process::process_birth_is_live(server.pid, &server.birth)?,
+        "Agent tmux server changed during selection"
+    );
+    Ok(selected.map(|session_id| AgentStopTarget { server, session_id }))
+}
+
+pub(crate) struct AgentStopTarget {
+    server: crate::session::TmuxServerIdentity,
+    session_id: String,
+}
+
+impl AgentStopTarget {
+    fn capture_session_id(
+        server: &crate::session::TmuxServerIdentity,
+        name: &str,
+        marker: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let target = format!("={name}:");
+        let mut command = tmux_query_command_for_socket(&server.socket);
+        command.args([
+            "display-message",
+            "-t",
+            &target,
+            "-p",
+            "#{pid}\t#{session_id}\t#{session_name}\t#{@aoe_kind}",
+        ]);
+        let output = run_tmux_command_with_timeout(&mut command)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "Cannot capture the agent's tmux session"
+        );
+        let mut fields = std::str::from_utf8(&output.stdout)?
+            .trim_end_matches('\n')
+            .split('\t');
+        let pid = fields.next().and_then(|pid| pid.parse().ok());
+        let session_id = fields.next().unwrap_or_default();
+        let captured_name = fields.next();
+        let kind = fields.next().filter(|kind| !kind.is_empty());
+        anyhow::ensure!(
+            pid == Some(server.pid)
+                && has_numeric_tmux_id(session_id, '$')
+                && captured_name == Some(name)
+                && kind == marker
+                && fields.next().is_none(),
+            "Agent tmux session changed during selection"
+        );
+        Ok(session_id.to_owned())
+    }
+
+    pub(crate) fn kill(&self) -> anyhow::Result<()> {
+        let server = &self.server;
+        let target = format!("{}:", self.session_id);
+        let mut command = tmux_query_command_for_socket(&server.socket);
+        command.args([
+            "list-panes", "-s", "-t", &target, "-F",
+            "#{pid}\t#{session_id}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
+        ]);
+        let output = run_tmux_command_with_timeout(&mut command)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "Cannot verify the captured agent pane"
+        );
+        let mut first = None;
+        for line in std::str::from_utf8(&output.stdout)?.lines() {
+            let mut fields = line.split('\t');
+            let [Some(pid), Some(session), Some(window), Some(index), Some(pane), Some(pane_pid), Some(dead), None] =
+                std::array::from_fn(|_| fields.next())
+            else {
+                anyhow::bail!("Malformed agent pane observation");
+            };
+            anyhow::ensure!(
+                pid.parse::<u32>()? == server.pid
+                    && session == self.session_id
+                    && has_numeric_tmux_id(pane, '%'),
+                "Captured agent pane changed"
+            );
+            let key = (window.parse::<u32>()?, index.parse::<u32>()?);
+            if first
+                .as_ref()
+                .is_none_or(|(first_key, _, _, _)| key < *first_key)
+            {
+                first = Some((key, pane, pane_pid, dead));
+            }
+        }
+        let (_, pane, pane_pid, dead) =
+            first.ok_or_else(|| anyhow::anyhow!("Captured agent pane is missing"))?;
+        anyhow::ensure!(
+            pane_pid.is_empty() || pane_pid.parse::<u32>().is_ok(),
+            "Invalid agent pane PID"
+        );
+        let tree = match dead {
+            "1" => None,
+            "0" => Some(crate::process::CapturedProcessTree::capture(
+                pane_pid.parse()?,
+            )?),
+            _ => anyhow::bail!("Cannot verify whether the captured agent pane is alive"),
+        };
+        anyhow::ensure!(
+            crate::process::process_birth_is_live(server.pid, &server.birth)?,
+            "Captured agent tmux server changed"
+        );
+        let condition = format!(
+            concat!(
+                "#{{&&:#{{==:#{{pid}},{server_pid}}},",
+                "#{{&&:#{{==:#{{session_id}},{sid}}},",
+                "#{{&&:#{{==:#{{pane_pid}},{pane_pid}}},#{{==:#{{pane_dead}},{dead}}}",
+                "}}",
+                "}}",
+                "}}"
+            ),
+            server_pid = server.pid,
+            sid = self.session_id,
+            pane_pid = pane_pid,
+            dead = dead,
+        );
+        let session = Session::tmux_command_string_literal(&self.session_id);
+        let effect = format!("kill-session -t {session} ; display-message -p aoe-agent-stopped");
+        let mut command = tmux_query_command_for_socket(&server.socket);
+        command.args(["if-shell", "-t", pane, "-F", &condition, &effect]);
+        let acknowledged = run_tmux_command_with_timeout(&mut command)
+            .is_ok_and(|result| result.status.success() && result.stdout == b"aoe-agent-stopped\n");
+        anyhow::ensure!(
+            acknowledged
+                || !ToolSession::session_present_at(
+                    &server.socket,
+                    server.pid,
+                    &self.session_id,
+                    || crate::process::process_birth_is_live(server.pid, &server.birth),
+                )?,
+            "Captured agent tmux session teardown is unconfirmed"
+        );
+        if let Some(tree) = tree {
+            tree.settle(Duration::from_millis(200))?;
+        }
+        refresh_session_cache();
+        Ok(())
+    }
+}
+
+fn has_numeric_tmux_id(value: &str, prefix: char) -> bool {
+    value
+        .strip_prefix(prefix)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit()))
 }
 
 /// A live session's name paired with the kind marker the scan read for it,
@@ -5211,6 +5421,69 @@ mod tests {
                 "{names:?}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_stop_follows_the_original_tmux_id_without_stopping_either_peer() {
+        test_helpers::require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let cwd = home.path().to_str().unwrap();
+        let id = "a1b2c3d4aaaabbbb";
+        let peer_id = "a1b2c3d4ccccdddd";
+        let original = Session::from_name(&Session::generate_name(id, "Stop target"));
+        let renamed = Session::generate_name(id, "Renamed target");
+        let peer = Session::from_name(&Session::generate_name(peer_id, "Same prefix"));
+        let _original = TmuxTestSession::from_name(original.name());
+        let _renamed = TmuxTestSession::from_name(&renamed);
+        let _peer = TmuxTestSession::from_name(peer.name());
+        for (pane, owner) in [(&original, id), (&peer, peer_id)] {
+            pane.create(cwd, Some("exec sleep 60"), "default").unwrap();
+            env::set_hidden_env(pane.name(), env::AOE_INSTANCE_ID_KEY, owner).unwrap();
+        }
+        let target = agent_session_to_stop(id, "Stop target", true)
+            .unwrap()
+            .unwrap();
+        original.rename(&renamed).unwrap();
+        original
+            .create(cwd, Some("exec sleep 60"), "default")
+            .unwrap();
+
+        target.kill().unwrap();
+        assert_eq!(utils::probe_pane(&renamed), utils::PaneProbe::Missing);
+        assert_eq!(utils::probe_pane(original.name()), utils::PaneProbe::Alive);
+        assert_eq!(utils::probe_pane(peer.name()), utils::PaneProbe::Alive);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_stop_retains_a_legacy_paired_shell_with_the_exact_derived_agent_name() {
+        test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = crate::session::Instance::new("term Foo", "/tmp");
+        let name = Session::generate_name(&row.id, &row.title);
+        assert!(name.starts_with(TERMINAL_PREFIX));
+        let _pane = TmuxTestSession::from_name(&name);
+        test_helpers::settle_server();
+        let output = tmux_command()
+            .args([
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                &name,
+                "exec sleep 60",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(agent_session_to_stop(&row.id, &row.title, false).is_err());
+        assert_eq!(utils::probe_pane(&name), utils::PaneProbe::Alive);
     }
 
     /// The poller must not accept a paired terminal or container pane as

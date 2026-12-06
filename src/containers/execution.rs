@@ -97,6 +97,14 @@ impl RuntimeExecutionSnapshot {
         command
     }
 
+    pub(crate) fn container_running(&self, id: &str) -> anyhow::Result<bool> {
+        let runtime = self.runtime();
+        if runtime.kind == RuntimeKind::AppleContainer && !self.container_exists(id)? {
+            return Ok(false);
+        }
+        Ok(runtime.is_container_running_with_command(id, &mut self.command(&[]))?)
+    }
+
     /// Stops container `id` on this endpoint; an absent container is already stopped.
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
         let runtime = self.runtime();

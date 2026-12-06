@@ -2,6 +2,7 @@
 //! stop/start/snooze/unread endpoints.
 
 use super::*;
+use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
@@ -1526,6 +1527,8 @@ pub(super) enum LifecycleTargetError {
     Busy,
     #[error("session is not in structured view")]
     NotStructured,
+    #[error("the selected Terminal session changed")]
+    TerminalStopStale,
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
@@ -1554,6 +1557,12 @@ pub(crate) fn lifecycle_rejection(
         }
         Some(LifecycleTargetError::CityHall) => {
             return Some(crate::server::api::cityhall_response())
+        }
+        Some(LifecycleTargetError::TerminalStopStale) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                ApiErrorCode::StaleTarget,
+                "The selected Terminal session changed; nothing was stopped",
+            ))
         }
         Some(LifecycleTargetError::NotStructured) => {
             return Some(api_error(
@@ -2038,21 +2047,12 @@ fn resume_host_only_check(
 }
 
 // The caller retains namespace, submission, and instance exclusion.
-async fn stop_with_commit(
+async fn stop_terminal_with_commit(
     state: &Arc<AppState>,
     profile: String,
     id: &str,
-    turn: Option<crate::acp::acp_client::TurnProbe>,
-) -> Result<(), axum::response::Response> {
-    if state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|row| row.id == id && row.is_structured())
-    {
-        return stop_structured_with_commit(state, profile, id, turn).await;
-    }
+    expected: Option<StopTerminalBody>,
+) -> Result<StopTerminalOutcome, axum::response::Response> {
     let stop_profile = profile.clone();
     let stop_id = id.to_owned();
     let file_watch = state.file_watch.clone();
@@ -2105,23 +2105,23 @@ async fn stop_with_commit(
             if cityhall && !row.is_structured() {
                 return Err(LifecycleTargetError::CityHall.into());
             }
+            if let Some(expected) = &expected {
+                check_terminal_stop_target(row, expected)?;
+            }
             // A peer changed the view after the caller selected the terminal stop path.
             if row.is_structured() {
                 return Err(LifecycleTargetError::Busy.into());
             }
-            if matches!(row.status, Status::Creating | Status::Deleting) {
+            if row.terminal_handoff.is_some()
+                || matches!(row.status, Status::Creating | Status::Deleting)
+            {
                 return Err(LifecycleTargetError::Busy.into());
             }
-            let generation = row.try_acquire_lifecycle_reservation(
+            Ok(row.try_acquire_lifecycle_reservation(
                 LifecycleOperation::Stop,
                 Instance::LIFECYCLE_RESERVATION_TTL,
                 crate::time::Timestamp::now(),
-            )?;
-            if row.status == Status::Stopped {
-                row.release_lifecycle_reservation_if_owned(LifecycleOperation::Stop, generation);
-                return Ok(None);
-            }
-            Ok(Some(generation))
+            )?)
         });
         (storage, lifecycle, reload, transition, result)
     })
@@ -2138,34 +2138,32 @@ async fn stop_with_commit(
     drop(publication);
     drop(transition);
     drop(reload);
-    let Some(generation) = generation else {
-        return Ok(());
+    let (instance, shared_tmux_suffix) = {
+        let rows = state.instances.read().await;
+        let instance = rows
+            .iter()
+            .find(|row| {
+                row.id == id
+                    && row.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation)
+            })
+            .cloned()
+            .ok_or_else(crate::server::api::session_gone_after_persist)?;
+        let prefix = crate::cli::truncate_id(id, 8);
+        let shared = rows
+            .iter()
+            .any(|row| row.id != id && crate::cli::truncate_id(&row.id, 8) == prefix);
+        (instance, shared)
     };
-    let instance = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == id)
-        .cloned()
-        .ok_or_else(crate::server::api::session_gone_after_persist)?;
 
-    let (effect, pi_update) = match tokio::task::spawn_blocking(move || {
-        let result = instance.stop_resources_locked();
-        let pi = if result.is_ok() {
-            instance.read_pi_sidecar_update()
-        } else {
-            None
-        };
-        (result, pi)
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(error) => (Err(error.into()), None),
-    };
-    let stopped = effect.is_ok();
-    let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let effect_state = Arc::clone(state);
+    let effect_profile = profile.clone();
+    let (storage, lifecycle, effect, panes) = tokio::task::spawn_blocking(move || {
+        let effect = crate::server::session_store::NativeSessionStore::open(
+            effect_state,
+            &effect_profile,
+            None,
+        )
+        .and_then(|store| instance.stop_resources_locked(&store, shared_tmux_suffix));
         let panes = match crate::tmux::batch_pane_metadata() {
             Ok(panes) => Some(panes),
             Err(error) => {
@@ -2173,30 +2171,25 @@ async fn stop_with_commit(
                 None
             }
         };
-        Ok((storage, lifecycle, panes))
+        (storage, lifecycle, effect, panes)
     })
     .await
-    .map_err(anyhow::Error::from)
-    .and_then(|result| result);
+    .map_err(|error| {
+        tracing::warn!(target: "http.api.sessions", %error, "stop resource task failed");
+        terminal_stop_unconfirmed()
+    })?;
+    let stopped = effect.is_ok();
     let reload = state.session_service.disk_reload_guard().await;
-    let (storage, lifecycle, panes) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let publication = state.publication.write().await;
-            return adopt_lifecycle_commit(state, profile, id, Err(error), &reload, &publication)
-                .await;
-        }
-    };
     let (storage, lifecycle, panes, reload, transition) = tokio::task::spawn_blocking(move || {
         let transition = storage.acquire_write_transition()?;
         Ok::<_, anyhow::Error>((storage, lifecycle, panes, reload, transition))
     })
     .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    .map_err(|_| terminal_stop_unconfirmed())?
+    .map_err(|_| terminal_stop_unconfirmed())?;
     let publication = state.publication.write().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        return Err(terminal_stop_unconfirmed());
     }
     let commit_id = id.to_owned();
     let finished = tokio::task::spawn_blocking(move || {
@@ -2216,29 +2209,23 @@ async fn stop_with_commit(
             ) {
                 return Err(LifecycleTargetError::Busy.into());
             }
-            if let Some(pi) = pi_update {
-                pi.apply(row);
-            }
-            if !stopped {
+            if stopped {
+                row.last_error.clear();
+            } else {
                 row.last_error.set("Failed to stop session resources");
             }
             Ok(())
         });
-        Ok::<_, anyhow::Error>(((storage, lifecycle, reload, transition), result))
+        ((storage, lifecycle, reload, transition), result)
     })
     .await;
-    let (prepared, result) = match finished {
-        Ok(Ok(finished)) => finished,
-        Ok(Err(error)) => {
-            tracing::warn!(target: "http.api.sessions", %error, "stop finalization failed");
-            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
-        }
-        Err(error) => {
-            tracing::warn!(target: "http.api.sessions", %error, "stop finalization task failed");
-            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
-        }
-    };
-    adopt_lifecycle_commit(state, profile, id, result, &prepared.2, &publication).await?;
+    let (prepared, result) = finished.map_err(|error| {
+        tracing::warn!(target: "http.api.sessions", %error, "stop finalization task failed");
+        terminal_stop_unconfirmed()
+    })?;
+    adopt_lifecycle_commit(state, profile, id, result, &prepared.2, &publication)
+        .await
+        .map_err(|_| terminal_stop_unconfirmed())?;
     {
         let metadata = state.canonical_metadata.read().await;
         let mut rows = state.instances.write().await;
@@ -2264,22 +2251,41 @@ async fn stop_with_commit(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     drop(publication);
-    drop(prepared);
-    drop(title);
-    if let Err(error) = effect {
-        tracing::warn!(target: "http.api.sessions", session = %id, "stop resources failed: {error}");
-        return Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "stop_failed",
+    let (_, lifecycle, reload, transition) = prepared;
+    drop(transition);
+    drop(reload);
+    let outcome = effect.map_err(|error| {
+        tracing::warn!(target: "http.api.sessions", session = %id, "stop resources failed: {error:#}");
+        crate::server::api::api_error_with_code_header(
+            ApiErrorCode::StopFailed,
             "Failed to stop session resources",
-        ));
-    }
+        )
+    })?;
     let cleanup_id = id.to_owned();
-    tokio::task::spawn_blocking(move || crate::hooks::cleanup_hook_status_dir(&cleanup_id))
-        .await.map_err(|error| {
-            tracing::warn!(target: "http.api.sessions", session = %id, "stop cleanup failed: {error}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        })?;
+    tokio::task::spawn_blocking(move || {
+        let _guards = (title, lifecycle);
+        crate::hooks::cleanup_hook_status_dir(&cleanup_id);
+    })
+    .await
+    .map_err(|error| {
+        tracing::warn!(target: "http.api.sessions", session = %id, "stop cleanup failed: {error}");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })?;
+    Ok(outcome)
+}
+
+fn terminal_stop_unconfirmed() -> axum::response::Response {
+    crate::server::api::api_error_with_code_header(
+        ApiErrorCode::OutcomeUnconfirmed,
+        "Stop may have taken effect, but the final state is unconfirmed. Check canonical state before retrying.",
+    )
+}
+
+fn check_terminal_stop_target(row: &Instance, expected: &StopTerminalBody) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !row.is_structured() && row.source_profile == expected.expected_profile,
+        LifecycleTargetError::TerminalStopStale
+    );
     Ok(())
 }
 
@@ -2301,6 +2307,35 @@ pub async fn stop_session(
         Ok(condition) => condition,
         Err(response) => return response,
     };
+    stop_session_request(state, id, condition.if_turn_seq, None).await
+}
+
+pub async fn stop_terminal_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(expected): Json<StopTerminalBody>,
+) -> axum::response::Response {
+    if let Some(response) = crate::server::api::read_only_block(&state)
+        .or_else(|| crate::server::api::cityhall_block(&state))
+    {
+        return response;
+    }
+    if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "A runtime epoch is required to stop the selected Terminal session",
+        );
+    }
+    stop_session_request(state, id, None, Some(expected)).await
+}
+
+async fn stop_session_request(
+    state: Arc<AppState>,
+    id: String,
+    if_turn_seq: Option<u64>,
+    terminal: Option<StopTerminalBody>,
+) -> axum::response::Response {
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -2314,37 +2349,53 @@ pub async fn stop_session(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.lock().await;
-    let (profile, view) = {
+    let (profile, structured) = {
         let rows = state.instances.read().await;
         let Some(row) = rows.iter().find(|row| row.id == id) else {
             return crate::server::api::session_not_found();
         };
-        let view = if row.is_structured() {
-            "structured"
-        } else {
-            "terminal"
-        };
-        (row.source_profile.clone(), view)
+        if let Some(expected) = &terminal {
+            if let Err(error) = check_terminal_stop_target(row, expected) {
+                return lifecycle_rejection(&state, &error).expect("known terminal stop refusal");
+            }
+        }
+        (row.source_profile.clone(), row.is_structured())
     };
-    let stop_claim = match crate::server::api::acp::claim_turn_for_stop(
-        &state,
-        &id,
-        condition.if_turn_seq,
-    )
-    .await
-    {
-        Ok(claim) => claim,
+    let stop_claim =
+        match crate::server::api::acp::claim_turn_for_stop(&state, &id, if_turn_seq).await {
+            Ok(claim) => claim,
+            Err(response) => return response,
+        };
+    let guarded = terminal.is_some();
+    let result = if structured {
+        stop_structured_with_commit(&state, profile.clone(), &id, stop_claim.probe())
+            .await
+            .map(|()| None)
+    } else {
+        stop_terminal_with_commit(&state, profile.clone(), &id, terminal)
+            .await
+            .map(Some)
+    };
+    let outcome = match result {
+        Ok(outcome) => outcome,
         Err(response) => return response,
     };
-    if let Err(response) = stop_with_commit(&state, profile.clone(), &id, stop_claim.probe()).await
-    {
-        return response;
-    }
     stop_claim.keep();
+    let view = if structured { "structured" } else { "terminal" };
     tracing::info!(target: "session.stop", session = %id, %profile, view, "session stopped");
     drop(guard);
     drop(submission);
     drop(namespace);
+    if let Some(outcome) = outcome.filter(|_| guarded) {
+        return match state.runtime.publish(&state).await {
+            Ok(snapshot)
+                if snapshot.value.contents.health == crate::daemon::RuntimeHealth::Healthy =>
+            {
+                crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(outcome))
+            }
+            _ => terminal_stop_unconfirmed(),
+        };
+    }
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 

@@ -1,21 +1,6 @@
 //! Tearing a session down.
 
 use super::*;
-pub(crate) struct PiSidecarUpdate {
-    session_id: Option<String>,
-    path: Option<String>,
-}
-
-impl PiSidecarUpdate {
-    pub(crate) fn apply(self, instance: &mut Instance) {
-        if let Some(id) = self.session_id {
-            instance.agent_session_id = Some(id);
-        }
-        if let Some(path) = self.path {
-            instance.pi_session_path = Some(path);
-        }
-    }
-}
 
 fn combine_teardown_results(pane: Result<()>, native: Result<()>) -> Result<()> {
     match (pane, native) {
@@ -130,28 +115,6 @@ impl Instance {
         } else {
             None
         }
-    }
-
-    pub(crate) fn read_pi_sidecar_update(&self) -> Option<PiSidecarUpdate> {
-        if !self.uses_pi_session_sidecar() {
-            return None;
-        }
-        let observation = self.pi_published_conversation(true)?;
-        let published = observation.sid;
-        let path = observation.pi_session_path;
-        if self.agent_session_id.as_deref() == Some(published.as_str()) {
-            if path.is_none() || path == self.pi_session_path {
-                return None;
-            }
-            return Some(PiSidecarUpdate {
-                session_id: None,
-                path,
-            });
-        }
-        Some(PiSidecarUpdate {
-            session_id: Some(published),
-            path,
-        })
     }
 
     pub(super) fn kill_clean_locked(&self) -> Result<()> {
@@ -478,23 +441,128 @@ impl Instance {
         }
     }
 
-    pub(crate) fn stop_resources_locked(&self) -> Result<()> {
-        self.kill_locked()?;
-        self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())
+    pub(crate) fn stop_resources_locked(
+        &self,
+        storage: &dyn crate::session::SessionStore,
+        shared_tmux_suffix: bool,
+    ) -> Result<crate::daemon::StopTerminalOutcome> {
+        use crate::daemon::StopTerminalOutcome;
+
+        let pane = crate::tmux::agent_session_to_stop(&self.id, &self.title, shared_tmux_suffix)?;
+        let container = self.running_stop_container()?;
+        self.capture_poller.stop();
+        let prime = self.prime_runtime();
+        let mut retired_prime = false;
+        if let Some(runtime) = prime.filter(|runtime| runtime.verify_stopped().is_ok()) {
+            retired_prime = match &runtime.container {
+                Some(guest) => !guest.transport.container_running(&guest.id)?,
+                None => match std::fs::symlink_metadata(&runtime.directory) {
+                    Ok(_) => false,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(error) => return Err(error.into()),
+                },
+            };
+        }
+        let mut flush_failed = !retired_prime && self.flush_before_stop(storage)?;
+        let native = prime.filter(|_| !retired_prime);
+        combine_teardown_results(
+            pane.as_ref().map_or(Ok(()), |pane| pane.kill()),
+            native.map_or(Ok(()), |runtime| runtime.cleanup()),
+        )?;
+        if pane.is_some() && self.uses_pi_session_sidecar() {
+            // Pi may publish its final path while the pane exits.
+            if let Some(outcome) = self.flush_published_conversation(storage) {
+                flush_failed = matches!(outcome, SidWrite::Failed | SidWrite::Skipped);
+            }
+        }
+        let retired_scope = self.release_scope_with_effect()?;
+        let outcome = if let Some((runtime, id)) = container {
+            runtime.stop_container(id)?;
+            anyhow::ensure!(
+                !runtime.container_running(id)?,
+                "Sandbox container is still running"
+            );
+            StopTerminalOutcome::StoppedWithContainer
+        } else if pane.is_some()
+            || native.is_some()
+            || retired_scope
+            || self.status != Status::Stopped
+        {
+            StopTerminalOutcome::Stopped
+        } else {
+            StopTerminalOutcome::AlreadyStopped
+        };
+        anyhow::ensure!(
+            !flush_failed,
+            "could not persist final conversation publication; hook evidence retained"
+        );
+        Ok(outcome)
+    }
+
+    fn running_stop_container(
+        &self,
+    ) -> Result<Option<(&crate::containers::RuntimeExecutionSnapshot, &str)>> {
+        let Some(info) = self.sandbox_info.as_ref().filter(|info| info.enabled) else {
+            return Ok(None);
+        };
+        let recorded = info.container_id.as_deref();
+        let launch = match &self.active_execution {
+            Some(active) => active.container.as_ref(),
+            None => self.sandbox_launch.as_ref().map(|launch| &launch.container),
+        };
+        let (runtime, id) = match (&self.sandbox_pin, launch, recorded) {
+            (Some(pin), _, Some(id)) if pin.container_id == id => (&pin.runtime, id),
+            (None, Some(launch), recorded) if recorded.is_none_or(|id| id == launch.id) => {
+                (&launch.runtime, launch.id.as_str())
+            }
+            (None, None, None) => {
+                let container = crate::containers::DockerContainer::from_session_id(&self.id);
+                anyhow::ensure!(
+                    !container.exists()?,
+                    "Sandbox container ownership is unresolved"
+                );
+                return Ok(None);
+            }
+            _ => anyhow::bail!("Sandbox container identity is unresolved"),
+        };
+        if let Some(launch) = launch {
+            anyhow::ensure!(
+                launch.id == id
+                    && launch.runtime.kind == runtime.kind
+                    && launch.runtime.endpoint == runtime.endpoint,
+                "Sandbox launch and pinned container disagree"
+            );
+        }
+        Ok(runtime.container_running(id)?.then_some((runtime, id)))
+    }
+
+    fn flush_before_stop(&self, storage: &dyn crate::session::SessionStore) -> Result<bool> {
+        let failed = matches!(
+            self.flush_published_conversation(storage),
+            Some(SidWrite::Failed | SidWrite::Skipped)
+        );
+        anyhow::ensure!(
+            self.prime_runtime().is_none() || !failed,
+            "could not persist final conversation publication; native evidence retained"
+        );
+        Ok(failed)
     }
 
     /// Stops the session's scope, sweeping processes that escaped the pane.
     /// Structured sessions are released by the ACP teardown.
     pub(crate) fn release_scope(&self) -> Result<()> {
+        self.release_scope_with_effect().map(drop)
+    }
+
+    fn release_scope_with_effect(&self) -> Result<bool> {
         if self.is_structured() {
-            return Ok(());
+            return Ok(false);
         }
         let scopes = crate::process::systemd::resolve_unknown_scopes(
             &self.id,
             self.terminal_scopes.as_deref(),
         )?;
-        crate::process::systemd::retire_scopes(&self.id, &scopes)
+        crate::process::systemd::retire_scopes_with_effect(&self.id, &scopes)
     }
 
     /// Stop the session and its sandbox container under the same lifecycle
@@ -529,32 +597,18 @@ impl Instance {
                 current.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation),
                 "Session changed during stop; resources retained"
             );
-            let flushed = current.flush_published_conversation(&storage);
-            if current.prime_runtime().is_some()
-                && matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped))
-            {
-                anyhow::bail!(
-                    "could not persist final conversation publication; native evidence retained"
-                );
-            }
+            let flush_failed = current.flush_before_stop(&storage)?;
             current.kill_locked()?;
             current.release_scope()?;
-            let container_result = crate::session::worktree_edit::stop_sandbox_container(
+            crate::session::worktree_edit::stop_sandbox_container(
                 &current.id,
                 current.is_sandboxed(),
+            )?;
+            anyhow::ensure!(
+                !flush_failed,
+                "could not persist final conversation publication; hook evidence retained"
             );
-            match flushed {
-                Some(SidWrite::PinnedForeign) | Some(SidWrite::OwnershipConflict) => {
-                    container_result
-                }
-                Some(SidWrite::Applied) | None => container_result,
-                Some(SidWrite::Failed) | Some(SidWrite::Skipped) => {
-                    container_result?;
-                    anyhow::bail!(
-                        "could not persist final conversation publication; hook evidence retained"
-                    )
-                }
-            }
+            Ok(())
         })();
         match teardown {
             Ok(()) => {
@@ -587,8 +641,146 @@ impl Instance {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+
+    async fn stop_fixture_through_daemon(instance: &Instance) -> axum::http::StatusCode {
+        use axum::{
+            extract::{Path, State},
+            response::IntoResponse,
+        };
+
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        crate::server::api::stop_session(
+            State(state),
+            Path(instance.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response()
+        .status()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn terminal_stop_only_stops_the_pinned_container_and_checks_that_it_stopped() {
+        use crate::daemon::StopTerminalOutcome;
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let storage = crate::session::Storage::new_unwatched("sandbox-stop").unwrap();
+        let program = home.path().join("runtime");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+case "$*" in
+    'container inspect -f {{.State.Running}} pinned-id') cat state ;;
+    'logs pinned-id') echo 'Error: container not found: pinned-id' >&2; exit 1 ;;
+    'inspect pinned-id') echo '[]' ;;
+    'stop pinned-id')
+        echo "$*" >> calls
+        if [ ! -f keep-running ]; then echo false > state; fi
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut row = Instance::new("sandbox stop", home.path().to_str().unwrap());
+        row.status = Status::Stopped;
+        let mut info = super::super::test_helpers::test_sandbox("current-name", None);
+        info.container_id = Some("pinned-id".into());
+        row.sandbox_info = Some(info);
+        row.sandbox_pin = Some(crate::session::SandboxPin {
+            runtime: crate::containers::RuntimeExecutionSnapshot {
+                kind: crate::session::ContainerRuntimeName::Docker,
+                program,
+                cwd: home.path().into(),
+                endpoint: "fixture".into(),
+                local_mounts: true,
+                routing: Vec::new(),
+                global_arguments: Vec::new(),
+            },
+            container_id: "pinned-id".into(),
+        });
+        let state = home.path().join("state");
+        let calls = home.path().join("calls");
+        std::fs::write(&state, "invalid").unwrap();
+        assert!(row.stop_resources_locked(&storage, false).is_err());
+        assert!(!calls.exists(), "an unknown probe cannot authorize stop");
+        std::fs::write(&state, "true").unwrap();
+        assert_eq!(
+            row.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::StoppedWithContainer
+        );
+        assert_eq!(
+            row.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::AlreadyStopped
+        );
+
+        let mut retired = row.clone();
+        let pin = row.sandbox_pin.as_ref().unwrap();
+        let prime = crate::process::prime::PrimeRuntime::new(
+            "/prime-agent".into(),
+            "/workspace/agents".into(),
+            Some(crate::process::prime::PrimeContainer {
+                transport: pin.runtime.clone(),
+                id: pin.container_id.clone(),
+                cwd: "/workspace".into(),
+            }),
+        )
+        .unwrap();
+        std::fs::write(
+            prime.proof_path.as_ref().unwrap(),
+            serde_json::json!({
+                "route": prime.proof_route().unwrap(),
+                "processes": [],
+                "settled": true,
+                "epoch": "retired-guest"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        retired.active_execution = Some(ActiveExecution {
+            launch_id: "retired-prime".into(),
+            binding: crate::session::ExecutionBinding {
+                agent: "prime-agent".into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: "/workspace".into(),
+                cwd_filesystem: "container".into(),
+                filesystem: "container".into(),
+                exported_default_store: None,
+            },
+            capture: Some(CaptureContext::PrimeStatus(prime)),
+            container: None,
+            container_cwd: None,
+        });
+        assert_eq!(
+            retired.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::AlreadyStopped
+        );
+        let mut apple = row.clone();
+        apple.sandbox_pin.as_mut().unwrap().runtime.kind =
+            crate::session::ContainerRuntimeName::AppleContainer;
+        assert_eq!(
+            apple.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::AlreadyStopped
+        );
+
+        std::fs::write(&state, "true").unwrap();
+        std::fs::write(home.path().join("keep-running"), "").unwrap();
+        assert!(row.stop_resources_locked(&storage, false).is_err());
+        row.sandbox_info.as_mut().unwrap().container_id = Some("replacement-id".into());
+        assert!(row.stop_resources_locked(&storage, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            "stop pinned-id\nstop pinned-id\n"
+        );
+    }
 
     /// Every sandboxed restart stops its launch in the container, found by its execution or by
     /// the record a launch with no execution left, also when its pane already died (the relaunch
@@ -971,11 +1163,15 @@ mod tests {
         );
     }
     #[cfg(unix)]
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn prime_stop_flushes_the_owned_root_before_disposal_and_retains_failed_publication_evidence() {
+    async fn prime_stop_flushes_the_owned_root_before_disposal_and_retains_failed_publication_evidence(
+    ) {
         use std::os::unix::fs::PermissionsExt;
-        for conflict in [false, true] {
+        for (daemon, conflict) in [false, true]
+            .into_iter()
+            .flat_map(|daemon| [false, true].map(|conflict| (daemon, conflict)))
+        {
             let temp = tempfile::tempdir().unwrap();
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
             let project = temp.path().join("project");
@@ -1075,9 +1271,20 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            let result = instance.stop();
+            let stopped = if daemon {
+                let expected = if conflict {
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    axum::http::StatusCode::OK
+                };
+                let status = stop_fixture_through_daemon(&instance).await;
+                assert_eq!(status, expected);
+                status == axum::http::StatusCode::OK
+            } else {
+                instance.stop().is_ok()
+            };
             if conflict {
-                assert!(result.is_err());
+                assert!(!stopped);
                 assert!(
                     runtime.directory.exists(),
                     "failed persistence retains its observation route"
@@ -1092,7 +1299,7 @@ mod tests {
                 );
                 runtime.cleanup().unwrap();
             } else {
-                result.unwrap();
+                assert!(stopped);
                 assert!(
                     !runtime.directory.exists(),
                     "the native route is actually disposed"
@@ -1106,6 +1313,12 @@ mod tests {
                 let stored = storage.load().unwrap();
                 assert_eq!(stored[0].agent_session_id.as_deref(), Some(sid.as_str()));
                 assert_eq!(stored[0].status, Status::Stopped);
+                if daemon {
+                    assert_eq!(
+                        stored[0].stop_resources_locked(&storage, false).unwrap(),
+                        crate::daemon::StopTerminalOutcome::AlreadyStopped
+                    );
+                }
             }
         }
     }
@@ -1192,9 +1405,9 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn failed_stop_publication_keeps_hook_evidence() {
+    async fn failed_stop_publication_keeps_hook_evidence() {
         let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -1254,6 +1467,14 @@ mod tests {
             .unwrap();
         crate::hooks::write_session_id_via_guard(&inst.id, sid, Some(&launch)).unwrap();
         assert!(sidecar.exists());
+        assert_eq!(
+            stop_fixture_through_daemon(&inst).await,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(
+            sidecar.exists(),
+            "Daemon stop must retain recovery evidence"
+        );
         assert!(inst.stop().is_err());
         assert!(sidecar.exists(), "stop must retain recovery evidence");
         assert_eq!(
