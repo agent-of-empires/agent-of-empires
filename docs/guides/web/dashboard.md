@@ -47,7 +47,7 @@ Editing is off by default. Enable **Settings > Panels > Edit project text files*
 The **New session** wizard asks where and with what the session runs. Two labelled rows, **Project** and **Agent**, lead the form; each opens its details in a panel, and **Cmd/Ctrl+Enter** launches:
 
 - **Project**: pick the working directory from the Recent tab or browse for one. **Scratch** starts in a new folder that is deleted with the session, in one click. The Recent tab lists your registered Projects under a "Projects" section above the directories of your recent sessions. The recent list keeps a project around after its last session is deleted, so you can quickly start there again; entries whose directory no longer exists are dropped.
-- **Agent**: the tool, plus instructions, command override, and extra args.
+- **Agent**: the tool, plus instructions, command override, and extra args. The bundled `aoe-agent` is listed once it can run and the Profile doesn't turn Structured view off; it runs only in Structured view.
 
 A session that opens in the Structured view also offers an optional **First message** under those rows, sent as its first turn; leave it empty to start idle. **Enter** adds a line. A Terminal view session has no First message, since an agent's startup prompts can swallow typed text: you type the first task once it starts. Switching to Terminal view, or to an agent without a Structured view, hides the field and sends nothing; switching back restores what you typed. With a project chosen, the First message has focus; otherwise the **Project** row does.
 

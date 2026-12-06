@@ -3467,6 +3467,25 @@ describe("SessionWizard More options", () => {
     expect(payload()).toMatchObject({ yolo_mode: true, group: "work" });
   });
 
+  it("folded, the bundled agent chosen after Terminal view reads and launches as Structured", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("aoe-agent", { structured_only: true })]);
+    renderWizard();
+    fireEvent.click(toggle());
+    fireEvent.click(await screen.findByRole("radio", { name: "Terminal view" }));
+    fireEvent.click(toggle());
+    expect(toggle().textContent).toContain("terminal view");
+    expect(screen.queryByLabelText("First message")).toBeNull();
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.click(screen.getByRole("button", { name: /^aoe-agent/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByLabelText("First message")).not.toBeNull());
+    expect(toggle().textContent).not.toContain("terminal view");
+    fireEvent.change(screen.getByLabelText("First message"), { target: { value: "hello" } });
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(payload()).toMatchObject({ tool: "aoe-agent", view: "structured", initial_prompt: "hello" });
+  });
+
   it.each([
     [[], false],
     [
