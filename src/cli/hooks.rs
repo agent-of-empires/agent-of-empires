@@ -72,7 +72,7 @@ fn collect_disclosures<'a>(
     config: &crate::session::config::Config,
     tool_names: Vec<&'a str>,
 ) -> (Vec<(&'a str, HostHookDisclosure)>, Vec<&'a str>) {
-    let status_hooks = config.session.agent_status_hooks;
+    let agent_hooks = config.session.agent_hooks;
     let mut unresolved: Vec<&str> = Vec::new();
     let disclosures = tool_names
         .into_iter()
@@ -80,7 +80,7 @@ fn collect_disclosures<'a>(
             let command = config.session.launch_command_for(tool_name);
             let describe = |agent: &crate::agents::AgentDef| {
                 let mut disclosure = host_hook_disclosure(tool_name, agent, config);
-                if !crate::agents::hook_install_required(agent, status_hooks) {
+                if !crate::agents::hook_install_required(agent, agent_hooks) {
                     disclosure.settings_paths.clear();
                     disclosure.extra_settings_paths.clear();
                     disclosure.hook_commands.clear();
@@ -119,22 +119,22 @@ fn print_disclosure(profile: &str) {
 
     let (disclosures, unresolved) = collect_disclosures(&config, tool_names);
 
-    let status_hooks_active = disclosures
+    let reports_status = disclosures
         .iter()
-        .any(|(_, disclosure)| disclosure.status_hooks_enabled);
+        .any(|(_, disclosure)| disclosure.reports_status);
     let hooks_installed = disclosures
         .iter()
         .any(|(_, disclosure)| !disclosure.settings_paths.is_empty());
     if !hooks_installed {
         println!("No agent under this profile installs hooks, so there is nothing to");
         println!("approve.");
-    } else if status_hooks_active {
-        println!("AoE installs agent hooks into each agent's own config. The status");
-        println!("hooks detect session status (running/waiting/idle); the identity hooks");
+    } else if reports_status {
+        println!("AoE installs agent hooks into each agent's own config. Some hooks");
+        println!("detect session status (running/waiting/idle); the identity hooks");
         println!("record the conversation id native resume needs.");
     } else {
-        println!("No status hook survives this profile, so AoE installs only the");
-        println!("identity hooks native resume needs.");
+        println!("No hook that detects session status survives this profile, so AoE");
+        println!("installs only the identity hooks native resume needs.");
     }
     println!();
     println!("Profile: {profile}");
@@ -210,7 +210,7 @@ fn print_disclosure(profile: &str) {
             }
         }
     }
-    if status_hooks_active {
+    if reports_status {
         println!();
         println!("A status event writes under the session's own directory, named by");
         println!(
@@ -238,7 +238,7 @@ fn print_disclosure(profile: &str) {
     {
         println!();
         println!("Codex may ask you to review and trust these hooks in /hooks.");
-        if status_hooks_active {
+        if reports_status {
             println!("Until then, AoE falls back to pane-based status detection.");
         }
     }

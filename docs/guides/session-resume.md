@@ -65,7 +65,7 @@ After a failure, later probes of that executable use the longer retry timeout.
 On Linux, if a running AoE's executable was replaced in place, the managed launch resolves the installed replacement.
 AoE and its installed helper must implement the same payload contract; restart AoE if an upgrade changes that contract.
 
-Disabling `agent_status_hooks` removes status writers only; identity hooks declared for native resume stay installed.
+Disabling `agent_hooks` removes status writers only; identity hooks declared for native resume stay installed.
 
 **Prime Agent 0.10.x** uses the native daemon API, not a JavaScript extension. Managed launches accept native model, provider, thinking, autonomous, and resource options while refusing selectors that replace AoE’s session or daemon namespace. Interactive sandbox capture requires one attached depth-zero root and corroborates its UUID, working directory, and transcript header; RLM children, sibling roots, and a recent file alone are not evidence. A confirmed empty root starts fresh rather than resuming an older conversation. Print capture accepts only a single eligible root transcript in the bound store. Keep `--session-dir` inside the writable managed agent store, with bounded regular settings files; symlinked settings are refused. Automatic identity capture remains sandbox-only; host terminal sessions receive native activity detection.
 
