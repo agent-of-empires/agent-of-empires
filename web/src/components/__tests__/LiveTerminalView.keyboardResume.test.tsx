@@ -404,8 +404,8 @@ describe("LiveTerminalView typing bar", () => {
   });
 });
 
-/** A one-screen frame whose cursor sits at the end of `row`, the last line; `wrapAt` soft-wraps `row` there. */
-/** `row` may hold hard rows split by "\n"; `wrapAt` soft-wraps a single row. */
+/** A one-screen frame whose cursor sits at the end of `row`, the last line. `row` may hold hard rows split by "\n";
+ *  `wrapAt` soft-wraps a single row there. */
 function frameAt(row: string, cursor = true, wrapAt?: number): LiveFrame {
   const lines = ["$ ssh build-01", ...(wrapAt ? [row.slice(0, wrapAt), row.slice(wrapAt)] : row.split("\n"))];
   return {
@@ -520,13 +520,33 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
         undefined,
         "echo password:",
       ],
+      // A password typed ahead under a pasted command must stay hidden; these come first, since the table stops at its
+      // first failure.
+      [
+        "a password typed ahead under a pasted command, ending like the prompt",
+        "$ ",
+        "sudo ls\nword:",
+        "$ sudo ls\n[sudo] Password:",
+        undefined,
+        "Hidden while a password is typed",
+      ],
+      [
+        "a password typed ahead under a pasted command, equal to the whole prompt",
+        "$ ",
+        "su\nPassword:",
+        "$ su\nPassword:",
+        undefined,
+        "Hidden while a password is typed",
+      ],
+      // A pasted line the shell shows on a row of its own draws the same frame as a password prompt under a pasted
+      // command ("$ ls" / "echo password:" against "$ su" / "Password:"), so it masks.
       [
         "a hard-newline paste whose last line ends in password:",
         "$ ",
         "ls\necho password:",
         "$ ls\necho password:",
         undefined,
-        "2 lines · echo password:",
+        "Hidden while a password is typed",
       ],
       [
         "a hard-newline paste after a continuation prompt",
@@ -534,7 +554,7 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
         "ls\necho password:",
         "$ ls\n> echo password:",
         undefined,
-        "2 lines · echo password:",
+        "Hidden while a password is typed",
       ],
       [
         "a real prompt under a pasted command, with text pasted after it",
