@@ -1198,6 +1198,9 @@ pub(crate) fn reset_sandbox_container(
             info.container_id.as_deref() == Some(pin.container_id.as_str()),
             "sandbox pin does not match the recorded container"
         );
+        if pin.runtime.container_running(&pin.container_id)? {
+            pin.runtime.stop_container(&pin.container_id)?;
+        }
         let removed =
             pin.runtime
                 .release_stopped_slot(&info.container_name, &pin.container_id, true)?;
@@ -1350,6 +1353,90 @@ mod tests {
             reset_sandbox_container(&storage, "no-such-session", false).is_ok(),
             "an unsandboxed session must not touch the container runtime"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_reset_stops_the_running_pin_before_removal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let storage = Storage::new_unwatched("attach-pin").unwrap();
+        let runtime = home.path().join("runtime");
+        std::fs::write(
+            &runtime,
+            r#"#!/bin/sh
+case "$*" in
+    'container inspect -f {{.State.Running}} pinned-id') cat state ;;
+    'stop pinned-id') echo false > state; echo stop >> effects ;;
+    'container inspect -f {{.Id}} slot') echo pinned-id ;;
+    'rm -v pinned-id')
+        [ "$(cat state)" = false ] || exit 3
+        [ ! -f refuse-removal ] || exit 4
+        touch removed; echo remove >> effects ;;
+    'container inspect pinned-id')
+        [ ! -f removed ] || { echo 'Error: No such container: pinned-id' >&2; exit 1; } ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut row = Instance::new("running sandbox", home.path().to_str().unwrap());
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: Some("pinned-id".into()),
+            image: "fixture".into(),
+            container_name: "slot".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        row.sandbox_pin = Some(crate::session::SandboxPin {
+            runtime: crate::containers::RuntimeExecutionSnapshot {
+                kind: crate::session::ContainerRuntimeName::Docker,
+                program: runtime,
+                cwd: home.path().into(),
+                endpoint: "fixture".into(),
+                local_mounts: true,
+                routing: Vec::new(),
+                global_arguments: Vec::new(),
+            },
+            container_id: "pinned-id".into(),
+        });
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let refusal = home.path().join("refuse-removal");
+        std::fs::write(home.path().join("state"), "true\n").unwrap();
+        std::fs::write(&refusal, "").unwrap();
+        assert!(reset_sandbox_container(&storage, &row.id, true).is_err());
+        let saved = storage.load().unwrap().remove(0);
+        assert_eq!(saved.sandbox_pin, row.sandbox_pin);
+        assert_eq!(
+            saved.sandbox_info.unwrap().container_id.as_deref(),
+            Some("pinned-id")
+        );
+
+        std::fs::remove_file(refusal).unwrap();
+        reset_sandbox_container(&storage, &row.id, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("effects")).unwrap(),
+            "stop\nremove\n"
+        );
+        let saved = storage.load().unwrap().remove(0);
+        assert!(saved.sandbox_pin.is_none());
+        assert_eq!(saved.sandbox_info.unwrap().container_id, None);
     }
 
     fn git_in(dir: &Path, args: &[&str]) {

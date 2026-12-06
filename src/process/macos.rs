@@ -2399,7 +2399,7 @@ pub(super) fn runner_group_identities(
 
 pub(super) fn terminal_session_identities(
     session: u32,
-) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
+) -> anyhow::Result<Option<Vec<super::PrimeProcessIdentity>>> {
     let mut command = Command::new("ps");
     command.args(["-A", "-o", "pid=,stat="]);
     let output = crate::session::capture::run_with_complete_stdout(
@@ -2417,17 +2417,18 @@ pub(super) fn terminal_session_identities(
             .context("missing process state")?
             .starts_with('Z');
         if !zombie && super::process_session_id(pid)? == Some(session) {
-            let start_id =
-                process_start_id(pid)?.context("terminal session member exited during census")?;
-            anyhow::ensure!(
-                super::process_session_id(pid)? == Some(session)
-                    && process_start_id(pid)?.as_ref() == Some(&start_id),
-                "terminal session membership changed during census"
-            );
+            let Some(start_id) = process_start_id(pid)? else {
+                return Ok(None);
+            };
+            if super::process_session_id(pid)? != Some(session)
+                || process_start_id(pid)?.as_ref() != Some(&start_id)
+            {
+                return Ok(None);
+            }
             identities.push(super::PrimeProcessIdentity { pid, start_id });
         }
     }
-    Ok(identities)
+    Ok(Some(identities))
 }
 
 pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {

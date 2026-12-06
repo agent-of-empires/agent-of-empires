@@ -535,7 +535,9 @@ impl Instance {
                 let container = crate::containers::DockerContainer::from_session_id(&self.id);
                 let runtime =
                     crate::containers::RuntimeExecutionSnapshot::capture(container.runtime())?;
-                runtime.verify_container_id(id)?;
+                if !runtime.verify_container_id(id)? {
+                    return Ok(None);
+                }
                 (Cow::Owned(runtime), id)
             }
             (None, None, None) => {
@@ -715,6 +717,10 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _socket = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_TMUX_SOCKET",
+            home.path().join("tmux.sock"),
+        )]);
         let storage = crate::session::Storage::new_unwatched("sandbox-stop").unwrap();
         let program = home.path().join("runtime");
         std::fs::write(
@@ -722,14 +728,16 @@ mod tests {
             r#"#!/bin/sh
 cd -- "$(dirname -- "$0")" || exit 2
 case "$*" in
-    'container inspect -f {{.State.Running}} pinned-id' | 'container inspect pinned-id')
+    'container inspect -f {{.State.Running}} pinned-id' | 'container inspect pinned-id' | 'container inspect -f {{.Id}} pinned-id')
         if [ -f absent ]; then
             echo 'Error: No such container: pinned-id' >&2
             exit 1
         fi
-        if [ "$2" = inspect ] && [ "$3" = -f ]; then cat state; fi
+        case "$3 $4" in
+            '-f {{.State.Running}}') cat state ;;
+            '-f {{.Id}}') cat observed-id ;;
+        esac
         ;;
-    'container inspect -f {{.Id}} pinned-id') cat observed-id ;;
     'logs pinned-id') echo 'Error: container not found: pinned-id' >&2; exit 1 ;;
     'inspect pinned-id') echo '[]' ;;
     'stop pinned-id')
@@ -874,6 +882,28 @@ esac
         assert_eq!(
             row.stop_resources_locked(&storage, false).unwrap(),
             StopTerminalOutcome::StoppedWithContainer
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "stop pinned-id\nstop pinned-id\nstop pinned-id\n"
+        );
+
+        std::fs::write(home.path().join("absent"), "").unwrap();
+        let pane = row.tmux_session().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
+        pane.create(
+            home.path().to_str().unwrap(),
+            Some("exec sleep 60"),
+            "default",
+        )
+        .unwrap();
+        assert_eq!(
+            row.stop_resources_locked(&storage, false).unwrap(),
+            StopTerminalOutcome::Stopped
+        );
+        assert_eq!(
+            crate::tmux::utils::probe_pane(pane.name()),
+            crate::tmux::utils::PaneProbe::Missing
         );
         assert_eq!(
             std::fs::read_to_string(calls).unwrap(),

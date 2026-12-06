@@ -160,15 +160,21 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
-    pub(crate) fn verify_container_id(&self, id: &str) -> anyhow::Result<()> {
-        let observed = self
-            .runtime()
-            .inspect_container_id_with_command(id, &mut self.command(&[]))?;
+    pub(crate) fn verify_container_id(&self, id: &str) -> anyhow::Result<bool> {
+        let runtime = self.runtime();
+        if runtime.kind == RuntimeKind::AppleContainer && !self.container_exists(id)? {
+            return Ok(false);
+        }
+        let observed = match runtime.inspect_container_id_with_command(id, &mut self.command(&[])) {
+            Ok(observed) => observed,
+            Err(super::error::DockerError::ContainerNotFound(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         anyhow::ensure!(
             observed == id,
             "sandbox container ID does not match the recorded ID"
         );
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {

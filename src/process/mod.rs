@@ -2124,7 +2124,13 @@ impl CapturedProcessTree {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
         let identities = platform::terminal_session_identities(sid)?;
+        #[cfg(target_os = "macos")]
+        let Some(identities) = platform::terminal_session_identities(sid)?
+        else {
+            return Ok((false, false));
+        };
         let Some(index) = anchor else {
             return Ok((identities.is_empty(), false));
         };
