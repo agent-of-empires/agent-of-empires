@@ -2806,7 +2806,8 @@ export async function createSession(body: CreateSessionRequest): Promise<{
 export const CREATE_OUTCOME_UNKNOWN = "create_outcome_unknown";
 
 /** Progress of an in-flight create sent with `key`; null once it has finished, or before it
- *  is registered. `untilNamed` holds the answer until the Daemon names the Session. */
+ *  is registered. `untilNamed` holds the answer until the Daemon names the Session, for at
+ *  most 10s: an answer without `session_id` means ask again. */
 export async function fetchCreateProgress(
   key: string,
   untilNamed = false,
