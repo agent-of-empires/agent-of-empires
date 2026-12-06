@@ -127,7 +127,7 @@ fn cli_mcp_config_entry_connects_to_the_daemon() {
 fn cli_mcp_config_guides_when_no_daemon_or_setting_is_off() {
     let mut h = TuiTestHarness::new("mcp_config_guidance");
     let stderr = h.run_cli_err(&["mcp", "config"]);
-    assert!(stderr.contains("aoe serve --daemon"), "{stderr}");
+    assert!(stderr.contains("Start one with: aoe serve"), "{stderr}");
 
     h.stop_daemon_on_drop();
     let port = h.start_daemon();
@@ -323,10 +323,10 @@ fn configured_services_survive_tui_autostart() {
         h.kill_tui();
         h.run_cli_ok(&["serve", "--stop"]);
 
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         h.run_cli_ok(&["serve", "--restart"]);
         assert!(h.run_cli_err(&["mcp", "config"]).contains("core-only"));
-        h.run_cli_ok(&["serve", "--daemon"]);
+        h.run_cli_ok(&["serve"]);
         if enabled {
             assert_mcp_connects(&h);
         } else {
@@ -477,14 +477,14 @@ fn configured_autostart_reports_tcp_bind_failure_without_private_fallback() {
     h.append_config(&format!("[serve]\nport = {port}"));
     std::fs::write(app_dir_in(h.home_path()).join("serve.last_port"), "49152").unwrap();
     h.stop_daemon_on_drop();
-    h.run_cli_err(&["serve", "--daemon"]);
+    h.run_cli_err(&["serve"]);
     h.run_cli_exit(2, &["profile", "list"]);
     h.run_cli_exit(2, &["--no-autostart", "profile", "list"]);
     let (status, _) = h.run_tui_to_exit(&[]);
     assert_ne!(status, 0, "the TUI opened without a Daemon");
     h.run_cli_exit(2, &["--no-autostart", "profile", "list"]);
 
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     h.run_cli_ok(&["--no-autostart", "profile", "list"]);
     h.spawn_tui();
     h.wait_for_runtime_ready();
@@ -667,7 +667,7 @@ fn configured_mcp_respects_disabled_web_across_acquisition_and_reconnect() {
     h.kill_tui();
     h.run_cli_ok(&["serve", "--stop"]);
 
-    let refused = h.run_cli_exit(2, &["serve", "--daemon"]);
+    let refused = h.run_cli_exit(2, &["serve"]);
     assert!(
         refused.contains("unrecognized subcommand 'serve'"),
         "{refused}"

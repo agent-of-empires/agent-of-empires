@@ -420,7 +420,7 @@ async fn config(profile: &str) -> Result<()> {
         DaemonStatus::Verified(pid) => pid,
         DaemonStatus::Absent => bail!(
             "No aoe serve daemon is running, so there is no /mcp server to connect to.\n\
-             Start one with: aoe serve --daemon"
+             Start one with: aoe serve"
         ),
         DaemonStatus::Unverified => bail!(
             "Could not confirm that the aoe serve daemon is running: its pid file is unreadable \
@@ -495,7 +495,7 @@ fn unsupported_auth(launch: &ServeLaunch) -> Option<String> {
     if launch.core_only {
         return Some(
             "The running daemon is core-only and does not listen on TCP, so it has no /mcp URL.\n\
-             Start a dashboard daemon with: aoe serve --daemon"
+             Start a dashboard daemon with: aoe serve"
                 .into(),
         );
     }
