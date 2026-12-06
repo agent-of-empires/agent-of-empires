@@ -422,6 +422,12 @@ pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
+/// Whether both versions parse as semver. An unorderable pair, such as a
+/// manifest's `1.0` against `1.1`, needs another signal to call one newer.
+pub(crate) fn versions_are_orderable(latest: &str, current: &str) -> bool {
+    parse_version(latest).is_some() && parse_version(current).is_some()
+}
+
 fn parse_version(v: &str) -> Option<semver::Version> {
     semver::Version::parse(v.trim().trim_start_matches('v')).ok()
 }

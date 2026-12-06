@@ -411,6 +411,7 @@ mod tests {
             container_workdir: None,
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         assert!(gates_needed_by_instances(&[sandboxed.clone()]).is_empty());
 

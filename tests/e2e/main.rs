@@ -64,6 +64,7 @@ mod profile_lazy_creation;
 mod profile_picker;
 mod project_registry;
 mod purge_restore_race;
+mod read_only_native_admission;
 mod remote_home_e2e;
 #[cfg(target_os = "linux")]
 mod remove_structured_runner;

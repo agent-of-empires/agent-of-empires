@@ -3218,6 +3218,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             provider: None,
+            workspace_root_identity: None,
         });
         config.workspace_info = Some(workspace_info(
             temp.path(),

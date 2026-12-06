@@ -59,7 +59,7 @@ fn transport_is_safe_for_passphrase(base_url: &str) -> bool {
 
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
-    #[error("no local daemon is running; start one with `aoe serve --core-only --daemon`")]
+    #[error("no local daemon is running; start one with `aoe serve --core-only`")]
     NoLocalDaemon,
     #[error("the local daemon socket path could not be resolved")]
     LocalPath,

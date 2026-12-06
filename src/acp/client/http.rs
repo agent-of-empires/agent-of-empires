@@ -120,6 +120,12 @@ pub enum HttpError {
     LocalPluginSourceRequired,
     #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host")]
     PluginPreviewFailed,
+    #[error("plugin id uses a reserved namespace (aoe.* / agent-of-empires.*) and is not featured-verified; only a featured-verified plugin may claim one")]
+    PluginReservedNamespace,
+    #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it")]
+    PluginVersionUnpinned,
+    #[error("plugin source tree does not match its pinned featured release; the release may have been replaced")]
+    PluginTreeHashMismatch,
     #[error("another plugin operation is running; wait for its outcome and inspect the plugin state before submitting again")]
     PluginJobActive,
     #[error("plugin is already installed; run `aoe plugin update <id>` or `aoe plugin uninstall <id>` on the same Daemon endpoint")]
@@ -1441,6 +1447,9 @@ fn classify_code(
         (_, Some(ApiErrorCode::ReadOnly)) => HttpError::ReadOnly,
         (_, Some(ApiErrorCode::LocalPluginSourceRequired)) => HttpError::LocalPluginSourceRequired,
         (_, Some(ApiErrorCode::PluginPreviewFailed)) => HttpError::PluginPreviewFailed,
+        (_, Some(ApiErrorCode::PluginReservedNamespace)) => HttpError::PluginReservedNamespace,
+        (_, Some(ApiErrorCode::PluginVersionUnpinned)) => HttpError::PluginVersionUnpinned,
+        (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
@@ -2171,6 +2180,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, code) in [
             (502, "preview_failed"),
+            (502, "plugin_reserved_namespace"),
+            (502, "plugin_version_unpinned"),
+            (502, "plugin_tree_hash_mismatch"),
             (409, "plugin_job_active"),
             (409, "plugin_already_installed"),
             (502, "plugin_already_installed"),
@@ -2215,6 +2227,17 @@ mod tests {
                 | (409, "plugin_already_installed", HttpError::PluginAlreadyInstalled) => {}
                 (502, "plugin_already_installed", HttpError::Server { body, .. }) => {
                     assert!(body.is_empty());
+                }
+                // Each refusal keeps its own reason, so the Client never falls
+                // back to the generic "check GitHub access" preview hint.
+                (502, "plugin_reserved_namespace", HttpError::PluginReservedNamespace) => {
+                    assert!(error.to_string().contains("reserved namespace"));
+                }
+                (502, "plugin_version_unpinned", HttpError::PluginVersionUnpinned) => {
+                    assert!(error.to_string().contains("not pinned"));
+                }
+                (502, "plugin_tree_hash_mismatch", HttpError::PluginTreeHashMismatch) => {
+                    assert!(error.to_string().contains("does not match its pinned"));
                 }
                 other => panic!("unexpected refusal classification: {other:?}"),
             }
