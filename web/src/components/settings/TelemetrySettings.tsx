@@ -35,7 +35,7 @@ export function TelemetrySettings() {
   const onToggle = async (enabled: boolean) => {
     setSaving(true);
     try {
-      // The saved status arrives through `onTelemetryConsent`, which skips a superseded save.
+      // The saved status arrives through `onTelemetryConsent`.
       await setTelemetryConsent(enabled);
     } finally {
       setSaving(false);

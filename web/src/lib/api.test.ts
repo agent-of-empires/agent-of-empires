@@ -1010,6 +1010,36 @@ describe("setTelemetryConsent", () => {
       unsubscribe();
     }
   });
+
+  it("when the newest save fails, shows what the Daemon holds and an earlier save that lands", async () => {
+    let held = false;
+    let landEarlier!: () => void;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input).includes("/api/telemetry/status"))
+        return Promise.resolve(json({ enabled: held, responded: true, do_not_track: false }));
+      const { enabled } = JSON.parse(String(init?.body)) as { enabled: boolean };
+      if (!enabled) return Promise.resolve(json({ error: "boom" }, 500));
+      return new Promise<Response>((resolve) => {
+        landEarlier = () => {
+          held = true;
+          resolve(json({ enabled: true, responded: true, do_not_track: false }));
+        };
+      });
+    });
+    const announced: boolean[] = [];
+    const unsubscribe = onTelemetryConsent((s) => announced.push(s.enabled));
+    try {
+      // Settings turns it on, then the banner's later "off" fails before Settings' save lands.
+      const settings = api.setTelemetryConsent(true);
+      expect(await api.setTelemetryConsent(false)).toBeNull();
+      await vi.waitFor(() => expect(announced).toEqual([false]));
+      landEarlier();
+      expect((await settings)?.enabled).toBe(true);
+      expect(announced).toEqual([false, true]);
+    } finally {
+      unsubscribe();
+    }
+  });
 });
 
 describe("createGroup", () => {
