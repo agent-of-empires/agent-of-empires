@@ -1205,6 +1205,12 @@ fn reserve_handoff_in(
         }
         _ => None,
     };
+    let launch_required = expected.ensure_startable().is_ok();
+    let revival = if launch_required {
+        expected.capture_revival_target()
+    } else {
+        Ok(None)
+    };
     let intent_id = uuid::Uuid::new_v4();
     let reserved = owner.update_owned(|rows| {
         let row = rows
@@ -1218,18 +1224,17 @@ fn reserve_handoff_in(
                 && row.acp_session_id == expected.acp_session_id
                 && row.agent_name == expected.agent_name
                 && row.terminal_rebind_pending == expected.terminal_rebind_pending
+                && row.ensure_startable().is_ok() == launch_required
                 && expected.conversation_state().matches(row),
             LifecycleReservationError::Superseded
         );
-        if row.ensure_startable().is_ok() {
-            match row.capture_revival_target()?.map(|target| target.state) {
-                None | Some(crate::tmux::utils::PaneProbe::Dead) => {}
-                Some(crate::tmux::utils::PaneProbe::Alive) => {
-                    return Err(crate::session::UnreceiptedTerminalPane.into());
-                }
-                Some(_) => {
-                    return Err(crate::session::LaunchIndeterminateCause::ObservationFailed.into());
-                }
+        match revival?.map(|target| target.state) {
+            None | Some(crate::tmux::utils::PaneProbe::Dead) => {}
+            Some(crate::tmux::utils::PaneProbe::Alive) => {
+                return Err(crate::session::UnreceiptedTerminalPane.into());
+            }
+            Some(_) => {
+                return Err(crate::session::LaunchIndeterminateCause::ObservationFailed.into());
             }
         }
         let source_generation = row.lifecycle_generation;
@@ -1267,7 +1272,7 @@ fn reserve_handoff_in(
             unborn_fence,
             terminal,
             outcome,
-            launch_required: row.ensure_startable().is_ok(),
+            launch_required,
             launch_started: false,
             selector_ended: false,
             launch: None,
