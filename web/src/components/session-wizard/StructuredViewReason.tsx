@@ -79,6 +79,12 @@ export function StructuredViewReason({
         <span>{sentence}</span>
         {fix}
       </span>
+      {/* Persistent, so the change to Installing is announced; the button's name alone may not be. */}
+      {onInstall && (
+        <span role="status" className="sr-only">
+          {installing ? `Installing ${name}'s ACP adapter…` : ""}
+        </span>
+      )}
       {installError && (
         <p role="alert" className="text-status-error">
           {installError.message}
