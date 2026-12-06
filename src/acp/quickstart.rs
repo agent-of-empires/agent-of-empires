@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::acp::agent_registry::AgentRegistry;
 use crate::acp::install_hints::AOE_AGENT_BINARY;
-use crate::session::config::{AcpConfig, StructuredView};
+use crate::session::config::{AcpAgentDefaults, AcpConfig, StructuredView};
 
 /// The agent AoE bundles, and the quickstart's default.
 pub const BUNDLED_AGENT: &str = AOE_AGENT_BINARY;
@@ -40,7 +40,8 @@ pub struct Detection {
     pub present_agents: Vec<String>,
     /// The bundled `aoe-agent` adapter is installed and current.
     pub bundled_installed: bool,
-    /// An OpenAI-compatible gateway credential is already in the environment.
+    /// The provider credential already in the environment, which decides the
+    /// bundled agent's model.
     pub gateway_credential: Option<GatewayCredential>,
 }
 
@@ -51,6 +52,9 @@ pub enum GatewayCredential {
     Otari,
     /// `OPENAI_API_KEY` plus `OPENAI_BASE_URL`: a gateway the user already has.
     Gateway,
+    /// `ANTHROPIC_API_KEY` and no gateway, which the adapter's Anthropic default
+    /// model already authenticates.
+    Anthropic,
 }
 
 impl Detection {
@@ -83,12 +87,14 @@ impl Detection {
 }
 
 impl GatewayCredential {
-    /// The gateway credential `env` carries, if any.
+    /// The credential `env` carries, if any, a gateway first.
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
         if non_empty(env, "OTARI_API_KEY") {
             Some(Self::Otari)
         } else if non_empty(env, "OPENAI_API_KEY") && non_empty(env, "OPENAI_BASE_URL") {
             Some(Self::Gateway)
+        } else if non_empty(env, "ANTHROPIC_API_KEY") {
+            Some(Self::Anthropic)
         } else {
             None
         }
@@ -241,37 +247,39 @@ fn configured_agent(config: &AcpConfig) -> Option<&str> {
 }
 
 /// The model the bundled agent has to run on here, given a detected credential.
-/// Unless the environment carries the user's own `OPENAI_BASE_URL` gateway, the
-/// adapter's default is an Anthropic id that neither the Otari key nor a key yet
-/// to be exported can authenticate, so the bundled agent names an Otari model.
+/// The adapter's default is an Anthropic id, so only an `ANTHROPIC_API_KEY` or the
+/// user's own `OPENAI_BASE_URL` gateway can run without one. An Otari key, or a key
+/// yet to be exported, needs an Otari model.
 pub fn bundled_gateway_model(credential: Option<GatewayCredential>) -> Option<&'static str> {
-    (credential != Some(GatewayCredential::Gateway)).then_some(OTARI_MODEL_EXAMPLE)
+    matches!(credential, None | Some(GatewayCredential::Otari)).then_some(OTARI_MODEL_EXAMPLE)
 }
 
-/// The model a Structured launch of `agent` saves before it starts: the bundled
-/// agent's gateway model, while `config` names no model for it. An `ANTHROPIC_API_KEY`
-/// without an Otari key already authenticates the adapter's default, and a model
-/// saved under a `pin_model` with none would turn that inert pin on.
+/// The model `aoe setup` and the bundled agent's first Structured launch save for
+/// it, given its current defaults: [`bundled_gateway_model`], while no model is set.
+/// A `pin_model` with no model stays inert, since a saved model would turn it on.
+pub fn bundled_model_to_save(
+    defaults: Option<&AcpAgentDefaults>,
+    credential: Option<GatewayCredential>,
+) -> Option<&'static str> {
+    defaults
+        .is_none_or(|defaults| defaults.model().is_none() && !defaults.pin_model)
+        .then(|| bundled_gateway_model(credential))
+        .flatten()
+}
+
+/// [`bundled_model_to_save`] for a Structured launch of `agent`.
 pub fn launch_gateway_model(
     agent: &str,
     config: &AcpConfig,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<&'static str> {
-    let credential = GatewayCredential::from_env(env);
-    let unset = config
-        .acp_defaults_for(agent)
-        .is_none_or(|defaults| defaults.model().is_none() && !defaults.pin_model);
-    let anthropic_only =
-        credential != Some(GatewayCredential::Otari) && non_empty(env, "ANTHROPIC_API_KEY");
-    (agent == BUNDLED_AGENT && unset && !anthropic_only)
-        .then(|| bundled_gateway_model(credential))
-        .flatten()
-}
-
-/// [`bundled_gateway_model`] for the agent this plan chose.
-pub fn gateway_model(plan: &Plan) -> Option<&'static str> {
-    plan.bundled
-        .then(|| bundled_gateway_model(plan.gateway_credential))
+    (agent == BUNDLED_AGENT)
+        .then(|| {
+            bundled_model_to_save(
+                config.acp_defaults_for(agent),
+                GatewayCredential::from_env(env),
+            )
+        })
         .flatten()
 }
 
@@ -301,20 +309,22 @@ pub fn changes(config: &AcpConfig, plan: &Plan, explicit: bool) -> Changes {
     let still_default = configured.is_none();
     // A refusal carries no writable default, whatever the caller asked for.
     let writable_default = !plan.not_allowed && agent_allowed(config, &plan.agent);
-    let has_model = config
-        .acp_defaults
-        .get(BUNDLED_AGENT)
-        .and_then(|defaults| defaults.model.as_deref())
-        .is_some_and(|model| !model.trim().is_empty());
     Changes {
         default_agent: (writable_default
             && (still_default || explicit)
             && configured != Some(plan.agent.as_str()))
         .then(|| plan.agent.clone()),
         structured_view: config.structured_view == StructuredView::Auto,
-        model: (!has_model)
-            .then(|| gateway_model(plan).map(str::to_string))
-            .flatten(),
+        model: plan
+            .bundled
+            .then(|| {
+                bundled_model_to_save(
+                    config.acp_defaults_for(BUNDLED_AGENT),
+                    plan.gateway_credential,
+                )
+            })
+            .flatten()
+            .map(str::to_string),
     }
 }
 
@@ -378,8 +388,10 @@ mod tests {
     use super::*;
     use crate::session::config::DEFAULT_ACP_AGENT;
 
+    /// `aoe setup` and the first Structured launch save the bundled agent's model by
+    /// one rule, so each case checks both.
     #[test]
-    fn a_launch_saves_a_gateway_model_only_for_the_bundled_agent_without_one() {
+    fn setup_and_a_launch_save_a_gateway_model_only_for_the_bundled_agent_without_one() {
         const OTARI: &[&str] = &["OTARI_API_KEY"];
         const GATEWAY: &[&str] = &["OPENAI_API_KEY", "OPENAI_BASE_URL"];
         const ANTHROPIC: &[&str] = &["ANTHROPIC_API_KEY"];
@@ -420,7 +432,13 @@ mod tests {
             assert_eq!(
                 launch_gateway_model(agent, &config, &lookup),
                 saved,
-                "{agent} {model:?} pin={pin} {env:?}"
+                "launch: {agent} {model:?} pin={pin} {env:?}"
+            );
+            let setup = Plan::requested(agent, GatewayCredential::from_env(&lookup));
+            assert_eq!(
+                changes(&config, &setup, false).model.as_deref(),
+                saved,
+                "setup: {agent} {model:?} pin={pin} {env:?}"
             );
         }
     }
@@ -698,6 +716,23 @@ mod tests {
             "no credential means the account guidance applies"
         );
         assert!(!plan(&detection(&[], true, true), &config, true).needs_gateway_key);
+        // An Anthropic key runs the adapter's default, so no Otari account is needed,
+        // but any gateway credential beside it takes precedence.
+        let anthropic = |extra: &'static str| {
+            move |name: &str| {
+                (name == "ANTHROPIC_API_KEY" || name == extra).then(|| "k".to_string())
+            }
+        };
+        let direct = Detection::detect(None, &anthropic(""));
+        assert_eq!(
+            direct.gateway_credential,
+            Some(GatewayCredential::Anthropic)
+        );
+        assert!(!plan(&direct, &config, true).needs_gateway_key);
+        assert_eq!(
+            Detection::detect(None, &anthropic("OTARI_API_KEY")).gateway_credential,
+            Some(GatewayCredential::Otari)
+        );
 
         // A gateway credential already in the environment counts too.
         let env = |name: &str| match name {
