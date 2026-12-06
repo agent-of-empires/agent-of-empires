@@ -2,7 +2,7 @@
 //! lifecycle signals, the silent-orphan and cancel-escalation watchdogs, and
 //! mid-turn steering.
 
-use crate::acp::state::{AcpConnectionSource, Event, RateLimitInfo};
+use crate::acp::state::{AcpConnectionSource, Event, RateLimitInfo, TurnIdentity};
 use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, PromptResponse, StopReason};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, info, trace, warn};
 
+use super::command_loop::control_write_failed;
 use super::command_loop::{
     current_effect, current_effect_wait, publish_scoped, require_operation, scoped_sender, Session,
 };
@@ -30,6 +31,7 @@ use crate::acp::acp_client::rate_limit::{
 use crate::acp::acp_client::reset::ResetSessionOutcome;
 use crate::acp::acp_client::session_identity::{ordered_native_request, OrderedRequestResult};
 use crate::acp::acp_client::steer::{SteerOutcome, SteerRequest};
+use crate::acp::acp_client::turns::CancelOutcome;
 use crate::acp::acp_client::watchdog::{
     silent_orphan_check_interval, silent_orphan_fast_grace, silent_orphan_grace,
     terminal_stop_reason, SilentOrphanWatchdog, SilentOrphanWatchdogConfig,
@@ -135,6 +137,7 @@ struct Turn {
     correlation: Option<NativeOperationCorrelation>,
     sender: EventSender,
     result_current: bool,
+    identity: TurnIdentity,
     flags: TurnFlags,
     preceding: Vec<Event>,
     retry_text: String,
@@ -403,7 +406,25 @@ impl Session {
 
         let base_grace = silent_orphan_grace(self.source_profile.as_deref());
         let orphan_check_period = silent_orphan_check_interval();
+        let identity = shared.turns.begin();
+        if !publish_scoped(
+            &shared,
+            native,
+            &scope,
+            &sender,
+            Event::TurnStarted {
+                generation: identity.generation,
+                ordinal: identity.ordinal,
+            },
+            true,
+        )
+        .await
+        {
+            shared.turns.end(Some(identity));
+            return Ok(false);
+        }
         let mut turn = Turn {
+            identity,
             epoch,
             terminal_epoch,
             scope: scope.clone(),
@@ -935,9 +956,21 @@ impl Session {
                 };
                 let _ = respond_to.send(sent);
             }
-            ClientCmd::Cancel | ClientCmd::CancelInitialPrompt { .. } => {
+            command @ (ClientCmd::Cancel { .. } | ClientCmd::CancelInitialPrompt { .. }) => {
+                let (expect, respond_to) = match command {
+                    ClientCmd::Cancel { expect, respond_to } => (expect, Some(respond_to)),
+                    _ => (None, None),
+                };
                 if let Err(error) = require_operation(&scope, correlation, native) {
-                    debug!(target: "acp.protocol", %error, "cancel not issued");
+                    if let Some(reply) = respond_to {
+                        let _ = reply.send(Err(control_write_failed(&error)));
+                    }
+                    return Ok(Flow::Continue);
+                }
+                if let Some(outcome) = self.shared.turns.begin_cancel(expect).refusal() {
+                    if let Some(reply) = respond_to {
+                        let _ = reply.send(Ok(outcome));
+                    }
                     return Ok(Flow::Continue);
                 }
                 if current_effect_wait(
@@ -951,13 +984,30 @@ impl Session {
                 {
                     return Ok(Flow::Continue);
                 }
+                let named_send = if expect.is_some() {
+                    self.send_cancel(scope.clone()).await
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = named_send {
+                    self.shared.turns.release_cancel(expect);
+                    if let Some(reply) = respond_to {
+                        let _ = reply.send(Err(control_write_failed(&error)));
+                    }
+                    return Ok(Flow::Continue);
+                }
                 let (deadline, newly_armed) =
                     match self.request_cancel(&scope, turn.terminal_epoch).await {
                         Ok(armed) => armed,
                         Err(_) => return Ok(Flow::Continue),
                     };
                 turn.start_cancel_grace(deadline);
-                if let Err(error) = self.send_cancel(scope.clone()).await {
+                let unconditional_send = if expect.is_none() {
+                    self.send_cancel(scope.clone()).await
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = unconditional_send {
                     // A stale/refused Cancel must not drop the admitted prompt
                     // future or leave its original SDK slot unsettled.
                     warn!(target: "acp.protocol", %error, "cancel not issued");
@@ -993,6 +1043,9 @@ impl Session {
                         true,
                     )
                     .await;
+                }
+                if let Some(reply) = respond_to {
+                    let _ = reply.send(Ok(CancelOutcome::Requested));
                 }
             }
             ClientCmd::ForceStop => {
@@ -1387,6 +1440,7 @@ impl Session {
             {
                 return false;
             }
+            shared.turns.end(Some(turn.identity));
         }
         if claimed
             && !native

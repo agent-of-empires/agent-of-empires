@@ -1260,6 +1260,7 @@ mod tests {
                         let response = crate::server::api::sessions::stop_session(
                             axum::extract::State(state.clone()),
                             axum::extract::Path(id.to_owned()),
+                            axum::body::Bytes::new(),
                         )
                         .await;
                         let response = axum::response::IntoResponse::into_response(response);
@@ -2488,7 +2489,7 @@ mod tests {
                     assert_eq!(control.sidebar_status(), crate::session::Status::Running);
                 }
                 if name == "cancel" {
-                    live.client.cancel_prompt().await.unwrap();
+                    live.client.cancel_prompt(None).await.unwrap();
                     live.wait_control(|control| control.cancelling).await;
                     tokio::time::timeout(Duration::from_secs(10), async {
                         while !live.native.requests().iter().any(|method| method == "session/cancel") {

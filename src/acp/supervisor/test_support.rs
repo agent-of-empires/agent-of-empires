@@ -33,7 +33,7 @@ use super::{
     lock_recover, BroadcastSink, ChannelSink, Launcher, ResumeKind, ResumeReservation,
     SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, SpawnConfig, TestRunner};
+use crate::acp::acp_client::{AcpClient, SpawnConfig, TestRunner, TurnTracker};
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::EventStore;
@@ -191,6 +191,23 @@ impl<S: BroadcastSink> Supervisor<S> {
         handle.lease = respawn.clone();
         handle.native_session_id = None;
         respawn.epoch()
+    }
+
+    /// The turn tracker of an installed fake worker.
+    pub(crate) async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
+        let client = self
+            .client_for_session(session_id)
+            .await
+            .expect("worker installed");
+        Arc::clone(client.turns())
+    }
+
+    /// A fake worker whose runner write fails for every named cancel.
+    pub(crate) async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
+        let (client, _tx) =
+            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{session_id}")));
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
     }
 
     /// A fake worker whose command loop records every command it receives.
@@ -618,6 +635,7 @@ pub(super) fn sandbox_info() -> crate::session::SandboxInfo {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     }
 }
 

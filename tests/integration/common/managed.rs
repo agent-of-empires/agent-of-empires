@@ -549,6 +549,7 @@ impl ManagedRetirement {
         let stopped = crate::server::api::sessions::stop_session(
             State(self.state.clone()),
             axum::extract::Path(id.to_owned()),
+            axum::body::Bytes::new(),
         )
         .await
         .into_response();
@@ -1451,6 +1452,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             let stopped = crate::server::api::sessions::stop_session(
                 State(self.state.clone()),
                 axum::extract::Path(id.clone()),
+                axum::body::Bytes::new(),
             )
             .await
             .into_response();
@@ -2526,6 +2528,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         let stopped = crate::server::api::sessions::stop_session(
             State(original.state.clone()),
             axum::extract::Path(id.clone()),
+            axum::body::Bytes::new(),
         )
         .await
         .into_response();

@@ -373,7 +373,7 @@ impl Runner {
     }
 
     async fn cancel(&mut self) -> NativeRequestScope {
-        self.client.cancel_prompt().await.unwrap();
+        self.client.cancel_prompt(None).await.unwrap();
         let frame = bounded(async {
             loop {
                 let frame = self
@@ -999,7 +999,7 @@ async fn captured_cancel_survives_physical_admission_contention() {
             let connection = runner.actual().test_connection_state();
             let gate = state.cancel_send_gate.write().await;
             let start = runner.events.len();
-            runner.client.cancel_prompt().await.unwrap();
+            runner.client.cancel_prompt(None).await.unwrap();
             let grace = armed(&state).await;
             let (busy, observed) = oneshot::channel();
             *connection.test_prompt_admission_busy.lock().unwrap() = Some(busy);
@@ -1113,7 +1113,7 @@ async fn cancel_armed_before_its_send_survives_control_loss_mid_send() {
                     let state = runner.state();
                     let gate = state.cancel_send_gate.write().await;
                     let start = runner.events.len();
-                    runner.client.cancel_prompt().await.unwrap();
+                    runner.client.cancel_prompt(None).await.unwrap();
                     let grace = armed(&state).await;
                     runner.assert_cancel_grace(&grace).await;
                     assert!(!runner.native.requests().iter().any(|method| method == "session/cancel"),

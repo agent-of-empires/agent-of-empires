@@ -1432,6 +1432,12 @@ pub struct BackgroundTaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_ref: Option<uuid::Uuid>,
 }
+/// One turn of one worker: the worker's lifecycle epoch and a per-turn ordinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnIdentity {
+    pub generation: u64,
+    pub ordinal: u64,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcpState {
@@ -1550,6 +1556,13 @@ pub struct AcpState {
     /// A cancel was requested and its terminal `Stopped` has not arrived.
     #[serde(default)]
     pub cancelling: bool,
+    /// Seq of the running turn's `TurnStarted`: the token a conditional cancel
+    /// names. A steered prompt does not change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seq: Option<u64>,
+    /// What `turn_seq` resolves to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_identity: Option<TurnIdentity>,
     /// A `/compact` is running; the adapter goes silent for minutes.
     #[serde(default)]
     pub compacting: bool,
@@ -1980,6 +1993,12 @@ pub enum Event {
     },
     WorkflowRunFinished {
         run_id: String,
+    },
+    /// A turn began, whoever started it. Its seq is the token for cancelling
+    /// exactly that turn.
+    TurnStarted {
+        generation: u64,
+        ordinal: u64,
     },
 }
 
@@ -2592,6 +2611,7 @@ impl AcpState {
             }
             Event::AgentStartupError { .. } => {
                 self.turn_active = false;
+                self.clear_turn_token();
                 self.cancelling = false;
                 self.sidebar_phase = SidebarPhase::Error;
             }
@@ -2604,6 +2624,7 @@ impl AcpState {
             Event::IntegrationLost { reason } => {
                 self.integration_lost = Some(reason.clone());
                 self.turn_active = false;
+                self.clear_turn_token();
                 self.cancelling = false;
                 self.sidebar_phase = SidebarPhase::Error;
             }
@@ -2847,6 +2868,16 @@ impl AcpState {
             | Event::RawAgentUpdate { .. }
             | Event::ConversationSummary { .. }
             | Event::ConversationCompactionSummary { .. } => {}
+            Event::TurnStarted {
+                generation,
+                ordinal,
+            } => {
+                self.turn_seq = Some(seq);
+                self.turn_identity = Some(TurnIdentity {
+                    generation: *generation,
+                    ordinal: *ordinal,
+                });
+            }
         }
         if closes_native {
             self.retire_unavailable_controls();
@@ -2936,6 +2967,11 @@ impl AcpState {
         self.session_notices.retain(|n| n.id == degraded);
     }
 
+    fn clear_turn_token(&mut self) {
+        self.turn_seq = None;
+        self.turn_identity = None;
+    }
+
     /// A fresh worker attached: a startup error no longer holds the row.
     fn heal_sidebar_phase(&mut self) {
         if self.sidebar_phase == SidebarPhase::Error && self.operation_error.is_none() {
@@ -2949,6 +2985,7 @@ impl AcpState {
         if self.armed_monitor.as_ref().is_some_and(|m| m.worked) {
             self.armed_monitor = None;
         }
+        self.clear_turn_token();
         // A lost integration is an error until a new connection restores it.
         if self.integration_lost.is_none() {
             self.sidebar_phase =
@@ -3114,7 +3151,8 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::ConversationCompactionStarted
         | Event::ConversationCompacted
         | Event::ConversationCompactionFailed
-        | Event::AgentSwitched { .. } => true,
+        | Event::AgentSwitched { .. }
+        | Event::TurnStarted { .. } => true,
     }
 }
 
@@ -3546,6 +3584,43 @@ mod tests {
             ));
         }
     }
+
+    fn turn_started(ordinal: u64) -> Event {
+        Event::TurnStarted {
+            generation: 3,
+            ordinal,
+        }
+    }
+
+    #[test]
+    fn turn_token_follows_the_turn_it_names() {
+        let identity = |ordinal| TurnIdentity {
+            generation: 3,
+            ordinal,
+        };
+
+        let s = applied([prompt("hi"), turn_started(1)]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
+
+        // A steered prompt joins the running turn, so the token stays.
+        let s = applied([caps(true), turn_started(1), prompt("steered")]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
+
+        let s = applied([turn_started(1), prompt("hi"), turn_started(2)]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(3), Some(identity(2))));
+
+        for end in [
+            stopped("end_turn"),
+            Event::startup_error("boom"),
+            Event::IntegrationLost {
+                reason: IntegrationLostReason::HoldOverflow,
+            },
+        ] {
+            let s = applied([turn_started(1), end.clone()]);
+            assert_eq!((s.turn_seq, s.turn_identity), (None, None), "{end:?}");
+        }
+    }
+
     #[test]
     fn projects_control_state_matches_scoped_event_changes() {
         let snapshot = |s: &AcpState| {
@@ -3621,6 +3696,13 @@ mod tests {
             ),
             (prompt("go"), true),
             (stopped("done"), true),
+            (
+                Event::TurnStarted {
+                    generation: 1,
+                    ordinal: 1,
+                },
+                true,
+            ),
         ];
         for (event, projects) in cases {
             assert_eq!(projects_control_state(&event), projects, "{event:?}");

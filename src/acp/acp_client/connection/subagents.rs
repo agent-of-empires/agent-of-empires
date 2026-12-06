@@ -614,7 +614,8 @@ mod tests {
         (ingress, shared, events)
     }
 
-    async fn drain(
+    /// Every event published.
+    async fn drain_all(
         shared: Shared,
         mut events: mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
     ) -> Vec<Event> {
@@ -626,6 +627,17 @@ mod tests {
             };
             all.push(Arc::try_unwrap(data.event).unwrap());
         }
+        all
+    }
+
+    /// Every event published, without the `TurnStarted` that idle child
+    /// traffic opens a turn with.
+    async fn drain(
+        shared: Shared,
+        events: mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
+    ) -> Vec<Event> {
+        let mut all = drain_all(shared, events).await;
+        all.retain(|event| !matches!(event, Event::TurnStarted { .. }));
         all
     }
 
@@ -725,7 +737,7 @@ mod tests {
         assert!(ingress.child_route(&"child".to_string().into()).is_some());
         assert!(!shared.has_active_subagent());
         assert!(lifecycle.try_recv().is_err());
-        let events = drain(shared, events).await;
+        let events = drain_all(shared, events).await;
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -984,10 +996,9 @@ mod tests {
 
         let mut flags = Vec::new();
         for event in drain(shared, events).await {
-            let Event::SubagentUpdated { subagent, .. } = event else {
-                panic!("expected only actual child snapshots");
-            };
-            flags.push(subagent.cancel_capable);
+            if let Event::SubagentUpdated { subagent, .. } = event {
+                flags.push(subagent.cancel_capable);
+            }
         }
         assert_eq!(flags, [false, true]);
     }
@@ -1160,8 +1171,11 @@ mod tests {
                     Some(false)
                 );
             }
-            let mut events = drain(shared, events).await.into_iter();
+            let mut events = drain_all(shared, events).await.into_iter();
 
+            if !in_flight {
+                assert!(matches!(events.next(), Some(Event::TurnStarted { .. })));
+            }
             let Some(Event::SubagentUpdated { subagent, .. }) = events.next() else {
                 panic!("expected the announcement first");
             };

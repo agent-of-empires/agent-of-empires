@@ -1129,127 +1129,127 @@ done
     let (reverse_entered, reverse_wait) = oneshot::channel();
     let (_release_reverse, reverse_release) = oneshot::channel();
     scope.configure_sdk(crate::acp::acp_client::SdkTestOptions {
-        reverse_send: Some((reverse_entered, reverse_release)), ..Default::default()
-    });
+            reverse_send: Some((reverse_entered, reverse_release)), ..Default::default()
+        });
     let (script, capture) = FakeAgent::default().write(temp.path());
     let read_path = temp.path().join("accepted-original-read");
     std::fs::write(&read_path, "original callback content").unwrap();
     let callback = serde_json::json!({"jsonrpc":"2.0","id":"accepted-original-read","method":"fs/read_text_file","params":{"sessionId":"sid-1","path":read_path}});
     let source = std::fs::read_to_string(&script).unwrap().replace(
-        "    *'\"method\":\"session/prompt\"'*)",
-        &format!("    *'\"method\":\"session/prompt\"'*)\n      if [ \"$count\" -eq 1 ]; then printf '%s\\n' '{}'; fi", callback.to_string().replace('\'', "'\"'\"'")),
-    );
+            "    *'\"method\":\"session/prompt\"'*)",
+            &format!("    *'\"method\":\"session/prompt\"'*)\n      if [ \"$count\" -eq 1 ]; then printf '%s\\n' '{}'; fi", callback.to_string().replace('\'', "'\"'\"'")),
+        );
     std::fs::write(&script, source).unwrap();
     let mut client = scope.spawn(reset_fake_spawn_config(&script, temp.path()), "callback-deadline")
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     client.ready().await;
     client.send_prompt("request actual Original IO", &[]).await.unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     tokio::time::timeout_at(deadline, async {
-        loop {
-            if matches!(client.next_event().await.expect("the genuine prompt remains observable"),
-                Event::Stopped { .. }) { break; }
-        }
-    }).await.unwrap();
+            loop {
+                if matches!(client.next_event().await.expect("the genuine prompt remains observable"),
+                    Event::Stopped { .. }) { break; }
+            }
+        }).await.unwrap();
     tokio::time::timeout_at(deadline, reverse_wait)
-        .await.unwrap().expect("the completed Original read retains genuine relay admission until Native write");
+            .await.unwrap().expect("the completed Original read retains genuine relay admission until Native write");
     assert!(!client.actual().test_control().ingress.has_parked());
     let (write_pending, writing) = oneshot::channel();
     *client.actual().test_connection_state().test_fresh_write_pending.lock().unwrap() = Some(write_pending);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let proposal = client.prepare_reset(deadline).await;
     let result = {
-        let reset = reset_with_proposal(&client, proposal, deadline);
-        tokio::pin!(reset);
-        tokio::select! {
-            outcome = &mut reset => panic!("reset bypassed its accepted callback: {outcome:?}"),
-            pending = writing => pending.expect("actual Fresh writer waits for the accepted callback"),
-        }
-        reset.await
-    };
+            let reset = reset_with_proposal(&client, proposal, deadline);
+            tokio::pin!(reset);
+            tokio::select! {
+                outcome = &mut reset => panic!("reset bypassed its accepted callback: {outcome:?}"),
+                pending = writing => pending.expect("actual Fresh writer waits for the accepted callback"),
+            }
+            reset.await
+        };
     assert!(matches!(result, ResetSessionOutcome::Failed { .. }));
     let terminals_before = scope.state.acp_event_store.replay_from(&client.id, 0).unwrap()
-        .into_iter().filter(|stored| {
-            matches!(stored.event.as_ref(), Event::Stopped { .. })
-                && stored.metadata.native_origin.is_some()
-                && stored.metadata.native_prompt_id.is_some()
-        }).map(|stored| (stored.metadata.native_origin, stored.metadata.native_prompt_id))
-        .collect::<Vec<_>>();
+            .into_iter().filter(|stored| {
+                matches!(stored.event.as_ref(), Event::Stopped { .. })
+                    && stored.metadata.native_origin.is_some()
+                    && stored.metadata.native_prompt_id.is_some()
+            }).map(|stored| (stored.metadata.native_origin, stored.metadata.native_prompt_id))
+            .collect::<Vec<_>>();
     assert_eq!(terminals_before.len(), 1, "the actual first prompt owns one Native terminal");
     client
-        .cmd_tx
-        .as_ref()
-        .unwrap()
-        .send(client.queue_command(
-            ClientCmd::ForceStop,
-            Some(crate::acp::establishment::NativeOperationCorrelation::new(None)),
-        ).await.unwrap())
-        .await
-        .unwrap();
-    client.cancel_prompt().await.unwrap();
+            .cmd_tx
+            .as_ref()
+            .unwrap()
+            .send(client.queue_command(
+                ClientCmd::ForceStop,
+                Some(crate::acp::establishment::NativeOperationCorrelation::new(None)),
+            ).await.unwrap())
+            .await
+            .unwrap();
+    client.cancel_prompt(None).await.unwrap();
     // ForceStop reserves terminal ownership for the supervisor's user_forced
     // publication. A later Cancel must still reach native transport, but
     // cannot invent a second private terminal. Flush commands, not events.
     let (done, flushed) = tokio::sync::oneshot::channel();
     client
-        .cmd_tx
-        .as_ref()
-        .unwrap()
-        .send(client.queue_command(ClientCmd::FlushForTest(done), None).await.unwrap())
-        .await
-        .unwrap();
+            .cmd_tx
+            .as_ref()
+            .unwrap()
+            .send(client.queue_command(ClientCmd::FlushForTest(done), None).await.unwrap())
+            .await
+            .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), flushed)
-        .await
-        .unwrap()
-        .unwrap();
+            .await
+            .unwrap()
+            .unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        let wire = std::fs::read_to_string(&capture).unwrap();
-        let requests: Vec<serde_json::Value> = wire
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        if requests
-            .iter()
-            .filter(|request| request["method"] == "session/cancel")
-            .count()
-            == 2
-        {
-            assert_eq!(
-                requests
-                    .iter()
-                    .filter(|request| request["method"] == "session/new")
-                    .count(),
-                1
+            let wire = std::fs::read_to_string(&capture).unwrap();
+            let requests: Vec<serde_json::Value> = wire
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            if requests
+                .iter()
+                .filter(|request| request["method"] == "session/cancel")
+                .count()
+                == 2
+            {
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(|request| request["method"] == "session/new")
+                        .count(),
+                    1
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stop never reached native transport: {wire}"
             );
-            break;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "stop never reached native transport: {wire}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
     client.shutdown().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while let Some(event) = client.next_event().await {
-            if matches!(event, Event::AgentStartupError { .. }) {
-                panic!("retiring the accepted callback must not create a startup failure: {event:?}");
+            while let Some(event) = client.next_event().await {
+                if matches!(event, Event::AgentStartupError { .. }) {
+                    panic!("retiring the accepted callback must not create a startup failure: {event:?}");
+                }
             }
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
     let terminals_after = scope.state.acp_event_store.replay_from(&client.id, 0).unwrap()
-        .into_iter().filter(|stored| {
-            matches!(stored.event.as_ref(), Event::Stopped { .. })
-                && stored.metadata.native_origin.is_some()
-                && stored.metadata.native_prompt_id.is_some()
-        }).map(|stored| (stored.metadata.native_origin, stored.metadata.native_prompt_id))
-        .collect::<Vec<_>>();
+            .into_iter().filter(|stored| {
+                matches!(stored.event.as_ref(), Event::Stopped { .. })
+                    && stored.metadata.native_origin.is_some()
+                    && stored.metadata.native_prompt_id.is_some()
+            }).map(|stored| (stored.metadata.native_origin, stored.metadata.native_prompt_id))
+            .collect::<Vec<_>>();
     assert_eq!(terminals_after, terminals_before,
-        "ForceStop/shutdown may own host terminals; Cancel cannot duplicate the original Native terminal");
+            "ForceStop/shutdown may own host terminals; Cancel cannot duplicate the original Native terminal");
     })).await;
     }
 

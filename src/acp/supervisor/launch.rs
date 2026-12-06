@@ -5472,6 +5472,7 @@ time.sleep(60)
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             provider: None,
+            workspace_root_identity: None,
         };
         let resolve = || {
             resolve_mcp_servers(
@@ -5550,6 +5551,7 @@ time.sleep(60)
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             provider: None,
+            workspace_root_identity: None,
         };
         let disabled = crate::session::SandboxInfo {
             enabled: false,
@@ -5623,6 +5625,7 @@ time.sleep(60)
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             provider: None,
+            workspace_root_identity: None,
         }
     }
 
@@ -6757,6 +6760,7 @@ time.sleep(60)
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             provider: None,
+            workspace_root_identity: None,
         };
         let mut instance = crate::session::Instance::new("launch", "/tmp");
         instance.id = "launch-sandboxed".into();
