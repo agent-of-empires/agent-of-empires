@@ -52,6 +52,8 @@ describe("StructuredViewReason", () => {
     const onInstall = vi.fn();
     const props = { block: "adapter_missing" as const, name: "Claude", installable: true, canFix: true };
     const { rerender } = render(<StructuredViewReason {...props} onOpenSettings={vi.fn()} onInstall={onInstall} />);
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
     const button = screen.getByRole("button", { name: "Install it" });
     button.focus();
     fireEvent.click(button);
@@ -60,6 +62,8 @@ describe("StructuredViewReason", () => {
     const pending = screen.getByRole("button", { name: "Installing…" });
     expect(pending.getAttribute("aria-disabled")).toBe("true");
     expect(document.activeElement).toBe(pending);
+    expect(screen.getByRole("status"), "progress went to a new, unannounced region").toBe(status);
+    expect(status.textContent).toBe("Installing Claude's ACP adapter…");
     fireEvent.click(pending);
     expect(onInstall).toHaveBeenCalledOnce();
   });
