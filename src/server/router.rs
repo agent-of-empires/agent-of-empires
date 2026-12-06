@@ -505,7 +505,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .patch(api::patch_setup)
                 .layer(read_only.clone()),
         )
-        .route("/api/setup/runtimes", get(api::get_setup_runtimes))
         .route("/api/hooks/approve", post(api::approve_agent_hooks))
         .route(
             "/api/app-state/dismiss-update",

@@ -57,11 +57,7 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/setup", {
     finished: true,
     deferred: false,
-    banner_dismissed: true,
-    steps: [],
-    tmux: true,
-    git: true,
-    access: { serve_mode: "local" },
+    agent_installed: true,
   });
   await inert("/api/sandbox/image-status", {
     state: "unknown",

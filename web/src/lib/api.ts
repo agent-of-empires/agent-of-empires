@@ -33,9 +33,9 @@ import type {
 } from "./types";
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
-import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { notifyTelemetryConsent } from "./telemetryConsentEvents";
 import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
@@ -1465,21 +1465,6 @@ export function updateMachineSettings(updates: Record<string, unknown>): Promise
   return announceOutcome(sendSave("/api/settings?layer=machine", jsonInit("PATCH", updates)));
 }
 
-/** Like `updateMachineSettings`, but reports a needed passphrase to the caller
- *  instead of raising the global elevation prompt. */
-export async function updateMachineSettingsInline(
-  updates: Record<string, unknown>,
-): Promise<SaveOutcome | "elevation_required"> {
-  const headers = { [INLINE_ELEVATION_HEADER]: "1", "X-Aoe-Write-Stamp": `${writeTab}.${++writeSeq}` };
-  const init = { ...jsonInit("PATCH", updates, headers), signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) };
-  const reply = await send("/api/settings?layer=machine", init).catch(() => null);
-  if (reply?.status === 403 && stringField(reply.payload, "error") === "elevation_required")
-    return "elevation_required";
-  const outcome = reply ? saveOutcome(reply) : "uncertain";
-  if (outcome !== "rejected") notifySettingsChanged();
-  return outcome;
-}
-
 /**
  * Sets the global theme (name and/or color mode). Dedicated endpoint, not
  * `PATCH /api/settings`: the theme is a global preference but cosmetic, so it
@@ -1807,12 +1792,26 @@ export function fetchTelemetryStatus(): Promise<TelemetryStatus | null> {
 /// browser never posts to the telemetry backend itself. Returns the updated
 /// status, or null on failure.
 export async function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
-  try {
-    return await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
-  } catch {
-    return null;
+  const save = ++telemetryConsentSaves;
+  const status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
+  if (status) {
+    // A later save that landed first wins; an earlier one still counts when no later one has.
+    if (save > telemetryConsentShown) {
+      telemetryConsentShown = save;
+      notifyTelemetryConsent(status);
+    }
+    return status;
   }
+  // The newest save failed: show what the Daemon holds, which an earlier save may have set.
+  if (save === telemetryConsentSaves) {
+    void fetchTelemetryStatus().then((held) => {
+      if (held && save === telemetryConsentSaves) notifyTelemetryConsent(held);
+    });
+  }
+  return null;
 }
+let telemetryConsentSaves = 0;
+let telemetryConsentShown = 0;
 
 /// Allowlisted usage-signal names the daemon accepts on `/api/telemetry/seen`.
 /// Mirrors `USAGE_SIGNALS` in `src/telemetry/usage_signals.rs`; an off-list
@@ -3829,62 +3828,19 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
   );
 }
 
-// --- Setup wizard ---
-
-export type SetupStepKey =
-  | "theme_telemetry"
-  | "agents"
-  | "project"
-  | "worktrees"
-  | "sandbox"
-  | "notifications"
-  | "first_session";
-
-export interface SetupStep {
-  key: SetupStepKey;
-  required: boolean;
-  /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
-  configured: boolean;
-  /** Configured only because the user kept this optional step's defaults in the wizard. */
-  confirmed: boolean;
-  skipped: boolean;
-}
+// --- First run ---
 
 export interface SetupStatus {
   finished: boolean;
-  /** The user left for the dashboard, so `/` stops redirecting to `/setup`. */
+  /** First run was skipped from the TUI welcome. */
   deferred: boolean;
-  banner_dismissed: boolean;
-  steps: SetupStep[];
-  /** Where the first session starts, from this wizard or the TUI welcome. */
+  /** Where the first session starts, from the TUI welcome. */
   project_path?: string;
-  /** Agent hooks are approved (`aoe hooks approve`, the TUI, or {@link approveAgentHooks}). */
-  agent_hooks_acknowledged: boolean;
-  tmux: boolean;
-  git: boolean;
-  access: { serve_mode: string; tunnel_url?: string };
+  /** The served Profile has an Agent to start a session with. */
+  agent_installed: boolean;
 }
 
-export type SetupPatch = Partial<{
-  skip_step: SetupStepKey;
-  confirm_step: SetupStepKey;
-  unskip_step: SetupStepKey;
-  finished: boolean;
-  deferred: boolean;
-  banner_dismissed: boolean;
-  /** Where the first session starts. An empty string clears it. */
-  project_path: string;
-}>;
-
-export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";
-
-export interface RuntimeStatus {
-  kind: ContainerRuntimeKind;
-  installed: boolean;
-  running: boolean;
-  /** How to start it on the Daemon's platform. */
-  start_command: string;
-}
+export type SetupPatch = Partial<{ finished: boolean; deferred: boolean }>;
 
 export function fetchSetup(): Promise<SetupStatus | null> {
   return fetchJson<SetupStatus>("/api/setup", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
@@ -3897,9 +3853,6 @@ export function updateSetup(patch: SetupPatch): Promise<{ ok: boolean; message?:
   });
 }
 
-export function fetchSetupRuntimes(): Promise<RuntimeStatus[] | null> {
-  return fetchJson<RuntimeStatus[]>("/api/setup/runtimes");
-}
 // --- Suggested sessions ---
 
 export type SuggestionResult<T = undefined> = { ok: true; data: T } | { ok: false; error: string; stale: boolean };

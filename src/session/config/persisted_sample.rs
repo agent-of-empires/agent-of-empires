@@ -100,8 +100,6 @@ pub(crate) fn app_state() -> Value {
         "project_group_collapsed": ["p"],
         "tips_seen": ["t"],
         "setup_project_path": "/p",
-        "setup_skipped_steps": ["s"],
-        "setup_confirmed_steps": ["c"],
         "web_ui_state": {"k": "v"},
     }))
 }
