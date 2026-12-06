@@ -28,14 +28,12 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
 /// The bundled agent's built-in model is an Anthropic id an Otari key cannot
 /// authenticate, so its first Structured launch saves the gateway model `aoe setup`
 /// would. `config` gets it too, so this launch runs on it.
-fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config, sandboxed: bool) {
-    let configured = if sandboxed {
-        Vec::new()
-    } else {
-        crate::session::environment::resolve_host_environment_pairs(&config.environment)
-    };
-    let env = adapter_env(&configured, &|name| std::env::var(name).ok());
-    let Some(model) = crate::acp::quickstart::launch_gateway_model(agent, &config.acp, &env) else {
+fn pin_bundled_gateway_model(
+    agent: &str,
+    config: &mut crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) {
+    let Some(model) = launch_gateway_model_for(agent, config, sandbox) else {
         return;
     };
     let saved = crate::session::config::update_config(|global| {
@@ -59,20 +57,43 @@ fn pin_bundled_gateway_model(agent: &str, config: &mut crate::session::Config, s
         .model = Some(model.to_string());
 }
 
-/// A lookup of what a host adapter sees: the trusted `environment` pairs over the
-/// Daemon's own env, as the spawn layers them.
-fn adapter_env<'a>(
-    configured: &'a [(String, String)],
-    process: &'a dyn Fn(&str) -> Option<String>,
-) -> impl Fn(&str) -> Option<String> + 'a {
-    move |name| {
-        configured
+/// The env pairs a Structured launch hands the adapter, and whether the Daemon's own env
+/// reaches it underneath. A sandboxed adapter gets its sandbox environment plus the
+/// allowlisted Daemon variables the launch forwards, and nothing else of the Daemon's.
+fn adapter_launch_pairs(
+    agent: &str,
+    config: &crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) -> (Vec<(String, String)>, bool) {
+    let Some(sandbox) = sandbox.filter(|sandbox| sandbox.enabled) else {
+        let host = crate::session::environment::resolve_host_environment_pairs(&config.environment);
+        return (host, true);
+    };
+    let env = crate::session::environment::collect_environment(&config.sandbox, sandbox);
+    let env = crate::acp::sandbox::effective_launch_env(agent, &config.session, &env, &[]);
+    let pairs = env
+        .iter()
+        .map(|entry| (entry.key().to_string(), entry.value().to_string()))
+        .collect();
+    (pairs, false)
+}
+
+/// [`crate::acp::quickstart::launch_gateway_model`] over the env the adapter gets: the
+/// launch's env pairs, then the Daemon's own env where it reaches the adapter.
+fn launch_gateway_model_for(
+    agent: &str,
+    config: &crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) -> Option<&'static str> {
+    let (pairs, daemon_env) = adapter_launch_pairs(agent, config, sandbox);
+    let env = |name: &str| {
+        pairs
             .iter()
-            .rev()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
-            .or_else(|| process(name))
-    }
+            .or_else(|| daemon_env.then(|| std::env::var(name).ok()).flatten())
+    };
+    crate::acp::quickstart::launch_gateway_model(agent, &config.acp, &env)
 }
 
 /// Validated creation inputs shared by HTTP and plugin callers.
@@ -552,11 +573,14 @@ pub(crate) async fn spawn_structured_session(
             if instance.is_structured()
                 && agent_model.as_deref().is_none_or(|model| model.trim().is_empty())
             {
-                pin_bundled_gateway_model(
-                    &agent_key,
-                    &mut resolved_config,
-                    instance.is_sandboxed(),
-                );
+                // The launch claims the session's provider pick in the sandbox env.
+                let sandbox = instance.sandbox_info.as_ref().map(|sandbox| {
+                    crate::session::SandboxInfo {
+                        provider: instance.agent_provider.clone(),
+                        ..sandbox.clone()
+                    }
+                });
+                pin_bundled_gateway_model(&agent_key, &mut resolved_config, sandbox.as_ref());
             }
             let acp_registry = crate::acp::AgentRegistry::with_defaults();
             let defaults = resolved_config.acp.acp_defaults_for(&agent_key);
@@ -1319,21 +1343,70 @@ mod tests {
 
     #[test]
     fn the_launch_gateway_model_reads_the_configured_environment_too() {
-        use crate::acp::quickstart::{launch_gateway_model, BUNDLED_AGENT, OTARI_MODEL_EXAMPLE};
-        let pair = |key: &str| vec![(key.to_string(), "k".to_string())];
-        // (configured, process key, model)
-        for (configured, process, model) in [
-            (pair("ANTHROPIC_API_KEY"), None, None),
-            (Vec::new(), Some("OTARI_API_KEY"), Some(OTARI_MODEL_EXAMPLE)),
-            (pair("OTARI_API_KEY"), None, Some(OTARI_MODEL_EXAMPLE)),
+        use crate::acp::quickstart::{BUNDLED_AGENT, OTARI_MODEL_EXAMPLE};
+        let keys = [
+            "OTARI_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+        ];
+        let sandbox = crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test".to_string(),
+            container_name: "test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        };
+        let entry = |key: &str| vec![format!("{key}=k")];
+        // (Daemon env key, `environment`, `sandbox.environment`, sandboxed, model)
+        for (daemon, environment, sandbox_environment, sandboxed, model) in [
+            (None, entry("ANTHROPIC_API_KEY"), Vec::new(), false, None),
+            (
+                Some("OTARI_API_KEY"),
+                Vec::new(),
+                Vec::new(),
+                false,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (
+                None,
+                entry("OTARI_API_KEY"),
+                Vec::new(),
+                false,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (None, Vec::new(), entry("ANTHROPIC_API_KEY"), true, None),
+            (
+                None,
+                entry("ANTHROPIC_API_KEY"),
+                entry("OTARI_API_KEY"),
+                true,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
         ] {
-            let process_env = |name: &str| (Some(name) == process).then(|| "k".to_string());
-            let env = adapter_env(&configured, &process_env);
-            let config = crate::session::config::AcpConfig::default();
+            let _guard = match daemon {
+                Some(key) => crate::session::test_support::EnvGuard::unset(&keys).and_set(key, "k"),
+                None => crate::session::test_support::EnvGuard::unset(&keys),
+            };
+            let mut config = crate::session::Config {
+                environment,
+                ..Default::default()
+            };
+            config.sandbox.environment = sandbox_environment;
+            let case = format!(
+                "{daemon:?} {:?} {:?}",
+                config.environment, config.sandbox.environment
+            );
             assert_eq!(
-                launch_gateway_model(BUNDLED_AGENT, &config, &env),
+                launch_gateway_model_for(BUNDLED_AGENT, &config, sandboxed.then_some(&sandbox)),
                 model,
-                "{configured:?} {process:?}"
+                "{case}"
             );
         }
     }
