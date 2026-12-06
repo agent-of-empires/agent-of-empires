@@ -1481,7 +1481,6 @@ fn trash_retry_menu_rejects_old_epoch_and_accepts_fresh_consent() {
         h.run_cli_ok(&["serve", "--stop"]);
         h.run_cli_ok(&[
             "serve",
-            "--daemon",
             "--port",
             &port.to_string(),
             "--no-auth",
