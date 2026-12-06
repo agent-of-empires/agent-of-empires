@@ -662,6 +662,12 @@ describe("the row's ⋯", () => {
     expect(rightClick).not.toBeNull();
     fireEvent.keyDown(testId("sidebar-context-menu")!, { key: "Escape" });
     expect(menuText()).toBeNull();
+    expect(fireEvent.contextMenu(actions()!), "right-click on the ⋯ opens the row's menu, not the browser's").toBe(
+      false,
+    );
+    expect(menuText()).toBe(rightClick);
+    fireEvent.keyDown(testId("sidebar-context-menu")!, { key: "Escape" });
+    expect(menuText()).toBeNull();
 
     actions()!.focus();
     fireEvent.click(actions()!, { detail: 0 });
@@ -726,14 +732,16 @@ describe("the row's ⋯", () => {
   });
 
   it.each([
-    ["Shift+F10", { key: "F10", shiftKey: true }],
-    ["the ContextMenu key", { key: "ContextMenu" }],
-  ])("%s on a focused row opens the menu; closing it puts focus back on the row", async (_n, key) => {
+    ["Shift+F10", "row", { key: "F10", shiftKey: true }],
+    ["the ContextMenu key", "row", { key: "ContextMenu" }],
+    ["Shift+F10", "⋯", { key: "F10", shiftKey: true }],
+    ["the ContextMenu key", "⋯", { key: "ContextMenu" }],
+  ])("%s on a focused %s opens the menu; closing it puts focus back on it", async (_n, on, key) => {
     renderRow(ws());
-    const row = testId("sidebar-session-row")!;
-    expect(row.getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
-    row.focus();
-    expect(fireEvent.keyDown(row, key)).toBe(false);
+    const opener = on === "row" ? testId("sidebar-session-row")! : actions()!;
+    expect(opener.getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
+    opener.focus();
+    expect(fireEvent.keyDown(opener, key)).toBe(false);
     expect(menuText()).not.toBeNull();
     await nextFrame();
     expect(testId("sidebar-context-menu")!.contains(document.activeElement)).toBe(true);
@@ -742,6 +750,6 @@ describe("the row's ⋯", () => {
     );
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(menuText()).toBeNull();
-    expect(document.activeElement).toBe(row);
+    expect(document.activeElement).toBe(opener);
   });
 });

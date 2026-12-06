@@ -614,6 +614,7 @@ impl HomeView {
                 crate::daemon::SetWorktreeNameBody {
                     name: new_name.to_owned(),
                     rename_branch,
+                    expected_profile: None,
                 },
             ),
         )

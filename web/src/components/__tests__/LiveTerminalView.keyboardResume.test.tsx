@@ -576,19 +576,35 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
   });
 });
 
-describe("LiveTerminalView typing bar without a key row", () => {
-  it("holds the bottom gap under the typing bar before the socket opens, while there is no key row yet", async () => {
+describe("LiveTerminalView key row before the socket opens", () => {
+  it("the key row is there, disabled, before the socket opens, and the typing bar sits on it", async () => {
     live.connected = false;
     try {
-      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+      const view = () => (
+        <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
+      );
+      const { rerender } = render(view());
       await screen.findByRole("button", { name: "Message row title" });
-      expect(document.querySelector("[data-terminal-toolbar]")).toBeNull();
-      expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(true);
+      const keys = () => [...document.querySelectorAll<HTMLButtonElement>("[data-terminal-toolbar] button")];
+      expect(keys().length, "key row before connect").toBeGreaterThan(0);
+      expect(
+        keys().every((k) => k.disabled),
+        "keys disabled before connect",
+      ).toBe(true);
+      expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(false);
+      live.connected = true;
+      rerender(view());
+      expect(
+        keys().some((k) => k.disabled),
+        "keys enabled once connected",
+      ).toBe(false);
     } finally {
       live.connected = true;
     }
   });
+});
 
+describe("LiveTerminalView typing bar without a key row", () => {
   it("with no keys in the row the bar keeps the bottom edge", async () => {
     localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: [] }));
     try {

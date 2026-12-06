@@ -599,8 +599,10 @@ mod tests {
             out["view"], "structured",
             "auto picks structured for an ACP tool"
         );
-        crate::session::config::update_config(|c| c.acp.structured_view = StructuredView::Off)
-            .unwrap();
+        crate::session::config::update_config(|c| {
+            c.acp.structured_view = crate::session::config::StructuredView::Off
+        })
+        .unwrap();
         assert_eq!(prepared(None)["view"], "terminal");
     }
 
