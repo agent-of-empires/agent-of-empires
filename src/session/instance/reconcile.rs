@@ -260,6 +260,7 @@ mod tests {
         inst.ever_confirmed_present = true;
         let unknown_since = now - std::time::Duration::from_secs(5);
         inst.unknown_since = Some(unknown_since);
+        inst.extra_args_replaced = true;
 
         inst.reconcile_from_disk();
 
@@ -274,6 +275,7 @@ mod tests {
         );
         assert!(inst.ever_confirmed_present);
         assert_eq!(inst.unknown_since, Some(unknown_since));
+        assert!(inst.extra_args_replaced);
     }
 
     /// A workdir adopted from the live container must survive the post-hook reload over a stale

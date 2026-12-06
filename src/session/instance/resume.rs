@@ -521,6 +521,7 @@ impl Instance {
         generation: u64,
         hook_result: Result<()>,
     ) -> Result<StartOutcome> {
+        self.launch_created_pane = false;
         let (_title_lock, _lifecycle_lock) =
             self.reacquire_launch_locks_after_hooks(storage, generation, hook_result)?;
         let ResumeLaunchOptions {

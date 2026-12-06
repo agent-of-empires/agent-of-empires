@@ -882,6 +882,9 @@ impl Instance {
             &prepared.launch_env.container,
             scope.as_ref(),
         )?;
+        // The pane runs the command from here on, so its startup prompt may be read before
+        // any later step of this launch can still fail.
+        self.launch_created_pane = true;
         if let Some((_, transactions)) = prepared.sandbox_context_reset.as_ref() {
             crate::migrations::v033_isolate_sandbox_content::acknowledge_context_reset(
                 profile,
