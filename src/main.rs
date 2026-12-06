@@ -414,7 +414,8 @@ async fn run(
             command:
                 command @ (cli::session::SessionCommands::Pin(_)
                 | cli::session::SessionCommands::Unpin(_)
-                | cli::session::SessionCommands::SetBase(_)),
+                | cli::session::SessionCommands::SetBase(_)
+                | cli::session::SessionCommands::SetWorktreeName(_)),
         }) => {
             return exit_zero(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
