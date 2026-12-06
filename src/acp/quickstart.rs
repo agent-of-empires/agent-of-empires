@@ -98,6 +98,17 @@ pub fn bundled_ready(app_dir: Option<&Path>) -> bool {
     app_dir.is_some_and(|app_dir| crate::acp::adapters::runtime_is_ready(app_dir, BUNDLED_AGENT))
 }
 
+/// Whether a New Session form offers the bundled agent, as the TUI's does: Structured view
+/// isn't off for the Profile, the ACP allowlist permits it, and `ready` (checked last, since
+/// it may run Node) says it can start a turn. It runs only in Structured view.
+pub fn bundled_offered(
+    config: &crate::session::config::Config,
+    policy: &crate::acp::agent_policy::AgentPolicy,
+    ready: impl FnOnce() -> bool,
+) -> bool {
+    config.acp.structured_view != StructuredView::Off && policy.allows(BUNDLED_AGENT) && ready()
+}
+
 /// What the quickstart will do, once detection is folded in with the user's
 /// existing configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -350,6 +361,27 @@ pub fn apply(config: &mut AcpConfig, plan: &Plan, explicit: bool) -> Applied {
 mod tests {
     use super::*;
     use crate::session::config::DEFAULT_ACP_AGENT;
+
+    #[test]
+    fn the_bundle_is_offered_when_ready_allowed_and_structured_view_is_on() {
+        use crate::acp::agent_policy::AgentPolicy;
+        use crate::session::config::Config;
+        let open = AgentPolicy::for_test(false, &[]);
+        let config = Config::default();
+        assert!(bundled_offered(&config, &open, || true));
+        assert!(!bundled_offered(&config, &open, || false));
+        let listed = AgentPolicy::for_test(true, &[BUNDLED_AGENT]);
+        assert!(bundled_offered(&config, &listed, || true));
+        let closed = AgentPolicy::for_test(true, &["claude"]);
+        assert!(!bundled_offered(&config, &closed, || panic!(
+            "not probed when refused"
+        )));
+        let mut off = Config::default();
+        off.acp.structured_view = StructuredView::Off;
+        assert!(!bundled_offered(&off, &open, || panic!(
+            "not probed when off"
+        )));
+    }
 
     fn detection(present: &[&str], bundled_installed: bool, credential: bool) -> Detection {
         Detection {
