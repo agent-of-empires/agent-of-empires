@@ -33,6 +33,34 @@ pub(crate) fn report(body: serde_json::Value) {
     });
 }
 
+/// Record the welcome's Terminal pick without blocking the UI.
+pub(crate) fn report_terminal_pick(project_path: String) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(record_terminal_pick(patch_setup, project_path));
+}
+
+/// Save the folder, then finish setup. Separate patches: a refused `finished` (the Daemon
+/// sees no agent yet, as with only the bundled adapter) must not drop the folder, and only
+/// then does `deferred` end web first run, so a finished setup never reads as left early.
+async fn record_terminal_pick<F, Fut>(mut save: F, project_path: String)
+where
+    F: FnMut(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if let Err(error) = save(serde_json::json!({ "project_path": project_path })).await {
+        tracing::warn!(target: "tui.first_run", %error, "saving the first session's folder failed");
+    }
+    let Err(error) = save(serde_json::json!({ "finished": true })).await else {
+        return;
+    };
+    tracing::info!(target: "tui.first_run", %error, "setup not finished, deferring it");
+    if let Err(error) = save(serde_json::json!({ "deferred": true })).await {
+        tracing::warn!(target: "tui.first_run", %error, "deferring setup failed");
+    }
+}
+
 /// `url` opened on the web setup's first-session step, keeping the token query. The
 /// terminal already answered the earlier steps that matter; the rest stay in the rail.
 fn setup_url(url: &str) -> Option<String> {
@@ -159,6 +187,34 @@ async fn hand_off(host: &mut impl HandoffHost, profile: &str, handoff: BrowserHa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_terminal_pick_defers_setup_only_when_finishing_is_refused() {
+        use serde_json::json;
+        for (refuse_finish, deferred) in [(false, false), (true, true)] {
+            let sent = std::cell::RefCell::new(Vec::new());
+            let save = |body: serde_json::Value| {
+                let refused = refuse_finish && body == json!({ "finished": true });
+                sent.borrow_mut().push(body);
+                async move {
+                    if refused {
+                        Err("no agent".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            record_terminal_pick(save, "/src/app".into()).await;
+            let mut expected = vec![
+                json!({ "project_path": "/src/app" }),
+                json!({ "finished": true }),
+            ];
+            if deferred {
+                expected.push(json!({ "deferred": true }));
+            }
+            assert_eq!(sent.into_inner(), expected, "refuse_finish={refuse_finish}");
+        }
+    }
 
     #[test]
     fn setup_url_keeps_the_token() {
