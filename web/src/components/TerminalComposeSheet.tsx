@@ -26,7 +26,8 @@ export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const [empty, setEmpty] = useState(() => !drafts.get(draftKey)?.trim());
-  const [refused, setRefused] = useState(false);
+  // The reason as it was at the refusal; a later change of connection or control is not a new answer to that Send.
+  const [refused, setRefused] = useState<string | null>(null);
 
   const grow = useCallback(() => {
     const ta = textRef.current;
@@ -51,7 +52,7 @@ export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit
     const text = textRef.current?.value ?? "";
     if (readOnly || !text.trim()) return;
     if (!onSubmit(text, submit)) {
-      setRefused(true);
+      setRefused(notSentReason);
       return;
     }
     drafts.delete(draftKey);
@@ -95,16 +96,16 @@ export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit
             const value = e.currentTarget.value;
             drafts.set(draftKey, value);
             setEmpty(!value.trim());
-            setRefused(false);
+            setRefused(null);
             grow();
           }}
           // 16px stops iOS from zooming the page on focus.
           style={{ fontSize: "16px" }}
           className={`${INPUT} max-h-[40vh] resize-none overflow-y-auto`}
         />
-        {refused && (
+        {refused !== null && (
           <p role="alert" className="text-sm text-status-error">
-            {notSentReason}
+            {refused}
           </p>
         )}
         {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}

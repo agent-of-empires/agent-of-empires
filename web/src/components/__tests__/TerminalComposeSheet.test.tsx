@@ -60,6 +60,25 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("keep-b").text.value).toBe("");
   });
 
+  it("keeps the reason given at the refusal while the terminal's state changes, until the next edit", () => {
+    const sheet = renderSheet("reason-snapshot", false);
+    sheet.type("hello");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    sheet.rerender(
+      <TerminalComposeSheet
+        readOnly={false}
+        draftKey="reason-snapshot"
+        bottomInset={0}
+        onSubmit={sheet.onSubmit}
+        notSentReason="Not sent. Take control to type."
+        onClose={sheet.onClose}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toBe("Not sent: terminal not connected.");
+    sheet.type("hello!");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("stays open with the draft and says why when the pane cannot take the paste, until the next edit", () => {
     const sheet = renderSheet("undelivered", false);
     sheet.type("still here");
