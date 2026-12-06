@@ -97,6 +97,34 @@ impl ReconcileCache {
     }
 }
 
+/// Inspect a missing checkout without committing a repaired path.
+pub(crate) fn inspect_worktree_path(
+    inst: &Instance,
+    cache: &mut ReconcileCache,
+) -> crate::git::error::Result<WorktreePathResolution> {
+    let Some(info) = inst.worktree_info.as_ref() else {
+        return Ok(WorktreePathResolution::Current);
+    };
+    if inst.is_trashed() || !info.managed_by_aoe || Path::new(&inst.project_path).exists() {
+        return Ok(WorktreePathResolution::Current);
+    }
+    Ok(resolve_worktree_path(
+        cache.entries(&info.main_repo_path)?,
+        Path::new(&inst.project_path),
+        info,
+    ))
+}
+
+fn worktree_path_claimant<'a>(
+    rows: &'a [Instance],
+    id: &str,
+    found: &Path,
+) -> Option<&'a Instance> {
+    rows.iter().find(|row| {
+        row.id != id && Path::new(&row.project_path).canonicalize().ok().as_deref() == Some(found)
+    })
+}
+
 /// Resolve where `info`'s checkout is, given git's current worktree listing.
 ///
 /// Takes the entries rather than a [`GitWorktree`] so one listing can serve
@@ -136,22 +164,14 @@ pub(crate) fn reconcile_and_persist_locked(
     inst: &mut Instance,
     cache: &mut ReconcileCache,
 ) -> anyhow::Result<WorktreePathResolution> {
-    let structured = inst.is_structured();
-    let Some(info) = inst.worktree_info.as_ref() else {
-        return Ok(WorktreePathResolution::Current);
-    };
-    // Trash owns relocation and its recovery markers.
-    if inst.is_trashed() {
-        return Ok(WorktreePathResolution::Current);
+    let resolution = inspect_worktree_path(inst, cache)?;
+    if resolution == WorktreePathResolution::Current {
+        return Ok(resolution);
     }
-    if !info.managed_by_aoe || Path::new(&inst.project_path).exists() {
-        return Ok(WorktreePathResolution::Current);
-    }
-    let recorded = PathBuf::from(&inst.project_path);
-
-    let resolution = resolve_worktree_path(cache.entries(&info.main_repo_path)?, &recorded, info);
+    let info = inst.worktree_info.as_ref().expect("managed worktree");
     match &resolution {
         WorktreePathResolution::Moved(found) => {
+            let structured = inst.is_structured();
             let id = inst.id.clone();
             let stale = inst.project_path.clone();
             let new_path = found.to_string_lossy().into_owned();
@@ -176,11 +196,7 @@ pub(crate) fn reconcile_and_persist_locked(
                 {
                     return Ok(false);
                 }
-                if let Some(owner) = instances.iter().find(|row| {
-                    row.id != id
-                        && Path::new(&row.project_path).canonicalize().ok().as_deref()
-                            == Some(found.as_path())
-                }) {
+                if let Some(owner) = worktree_path_claimant(instances, &id, found) {
                     claimed_by = Some(owner.id.clone());
                     return Ok(false);
                 }
@@ -211,7 +227,7 @@ pub(crate) fn reconcile_and_persist_locked(
                 target: "session.worktree",
                 session = %inst.id,
                 branch = %info.branch,
-                from = %recorded.display(),
+                from = %stale,
                 to = %found.display(),
                 "reconciled worktree path from git after an external move"
             );
@@ -220,7 +236,7 @@ pub(crate) fn reconcile_and_persist_locked(
             target: "session.worktree",
             session = %inst.id,
             branch = %info.branch,
-            path = %recorded.display(),
+            path = %inst.project_path,
             "recorded worktree path is gone and no live worktree checks out the branch; leaving it alone"
         ),
         WorktreePathResolution::Ambiguous(candidates) => tracing::warn!(
