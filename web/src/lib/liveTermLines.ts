@@ -289,6 +289,19 @@ export function textWidth(text: string): number {
   return splitGraphemes(text).reduce((n, c) => n + graphemeWidth(c), 0);
 }
 
+/** The clusters whose cells all lie before `col`, then a space for each cell past the text's end. */
+export function textBeforeColumn(text: string, col: number): string {
+  let c = 0;
+  let out = "";
+  for (const cluster of splitGraphemes(text)) {
+    const w = graphemeWidth(cluster);
+    if (c + w > col) return out;
+    out += cluster;
+    c += w;
+  }
+  return out + " ".repeat(Math.max(0, col - c));
+}
+
 /** Code point starting the cluster whose cells contain `col`, or null past the end. */
 export function findCursorCharIndex(text: string, col: number): number | null {
   let c = 0;

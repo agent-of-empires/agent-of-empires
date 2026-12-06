@@ -9,6 +9,7 @@ import type { SessionResponse } from "../../lib/types";
 import type { TypedLineEvent } from "../../lib/typedLine";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
+import { textWidth } from "../../lib/liveTermLines";
 import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
@@ -404,14 +405,15 @@ describe("LiveTerminalView typing bar", () => {
 });
 
 /** A one-screen frame whose cursor sits at the end of `row`, the last line; `wrapAt` soft-wraps `row` there. */
+/** `row` may hold hard rows split by "\n"; `wrapAt` soft-wraps a single row. */
 function frameAt(row: string, cursor = true, wrapAt?: number): LiveFrame {
-  const lines = ["$ ssh build-01", ...(wrapAt ? [row.slice(0, wrapAt), row.slice(wrapAt)] : [row])];
+  const lines = ["$ ssh build-01", ...(wrapAt ? [row.slice(0, wrapAt), row.slice(wrapAt)] : row.split("\n"))];
   return {
     content: lines.join("\n") + "\n",
     lines,
     rows: lines.length,
     history: 0,
-    cursor: cursor ? { x: lines.at(-1)!.length, y: lines.length - 1 } : null,
+    cursor: cursor ? { x: textWidth(lines.at(-1)!), y: lines.length - 1 } : null,
     altScreen: false,
     mouse: false,
     mouseSgr: false,
@@ -478,20 +480,76 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
     const bar = await screen.findByRole("button", { name: "Message row title" });
     act(() => bar.click());
     const line = () => screen.queryByTestId("terminal-typing-line")?.textContent;
-    const typed = (data: string) => act(() => terminal.onTyped({ type: "edit", deleted: 0, data }));
-    const cases: [string, string, number | undefined, string][] = [
+    // Text with a hard newline arrives as a paste, as Compose and the key row's Paste send it.
+    const typed = (data: string) =>
+      act(() =>
+        terminal.onTyped(data.includes("\n") ? { type: "paste", text: data } : { type: "edit", deleted: 0, data }),
+      );
+    // (case, the cursor line as typing begins, typed, the next cursor rows, its soft-wrap column, the bar after)
+    const cases: [string, string, string, string, number | undefined, string][] = [
       [
         "a prompt wrapped over two rows",
+        "$ ",
+        "echo password:",
         "Enter passphrase for key '/home/kate/.ssh/id_ed25519':",
         40,
         "Hidden while a password is typed",
       ],
-      ["a typed line ending in password:", "$ echo password:", undefined, "echo password:"],
+      ["a typed line ending in password:", "$ ", "echo password:", "$ echo password:", undefined, "echo password:"],
+      [
+        "text typed ahead of a prompt that ends with the same text",
+        "$ sudo ls",
+        "word:",
+        "Password:",
+        undefined,
+        "Hidden while a password is typed",
+      ],
+      [
+        "a typed line after a prompt with a wide character",
+        "界 $ ",
+        "echo password:",
+        "界 $ echo password:",
+        undefined,
+        "echo password:",
+      ],
+      [
+        "a typed line after a prompt with a combining character",
+        "cafe\u0301 $ ",
+        "echo password:",
+        "cafe\u0301 $ echo password:",
+        undefined,
+        "echo password:",
+      ],
+      [
+        "a hard-newline paste whose last line ends in password:",
+        "$ ",
+        "ls\necho password:",
+        "$ ls\necho password:",
+        undefined,
+        "2 lines · echo password:",
+      ],
+      [
+        "a hard-newline paste after a continuation prompt",
+        "$ ",
+        "ls\necho password:",
+        "$ ls\n> echo password:",
+        undefined,
+        "2 lines · echo password:",
+      ],
+      [
+        "a real prompt under a pasted command, with text pasted after it",
+        "$ ",
+        "sudo ls\nhunter2",
+        "$ sudo ls\n[sudo] password for kate:",
+        undefined,
+        "Hidden while a password is typed",
+      ],
     ];
-    for (const [name, row, wrapAt, shown] of cases) {
-      live.frame = frameAt("$ ");
+    for (const [name, before, text, row, wrapAt, shown] of cases) {
+      act(() => terminal.onTyped({ type: "clear" }));
+      live.frame = frameAt(before);
       rerender(view());
-      typed("echo password:");
+      typed(text);
       live.frame = frameAt(row, true, wrapAt);
       rerender(view());
       expect(line(), name).toBe(shown);
