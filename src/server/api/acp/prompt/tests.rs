@@ -690,10 +690,11 @@ async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppStat
 }
 
 fn seed_turn(state: &AppState, id: &str, generation: u64, ordinal: u64) {
-    let at = crate::time::Timestamp::now().as_millis();
-    for (seq, event) in [
-        (
-            1,
+    crate::acp::event_store::test_support::record_projection(
+        &state.acp_event_store,
+        id,
+        1,
+        [
             Event::UserPromptSent {
                 merged_prompt_ids: Vec::new(),
                 text: "go".into(),
@@ -704,20 +705,12 @@ fn seed_turn(state: &AppState, id: &str, generation: u64, ordinal: u64) {
                 origin: crate::daemon::PromptOrigin::Unknown,
                 origin_session: None,
             },
-        ),
-        (
-            2,
             Event::TurnStarted {
                 generation,
                 ordinal,
             },
-        ),
-    ] {
-        state
-            .acp_event_store
-            .record_at(id, seq, &event, at)
-            .expect("seed the live turn");
-    }
+        ],
+    );
 }
 
 async fn json_body(response: Response) -> serde_json::Value {
@@ -1048,7 +1041,7 @@ async fn cancel_body_is_optional_and_a_matching_token_passes_the_gate() {
 async fn a_named_cancel_whose_runner_write_fails_is_a_503_not_a_stale_target() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-cancel-write-fails".to_string();
-    let state = structured_state(&id, false).await;
+    let state = established_prompt_state(&id).await;
     state
         .acp_supervisor
         .test_insert_worker_cancel_write_fails(&state.instances.read().await[0])
