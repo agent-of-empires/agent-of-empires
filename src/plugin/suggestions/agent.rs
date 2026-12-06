@@ -64,22 +64,7 @@ pub(crate) fn push(conn: &Connection, profile: &str, input: Push) -> Result<Valu
     let json = serde_json::to_string(&item)
         .map_err(|e| DispatchError::internal(format!("encode suggestion: {e}")))?;
     let tx = conn.unchecked_transaction().map_err(db_error)?;
-    let (count, known): (i64, bool) = tx
-        .query_row(
-            "SELECT COUNT(*) FILTER (WHERE item_id NOT IN (
-                        SELECT item_id FROM suggestion_dismissals
-                        WHERE profile = ?1 AND provider_id = ?2)),
-                    COALESCE(MAX(item_id = ?3), 0)
-             FROM suggestion_items WHERE profile = ?1 AND provider_id = ?2",
-            params![profile, PROVIDER_ID, id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(db_error)?;
-    if !known && count as usize >= MAX_ITEMS {
-        return Err(DispatchError::invalid_params(format!(
-            "at most {MAX_ITEMS} agent suggestions; dismiss some first"
-        )));
-    }
+    let was_visible = item_visible(&tx, profile, &id).map_err(db_error)?;
     // New items list first.
     tx.execute(
         "INSERT INTO suggestion_items (profile, provider_id, item_id, item_json, position, spec_hash)
@@ -92,9 +77,48 @@ pub(crate) fn push(conn: &Connection, profile: &str, input: Push) -> Result<Valu
         params![profile, PROVIDER_ID, id, json, spec_hash(&provider.spec)],
     )
     .map_err(db_error)?;
+    prune_trigger_dismissals(&tx, profile, PROVIDER_ID, &[&item]).map_err(db_error)?;
+    // Judged after the upsert and the prune, so only a push that newly shows an
+    // item can break the cap. Replacing a listed item, or one whose dismissal
+    // still holds, changes no count; the user's own Restore has no cap to keep.
+    if !was_visible
+        && item_visible(&tx, profile, &id).map_err(db_error)?
+        && visible_count(&tx, profile).map_err(db_error)? as usize > MAX_ITEMS
+    {
+        return Err(DispatchError::invalid_params(format!(
+            "at most {MAX_ITEMS} agent suggestions; dismiss some first"
+        )));
+    }
     record_status(&tx, profile, PROVIDER_ID, None).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
     Ok(json!({ "ok": true, "id": id }))
+}
+
+/// Whether the stored item is listed: present and not dismissed.
+fn item_visible(conn: &Connection, profile: &str, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM suggestion_items i
+           WHERE i.profile = ?1 AND i.provider_id = ?2 AND i.item_id = ?3
+             AND NOT EXISTS (SELECT 1 FROM suggestion_dismissals d
+                             WHERE d.profile = i.profile
+                               AND d.provider_id = i.provider_id
+                               AND d.item_id = i.item_id))",
+        params![profile, PROVIDER_ID, id],
+        |row| row.get(0),
+    )
+}
+
+fn visible_count(conn: &Connection, profile: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM suggestion_items i
+         WHERE i.profile = ?1 AND i.provider_id = ?2
+           AND NOT EXISTS (SELECT 1 FROM suggestion_dismissals d
+                           WHERE d.profile = i.profile
+                             AND d.provider_id = i.provider_id
+                             AND d.item_id = i.item_id)",
+        params![profile, PROVIDER_ID],
+        |row| row.get(0),
+    )
 }
 
 #[cfg(test)]
@@ -160,6 +184,58 @@ mod tests {
         )
         .unwrap();
         push_one(&conn, Some("extra"), "T").unwrap();
+    }
+
+    #[test]
+    fn a_changed_item_that_revives_a_dismissal_is_refused_at_the_cap() {
+        let conn = conn();
+        for n in 0..MAX_ITEMS {
+            push_one(&conn, Some(&format!("k{n}")), "T").unwrap();
+        }
+        set_dismissed(
+            &conn,
+            "p",
+            &provider(),
+            "k0",
+            true,
+            DismissScope::Trigger,
+            None,
+        )
+        .unwrap();
+        // Replacing a visible item keeps the count, and so does a push that
+        // leaves the dismissal in place.
+        push_one(&conn, Some("extra"), "T").unwrap();
+        push_one(&conn, Some("k0"), "T").unwrap();
+        // A new occurrence of the dismissed item would show over the cap.
+        assert!(push_one(&conn, Some("k0"), "T changed").is_err());
+        let snap = snapshot(&conn, "p", &[provider()]).unwrap();
+        let k0 = snap["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "k0")
+            .unwrap();
+        assert_eq!(k0["title"], "T", "the refused push changed nothing");
+        assert_eq!(k0["dismissed"], true);
+    }
+
+    #[test]
+    fn updates_and_hidden_items_pass_when_restore_left_the_provider_over_the_cap() {
+        let conn = conn();
+        for n in 0..MAX_ITEMS {
+            push_one(&conn, Some(&format!("k{n}")), "T").unwrap();
+        }
+        let p = provider();
+        set_dismissed(&conn, "p", &p, "k0", true, DismissScope::Item, None).unwrap();
+        push_one(&conn, Some("extra"), "T").unwrap();
+        // Restore is the user's own move, so the provider can sit above the cap.
+        set_dismissed(&conn, "p", &p, "k0", false, DismissScope::Item, None).unwrap();
+        // Neither of these newly shows an item, so both still write.
+        push_one(&conn, Some("extra"), "T changed").unwrap();
+        set_dismissed(&conn, "p", &p, "k1", true, DismissScope::Item, None).unwrap();
+        push_one(&conn, Some("k1"), "T changed").unwrap();
+        // Showing one more would raise the count further.
+        assert!(push_one(&conn, Some("extra2"), "T").is_err());
     }
 
     #[test]

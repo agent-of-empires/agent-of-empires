@@ -1274,7 +1274,7 @@
         "web/src/components/session-wizard/HooksTrustDialog.tsx",
         "web/src/components/SuggestionMappingWizard.tsx"
       ],
-      "notes": "A second Start with changes does not swap an open New session dialog's suggestion link. Start in… and the pre-trust note keep focus where the user moved it while a result was pending. A stalled mapping save times out, says it may have saved, and the wizard reloads what stuck. Selected rows start one after another and a failure does not stop the rest (SuggestionsView.test.tsx)."
+      "notes": "A second Start with changes does not swap an open New session dialog's suggestion link. Start in… and the pre-trust note keep focus where the user moved it while a result was pending. A stalled mapping save times out, says it may have saved, and the wizard reloads what stuck. Selected rows start one after another and a failure does not stop the rest (SuggestionsView.test.tsx). Dismiss hides only the published trigger, and a dismissed row can be made permanent; a permanent dismissal offers no Forever, and the undo bar drops it once made permanent (SuggestionsView.test.tsx, api.suggestions.test.ts)."
     },
     {
       "id": "sidebar.suggested",
