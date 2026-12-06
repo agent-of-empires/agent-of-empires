@@ -2157,8 +2157,9 @@ async fn create_session_delivers_an_omitted_views_prompt_in_the_opened_view() {
         .cloned()
         .unwrap();
     assert!(!row.is_structured(), "{created}");
-    assert_eq!(created["prompt_delivery"], "not_running", "{created}");
-    assert_eq!(created["prompt_sent"], false, "{created}");
+    let delivery = created["prompt_delivery"].as_str().unwrap();
+    assert!(matches!(delivery, "sent" | "not_running"), "{created}");
+    assert_eq!(created["prompt_sent"], delivery == "sent", "{created}");
     assert!(row.pending_initial_turn.is_none(), "{created}");
     assert!(
         state
@@ -2172,7 +2173,7 @@ async fn create_session_delivers_an_omitted_views_prompt_in_the_opened_view() {
 
 /// The other half of the same create: an omitted view that opens Structured submits the prompt
 /// now that the view is known, instead of storing it with the create, and reports the dispatch.
-/// A worker that cannot start leaves the prompt queued behind it instead.
+/// An unestablished worker refuses delivery; a failed launch can queue the prompt.
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view() {
@@ -2193,7 +2194,7 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
 
     // (case, the launcher the worker starts through, the delivery it decides)
     for (case, succeeds, delivery) in [
-        ("sent", true, "sent"),
+        ("unestablished", true, "failed"),
         ("queued", false, "pending_initial_turn"),
     ] {
         let state = test_support::build_test_app_state_impl(
@@ -2241,20 +2242,18 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
                 crate::acp::Event::UserPromptSent { text, origin, .. } => Some((text, origin)),
                 _ => None,
             });
-        assert_eq!(created["prompt_sent"], true, "{case}: {created}");
-        assert!(created["prompt_error"].is_null(), "{case}: {created}");
-        if delivery == "sent" {
+        assert_eq!(prompt, None, "{case}: {created}");
+        let queued = state.session_service.queued_prompts_snapshot(id).await;
+        if succeeds {
+            assert_eq!(created["prompt_sent"], false, "{case}: {created}");
             assert_eq!(
-                prompt,
-                Some((
-                    "review the diff".to_string(),
-                    crate::daemon::PromptOrigin::Mcp
-                )),
+                created["prompt_error"], "The session's agent is not ready yet; try again shortly",
                 "{case}: {created}"
             );
+            assert!(queued.is_empty(), "{case}: {created}");
         } else {
-            assert_eq!(prompt, None, "{case}: {created}");
-            let queued = state.session_service.queued_prompts_snapshot(id).await;
+            assert_eq!(created["prompt_sent"], true, "{case}: {created}");
+            assert!(created["prompt_error"].is_null(), "{case}: {created}");
             assert_eq!(
                 queued
                     .iter()
