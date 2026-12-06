@@ -2186,32 +2186,34 @@ impl CapturedProcessTree {
             }
             let grace = Instant::now() + Duration::from_millis(200);
             let deadline = grace + Duration::from_secs(5);
+            let mut observed_empty = false;
             loop {
                 let mut live = false;
                 for handle in self.handles.iter().flatten() {
                     live |= !handle.exited()?;
                 }
-                if Instant::now() >= grace || !live {
-                    let (attested, changed) = if session_leader {
-                        self.refresh_terminal_session(sid)?
-                    } else {
-                        (true, false)
-                    };
-                    if changed {
-                        persist(&self.receipt)?;
-                    } else if !live && attested {
-                        return Ok(());
+                let (attested, changed) = if session_leader {
+                    self.refresh_terminal_session(sid)?
+                } else {
+                    (true, false)
+                };
+                if changed {
+                    persist(&self.receipt)?;
+                }
+                let empty = !live && !changed && attested;
+                if empty && (!session_leader || observed_empty) {
+                    return Ok(());
+                }
+                observed_empty = empty;
+                if Instant::now() >= grace {
+                    #[cfg(target_os = "linux")]
+                    if let Some(group) = &group {
+                        if group.group_executing()? == Some(true) {
+                            group.signal_group(libc::SIGKILL)?;
+                        }
                     }
-                    if Instant::now() >= grace {
-                        #[cfg(target_os = "linux")]
-                        if let Some(group) = &group {
-                            if group.group_executing()? == Some(true) {
-                                group.signal_group(libc::SIGKILL)?;
-                            }
-                        }
-                        for handle in self.handles.iter().rev().flatten() {
-                            handle.signal(libc::SIGKILL)?;
-                        }
+                    for handle in self.handles.iter().rev().flatten() {
+                        handle.signal(libc::SIGKILL)?;
                     }
                 }
                 anyhow::ensure!(

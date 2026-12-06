@@ -270,18 +270,15 @@ pub(crate) fn run_with_timeout_limit(
         .spawn()
         .with_context(|| format!("Failed to spawn '{}'", label))?;
 
-    let stdout_pipe = child.stdout.take();
+    let stdout_pipe = child.stdout.take().context("missing capture stdout")?;
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let buf = stdout_pipe.map(|reader| {
-            let mut buf = Vec::new();
-            reader
-                .take(max_stdout_bytes.saturating_add(1) as u64)
-                .read_to_end(&mut buf)
-                .ok();
-            buf
-        });
-        let _ = stdout_tx.send(buf);
+        let mut buf = Vec::new();
+        let result = stdout_pipe
+            .take(max_stdout_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        let _ = stdout_tx.send(result);
     });
 
     let deadline = std::time::Instant::now() + timeout;
@@ -307,9 +304,8 @@ pub(crate) fn run_with_timeout_limit(
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let stdout_bytes = stdout_rx
         .recv_timeout(remaining)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        .with_context(|| format!("collecting {} stdout", label))?
+        .with_context(|| format!("reading {} stdout", label))?;
     if stdout_bytes.len() > max_stdout_bytes {
         anyhow::bail!("{} exceeded its stdout limit", label);
     }

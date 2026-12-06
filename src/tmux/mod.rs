@@ -1071,14 +1071,19 @@ pub(crate) fn agent_session_belongs_to_marked(
         .matches_marked(tmux_name, kind.map(SessionKind::as_marker))
 }
 
-pub(crate) struct AgentStop {
+pub(crate) struct AgentStop<'a> {
     slot: crate::session::LockedDataFile,
     pending: Option<AgentRetirement>,
     target: Option<AgentStopTarget>,
+    selection: (&'a str, &'a str, bool),
 }
 
-impl AgentStop {
-    pub(crate) fn prepare(id: &str, title: &str, shared_suffix: bool) -> anyhow::Result<Self> {
+impl<'a> AgentStop<'a> {
+    pub(crate) fn prepare(
+        id: &'a str,
+        title: &'a str,
+        shared_suffix: bool,
+    ) -> anyhow::Result<Self> {
         crate::session::validate_instance_id(id)?;
         let directory = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
         directory.require_owned_directory()?;
@@ -1099,27 +1104,38 @@ impl AgentStop {
             slot,
             pending,
             target,
+            selection: (id, title, shared_suffix),
         })
     }
 
     pub(crate) fn kill(self) -> anyhow::Result<bool> {
-        let Some(mut pending) = self
-            .pending
-            .map(Ok)
-            .or_else(|| self.target.map(AgentStopTarget::capture_retirement))
-            .transpose()?
-        else {
-            return Ok(false);
+        let Self {
+            slot,
+            pending,
+            target,
+            selection: (id, title, shared_suffix),
+        } = self;
+        let finish = |mut pending: AgentRetirement| -> anyhow::Result<()> {
+            let persist =
+                |pending: &AgentRetirement| slot.replace_and_sync(&serde_json::to_vec(pending)?);
+            persist(&pending)?;
+            pending.finish(persist)?;
+            slot.remove_and_sync()?;
+            refresh_session_cache();
+            Ok(())
         };
-        let persist =
-            |pending: &AgentRetirement| self.slot.replace_and_sync(&serde_json::to_vec(pending)?);
-        persist(&pending)?;
-        pending.finish(persist)?;
-        let slot = self.slot.into_target();
-        slot.remove()?;
-        slot.sync_parent()?;
-        refresh_session_cache();
-        Ok(true)
+        let retried = pending.is_some();
+        let target = if let Some(pending) = pending {
+            finish(pending)?;
+            agent_session_to_stop(id, title, shared_suffix)?
+        } else {
+            target
+        };
+        let selected = target.is_some();
+        if let Some(target) = target {
+            finish(target.capture_retirement()?)?;
+        }
+        Ok(retried || selected)
     }
 }
 
@@ -1156,19 +1172,25 @@ impl AgentRetirement {
         }
         let session = Session::tmux_command_string_literal(&self.target.session_id);
         let effect = format!("kill-session -t {session} ; display-message -p aoe-agent-stop");
-        let acknowledged = self.target.guard(&self.pane, &self.pid, "1", &effect)?;
+        let deadline = Instant::now() + Duration::from_secs(1);
         let server = &self.target.server;
-        anyhow::ensure!(
-            acknowledged
+        loop {
+            if self.target.guard(&self.pane, &self.pid, "1", &effect)?
                 || !ToolSession::session_present_at(
                     &server.socket,
                     server.pid,
                     &self.target.session_id,
                     || crate::process::process_birth_is_live(server.pid, &server.birth),
-                )?,
-            "Captured agent tmux session teardown is unconfirmed"
-        );
-        Ok(())
+                )?
+            {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "Captured agent tmux session teardown is unconfirmed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -1324,8 +1346,11 @@ impl AgentStopTarget {
             .map(crate::process::CapturedProcessTree::is_terminal_leader)
             .transpose()?
             .unwrap_or(false);
+        let effect = format!(
+            "set-option -p -t {pane} remain-on-exit on ; display-message -p aoe-agent-stop"
+        );
         anyhow::ensure!(
-            self.guard(pane, pane_pid, dead, "display-message -p aoe-agent-stop")?,
+            self.guard(pane, pane_pid, dead, &effect)?,
             "Captured agent pane changed before retirement"
         );
         Ok(AgentRetirement {
@@ -5560,6 +5585,19 @@ mod tests {
             pane.create(cwd, Some(command), "default").unwrap();
             env::set_hidden_env(pane.name(), env::AOE_INSTANCE_ID_KEY, owner).unwrap();
         }
+        let session_id = test_helpers::pane_field(original.name(), "#{session_id}");
+        assert!(tmux_query_command()
+            .args([
+                "new-window",
+                "-d",
+                "-t",
+                &format!("{session_id}:"),
+                "exec sleep 60"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !home.path().join("stop-ready").exists() {
             assert!(std::time::Instant::now() < deadline, "TERM trap not ready");
@@ -5589,7 +5627,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn terminal_stop_retry_retires_the_original_cohort_not_the_replacement() {
+    fn terminal_stop_retry_retires_debt_before_stopping_the_current_agent() {
         test_helpers::require_tmux!();
         let home = crate::session::test_support::isolate_app_dir();
         let cwd = home.path().to_str().unwrap();
@@ -5652,7 +5690,7 @@ mod tests {
             .kill()
             .unwrap());
         assert!(!crate::process::process_executing(child).unwrap());
-        assert_eq!(utils::probe_pane(pane.name()), utils::PaneProbe::Alive);
+        assert_eq!(utils::probe_pane(pane.name()), utils::PaneProbe::Missing);
     }
 
     #[test]

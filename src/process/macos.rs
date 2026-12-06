@@ -2417,13 +2417,14 @@ pub(super) fn terminal_session_identities(
             .context("missing process state")?
             .starts_with('Z');
         if !zombie && super::process_session_id(pid)? == Some(session) {
-            if let Some(start_id) = process_start_id(pid)? {
-                if super::process_session_id(pid)? == Some(session)
-                    && process_start_id(pid)?.as_ref() == Some(&start_id)
-                {
-                    identities.push(super::PrimeProcessIdentity { pid, start_id });
-                }
-            }
+            let start_id =
+                process_start_id(pid)?.context("terminal session member exited during census")?;
+            anyhow::ensure!(
+                super::process_session_id(pid)? == Some(session)
+                    && process_start_id(pid)?.as_ref() == Some(&start_id),
+                "terminal session membership changed during census"
+            );
+            identities.push(super::PrimeProcessIdentity { pid, start_id });
         }
     }
     Ok(identities)

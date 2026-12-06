@@ -160,6 +160,17 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
+    pub(crate) fn verify_container_id(&self, id: &str) -> anyhow::Result<()> {
+        let observed = self
+            .runtime()
+            .inspect_container_id_with_command(id, &mut self.command(&[]))?;
+        anyhow::ensure!(
+            observed == id,
+            "sandbox container ID does not match the recorded ID"
+        );
+        Ok(())
+    }
+
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self
             .runtime()
