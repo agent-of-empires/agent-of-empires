@@ -246,12 +246,12 @@ impl McpServer {
         // An omitted view is the Daemon's to resolve from the Agent's configured default, so
         // the prompt is delivered along the path the session it creates opened in.
         // A terminal prompt is typed into the pane once the agent starts, so it gets what
-        // `send` does to keys; an omitted view may open either way, so that waits for the
-        // create to say which.
+        // `send` does to keys; an omitted view may open either way, so it is normalized as a
+        // terminal prompt here, which refuses what a terminal would never type before the
+        // create keeps the session and the `idempotency_key` it consumed.
         let prompt = match params.view {
             Some(View::Structured) => params.prompt.clone().filter(|p| !p.trim().is_empty()),
-            Some(View::Terminal) => params.prompt.clone().and_then(terminal_text),
-            None => params.prompt.clone().filter(|p| !p.trim().is_empty()),
+            Some(View::Terminal) | None => params.prompt.clone().and_then(terminal_text),
         };
         // `send` refuses the same input, so a create does not quietly drop it.
         if params.prompt.is_some() && prompt.is_none() {
@@ -317,16 +317,6 @@ impl McpServer {
                 None,
             ),
             Some(text) => {
-                let Some(text) = terminal_text(text) else {
-                    return Ok(Json(CreatedSession {
-                        session,
-                        fresh,
-                        prompt_sent: false,
-                        prompt_delivery: PromptDelivery::Failed,
-                        prompt_error: Some("The prompt is empty".to_string()),
-                        prompt_error_code: Some("invalid_request"),
-                    }));
-                };
                 let (readiness, checked_pane) =
                     wait_for_input_prompt(&self.state, &session.id).await;
                 // The wait can outlast a person's ignore, so it is checked again before
