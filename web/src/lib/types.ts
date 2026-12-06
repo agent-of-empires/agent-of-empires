@@ -364,6 +364,8 @@ export interface AgentInfo {
   lifecycle?: AgentLifecycleInfo;
   /** Installs the missing ACP adapter, when known. */
   acp_install_command?: string;
+  /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
+  structured_only?: boolean;
 }
 
 export interface ProfileInfo {

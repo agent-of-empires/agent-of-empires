@@ -140,6 +140,48 @@ pub struct AgentInfo {
     /// Command that installs the ACP adapter, when it is missing and known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_install_command: Option<String>,
+    /// The agent has no terminal UI and runs only in Structured view: the bundled `aoe-agent`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub structured_only: bool,
+}
+
+/// The bundled `aoe-agent` row, when the New Session form offers it.
+fn bundled_agent_info(
+    config: &crate::session::config::Config,
+    policy: &crate::acp::agent_policy::AgentPolicy,
+    data_dir: Option<&std::path::Path>,
+    ready: impl FnOnce() -> bool,
+) -> Option<AgentInfo> {
+    use crate::acp::quickstart::{bundled_offered, BUNDLED_AGENT};
+    if !bundled_offered(config, policy, ready) {
+        return None;
+    }
+    let (acp_command, acp_args) = acp_command_fields(
+        crate::acp::AgentRegistry::with_defaults().get(BUNDLED_AGENT),
+        data_dir,
+    );
+    Some(AgentInfo {
+        kind: "builtin".to_string(),
+        name: BUNDLED_AGENT.to_string(),
+        display_name: BUNDLED_AGENT.to_string(),
+        icon: None,
+        binary: BUNDLED_AGENT.to_string(),
+        host_only: false,
+        always_yolo: false,
+        acp_always_yolo: false,
+        installed: true,
+        install_hint: String::new(),
+        oneshot_capable: false,
+        lifecycle: crate::agents::AgentLifecycle::Active,
+        acp_capable: true,
+        acp_installed: true,
+        acp_create_ready: true,
+        acp_allowed: true,
+        acp_command,
+        acp_args,
+        acp_install_command: None,
+        structured_only: true,
+    })
 }
 
 /// The install command for an ACP adapter, keyed on its binary name since the
@@ -224,6 +266,7 @@ fn build_custom_agent_infos(
                 acp_command: None,
                 acp_args: Vec::new(),
                 acp_install_command: None,
+                structured_only: false,
             }
         })
         .collect();
@@ -319,6 +362,7 @@ pub async fn list_agents(
                     acp_command,
                     acp_args,
                     acp_install_command: None,
+                    structured_only: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -400,6 +444,7 @@ pub async fn list_agents(
                 acp_args,
                 lifecycle: crate::agents::AgentLifecycle::Active,
                 acp_install_command: None,
+                structured_only: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -442,6 +487,17 @@ pub async fn list_agents(
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
             );
+        }
+        if !agents
+            .iter()
+            .any(|agent| agent.name == crate::acp::quickstart::BUNDLED_AGENT)
+        {
+            agents.extend(bundled_agent_info(
+                &config,
+                &policy,
+                data_dir.as_deref(),
+                crate::acp::quickstart::bundled_ready_cached,
+            ));
         }
         agents
     })
@@ -4658,6 +4714,25 @@ primitive_schema_version = 3
             let claude = agents.iter().find(|a| a.name == "claude").unwrap();
             assert_eq!(claude.display_name, "Claude Code");
         }
+    }
+
+    #[test]
+    fn the_bundled_agent_is_listed_structured_only_when_the_form_would_offer_it() {
+        use crate::acp::agent_policy::AgentPolicy;
+        use crate::session::config::{Config, StructuredView};
+        let open = AgentPolicy::for_test(false, &[]);
+        let config = Config::default();
+        let row = bundled_agent_info(&config, &open, None, || true).expect("offered");
+        assert_eq!(row.name, "aoe-agent");
+        assert!(row.structured_only && row.installed && row.acp_create_ready);
+        assert!(serde_json::to_value(&row).unwrap()["structured_only"] == true);
+
+        assert!(bundled_agent_info(&config, &open, None, || false).is_none());
+        let closed = AgentPolicy::for_test(true, &["claude"]);
+        assert!(bundled_agent_info(&config, &closed, None, || true).is_none());
+        let mut off = Config::default();
+        off.acp.structured_view = StructuredView::Off;
+        assert!(bundled_agent_info(&off, &open, None, || panic!("not probed when off")).is_none());
     }
 
     #[test]

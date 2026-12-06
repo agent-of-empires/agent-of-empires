@@ -22,18 +22,18 @@ pub struct SetupStatus {
 }
 
 fn agent_installed(profile: &str) -> bool {
-    agent_installed_with(profile, || {
-        crate::acp::quickstart::bundled_ready(crate::session::get_app_dir().ok().as_deref())
-    })
+    agent_installed_with(profile, crate::acp::quickstart::bundled_ready_cached)
 }
 
-/// A ready bundled agent counts, as the TUI's New Session offers it, unless the served
-/// Profile turns Structured view off. Its readiness check may run Node, so it goes last.
+/// The bundled agent counts when the New Session form offers it.
 fn agent_installed_with(profile: &str, bundled_ready: impl FnOnce() -> bool) -> bool {
     let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
     !detect_agents(&config).available_list().is_empty()
-        || (config.acp.structured_view != crate::session::config::StructuredView::Off
-            && bundled_ready())
+        || crate::acp::quickstart::bundled_offered(
+            &config,
+            &crate::acp::agent_policy::AgentPolicy::load(),
+            bundled_ready,
+        )
 }
 
 /// The new-session form lists the served Profile's Agents, so detect the same set.
