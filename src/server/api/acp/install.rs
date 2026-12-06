@@ -428,6 +428,20 @@ pub async fn install_adapter(
     .unwrap_or_else(|e| Err(std::io::Error::other(e).into()));
     let node = match resolved {
         Ok(node) => node,
+        // Startup resolves the override first too, so a download here would not reach it.
+        Err(crate::acp::node::NodeError::TooOld { path, found, min })
+            if std::env::var_os("AOE_ACP_NODE").is_some_and(|v| !v.is_empty()) =>
+        {
+            return api_error(
+                StatusCode::CONFLICT,
+                "node_override_too_old",
+                format!(
+                    "AOE_ACP_NODE points at {} (Node {found}); Structured view needs Node {min} \
+                     or newer. Point it at a newer Node or unset it, then restart aoe serve.",
+                    path.display()
+                ),
+            );
+        }
         Err(
             crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
         ) => match crate::acp::node::download(&app_dir, Some(INSTALL_TIMEOUT)).await {
@@ -533,6 +547,39 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["error"], code, "{agent}");
         }
+    }
+
+    /// A too-old `AOE_ACP_NODE` is refused rather than worked around with a download that
+    /// adapter startup would never use.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_adapter_refuses_a_too_old_node_override() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        let script = bin.path().join("node.sh");
+        let node = bin.path().join("node");
+        std::fs::write(&script, "#!/bin/sh\necho v18.0.0\n").unwrap();
+        // `cp` writes the exec'd copy, so no fork here can hold it open (ETXTBSY).
+        assert!(std::process::Command::new("cp")
+            .arg(&script)
+            .arg(&node)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
+        let state = crate::server::test_support::build_test_app_state(vec![]);
+        let resp = install_adapter(State(state), Path("claude".to_string()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "node_override_too_old");
     }
 
     /// A timed-out `npm ci` is a retryable `install_timeout`; any other failure stays `install_failed`.
