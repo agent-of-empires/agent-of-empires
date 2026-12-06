@@ -72,7 +72,7 @@ versions = {"1.0.0" = "sha256:1c4ed57deca62072ff0ebd061e4c849028f3a2ed25b35c25a4
 # plugin-linear v0.1.0 @ 69383b7a844f737f810118085b9178c53987e3b8
 [plugins."agent-of-empires.linear"]
 source = "gh:agent-of-empires/plugin-linear"
-versions = {"0.1.0" = "sha256:d83d52337a66bded91103cb88778cbbbee0f639e68b15d68d7981cd54c51a49f", "0.2.0" = "sha256:2b6b114738270bf749317746fecd2d112f8b60ef62fc341dc320765ed0902de7", "0.3.0" = "sha256:aa8672f92f5e5371615c260de7bcc74d8ce6d40baa3c86ee8ac0b923cfc0b179", "0.4.0" = "sha256:7d100316b6d76f98bfba8060a22ad86d1c2fb0fb39e43e529499d5b1ddc21025"}
+versions = {"0.1.0" = "sha256:d83d52337a66bded91103cb88778cbbbee0f639e68b15d68d7981cd54c51a49f", "0.2.0" = "sha256:2b6b114738270bf749317746fecd2d112f8b60ef62fc341dc320765ed0902de7", "0.3.0" = "sha256:aa8672f92f5e5371615c260de7bcc74d8ce6d40baa3c86ee8ac0b923cfc0b179", "0.4.0" = "sha256:7d100316b6d76f98bfba8060a22ad86d1c2fb0fb39e43e529499d5b1ddc21025", "0.5.0" = "sha256:81d0bb75c29cb6e6e5ce75e8f67308160cab9de858e7e4d7c3a450a92fa0898d"}
 
 # Released and pinned at `v0.1.2`, so an install with no `@ref` resolves that
 # tag instead of a moving default branch.
@@ -150,4 +150,4 @@ versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412
 # plugin-reminders v0.1.1 @ https://github.com/agent-of-empires/plugin-reminders/tree/v0.1.1
 [plugins."agent-of-empires.reminders"]
 source = "gh:agent-of-empires/plugin-reminders"
-versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4"}
+versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4", "0.2.0" = "sha256:a71ed2b307f5e9202656cbe012efba9fb24963c0839d210ae7c22996a6cd2a22"}
