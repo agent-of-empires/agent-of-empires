@@ -1106,7 +1106,9 @@ Clients must not wait for `Idle` as an additional attachment grant.
 
 An unproved terminal launch or readiness check can return HTTP `409` with
 `aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
-`observation_failed`, `stabilization_expired`, or `ownership_unproven`. This is
+`observation_failed`, `stabilization_expired`, `ownership_unproven`, or
+`non_exclusive_pane`. For `non_exclusive_pane`, inspect the extra panes or linked
+window. Use Stop, then Start if you intend to stop the session. A refusal is
 not a ready target or a confirmed Agent exit. The response retains a mutation
 receipt when launch state was committed; no wake message or pending send is
 delivered. Clients validate any committed receipt before classifying this refusal,

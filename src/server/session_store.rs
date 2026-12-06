@@ -959,9 +959,7 @@ mod tests {
         use std::sync::Mutex;
         use std::time::Duration;
 
-        if which::which("tmux").is_err() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(root.path());
         let _budget = crate::session::poller::test_support::IsolatedBudget::with_ceiling(2);
