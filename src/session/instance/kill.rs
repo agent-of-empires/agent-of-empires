@@ -17,8 +17,17 @@ impl Instance {
         &self,
         storage: &dyn crate::session::SessionStore,
     ) -> Option<SidWrite> {
+        let prime = self.prime_root_publication(true);
+        self.flush_observed_conversation(storage, prime)
+    }
+
+    fn flush_observed_conversation(
+        &self,
+        storage: &dyn crate::session::SessionStore,
+        prime: Option<crate::session::capture::PrimeRootPublication>,
+    ) -> Option<SidWrite> {
         let observation = if self.prime_runtime().is_some() {
-            match self.prime_root_publication(true)? {
+            match prime? {
                 crate::session::capture::PrimeRootPublication::Ready(id) => {
                     self.prime_root_observation(id)
                 }
@@ -448,12 +457,18 @@ impl Instance {
     ) -> Result<crate::daemon::StopTerminalOutcome> {
         use crate::daemon::StopTerminalOutcome;
 
-        let pane = crate::tmux::agent_session_to_stop(&self.id, &self.title, shared_tmux_suffix)?;
+        let pane = crate::tmux::AgentStop::prepare(&self.id, &self.title, shared_tmux_suffix)?;
         let container = self.running_stop_container()?;
         self.capture_poller.stop();
         let prime = self.prime_runtime();
+        let guest_absent = match prime.and_then(|runtime| runtime.container.as_ref()) {
+            Some(guest) => !guest.transport.container_exists(&guest.id)?,
+            None => false,
+        };
         let mut retired_prime = false;
-        if let Some(runtime) = prime.filter(|runtime| runtime.verify_stopped().is_ok()) {
+        if let Some(runtime) =
+            prime.filter(|runtime| !guest_absent && runtime.verify_stopped().is_ok())
+        {
             retired_prime = match &runtime.container {
                 Some(guest) => !guest.transport.container_running(&guest.id)?,
                 None => match std::fs::symlink_metadata(&runtime.directory) {
@@ -463,18 +478,16 @@ impl Instance {
                 },
             };
         }
-        let mut flush_failed = !retired_prime && self.flush_before_stop(storage)?;
+        let sandbox_pi = self.is_sandboxed() && self.uses_pi_session_sidecar();
+        let mut flush_failed =
+            !sandbox_pi && !guest_absent && !retired_prime && self.flush_before_stop(storage)?;
         let native = prime.filter(|_| !retired_prime);
+        let pane = pane.kill();
+        let retired_pane = pane.as_ref().is_ok_and(|retired| *retired);
         combine_teardown_results(
-            pane.as_ref().map_or(Ok(()), |pane| pane.kill()),
+            pane.map(drop),
             native.map_or(Ok(()), |runtime| runtime.cleanup()),
         )?;
-        if pane.is_some() && self.uses_pi_session_sidecar() {
-            // Pi may publish its final path while the pane exits.
-            if let Some(outcome) = self.flush_published_conversation(storage) {
-                flush_failed = matches!(outcome, SidWrite::Failed | SidWrite::Skipped);
-            }
-        }
         let retired_scope = self.release_scope_with_effect()?;
         let outcome = if let Some((runtime, id)) = container {
             runtime.stop_container(id)?;
@@ -483,7 +496,7 @@ impl Instance {
                 "Sandbox container is still running"
             );
             StopTerminalOutcome::StoppedWithContainer
-        } else if pane.is_some()
+        } else if retired_pane
             || native.is_some()
             || retired_scope
             || self.status != Status::Stopped
@@ -492,6 +505,12 @@ impl Instance {
         } else {
             StopTerminalOutcome::AlreadyStopped
         };
+        if sandbox_pi {
+            flush_failed |= matches!(
+                self.flush_published_conversation(storage),
+                Some(SidWrite::Failed | SidWrite::Skipped)
+            );
+        }
         anyhow::ensure!(
             !flush_failed,
             "could not persist final conversation publication; hook evidence retained"
@@ -537,8 +556,13 @@ impl Instance {
     }
 
     fn flush_before_stop(&self, storage: &dyn crate::session::SessionStore) -> Result<bool> {
+        let prime = if self.prime_runtime().is_some() {
+            self.prime_root_publication_for_stop()?
+        } else {
+            None
+        };
         let failed = matches!(
-            self.flush_published_conversation(storage),
+            self.flush_observed_conversation(storage, prime),
             Some(SidWrite::Failed | SidWrite::Skipped)
         );
         anyhow::ensure!(
@@ -667,6 +691,7 @@ mod tests {
     fn terminal_stop_only_stops_the_pinned_container_and_checks_that_it_stopped() {
         use crate::daemon::StopTerminalOutcome;
         use std::os::unix::fs::PermissionsExt;
+        crate::tmux::test_helpers::require_tmux!();
 
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -1168,10 +1193,15 @@ esac
     async fn prime_stop_flushes_the_owned_root_before_disposal_and_retains_failed_publication_evidence(
     ) {
         use std::os::unix::fs::PermissionsExt;
-        for (daemon, conflict) in [false, true]
-            .into_iter()
-            .flat_map(|daemon| [false, true].map(|conflict| (daemon, conflict)))
-        {
+        crate::tmux::test_helpers::require_tmux!();
+        for (daemon, conflict, unavailable, status_only) in [
+            (false, false, false, false),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, true, true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
             let project = temp.path().join("project");
@@ -1199,7 +1229,8 @@ esac
             let at_shutdown = temp.path().join("at-shutdown.json");
             let program = temp.path().join("native-prime");
             std::fs::write(&program, format!(
-                "#!/bin/sh\ncase \"$1\" in\nlist) printf '%s' {};;\nshutdown) cat {} > {}; printf '%s' '{{\"failed\":[]}}';;\n*) exit 2;;\nesac\n",
+                "#!/bin/sh\ncase \"$1\" in\nlist) {}; printf '%s' {};;\nshutdown) cat {} > {}; printf '%s' '{{\"failed\":[]}}';;\n*) exit 2;;\nesac\n",
+                if unavailable { "exit 17" } else { ":" },
                 crate::session::environment::shell_escape(&observation.to_string()),
                 crate::session::environment::shell_escape(storage.sessions_path().to_str().unwrap()),
                 crate::session::environment::shell_escape(at_shutdown.to_str().unwrap()),
@@ -1253,14 +1284,18 @@ esac
             instance.active_execution = Some(ActiveExecution {
                 launch_id: uuid::Uuid::new_v4().to_string(),
                 binding,
-                capture: Some(CaptureContext::Prime {
-                    plan: crate::session::instance::PrimeAgentCapturePlan {
-                        store,
-                        session_dir: "sessions".into(),
-                        container_session_dir: sessions,
-                        container_cwd: project.to_str().unwrap().into(),
-                    },
-                    runtime: Some(runtime.clone()),
+                capture: Some(if status_only {
+                    CaptureContext::PrimeStatus(runtime.clone())
+                } else {
+                    CaptureContext::Prime {
+                        plan: crate::session::instance::PrimeAgentCapturePlan {
+                            store,
+                            session_dir: "sessions".into(),
+                            container_session_dir: sessions,
+                            container_cwd: project.to_str().unwrap().into(),
+                        },
+                        runtime: Some(runtime.clone()),
+                    }
                 }),
                 container: None,
                 container_cwd: None,
@@ -1272,7 +1307,7 @@ esac
                 })
                 .unwrap();
             let stopped = if daemon {
-                let expected = if conflict {
+                let expected = if conflict || (unavailable && !status_only) {
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR
                 } else {
                     axum::http::StatusCode::OK
@@ -1283,7 +1318,7 @@ esac
             } else {
                 instance.stop().is_ok()
             };
-            if conflict {
+            if conflict || (unavailable && !status_only) {
                 assert!(!stopped);
                 assert!(
                     runtime.directory.exists(),
@@ -1295,7 +1330,11 @@ esac
                 );
                 assert_eq!(
                     storage.load().unwrap()[0].resume_intent,
-                    ResumeIntent::Use(sid)
+                    if conflict {
+                        ResumeIntent::Use(sid)
+                    } else {
+                        ResumeIntent::Default
+                    }
                 );
                 runtime.cleanup().unwrap();
             } else {
@@ -1306,12 +1345,10 @@ esac
                 );
                 let before_cleanup: Vec<Instance> =
                     serde_json::from_slice(&std::fs::read(at_shutdown).unwrap()).unwrap();
-                assert_eq!(
-                    before_cleanup[0].agent_session_id.as_deref(),
-                    Some(sid.as_str())
-                );
+                let expected_sid = (!status_only).then_some(sid.as_str());
+                assert_eq!(before_cleanup[0].agent_session_id.as_deref(), expected_sid);
                 let stored = storage.load().unwrap();
-                assert_eq!(stored[0].agent_session_id.as_deref(), Some(sid.as_str()));
+                assert_eq!(stored[0].agent_session_id.as_deref(), expected_sid);
                 assert_eq!(stored[0].status, Status::Stopped);
                 if daemon {
                     assert_eq!(
@@ -1321,6 +1358,94 @@ esac
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn terminal_stop_flushes_pi_publication_written_during_sandbox_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::tmux::test_helpers::require_tmux!();
+
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _socket = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_TMUX_SOCKET",
+            home.path().join("tmux.sock").display().to_string(),
+        )]);
+        let mut row = Instance::new("sandbox Pi stop", home.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "pi".into();
+        row.status = Status::Idle;
+        let mut info = super::super::test_helpers::test_sandbox("current-name", None);
+        info.container_id = Some("pinned-id".into());
+        row.sandbox_info = Some(info);
+        super::super::test_helpers::admit_sandbox_fixture(&row);
+        row.mark_pi_extension_launched_for_test();
+        let Some(super::super::SessionSidecarSource::SandboxDir(sidecar)) = row.pi_sidecar_source()
+        else {
+            panic!("missing sandbox Pi sidecar");
+        };
+        let sid = "99999999-9999-4999-8999-999999999999";
+        let transcript = sidecar
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("agent/sessions/time_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&sidecar).unwrap();
+        std::fs::write(
+            &transcript,
+            format!("{{\"type\":\"session\",\"id\":\"{sid}\"}}\n"),
+        )
+        .unwrap();
+        let program = home.path().join("runtime");
+        std::fs::write(
+            &program,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+    'container inspect -f {{{{.State.Running}}}} pinned-id')
+        if [ -f stopped ]; then echo false; else echo true; fi ;;
+    'stop pinned-id')
+        echo '{sid}' > '{sidecar}/session_id'
+        echo '/root/.pi/agent/sessions/time_{sid}.jsonl' > '{sidecar}/session_path'
+        touch stopped ;;
+    *) exit 2 ;;
+esac
+"#,
+                sidecar = sidecar.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        row.sandbox_pin = Some(crate::session::SandboxPin {
+            runtime: crate::containers::RuntimeExecutionSnapshot {
+                kind: crate::session::ContainerRuntimeName::Docker,
+                program,
+                cwd: home.path().into(),
+                endpoint: "fixture".into(),
+                local_mounts: true,
+                routing: Vec::new(),
+                global_arguments: Vec::new(),
+            },
+            container_id: "pinned-id".into(),
+        });
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            row.stop_resources_locked(&storage, false).unwrap(),
+            crate::daemon::StopTerminalOutcome::StoppedWithContainer
+        );
+        let saved = storage.load().unwrap().remove(0);
+        assert_eq!(saved.agent_session_id.as_deref(), Some(sid));
+        assert_eq!(saved.pi_session_path.as_deref(), transcript.to_str());
     }
 
     #[test]

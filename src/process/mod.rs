@@ -1936,6 +1936,13 @@ pub(crate) struct CapturedProcessTreeReceipt {
 }
 
 impl CapturedProcessTreeReceipt {
+    pub(crate) fn root_pid(&self) -> anyhow::Result<u32> {
+        self.processes
+            .first()
+            .map(|root| root.pid)
+            .ok_or_else(|| anyhow::anyhow!("captured process root is missing"))
+    }
+
     pub(crate) fn boot_identity(&self) -> &str {
         &self.boot_id
     }
@@ -2080,24 +2087,152 @@ impl CapturedProcessTree {
         Ok(true)
     }
 
+    pub(crate) fn is_terminal_leader(&self) -> anyhow::Result<bool> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let pid = self.receipt.root_pid()?;
+            let leader = process_session_id(pid)? == Some(pid);
+            anyhow::ensure!(
+                self.receipt.root_is_current()?,
+                "Terminal pane leader changed during capture"
+            );
+            Ok(leader)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        anyhow::bail!("Terminal process custody unsupported on this platform")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn refresh_terminal_session(&mut self, sid: u32) -> anyhow::Result<(bool, bool)> {
+        let root = &self.receipt.processes[0];
+        if platform::process_start_id(sid)?.is_some_and(|start| start != root.start_id) {
+            return Ok((true, false));
+        }
+        let still_attached = |identity: &PrimeProcessIdentity, handle: &platform::ProcessHandle| {
+            Ok::<_, anyhow::Error>(
+                !handle.exited()?
+                    && process_session_id(identity.pid)? == Some(sid)
+                    && !handle.exited()?,
+            )
+        };
+        let mut anchor = None;
+        for (index, handle) in self.handles.iter().enumerate() {
+            if let Some(handle) = handle {
+                if still_attached(&self.receipt.processes[index], handle)? {
+                    anchor = Some(index);
+                    break;
+                }
+            }
+        }
+        let identities = platform::terminal_session_identities(sid)?;
+        let Some(index) = anchor else {
+            return Ok((identities.is_empty(), false));
+        };
+        if !still_attached(
+            &self.receipt.processes[index],
+            self.handles[index].as_ref().unwrap(),
+        )? {
+            return Ok((identities.is_empty(), false));
+        }
+        let mut changed = false;
+        for identity in identities {
+            if let Some(index) = self
+                .receipt
+                .processes
+                .iter()
+                .position(|known| known.pid == identity.pid)
+            {
+                anyhow::ensure!(
+                    self.receipt.processes[index] == identity,
+                    "Terminal process incarnation changed during census"
+                );
+                continue;
+            }
+            if let Some(handle) = platform::ProcessHandle::capture(&identity)? {
+                self.receipt.processes.push(identity);
+                self.handles.push(Some(handle));
+                changed = true;
+            }
+        }
+        Ok((true, changed))
+    }
+
+    pub(crate) fn settle_terminal(
+        &mut self,
+        session_leader: bool,
+        mut persist: impl FnMut(&CapturedProcessTreeReceipt) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let boot =
+                boot_id().ok_or_else(|| anyhow::anyhow!("process boot identity unavailable"))?;
+            if boot != self.receipt.boot_id {
+                return Ok(());
+            }
+            let sid = self.receipt.root_pid()?;
+            if session_leader && self.refresh_terminal_session(sid)?.1 {
+                persist(&self.receipt)?;
+            }
+            #[cfg(target_os = "linux")]
+            let group = if session_leader {
+                platform::ProcessHandle::capture_group(&self.receipt.processes[0])?
+            } else {
+                None
+            };
+            #[cfg(test)]
+            self.inject_retirement_failure()?;
+            for handle in self.handles.iter().rev().flatten() {
+                handle.signal(libc::SIGTERM)?;
+            }
+            let grace = Instant::now() + Duration::from_millis(200);
+            let deadline = grace + Duration::from_secs(5);
+            loop {
+                let mut live = false;
+                for handle in self.handles.iter().flatten() {
+                    live |= !handle.exited()?;
+                }
+                if Instant::now() >= grace || !live {
+                    let (attested, changed) = if session_leader {
+                        self.refresh_terminal_session(sid)?
+                    } else {
+                        (true, false)
+                    };
+                    if changed {
+                        persist(&self.receipt)?;
+                    } else if !live && attested {
+                        return Ok(());
+                    }
+                    if Instant::now() >= grace {
+                        #[cfg(target_os = "linux")]
+                        if let Some(group) = &group {
+                            if group.group_executing()? == Some(true) {
+                                group.signal_group(libc::SIGKILL)?;
+                            }
+                        }
+                        for handle in self.handles.iter().rev().flatten() {
+                            handle.signal(libc::SIGKILL)?;
+                        }
+                    }
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "Terminal session retirement is unconfirmed; retained ownership evidence"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (session_leader, &mut persist);
+            anyhow::bail!("Terminal process custody unsupported on this platform")
+        }
+    }
+
     pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             #[cfg(test)]
-            if FAIL_CAPTURED_TREE_AFTER_ROOT.replace(false) {
-                let root = self
-                    .handles
-                    .first()
-                    .and_then(Option::as_ref)
-                    .expect("captured root handle");
-                root.signal(libc::SIGKILL)?;
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !root.exited()? {
-                    anyhow::ensure!(Instant::now() < deadline, "injected root exit unproven");
-                    std::thread::yield_now();
-                }
-                anyhow::bail!("injected retirement proof failure after root exit");
-            }
+            self.inject_retirement_failure()?;
             settle_process_handles(
                 self.handles.iter().flatten(),
                 grace,
@@ -2110,6 +2245,30 @@ impl CapturedProcessTree {
             let _ = grace;
             anyhow::bail!("incarnation-bound signalling unsupported on this platform")
         }
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn inject_retirement_failure(&self) -> anyhow::Result<()> {
+        if FAIL_CAPTURED_TREE_AFTER_ROOT.replace(false) {
+            let root = self.handles[0].as_ref().expect("captured root handle");
+            root.signal(libc::SIGKILL)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !root.exited()? {
+                anyhow::ensure!(Instant::now() < deadline, "injected root exit unproven");
+                std::thread::yield_now();
+            }
+            anyhow::bail!("injected retirement proof failure after root exit");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn process_session_id(pid: u32) -> anyhow::Result<Option<u32>> {
+    match nix::unistd::getsid(Some(Pid::from_raw(i32::try_from(pid)?))) {
+        Ok(sid) => Ok(Some(u32::try_from(sid.as_raw())?)),
+        Err(Errno::ESRCH) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 

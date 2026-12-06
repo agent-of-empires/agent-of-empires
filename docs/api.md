@@ -1425,7 +1425,8 @@ If a write commits but canonical publication fails, the stop remains durable and
 ## Terminal session stop
 
 `aoe session stop` uses `POST /api/sessions/{id}/stop-terminal`. It selects the
-session in the Daemon's profile and sends its runtime epoch with
+session in the profile named by `--profile` or `AGENT_OF_EMPIRES_PROFILE`, or
+in the Daemon's default profile if neither is set. It sends its runtime epoch with
 `expected_profile`. The Daemon refuses a changed epoch, profile or view. It
 reserves the current lifecycle generation under lock before stopping resources.
 An older Daemon cannot receive an unguarded stop from the CLI.

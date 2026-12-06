@@ -2396,6 +2396,39 @@ pub(super) fn runner_group_identities(
     }
     Ok(identities)
 }
+
+pub(super) fn terminal_session_identities(
+    session: u32,
+) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
+    let mut command = Command::new("ps");
+    command.args(["-A", "-o", "pid=,stat="]);
+    let output = crate::session::capture::run_with_timeout_limit(
+        command,
+        std::time::Duration::from_secs(2),
+        "terminal session identities",
+        1024 * 1024,
+    )?;
+    let mut identities = Vec::new();
+    for line in std::str::from_utf8(&output)?.lines() {
+        let mut fields = line.split_whitespace();
+        let pid = fields.next().context("missing process PID")?.parse()?;
+        let zombie = fields
+            .next()
+            .context("missing process state")?
+            .starts_with('Z');
+        if !zombie && super::process_session_id(pid)? == Some(session) {
+            if let Some(start_id) = process_start_id(pid)? {
+                if super::process_session_id(pid)? == Some(session)
+                    && process_start_id(pid)?.as_ref() == Some(&start_id)
+                {
+                    identities.push(super::PrimeProcessIdentity { pid, start_id });
+                }
+            }
+        }
+    }
+    Ok(identities)
+}
+
 pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
     let group = unsafe { libc::getpgid(i32::try_from(pid)?) };
     if group >= 0 {

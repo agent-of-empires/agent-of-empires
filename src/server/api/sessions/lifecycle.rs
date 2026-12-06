@@ -2188,9 +2188,7 @@ async fn stop_terminal_with_commit(
     .map_err(|_| terminal_stop_unconfirmed())?
     .map_err(|_| terminal_stop_unconfirmed())?;
     let publication = state.publication.write().await;
-    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        return Err(terminal_stop_unconfirmed());
-    }
+    let can_publish = *state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy;
     let commit_id = id.to_owned();
     let finished = tokio::task::spawn_blocking(move || {
         let result = transition.update_with_snapshot(&storage, |rows, _| {
@@ -2223,6 +2221,12 @@ async fn stop_terminal_with_commit(
         tracing::warn!(target: "http.api.sessions", %error, "stop finalization task failed");
         terminal_stop_unconfirmed()
     })?;
+    if !can_publish {
+        if let Err(error) = result {
+            tracing::warn!(target: "http.api.sessions", session = %id, %error, "stop finalization failed while publication was degraded");
+        }
+        return Err(terminal_stop_unconfirmed());
+    }
     adopt_lifecycle_commit(state, profile, id, result, &prepared.2, &publication)
         .await
         .map_err(|_| terminal_stop_unconfirmed())?;

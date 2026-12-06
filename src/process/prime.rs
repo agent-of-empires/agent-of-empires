@@ -140,9 +140,17 @@ impl PrimeObservation {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn foreground_observation(bytes: &[u8]) -> Option<PrimeObservation> {
-    let mut data: Value = serde_json::from_slice(bytes).ok()?;
-    let rows = data.get_mut("sessions")?.as_array_mut()?;
+    parse_foreground_observation(bytes).ok().flatten()
+}
+
+fn parse_foreground_observation(bytes: &[u8]) -> Result<Option<PrimeObservation>> {
+    let mut data: Value = serde_json::from_slice(bytes)?;
+    let rows = data
+        .get_mut("sessions")
+        .and_then(Value::as_array_mut)
+        .context("missing Prime session list")?;
     let mut roots = rows.iter_mut().filter(|row| {
         row.get("rlmDepth").and_then(Value::as_u64) == Some(0)
             && row
@@ -150,7 +158,10 @@ pub(crate) fn foreground_observation(bytes: &[u8]) -> Option<PrimeObservation> {
                 .and_then(Value::as_u64)
                 .is_some_and(|n| n > 0)
     });
-    let root: PrimeObservation = serde_json::from_value(std::mem::take(roots.next()?)).ok()?;
+    let Some(root) = roots.next() else {
+        return Ok(None);
+    };
+    let root: PrimeObservation = serde_json::from_value(std::mem::take(root))?;
     if roots.next().is_some()
         || root.rlm_depth != 0
         || root.attached_clients == 0
@@ -160,9 +171,9 @@ pub(crate) fn foreground_observation(bytes: &[u8]) -> Option<PrimeObservation> {
         || root.cwd.is_empty()
         || !crate::session::capture::is_valid_session_id(&root.session_id)
     {
-        return None;
+        return Ok(None);
     }
-    Some(root)
+    Ok(Some(root))
 }
 
 impl PrimeRuntime {
@@ -378,21 +389,33 @@ impl PrimeRuntime {
                 }
             }
         }
+        let observation = self.read_observation().ok().flatten();
+        cache.observation = Some((Instant::now(), observation.clone()));
+        observation
+    }
+
+    pub(crate) fn observe_for_stop(&self) -> Result<Option<Arc<PrimeObservation>>> {
+        self.validate()?;
+        let cache = self
+            .observation
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Prime observation busy"))?;
+        anyhow::ensure!(!cache.cleaned, "Prime observation route was retired");
+        self.read_observation()
+    }
+
+    fn read_observation(&self) -> Result<Option<Arc<PrimeObservation>>> {
         let mut command = self.command(false);
         command
             .args(["list", "--json", "--socket"])
             .arg(self.socket());
-        let observation = crate::session::capture::run_with_timeout_limit(
+        let bytes = crate::session::capture::run_with_timeout_limit(
             command,
             Duration::from_secs(1),
             "Prime session observation",
             256 * 1024,
-        )
-        .ok()
-        .and_then(|bytes| foreground_observation(&bytes))
-        .map(Arc::new);
-        cache.observation = Some((Instant::now(), observation.clone()));
-        observation
+        )?;
+        Ok(parse_foreground_observation(&bytes)?.map(Arc::new))
     }
 
     fn control_path(&self) -> Result<&Path> {

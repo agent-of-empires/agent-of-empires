@@ -1202,6 +1202,7 @@ pub(crate) fn reset_sandbox_container(
                 sandbox.container_id = None;
                 sandbox.container_workdir = None;
             }
+            inst.sandbox_pin = None;
         }
         Ok(())
     });

@@ -2862,6 +2862,19 @@ impl ProcessHandle {
 pub(super) fn runner_group_identities(
     group: u32,
 ) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
+    process_cohort_identities(group, false)
+}
+
+pub(super) fn terminal_session_identities(
+    session: u32,
+) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
+    process_cohort_identities(session, true)
+}
+
+fn process_cohort_identities(
+    id: u32,
+    session: bool,
+) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
     use std::os::unix::fs::MetadataExt as _;
     let mut result = Vec::new();
     for entry in fs::read_dir("/proc")? {
@@ -2878,14 +2891,20 @@ pub(super) fn runner_group_identities(
                 if foreign_process_permission_error(&error, owner, unsafe { libc::geteuid() }) {
                     continue;
                 }
-                return Err(error).context("inspecting owned runner group");
+                return Err(error).context("inspecting owned process cohort");
             }
         };
         let mut fields = stat_fields(&stat)?;
         let state = fields.next().context("missing process state")?;
-        let pgrp = parse_process_group(fields.nth(1).context("missing process group")?)?;
-        if state != "Z" && pgrp == Some(group) {
-            let start = fields.nth(16).context("missing process birth identity")?;
+        let cohort = parse_process_group(
+            fields
+                .nth(1 + usize::from(session))
+                .context("missing process cohort")?,
+        )?;
+        if state != "Z" && cohort == Some(id) {
+            let start = fields
+                .nth(16 - usize::from(session))
+                .context("missing process birth identity")?;
             result.push(super::PrimeProcessIdentity {
                 pid,
                 start_id: format!("proc:{start}"),
