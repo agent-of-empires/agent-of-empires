@@ -478,7 +478,7 @@ pub(crate) async fn spawn_structured_session(
         // An untitled session is named after its first message, and its worktree branch after that.
         if let Some(title) = pending_initial_turn
             .as_ref()
-            .and_then(|(text, _)| builder::untitled_prompt_title(&params, text, &title_refs))
+            .and_then(|(text, _)| builder::untitled_prompt_title(&params, crate::session::initial_prompt_title_text(text), &title_refs))
         {
             params.title = title;
         }
