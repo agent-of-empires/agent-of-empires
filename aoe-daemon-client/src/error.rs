@@ -1019,6 +1019,7 @@ mod tests {
             OutcomeUnconfirmed,
             WorkingDirMissing,
             BranchNotFound,
+            UnknownImage,
             AgentHooksNotApproved,
             SmartRenameSkipped,
             SmartRenameFailed,
@@ -1056,6 +1057,8 @@ mod tests {
             WorktreeEditConflict,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
+            PullReplaced,
+            PullDisabled,
             InvalidSnoozeDuration,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
