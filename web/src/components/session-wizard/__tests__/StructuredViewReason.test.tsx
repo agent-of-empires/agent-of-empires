@@ -30,52 +30,38 @@ describe("StructuredViewReason", () => {
       failure: { message: "Confirm your passphrase, then install again.", retry: true },
       offered: true,
     },
-  ])(
-    "Install it reports $name and offers Install it again only when a retry can work",
-    async ({ failure, offered }) => {
-      const onInstall = vi.fn().mockResolvedValue(failure);
-      render(
-        <StructuredViewReason
-          block="adapter_missing"
-          name="Claude"
-          installCommand="npm install -g acp-claude"
-          installable
-          canFix
-          onOpenSettings={vi.fn()}
-          onInstall={onInstall}
-        />,
-      );
-      fireEvent.click(screen.getByRole("button", { name: "Install it" }));
-      expect((await screen.findByRole("alert")).textContent).toBe(failure.message);
-      expect(onInstall).toHaveBeenCalledOnce();
-      expect(!!screen.queryByRole("button", { name: "Install it" })).toBe(offered);
-      expect(!!screen.queryByRole("button", { name: "Show install command" })).toBe(!offered);
-    },
-  );
-
-  it("Install it keeps focus while installing and ignores a second click", async () => {
-    let done!: (v: null) => void;
-    const onInstall = vi.fn().mockReturnValue(new Promise((r) => (done = r)));
+  ])("Install it reports $name and offers Install it again only when a retry can work", ({ failure, offered }) => {
     render(
       <StructuredViewReason
         block="adapter_missing"
         name="Claude"
+        installCommand="npm install -g acp-claude"
         installable
         canFix
         onOpenSettings={vi.fn()}
-        onInstall={onInstall}
+        installError={failure}
+        onInstall={vi.fn()}
       />,
     );
+    expect(screen.getByRole("alert").textContent).toBe(failure.message);
+    expect(!!screen.queryByRole("button", { name: "Install it" })).toBe(offered);
+    expect(!!screen.queryByRole("button", { name: "Show install command" })).toBe(!offered);
+  });
+
+  it("Install it keeps focus while installing and ignores a second click", () => {
+    const onInstall = vi.fn();
+    const props = { block: "adapter_missing" as const, name: "Claude", installable: true, canFix: true };
+    const { rerender } = render(<StructuredViewReason {...props} onOpenSettings={vi.fn()} onInstall={onInstall} />);
     const button = screen.getByRole("button", { name: "Install it" });
     button.focus();
     fireEvent.click(button);
-    const pending = await screen.findByRole("button", { name: "Installing…" });
+    expect(onInstall).toHaveBeenCalledOnce();
+    rerender(<StructuredViewReason {...props} onOpenSettings={vi.fn()} installing onInstall={onInstall} />);
+    const pending = screen.getByRole("button", { name: "Installing…" });
     expect(pending.getAttribute("aria-disabled")).toBe("true");
     expect(document.activeElement).toBe(pending);
     fireEvent.click(pending);
     expect(onInstall).toHaveBeenCalledOnce();
-    done(null);
-    await screen.findByRole("button", { name: "Install it" });
   });
 
   it("offers no Install it for an adapter aoe doesn't pin", () => {
