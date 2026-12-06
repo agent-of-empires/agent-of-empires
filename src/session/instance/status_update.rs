@@ -1953,7 +1953,7 @@ provider_versions = ["^18"]
             return;
         }
         let _pane = spawn_pane(&name, "sleep 300");
-        let metadata = agent_pane_metadata("claude", Some(100));
+        let metadata = live_pane_metadata(&name, "claude", Some(100));
         write_hook_status(&inst.id, "idle");
 
         let poll_forks = |inst: &mut Instance| {
@@ -1964,6 +1964,11 @@ provider_versions = ["^18"]
         };
 
         assert!(poll_forks(&mut inst) > 0, "the first poll captures");
+        assert_eq!(
+            inst.detection.activity,
+            Some(100),
+            "the first capture succeeds"
+        );
         assert_eq!(poll_forks(&mut inst), 0, "an unchanged hook and screen");
         assert_eq!(poll_forks(&mut inst), 0, "and again");
 
