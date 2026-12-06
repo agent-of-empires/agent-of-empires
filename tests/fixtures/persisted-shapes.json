@@ -32,6 +32,7 @@
       ],
       "setup_deferred": "boolean",
       "setup_finished": "boolean",
+      "setup_project_path": "string",
       "setup_skipped_steps": [
         "string"
       ],
