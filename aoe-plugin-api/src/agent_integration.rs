@@ -319,6 +319,16 @@ pub struct AgentLaunchDeclaration {
     pub model_flag: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
+    /// Environment this provider's launch adds on the host and in a container.
+    /// Values are templates over [`LAUNCH_ENV_VARIABLES`]. `container_env` is
+    /// applied after this one, so in a sandbox it wins a shared key.
+    ///
+    /// Validated but not applied by this host version: hosts that predate the
+    /// field reject the manifest at this `api_version`, and one that accepts it
+    /// renders nothing yet, so a plugin must not rely on it until a host release
+    /// says it applies `launch.env`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
     #[serde(default)]
@@ -663,9 +673,122 @@ fn valid_env_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The closed set of variables a launch declaration interpolates into
+/// [`AgentLaunchDeclaration::env`].
+///
+/// Values a provider needs at launch that a literal declaration cannot state
+/// come from here instead of from a worker call, so a launch has no plugin
+/// round trip to time out and a missing value is a manifest error rather than a
+/// refused launch.
+pub const LAUNCH_ENV_VARIABLES: [&str; 5] =
+    ["cwd", "home", "instance_dir", "instance_id", "launch_id"];
+
+/// One launch's values for [`LAUNCH_ENV_VARIABLES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchEnvContext<'a> {
+    /// The directory the agent starts in, as the target sees it.
+    pub cwd: &'a str,
+    /// The home directory the agent runs under, as the target sees it.
+    pub home: &'a str,
+    /// The session's AoE directory for this instance.
+    pub instance_dir: &'a str,
+    pub instance_id: &'a str,
+    /// Identifies this launch, so a value cannot be reused by a later one.
+    pub launch_id: &'a str,
+}
+
+fn launch_variable<'a>(name: &str, context: &LaunchEnvContext<'a>) -> Option<&'a str> {
+    Some(match name {
+        "cwd" => context.cwd,
+        "home" => context.home,
+        "instance_dir" => context.instance_dir,
+        "instance_id" => context.instance_id,
+        "launch_id" => context.launch_id,
+        _ => return None,
+    })
+}
+
+/// Walk one template, handing literal text to `literal` and every `{name}` to
+/// `variable`. A `{` that opens no `}` is an error here, not a literal.
+fn scan_launch_template(
+    template: &str,
+    mut literal: impl FnMut(&str),
+    mut variable: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut rest = template;
+    loop {
+        let Some(open) = rest.find('{') else {
+            literal(rest);
+            return Ok(());
+        };
+        literal(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return Err(format!("unclosed `{{` in launch template {template:?}"));
+        };
+        variable(&after_open[..close])?;
+        rest = &after_open[close + 1..];
+    }
+}
+
+fn unknown_launch_variable(name: &str, template: &str) -> String {
+    format!(
+        "unknown launch template variable {{{name}}} in {template:?}; expected one of {}",
+        LAUNCH_ENV_VARIABLES.join(", ")
+    )
+}
+
+/// Whether `template` names only [`LAUNCH_ENV_VARIABLES`], for manifest
+/// validation. A manifest carrying any other name is rejected rather than left
+/// to render a literal brace at launch.
+pub fn validate_launch_template(template: &str) -> Result<(), String> {
+    scan_launch_template(
+        template,
+        |_| {},
+        |name| {
+            if LAUNCH_ENV_VARIABLES.contains(&name) {
+                return Ok(());
+            }
+            Err(unknown_launch_variable(name, template))
+        },
+    )
+}
+
+/// Render one template for one launch.
+///
+/// The result is a raw value, not a shell word: the host quotes it as a single
+/// `env` assignment, so a path containing a space or quote cannot split or
+/// redirect the launch.
+pub fn render_launch_template(
+    template: &str,
+    context: &LaunchEnvContext<'_>,
+) -> Result<String, String> {
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    loop {
+        let Some(open) = rest.find('{') else {
+            rendered.push_str(rest);
+            return Ok(rendered);
+        };
+        rendered.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let close = after_open
+            .find('}')
+            .ok_or_else(|| format!("unclosed `{{` in launch template {template:?}"))?;
+        let name = &after_open[..close];
+        let value = launch_variable(name, context)
+            .ok_or_else(|| unknown_launch_variable(name, template))?;
+        rendered.push_str(value);
+        rest = &after_open[close + 1..];
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{direct_launch_words, launch_prefix};
+    use super::{
+        direct_launch_words, launch_prefix, render_launch_template, validate_launch_template,
+        LaunchEnvContext,
+    };
 
     #[test]
     fn launch_prefix_stops_at_the_executable() {
@@ -754,5 +877,64 @@ mod tests {
             launch_prefix("PATH=/opt/agents/bin\tacmebot  --flag"),
             Some((vec!["PATH=/opt/agents/bin", "acmebot"], 1))
         );
+    }
+
+    fn context<'a>() -> LaunchEnvContext<'a> {
+        LaunchEnvContext {
+            cwd: "/work/project",
+            home: "/home/ada",
+            instance_dir: "/home/ada/.aoe/instance",
+            instance_id: "inst-7",
+            launch_id: "launch-11",
+        }
+    }
+
+    #[test]
+    fn launch_templates_render_every_declared_variable() {
+        for (template, expected) in [
+            ("{cwd}", "/work/project"),
+            ("{home}/.agent/store", "/home/ada/.agent/store"),
+            ("{instance_dir}/store", "/home/ada/.aoe/instance/store"),
+            ("{instance_id}-{launch_id}", "inst-7-launch-11"),
+            ("literal", "literal"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                render_launch_template(template, &context()).as_deref(),
+                Ok(expected),
+                "{template:?}"
+            );
+            assert_eq!(validate_launch_template(template), Ok(()), "{template:?}");
+        }
+    }
+
+    /// A value the host quotes as one `env` assignment keeps whatever bytes the
+    /// variable held, so a store path cannot split the launch into two words.
+    #[test]
+    fn launch_templates_keep_a_space_in_a_rendered_value() {
+        let context = LaunchEnvContext {
+            cwd: "/work/a project",
+            ..context()
+        };
+        assert_eq!(
+            render_launch_template("{cwd}/store", &context).as_deref(),
+            Ok("/work/a project/store")
+        );
+    }
+
+    #[test]
+    fn launch_templates_reject_unknown_and_unclosed_variables() {
+        for template in ["{store}", "{cwd}{nope}", "{cwd", "{cwd}/{launch_id", "{}"] {
+            let error = validate_launch_template(template).unwrap_err();
+            assert!(
+                error.contains("unknown launch template variable")
+                    || error.contains("unclosed `{`"),
+                "{template:?}: {error}"
+            );
+            assert!(
+                render_launch_template(template, &context()).is_err(),
+                "{template:?}"
+            );
+        }
     }
 }
