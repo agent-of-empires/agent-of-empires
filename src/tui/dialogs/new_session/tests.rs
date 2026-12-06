@@ -3100,9 +3100,13 @@ fn the_prompt_wraps_by_word_and_line_and_places_the_cursor_by_display_cells() {
 #[test]
 fn an_unresolved_project_waits_for_a_path_before_submitting() {
     let mut dialog = single_tool_dialog();
-    dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
+    // The order `pollers.rs` uses: a pasted folder must land in Path, not the Prompt.
     dialog.require_path();
+    dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
     assert_eq!(dialog.focused_field, dialog.field_indices().path);
+    dialog.handle_paste("/tmp");
+    assert_eq!(dialog.path.value(), "/tmp");
+    dialog.path = Input::new(String::new());
     let screen = screen_of(&mut dialog, 100, 40);
     assert!(
         screen.contains("(type or paste a folder; Ctrl+P to browse, Ctrl+T for scratch)"),

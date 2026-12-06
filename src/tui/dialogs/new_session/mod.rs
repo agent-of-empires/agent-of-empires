@@ -868,6 +868,10 @@ impl NewSessionDialog {
     pub fn set_suggestion(&mut self, prompt: String, origin: PromptOrigin) {
         self.prompt = Input::new(prompt);
         self.prompt_origin = Some(origin);
+        // The Prompt row lands above Path, so a Path still to pick keeps the focus.
+        if self.path_required {
+            self.focused_field = self.path_field();
+        }
     }
 
     pub fn set_fork_from(&mut self, seed: crate::session::ForkSeed) {
