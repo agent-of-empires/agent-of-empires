@@ -35,10 +35,9 @@ use crate::tui::session_feed::MutationBlock;
 use crate::tui::styles::Theme;
 use crate::tui::worker::Worker;
 
-/// How long after the first `X` the second one counts. Terminals here do not
-/// report key-repeat events, so a held key sends ordinary presses: a gap is the
-/// only sign that the user pressed twice on purpose.
-const SEPARATE_PRESS: Duration = Duration::from_millis(700);
+/// How long an `X` waits for its confirming Enter. Expiring the ask means a
+/// forgotten one cannot be confirmed much later, after the list moved on.
+const FOREVER_ARM_TTL: Duration = Duration::from_secs(10);
 
 /// Open and not started: what Start and batch marking act on.
 fn item_startable(item: &Item) -> bool {
@@ -773,7 +772,8 @@ pub(super) struct SuggestionsView {
     /// Items marked with Space; Enter starts them all.
     marked: Vec<ItemKey>,
     /// The item the first `X` asked to dismiss for good, the origin it was
-    /// listed under, and when; a later, separate `X` on the same item confirms.
+    /// listed under, and when; Enter on the same item within
+    /// [`FOREVER_ARM_TTL`] confirms. Enter cannot come from key repeat.
     forever_pending: Option<(ItemKey, Option<Origin>, Instant)>,
 }
 
@@ -816,6 +816,11 @@ impl SuggestionsView {
     ) {
         self.notice = None;
         store.failed = Some((key, message));
+    }
+
+    /// Ends an ask the user left open, for when the list loses the keys.
+    pub(super) fn clear_forever_pending(&mut self) {
+        self.forever_pending = None;
     }
 
     pub(super) fn set_notice(&mut self, message: impl Into<String>) {
@@ -957,6 +962,25 @@ impl SuggestionsView {
         let Some(code) = self.unstrict(key) else {
             return SuggestionsAction::Continue;
         };
+        // The second step of a permanent dismissal: Enter, which key repeat cannot
+        // produce, on the item the `X` was pressed on and while its ask still holds.
+        if code == KeyCode::Enter
+            && self.marked.is_empty()
+            && forever_pending
+                .as_ref()
+                .is_some_and(|(pending, listed, armed)| {
+                    now.saturating_duration_since(*armed) < FOREVER_ARM_TTL
+                        && store.origin().as_ref() == listed.as_ref()
+                        && self.selected_key().as_ref() == Some(pending)
+                })
+        {
+            if let Some(item) = self.item_at(store, self.selected) {
+                let key = (item.provider_id.clone(), item.id.clone());
+                self.begin();
+                store.dismiss(&key, true, true);
+            }
+            return SuggestionsAction::Continue;
+        }
         match code {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Esc | KeyCode::Char('q') => return SuggestionsAction::Unfocus,
@@ -1028,24 +1052,13 @@ impl SuggestionsView {
                             "Dismissed for good already; {} restores it.",
                             self.key_label('z')
                         ));
-                    } else if forever_pending
-                        .as_ref()
-                        .is_some_and(|(pending, listed, armed)| {
-                            pending == &key
-                                && listed == &origin
-                                && now.saturating_duration_since(*armed) >= SEPARATE_PRESS
-                        })
-                    {
-                        store.dismiss(&key, true, true);
                     } else {
-                        // Auto-repeat arrives as an ordinary press, so a press that
-                        // is not yet separate re-arms instead of confirming.
+                        // A held key repeats ordinary presses, so the ask waits for
+                        // Enter rather than for a second press of this key.
                         self.forever_pending = Some((key.clone(), origin, now));
                         self.notice = Some(format!(
-                            "Press {} again to dismiss {}/{} for good.",
-                            self.key_label('X'),
-                            key.0,
-                            key.1
+                            "Press Enter to dismiss {}/{} for good.",
+                            key.0, key.1
                         ));
                     }
                 }
@@ -1170,7 +1183,9 @@ impl SuggestionsView {
             KeyCode::Char(c @ ('E' | 'D' | 'H' | 'R' | 'T' | 'Z' | 'A')) => {
                 Some(KeyCode::Char(c.to_ascii_lowercase()))
             }
-            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            // `Ctrl+X` dismisses the update bar, so dismiss forever takes the
+            // shifted chord, which arrives as an uppercase char.
+            KeyCode::Char('X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(KeyCode::Char('X'))
             }
             KeyCode::Char('x' | 'X') => None,
@@ -1180,12 +1195,12 @@ impl SuggestionsView {
     }
 
     /// How a key reads in the current mode: `z` shows as `Z`, `N` and `X` as
-    /// `Ctrl+N` and `Ctrl+X` in strict mode.
+    /// `Ctrl+N` and `Ctrl+Shift+X` in strict mode.
     fn key_label(&self, c: char) -> String {
         match (self.strict, c) {
             (false, c) => c.to_string(),
             (true, 'N') => "Ctrl+N".to_string(),
-            (true, 'X') => "Ctrl+X".to_string(),
+            (true, 'X') => "Ctrl+Shift+X".to_string(),
             (true, c) => c.to_ascii_uppercase().to_string(),
         }
     }
@@ -4327,11 +4342,11 @@ mod tests {
         press(&mut view, &mut store, KeyCode::Char('X'));
         assert!(requests.try_recv().is_err(), "one X only asks");
         assert!(
-            view.notice.as_deref().is_some_and(|n| n.contains("again")),
+            view.notice.as_deref().is_some_and(|n| n.contains("Enter")),
             "{:?}",
             view.notice
         );
-        press(&mut view, &mut store, KeyCode::Char('X'));
+        press(&mut view, &mut store, KeyCode::Enter);
         assert_eq!(
             requests.recv_timeout(timeout).unwrap(),
             "dismiss forever p/a"
@@ -4339,7 +4354,9 @@ mod tests {
     }
 
     /// One suggestion, listed under a daemon and profile, recording what it asks for.
-    fn forever_rig() -> (
+    fn forever_rig(
+        stale: bool,
+    ) -> (
         SuggestionsView,
         SuggestionsFeed,
         std::sync::mpsc::Receiver<String>,
@@ -4350,7 +4367,7 @@ mod tests {
             "items": [{
                 "provider_id": "p", "id": "a", "title": "a", "reason": "r",
                 "source_url": "https://example.test/a", "source_ref": "#a",
-                "preview": "", "draft": { "prompt": "x" }
+                "preview": "", "draft": { "prompt": "x" }, "stale": stale
             }],
         });
         let mut store = SuggestionsFeed::recording_for_test(snapshot.clone(), sink);
@@ -4361,21 +4378,21 @@ mod tests {
 
     #[test]
     fn a_held_x_never_confirms_dismissing_forever() {
-        let (mut view, mut store, requests) = forever_rig();
+        let (mut view, mut store, requests) = forever_rig(false);
         let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE);
         let at = Instant::now();
-        view.handle_key(x, None, &mut store, at);
-        // Auto-repeat reports ordinary presses a few milliseconds apart.
-        for gap in [30, 60, 90] {
+        // Auto-repeat reports ordinary presses, however long the terminal's repeat
+        // delay is; only the Enter that follows starts a dismissal.
+        for gap in [30, 900, 1500] {
             view.handle_key(x, None, &mut store, at + Duration::from_millis(gap));
         }
         assert!(requests.try_recv().is_err(), "a held X only asks");
         assert!(view.forever_pending.is_some());
         view.handle_key(
-            x,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             None,
             &mut store,
-            at + Duration::from_millis(90) + SEPARATE_PRESS,
+            at + Duration::from_millis(1600),
         );
         assert_eq!(
             requests
@@ -4386,10 +4403,30 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_ask_expires_before_enter_can_confirm_it() {
+        let (mut view, mut store, requests) = forever_rig(true);
+        let at = Instant::now();
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE),
+            None,
+            &mut store,
+            at,
+        );
+        view.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            None,
+            &mut store,
+            at + FOREVER_ARM_TTL,
+        );
+        assert!(requests.try_recv().is_err(), "the ask expired");
+        assert!(view.forever_pending.is_none());
+    }
+
+    #[test]
     fn a_key_this_mode_leaves_unbound_cancels_the_confirmation() {
-        let (mut view, mut store, requests) = forever_rig();
+        let (mut view, mut store, requests) = forever_rig(false);
         view.strict = true;
-        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let ctrl_x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::CONTROL);
         let at = Instant::now();
         view.handle_key(ctrl_x, None, &mut store, at);
         assert!(view.forever_pending.is_some());
@@ -4401,26 +4438,31 @@ mod tests {
             at + Duration::from_millis(10),
         );
         assert!(view.forever_pending.is_none());
-        view.handle_key(ctrl_x, None, &mut store, at + SEPARATE_PRESS);
+        view.handle_key(ctrl_x, None, &mut store, at + Duration::from_millis(20));
         assert!(
             requests.try_recv().is_err(),
             "the confirmation started over"
         );
         assert!(
-            view.notice.as_deref().is_some_and(|n| n.contains("again")),
+            view.notice.as_deref().is_some_and(|n| n.contains("Enter")),
             "{:?}",
             view.notice
         );
     }
 
     #[test]
-    fn strict_mode_spells_dismiss_forever_with_ctrl_x() {
+    fn strict_mode_spells_dismiss_forever_with_ctrl_shift_x() {
         let mut view = SuggestionsView::empty();
         view.strict = true;
         let code = |code, modifiers| view.unstrict(KeyEvent::new(code, modifiers));
         assert_eq!(
-            code(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            code(KeyCode::Char('X'), KeyModifiers::CONTROL),
             Some(KeyCode::Char('X'))
+        );
+        assert_eq!(
+            code(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            None,
+            "Ctrl+X belongs to the update bar"
         );
         assert_eq!(code(KeyCode::Char('X'), KeyModifiers::SHIFT), None);
         assert_eq!(
