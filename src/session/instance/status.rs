@@ -17,6 +17,11 @@ pub enum Status {
     Creating,
 }
 
+pub use aoe_daemon_client::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence,
+};
+
 impl Status {
     const ALL: [(Status, &'static str, &'static str); 9] = [
         (Status::Running, "running", "Running"),

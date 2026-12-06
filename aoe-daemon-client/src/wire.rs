@@ -671,10 +671,25 @@ pub struct TerminalSize {
     pub rows: std::num::NonZeroU16,
 }
 
+/// Preconditions captured when one native preparation is admitted, before it is queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativePreparationIdentity {
+    pub created_at: String,
+    pub lifecycle_generation: u64,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_identity: Option<(u64, u64)>,
+    /// Missing means unknown and cannot authorize preparation of an absent Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<[u8; 32]>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct StartSessionBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<TerminalSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<NativePreparationIdentity>,
 }
 
 /// Explicit relaunch; omitted launch settings preserve the authoritative values.
@@ -752,6 +767,8 @@ pub struct EnsureToolBody {
     pub size: Option<TerminalSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<crate::LegacyToolAdoption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<NativePreparationIdentity>,
 }
 
 #[cfg(test)]
@@ -850,6 +867,20 @@ pub struct TerminalTarget {
     /// Source profile observed under the same lock.
     #[serde(default)]
     pub profile: String,
+    /// Physical pane and server observed by this preparation, independent of Status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical: Option<std::sync::Arc<crate::LegacyToolObservation>>,
+}
+
+/// A completed native input may stamp recency, but cannot wake or rewrite its row.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputRecencyBody {
+    pub created_at: crate::time::Timestamp,
+    pub lifecycle_generation: u64,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_identity: Option<(u64, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1566,6 +1597,8 @@ pub struct SessionResponse {
     /// `last_accessed_at` but leaves `idle_entered_at` alone.
     pub idle_entered_at: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_evidence: Option<crate::OperationErrorEvidence>,
     /// Why the initial prompt was not typed into a terminal session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,
@@ -1748,6 +1781,9 @@ pub struct SessionResponse {
     /// sidebar badge clears when a resume lands with no tab open (#3514).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<crate::RateLimitInfo>,
+    /// Whether the durable quota history is attestable; false is not an absent park.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_known: Option<bool>,
     /// Whether `[acp] rate_limit_auto_resume` is on for this session's
     /// profile, so the rate-limit banner can say whether the park ends by
     /// itself. Set by the list handler; omitted by single-session responses,

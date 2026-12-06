@@ -69,6 +69,7 @@ variant_names!(
     UserDiffCommentsPrompt,
     PromptRejected,
     AcpSessionAssigned,
+    AcpConnectionUnavailable,
     SessionContextReset,
     WakeupScheduled,
     MonitorArmed,

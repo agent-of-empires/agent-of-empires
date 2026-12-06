@@ -1,17 +1,17 @@
 //! Consumes `_meta.aoe` on inbound `session/update` frames, in arrival order,
 //! before anything maps them to events.
 
+use super::session_identity::IngressUpdate;
 use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseTableFull};
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
 use crate::acp::aoe_meta::{self, Envelope};
 use crate::acp::state::{Event, IntegrationLostReason};
-use agent_client_protocol::v1::schema::SessionNotification;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A frame waiting in, or released by, the ordering gate.
 struct Frame {
-    notification: SessionNotification,
+    notification: IngressUpdate,
     local_prompt_signals: bool,
     /// Whether its lease may be taken: live, not replayed history. Decided on
     /// arrival, as a held frame is released after the load ends.
@@ -29,7 +29,7 @@ pub(super) struct Lifecycle {
 }
 
 pub(super) struct Delivered {
-    pub(super) notification: SessionNotification,
+    pub(super) notification: IngressUpdate,
     pub(super) local_prompt_signals: bool,
     pub(super) epoch: u64,
     /// Set when its lifecycle primitives may be applied: live, not replayed
@@ -102,12 +102,12 @@ impl AoeIngress {
 
     pub(super) fn ingest(
         &self,
-        notification: SessionNotification,
+        notification: IngressUpdate,
         local_prompt_signals: bool,
         epoch: u64,
         now_ms: i64,
     ) -> Ingested {
-        let update = serde_json::to_value(&notification.update);
+        let update = serde_json::to_value(&notification.notification.update);
         // A tailer frame carries an anchor even when its envelope is invalid,
         // and takes no adapter frame number.
         let is_adapter_frame = !update.as_ref().is_ok_and(aoe_meta::is_anchored);
@@ -178,8 +178,9 @@ impl AoeIngress {
         let proxied = self.proxied.load(Ordering::Relaxed);
         let mut deliver = Vec::with_capacity(released.len());
         for frame in released {
+            let ephemeral = frame.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true);
             let mut lifecycle = None;
-            if let Some(envelope) = frame.envelope.clone().filter(|_| frame.admit_leases) {
+            if let Some(envelope) = frame.envelope.filter(|_| frame.admit_leases) {
                 match self.apply_leases(&envelope, now_ms) {
                     Ok((task_open, run_open)) => {
                         lifecycle = Some(Lifecycle {
@@ -200,7 +201,7 @@ impl AoeIngress {
                     Err(LeaseTableFull) => {}
                 }
             }
-            if frame.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true) {
+            if ephemeral {
                 continue;
             }
             deliver.push(Delivered {
@@ -241,6 +242,9 @@ impl AoeIngress {
             slots.1 = Some(ops.len());
             let op = derived_op(&run.id, run.state, run.ttl_ms);
             ops.push((LeaseNamespace::WorkflowRun, op));
+        }
+        if ops.is_empty() {
+            return Ok((false, false));
         }
         let was_open = self.leases.apply_all(&ops, now_ms)?;
         let open = |slot: Option<usize>| slot.is_some_and(|i| was_open[i]);
@@ -290,15 +294,21 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
 mod tests {
     use super::*;
     use crate::acp::acp_client::update_events::lifecycle_events;
-    use agent_client_protocol::v1::schema::{SessionUpdate, ToolCall};
+    use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate, ToolCall};
     use serde_json::json;
 
-    fn frame(id: &str, aoe: serde_json::Value) -> SessionNotification {
+    fn frame(id: &str, aoe: serde_json::Value) -> IngressUpdate {
         let mut tc = ToolCall::new(id.to_string(), "T");
         if !aoe.is_null() {
             tc.meta = json!({ "aoe": aoe }).as_object().cloned();
         }
-        SessionNotification::new("s", SessionUpdate::ToolCall(tc))
+        super::super::session_identity::SessionIngressNotification::decode_update(
+            serde_json::to_value(SessionNotification::new("s", SessionUpdate::ToolCall(tc)))
+                .unwrap(),
+            false,
+        )
+        .unwrap()
+        .0
     }
 
     fn ids(ingested: Ingested) -> Vec<String> {
@@ -307,7 +317,7 @@ mod tests {
         };
         frames
             .into_iter()
-            .map(|d| match d.notification.update {
+            .map(|d| match d.notification.notification.update {
                 SessionUpdate::ToolCall(tc) => tc.tool_call_id.0.to_string(),
                 _ => unreachable!(),
             })
@@ -352,6 +362,7 @@ mod tests {
 
     #[test]
     fn an_expired_task_and_run_finish_and_clear_state() {
+        use crate::acp::event_sender::EventMetadata;
         use crate::acp::state::AcpState;
         let i = ingress(true);
         let aoe = json!({"v":2,"key":"k1","background_task":{"id":"b","state":"started","ttl_ms":1000},
@@ -363,7 +374,9 @@ mod tests {
         let mut seq = 0;
         let mut apply = |event| {
             seq += 1;
-            state.apply_event(seq, event).unwrap();
+            state
+                .apply_scoped_event(seq, &event, &EventMetadata::history())
+                .unwrap();
         };
         for event in frames
             .iter()
@@ -506,6 +519,20 @@ mod tests {
             panic!("expected delivery");
         };
         assert_eq!(out.iter().map(|d| d.epoch).collect::<Vec<_>>(), [9, 7]);
+    }
+
+    #[test]
+    fn shed_adapter_frames_credit_in_stream_order() {
+        let i = ingress(true);
+        let held = |n| json!({"v":2,"key":format!("k{n}"),"after_adapter_sequence":n});
+        assert!(ids(i.ingest(frame("h3", held(3)), true, 0, 0)).is_empty());
+        assert!(ids(i.ingest(frame("h2", held(2)), true, 0, 0)).is_empty());
+        assert_eq!(ids(i.ingest(frame("a1", json!(null)), true, 0, 0)), ["a1"]);
+        assert_eq!(
+            ids(i.ingest(frame("a2", json!(null)), true, 0, 0)),
+            ["a2", "h2"]
+        );
+        assert_eq!(ids(i.skip_frames(1, 0)), ["h3"]);
     }
 
     #[test]
@@ -667,7 +694,7 @@ mod tests {
         };
         let delivered: Vec<_> = frames
             .iter()
-            .map(|d| match &d.notification.update {
+            .map(|d| match &d.notification.notification.update {
                 SessionUpdate::ToolCall(tc) => tc.tool_call_id.0.to_string(),
                 _ => unreachable!(),
             })

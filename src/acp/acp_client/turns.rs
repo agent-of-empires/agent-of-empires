@@ -92,7 +92,7 @@ impl TurnTracker {
         *self.live() == Some((identity, Phase::Cancelling))
     }
 
-    pub(super) fn current(&self) -> Option<TurnIdentity> {
+    pub(crate) fn current(&self) -> Option<TurnIdentity> {
         self.live().map(|(identity, _)| identity)
     }
 
