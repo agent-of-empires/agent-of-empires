@@ -115,10 +115,10 @@ beside a complete OpenAI pair leaves the pair in charge. Both are per adapter, n
 session, so they are environment, not settings.
 
 `aoe setup`, and the first Structured launch of `aoe-agent` with no model set, therefore save
-an Otari model for `aoe-agent` unless an `OPENAI_BASE_URL` gateway is in charge, so the first
-Structured session reaches Otari without a `--model` flag. The launch also leaves the model
-unset when `ANTHROPIC_API_KEY` is set without `OTARI_API_KEY`, or when `pin_model` is on. Any
-`--model` or picker choice still wins over it.
+an Otari model for `aoe-agent`, so the first Structured session reaches Otari without a
+`--model` flag. Neither saves one when an `OPENAI_BASE_URL` gateway is in charge, when
+`ANTHROPIC_API_KEY` is set with no gateway key (the adapter's Anthropic default runs on it),
+or when `pin_model` is on with no model. Any `--model` or picker choice still wins over it.
 
 ## Requirements
 
