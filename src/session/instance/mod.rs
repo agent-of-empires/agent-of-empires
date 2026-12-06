@@ -58,6 +58,8 @@ mod identity_sidecar;
 mod kill;
 mod last_error;
 mod launch_command;
+#[cfg(test)]
+pub(crate) mod persisted_sample;
 mod prime_capture;
 
 /// Identity extension shared by supported agents. AoE writes it to the app
@@ -170,8 +172,8 @@ pub(crate) enum TerminalContextResume {
     PreviousFailure,
 }
 pub use types::{
-    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, LegacyToolAdoption,
-    LegacyToolIdentity, LegacyToolObservation, PaneObservation, PanePresence,
+    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, DirectoryIdentity,
+    LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation, PaneObservation, PanePresence,
     PluginCreateIdempotency, SandboxInfo, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View,
     WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
 };

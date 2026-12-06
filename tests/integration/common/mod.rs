@@ -108,6 +108,16 @@ pub fn setup_temp_home() -> TestHome {
     TestHome { env, temp }
 }
 
+/// A temp home whose PATH holds no `docker`: v002 probes it, and the real
+/// daemon must never be touched. Restored on drop.
+pub fn hermetic_home() -> TestHome {
+    let mut home = setup_temp_home();
+    let empty_bin = home.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    home.env.set("PATH", empty_bin);
+    home
+}
+
 /// Restore environment before the caller drops its temporary directory.
 pub fn set_temp_home(path: &Path) -> EnvGuard {
     let mut env = EnvGuard::new(&["HOME", "XDG_CONFIG_HOME", "AOE_TMUX_SOCKET"]);

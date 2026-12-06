@@ -13,10 +13,12 @@
 # previously pinned release, before approving that PR.
 #
 # Each entry lists one or more vetted releases as `version -> tree_hash`. An
-# install whose fetched source tree hashes to any listed value is
-# featured-verified; an install of the same id at an unlisted hash is treated as
-# an unvetted version (community), not a tamper-refuse (the reserved-namespace
-# gate still blocks an unvetted version of a reserved-namespace plugin).
+# install whose fetched manifest version is listed and whose source tree hashes
+# to that version's value is featured-verified; an install of the same id at an
+# unlisted version or tree is treated as an unvetted version (community), not a
+# tamper-refuse (the reserved-namespace gate still blocks an unvetted version of
+# a reserved-namespace plugin). `aoe plugin outdated` advertises only a strictly
+# newer release that is pinned here by both version and tree hash.
 #
 # A `tree_hash` is produced by `aoe plugin hash <plugin-dir>` on a clean
 # checkout. Generate it on a canonical platform with LF line endings; the hash

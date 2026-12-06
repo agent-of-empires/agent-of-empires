@@ -456,6 +456,13 @@ enum ProjectOverridesLookup {
 
 const OVERRIDES_UNRESOLVED_ERROR: &str = "Could not load this project's settings, so its sandbox and worktree defaults are unknown. Re-enter the path to retry.";
 
+/// The view the TUI dialog opens on, where `acp.structured_view = auto` means
+/// terminal view.
+fn starts_structured_in_tui(config: &crate::session::Config, tool: &str) -> bool {
+    use crate::session::config::AutoView;
+    config.acp.starts_structured_for(tool, AutoView::Terminal)
+}
+
 /// Whether `tool` can back a structured-view (ACP) session, judged against
 /// the resolved config.
 fn compute_structured_capable(tool: &str, config: &crate::session::Config) -> bool {
@@ -600,7 +607,7 @@ impl NewSessionDialog {
             .unwrap_or_default();
         let command_override_value = config.session.resolve_tool_command(selected_tool);
         let structured_capable = compute_structured_capable(selected_tool, &config);
-        let structured_default = config.acp.structured_view.starts_structured();
+        let structured_default = starts_structured_in_tui(&config, selected_tool);
 
         let (extra_env, inherited_settings) = if sandbox_enabled {
             let inherited = build_inherited_settings(&config.sandbox);
@@ -1295,7 +1302,6 @@ impl NewSessionDialog {
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.yolo_mode = self.yolo_mode_default;
         self.yolo_choice = None;
-        self.structured_default = config.acp.structured_view.starts_structured();
         self.sandbox_enabled = self.docker_available
             && overrides
                 .as_ref()
@@ -1339,6 +1345,8 @@ impl NewSessionDialog {
         self.command_override = Input::new(config.session.resolve_tool_command(selected_tool));
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(selected_tool, &config);
+        // Each Agent can carry its own default view, so switch tools switches it.
+        self.structured_default = starts_structured_in_tui(&config, selected_tool);
         self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();
@@ -2549,6 +2557,7 @@ impl NewSessionDialog {
         self.command_override = Input::new(config.session.resolve_tool_command(tool));
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(tool, &config);
+        self.structured_default = starts_structured_in_tui(&config, tool);
         self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();

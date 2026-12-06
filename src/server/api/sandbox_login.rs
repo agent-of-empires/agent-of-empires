@@ -1530,6 +1530,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let blocked = session.ensure_sandbox_login().unwrap_err();
         assert_eq!(blocked.credential, target, "the gate waits on this file");
@@ -1627,6 +1628,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let blocked = session.ensure_sandbox_login().unwrap_err();
         assert_eq!(blocked.credential, target, "the gate waits on this file");
