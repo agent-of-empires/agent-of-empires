@@ -3487,8 +3487,29 @@ fn recent_projects_list_sessions_by_last_use_then_registered_projects() {
     });
     let mut scratch = session("/scratch", 0, false);
     scratch.scratch = true;
+    // A workspace lists its repos, not its non-git wrapper.
+    let mut workspace = session("/ws-wrapper", 45, false);
+    workspace.workspace_info = Some(crate::session::WorkspaceInfo {
+        branch: "b".into(),
+        workspace_dir: "/ws-wrapper".into(),
+        repos: vec![crate::session::WorkspaceRepo {
+            name: "api".into(),
+            source_path: "/api".into(),
+            branch: "b".into(),
+            worktree_path: "/ws-wrapper/api".into(),
+            main_repo_path: "/api".into(),
+            managed_by_aoe: true,
+            branch_preexisting: false,
+            base_branch: None,
+            base_branch_override: None,
+            diff_base_generation: 0,
+        }],
+        created_at: now,
+        cleanup_on_delete: true,
+    });
     let sessions = [
         session("/old", 60, false),
+        workspace,
         worktree,
         session("/touched", 600, true),
         session("/repo", 30, false),
@@ -3503,10 +3524,10 @@ fn recent_projects_list_sessions_by_last_use_then_registered_projects() {
         (
             &sessions,
             &projects,
-            &["/touched", "/repo", "/old", "/registered"],
+            &["/touched", "/repo", "/api", "/old", "/registered"],
         ),
         (&[], &projects, &["/old", "/registered"]),
-        (&sessions, &[], &["/touched", "/repo", "/old"]),
+        (&sessions, &[], &["/touched", "/repo", "/api", "/old"]),
     ];
     for (sessions, projects, want) in cases {
         let got = recent_projects(&recent_session_paths(sessions), projects);
