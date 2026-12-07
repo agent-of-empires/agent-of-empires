@@ -380,6 +380,12 @@ impl Drop for SwitchRequestGuard {
     }
 }
 
+/// The prompts a stop request moves and the terminal it records.
+struct StopCarry<'a> {
+    carry_to: Option<&'a crate::acp::acp_client::CarriedPrompts>,
+    terminal: StopTerminal,
+}
+
 /// Retains admission exclusion across purge preparation and committed stop requests.
 pub(crate) struct StopRequestGuard {
     session_id: String,
@@ -917,8 +923,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             captured,
             true,
-            None,
-            terminal,
+            StopCarry {
+                carry_to: None,
+                terminal,
+            },
         )
         .await
     }
@@ -936,8 +944,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             None,
             false,
             true,
-            Some(restart.carried()),
-            StopTerminal::Publish,
+            StopCarry {
+                carry_to: Some(restart.carried()),
+                terminal: StopTerminal::Publish,
+            },
         )
         .await
     }
@@ -955,8 +965,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             true,
             false,
-            None,
-            StopTerminal::Publish,
+            StopCarry {
+                carry_to: None,
+                terminal: StopTerminal::Publish,
+            },
         )
         .await
     }
@@ -1007,7 +1019,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn begin_stop_request_with_pending_cancellation(
         &self,
         session_id: &str,
@@ -1015,8 +1026,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         cancel_pending: bool,
-        carry_to: Option<&crate::acp::acp_client::CarriedPrompts>,
-        terminal: StopTerminal,
+        StopCarry { carry_to, terminal }: StopCarry<'_>,
     ) -> StopRequestGuard {
         let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
         stop_request.cancelled_pending = {
