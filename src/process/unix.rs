@@ -135,13 +135,30 @@ pub(super) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Re
         events: libc::POLLIN,
         revents: 0,
     };
-    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    let deadline = std::time::Instant::now() + timeout;
     loop {
+        // An interrupted poll waits only for what is left, never the full timeout again.
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let millis = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
         // SAFETY: one valid pollfd for the duration of the call.
         match unsafe { libc::poll(&mut event, 1, millis) } {
             -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
             -1 => return Err(std::io::Error::last_os_error()),
             ready => return Ok(ready > 0),
+        }
+    }
+}
+
+/// One `read` from stdin, bypassing std's buffer: empty at end of input. After
+/// `stdin_readable_within` reports input it returns without waiting for a full line.
+pub(super) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
+    let mut buf = [0u8; 256];
+    loop {
+        // SAFETY: `buf` is valid for `buf.len()` bytes for the duration of the call.
+        match unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) } {
+            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            -1 => return Err(std::io::Error::last_os_error()),
+            read => return Ok(buf[..read as usize].to_vec()),
         }
     }
 }

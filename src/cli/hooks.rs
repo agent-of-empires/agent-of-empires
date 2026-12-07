@@ -101,7 +101,7 @@ const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// than stopping `aoe serve`. The caller records an approval after startup migrations,
 /// which may still have to move legacy app state.
 pub fn offer_approval(profile: &str) -> Result<bool> {
-    use std::io::{BufRead, IsTerminal, Write};
+    use std::io::{IsTerminal, Write};
     if !std::io::stdin().is_terminal()
         || !std::io::stderr().is_terminal()
         || !crate::process::stdin_terminal_is_foreground()
@@ -115,14 +115,9 @@ pub fn offer_approval(profile: &str) -> Result<bool> {
          needs you? (`aoe hooks status` lists the files) [Y/n] "
     );
     std::io::stderr().flush()?;
-    let read_line = || {
-        let mut line = String::new();
-        let read = std::io::stdin().lock().read_line(&mut line)?;
-        Ok((read > 0).then_some(line))
-    };
     let answer = await_answer(
         crate::process::stdin_readable_within,
-        read_line,
+        crate::process::read_stdin_chunk,
         PROMPT_TIMEOUT,
     )?;
     match answer {
@@ -148,24 +143,40 @@ enum Answer {
     TimedOut,
 }
 
-/// Reads the answer only once `readable` reports input within `timeout`, so no read is
-/// left pending on the terminal after a timeout, where it would take keystrokes meant for
-/// whatever runs there next.
+/// Reads the answer one chunk at a time, each only once `readable` reports input, and all
+/// within one `timeout`. A line the terminal hands over unfinished (a character, then
+/// Ctrl-D) can't hold `aoe serve` past the timeout, and no read is left pending to take
+/// keystrokes meant for whatever runs there next.
 fn await_answer(
-    readable: impl FnOnce(std::time::Duration) -> std::io::Result<bool>,
-    read_line: impl FnOnce() -> std::io::Result<Option<String>>,
+    mut readable: impl FnMut(std::time::Duration) -> std::io::Result<bool>,
+    mut read_chunk: impl FnMut() -> std::io::Result<Vec<u8>>,
     timeout: std::time::Duration,
 ) -> Result<Answer> {
-    if !readable(timeout)? {
-        return Ok(Answer::TimedOut);
-    }
-    Ok(match read_line()? {
-        Some(line) if matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") => {
-            Answer::Accepted
+    let deadline = std::time::Instant::now() + timeout;
+    let mut line = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !readable(left)? {
+            return Ok(Answer::TimedOut);
         }
-        Some(_) => Answer::Declined,
-        None => Answer::EndOfInput,
-    })
+        let chunk = read_chunk()?;
+        if chunk.is_empty() && line.is_empty() {
+            return Ok(Answer::EndOfInput);
+        }
+        line.extend_from_slice(&chunk);
+        if chunk.is_empty() || line.contains(&b'\n') {
+            break;
+        }
+    }
+    let line = String::from_utf8_lossy(&line);
+    let line = line.lines().next().unwrap_or_default();
+    Ok(
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") {
+            Answer::Accepted
+        } else {
+            Answer::Declined
+        },
+    )
 }
 
 /// The disclosure of every tool that installs hooks or declares a trust file, and
@@ -351,19 +362,37 @@ mod tests {
     #[test]
     fn the_serve_question_reads_an_answer_and_gives_up_after_its_timeout() {
         let timeout = std::time::Duration::from_secs(5);
-        let answer = |line: Option<&str>| {
-            let line = line.map(str::to_owned);
-            await_answer(|waited| Ok(waited == timeout), move || Ok(line), timeout).unwrap()
+        // Each chunk is one read; input stops being readable once they run out.
+        let answer = |chunks: &[&str]| {
+            let mut polls = chunks.len();
+            let mut chunks = chunks.iter();
+            await_answer(
+                |left| {
+                    assert!(left <= timeout, "each wait fits in what is left");
+                    let ready = polls > 0;
+                    polls = polls.saturating_sub(1);
+                    Ok(ready)
+                },
+                || Ok(chunks.next().unwrap().as_bytes().to_vec()),
+                timeout,
+            )
+            .unwrap()
         };
-        assert_eq!(answer(Some("\n")), Answer::Accepted);
-        assert_eq!(answer(Some(" Yes\n")), Answer::Accepted);
-        assert_eq!(answer(Some("n\n")), Answer::Declined);
-        assert_eq!(answer(None), Answer::EndOfInput);
-
-        // Nobody typed: nothing reads the terminal, so no read outlives the question.
-        let waited =
-            await_answer(|_| Ok(false), || panic!("no read after a timeout"), timeout).unwrap();
-        assert_eq!(waited, Answer::TimedOut);
+        for (chunks, expected) in [
+            (&["\n"][..], Answer::Accepted),
+            (&[" Yes\n"], Answer::Accepted),
+            (&["y", "es\n"], Answer::Accepted),
+            (&["n\n"], Answer::Declined),
+            (&[""], Answer::EndOfInput),
+            // Ctrl-D twice after a character ends the answer without a newline.
+            (&["n", ""], Answer::Declined),
+            // Nobody typed: nothing reads the terminal, so no read outlives the question.
+            (&[], Answer::TimedOut),
+            // A character, Ctrl-D, then nothing: the unfinished line still times out.
+            (&["y"], Answer::TimedOut),
+        ] {
+            assert_eq!(answer(chunks), expected, "{chunks:?}");
+        }
     }
 
     #[test]

@@ -104,8 +104,7 @@ pub(crate) fn stdin_terminal_is_foreground() -> bool {
     }
 }
 
-/// Whether stdin has input, or its end, within `timeout`, so a read then won't block on a
-/// terminal in canonical mode, which hands over whole lines.
+/// Whether stdin has input, or its end, within `timeout`, so one read then won't block.
 pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -115,6 +114,22 @@ pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Re
     {
         let _ = timeout;
         Ok(true)
+    }
+}
+
+/// One read of whatever stdin holds, without waiting for a full line; empty at end of
+/// input.
+pub(crate) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::read_stdin_chunk()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        use std::io::Read;
+        let mut buf = [0u8; 256];
+        let read = std::io::stdin().read(&mut buf)?;
+        Ok(buf[..read].to_vec())
     }
 }
 
