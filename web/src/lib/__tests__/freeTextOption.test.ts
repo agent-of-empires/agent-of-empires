@@ -82,10 +82,32 @@ describe("highlightsFreeTextOption", () => {
     expect(highlightsFreeTextOption(rows, CLAUDE, wrapped)).toBe(match);
   });
 
-  it("matches a marker that is the box border, keeping borders as drawn", () => {
-    const bar = { selected: "│", labels: ["Type something"] };
-    expect(highlightsFreeTextOption(["  1. Yes", "│ 2. Type something"], bar)).toBe(true);
-    expect(highlightsFreeTextOption(["  1. Yes", "  2. Type something"], bar)).toBe(false);
+  // Only a row with a border at both ends is boxed; anything else is matched as drawn.
+  it.each([
+    { case: "a border marker on an unboxed row", rows: ["  1. Yes", "│ 2. Type something"], match: true },
+    {
+      case: "a border marker on an unboxed row, none highlighted",
+      rows: ["  1. Yes", "  2. Type something"],
+      match: false,
+    },
+    {
+      case: "a border marker never takes a box's left border for the highlight",
+      rows: ["│ Which database?        │", "│   1. Yes               │", "│   2. Type something    │"],
+      match: false,
+    },
+    {
+      case: "a border marker inside a box",
+      rows: ["│ Which database?        │", "│   1. Yes               │", "│ │ 2. Type something    │"],
+      match: true,
+    },
+  ])("$case", ({ rows, match }) => {
+    expect(highlightsFreeTextOption(rows, { selected: "│", labels: ["Type something"] })).toBe(match);
+  });
+
+  it("keeps a label's trailing │ on an unboxed row", () => {
+    expect(highlightsFreeTextOption(["  1. Yes", "❯ 2. Enter name│"], { selected: "❯", labels: ["Enter name│"] })).toBe(
+      true,
+    );
   });
 
   it("matches nothing without options", () => {

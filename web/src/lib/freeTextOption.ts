@@ -2,9 +2,11 @@ import type { FreeTextOptions } from "./agentProfile";
 
 const NUMBER = /^\d+\.\s+/;
 
-/** A row without a box border on either side, and its leading spaces. A marker that is the border keeps borders. */
-function unboxed(row: string, keepBorders: boolean): { text: string; indent: number } {
-  const inner = (keepBorders ? row : row.replace(/^\s*│/, (m) => " ".repeat(m.length)).replace(/│\s*$/, "")).trimEnd();
+/** A row without its box borders, and its leading spaces. Only a border at both ends makes a row boxed, so a label
+ *  or marker that is `│` on an unboxed row stays as drawn. */
+function unboxed(row: string): { text: string; indent: number } {
+  const boxed = /^\s*│.*│\s*$/.test(row);
+  const inner = (boxed ? row.replace(/^\s*│/, (m) => " ".repeat(m.length)).replace(/│\s*$/, "") : row).trimEnd();
   const text = inner.trimStart();
   return { text, indent: inner.length - text.length };
 }
@@ -39,14 +41,13 @@ export function highlightsFreeTextOption(
 ): boolean {
   if (!spec?.selected || spec.labels.length === 0) return false;
   const rows = joinSoftWraps(screenRows, wrapped);
-  const keepBorders = spec.selected.includes("│");
   for (let i = rows.length - 1; i >= 0; i--) {
-    const { text, indent } = unboxed(rows[i]!, keepBorders);
+    const { text, indent } = unboxed(rows[i]!);
     if (!text.startsWith(spec.selected)) continue;
     const parts = [text.slice(spec.selected.length).trimStart().replace(NUMBER, "")];
     // A continuation row sits deeper than the marker and starts no option of its own.
     for (const next of rows.slice(i + 1)) {
-      const row = unboxed(next, keepBorders);
+      const row = unboxed(next);
       if (!row.text || row.indent <= indent || row.text.startsWith(spec.selected) || NUMBER.test(row.text)) break;
       parts.push(row.text);
     }
