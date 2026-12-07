@@ -2382,6 +2382,61 @@ mod tests {
         }
     }
 
+    /// A stop that closes the restart's carrier between the snapshot and the
+    /// move ends the turn once and replays nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stop_closing_the_restart_carrier_during_the_transfer_ends_the_turn_once() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-carrier-closed";
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4343);
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let sup = Arc::new(
+            Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher),
+        );
+        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
+            "queued",
+        ]));
+        let respawn = {
+            let sup = Arc::clone(&sup);
+            let lease = lease.clone();
+            tokio::spawn(async move {
+                recovery_test_drain(&sup, id)
+                    .respawn(&lease, config)
+                    .await
+                    .is_none()
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !lock_recover(&sup.lifecycle)
+            .current_lease(id)
+            .is_some_and(|current| current != lease && current.carried_prompts().is_some())
+        {
+            assert!(std::time::Instant::now() < deadline, "respawn never began");
+            tokio::task::yield_now().await;
+        }
+        let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
+        let restart_carrier = restart.carried().clone();
+        *sup.carrier_snapshot_hook.lock().unwrap() = Some(Box::new(move || {
+            restart_carrier.close_and_clear();
+        }));
+        let _restart_stop = sup.begin_restart_stop_request(id, &restart).await;
+        sup.begin_stop_request(id, "user_stopped", None, false)
+            .await;
+        assert!(respawn.await.unwrap());
+        sup.retry_pending_teardowns().await;
+        assert!(restart.carried().is_empty());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(stopped_count(&store, id), 1);
+    }
+
     /// A Restart landing right after the respawn lease is published still
     /// takes the carried prompts: the carrier is attached under the gate.
     #[tokio::test]

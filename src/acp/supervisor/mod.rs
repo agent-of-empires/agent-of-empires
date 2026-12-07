@@ -1069,7 +1069,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                     } else {
                         stop_request.terminal = StopTerminal::Handoff;
                     }
-                    carry_to.extend(moved);
+                    // A stop that closed the restart's carrier owns these turns' Stopped
+                    // through its Publish upgrade of the Handoff debt; dropping is right.
+                    let _ = carry_to.try_extend(moved);
                 }
                 cancelled && !was_cancelled
             } else {
