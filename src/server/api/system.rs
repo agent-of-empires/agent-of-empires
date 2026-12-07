@@ -4392,7 +4392,7 @@ failure_policy = "refuse"
 [agent_integrations.acp.proxy]
 command = "bin/proxy"
 protocol_version = 1
-primitive_schema_version = 2
+primitive_schema_version = 3
 "#;
         let dir = crate::plugin::plugins_dir().unwrap().join("aoe.takeover");
         std::fs::create_dir_all(dir.join("bin")).unwrap();

@@ -3914,7 +3914,7 @@ command = "acme-omp-shim"
                 proxy: AcpProxy {
                     command: "bin/pro\u{1b}xy".into(),
                     protocol_version: 1,
-                    primitive_schema_version: 2,
+                    primitive_schema_version: 3,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),
@@ -4107,7 +4107,7 @@ command = "acme-omp-shim"
                     proxy: AcpProxy {
                         command: "bin/proxy".into(),
                         protocol_version: 1,
-                        primitive_schema_version: 2,
+                        primitive_schema_version: 3,
                     },
                     adapter: Some(AcpAdapter {
                         upstream_package: "@acme/helper-acp".into(),
@@ -4157,7 +4157,7 @@ command = "acme-omp-shim"
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
                     protocol_version: 1,
-                    primitive_schema_version: 2,
+                    primitive_schema_version: 3,
                 },
                 adapter: None,
                 env: Default::default(),

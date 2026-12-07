@@ -54,7 +54,7 @@ pub const ACP_PROXY_PROTOCOL_VERSION: u32 = 1;
 
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";
-pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 2;
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 3;
 
 /// How a plugin supplies an agent's ACP adapter and proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
