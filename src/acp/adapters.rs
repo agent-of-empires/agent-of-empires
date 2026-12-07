@@ -55,6 +55,10 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
                 include_bytes!("../../acp-worker/aoe-agent/src/aoeMeta.ts"),
             ),
             (
+                "src/acpError.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/acpError.ts"),
+            ),
+            (
                 "src/model.ts",
                 include_bytes!("../../acp-worker/aoe-agent/src/model.ts"),
             ),
