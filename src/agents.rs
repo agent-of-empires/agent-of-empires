@@ -1632,8 +1632,9 @@ pub(crate) fn execution_definition(
     tool: &str,
     command: &str,
 ) -> Option<&'static AgentDef<'static>> {
-    get_agent(tool)
-        .or_else(|| native_definition(tool).filter(|a| command.is_empty() || command == a.binary))
+    get_agent(tool).or_else(|| {
+        native_definition(tool).filter(|a| command.is_empty() || a.matches_binary(command))
+    })
 }
 
 pub(crate) fn registry_lifecycle(name: &str) -> AgentLifecycle {

@@ -1425,7 +1425,7 @@ impl NativeLaunchInputs {
         program: &str,
         allow_fallback: bool,
     ) -> Result<PathBuf> {
-        if !allow_fallback || agent.fallback_binaries.is_empty() {
+        if !allow_fallback || agent.fallback_binaries.is_empty() || !agent.matches_binary(program) {
             return self.resolve_program(program);
         }
         let mut first_err = None;
@@ -6458,5 +6458,49 @@ sandbox = "unsupported"
         assert_eq!(env_val(&claude_docker_env, "AOE_AGENT_PROGRAM"), None);
         assert_eq!(env_val(&claude_docker_env, "AOE_AGENT_EXE"), None);
         assert_eq!(claude_env_map.get("AOE_AGENT_EXE"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_agent_program_keeps_non_matching_program_when_allow_fallback_is_true() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["cursor-agent", "company-cursor"] {
+            let path = bin.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut environment = std::collections::HashMap::new();
+        environment.insert("PATH".into(), bin.to_string_lossy().into_owned());
+        let inputs = NativeLaunchInputs {
+            launch_id: "test-launch".into(),
+            environment,
+            raw_environment: Vec::new(),
+            cwd: dir.path().to_path_buf(),
+            profile: "default".into(),
+            container: None,
+            docker_env: None,
+            pane_env: Vec::new(),
+            identity_extension: None,
+        };
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+
+        // A non-matching program (e.g. a declared wrapper) must not be dropped for fallback binaries.
+        let wrapper = inputs
+            .resolve_agent_program(cursor, "company-cursor", true)
+            .unwrap();
+        assert_eq!(
+            wrapper.file_name().and_then(|n| n.to_str()),
+            Some("company-cursor")
+        );
+
+        // Matching primary binary still falls back to `cursor-agent` when `agent` is absent.
+        let fallback = inputs.resolve_agent_program(cursor, "agent", true).unwrap();
+        assert_eq!(
+            fallback.file_name().and_then(|n| n.to_str()),
+            Some("cursor-agent")
+        );
     }
 }
