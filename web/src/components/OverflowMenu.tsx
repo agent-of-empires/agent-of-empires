@@ -39,11 +39,23 @@ interface Props {
   openOn?: string;
 }
 
+/** How long the live region stays blank before a repeated note is restored, so it is announced again. */
+export const REPEAT_ANNOUNCE_GAP_MS = 100;
+
 export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, openOn }: Props) {
   const [open, setOpen] = useState(false);
   // The kept-open item last tapped: the detail last announced (at first, the one tapped), what was said, and the note
   // its tap returned. Each later detail is compared with the last one said, so A, B, then A again announces A.
-  const [tapped, setTapped] = useState<{ id: string; detail?: string; said: string; note?: string } | null>(null);
+  // `hold` blanks the region while a repeat of the note it holds waits to be restored.
+  const [tapped, setTapped] = useState<{
+    id: string;
+    detail?: string;
+    said: string;
+    note?: string;
+    hold?: boolean;
+  } | null>(null);
+  const repeatTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(repeatTimer.current), []);
   const tappedItem = tapped ? items.find((i) => (i.id ?? i.label) === tapped.id) : undefined;
   // Closed, or the item is gone, as when the Session changed: nothing later is this tap's result.
   if (tapped && (!open || !tappedItem)) setTapped(null);
@@ -56,7 +68,7 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
           ? tapped.said
           : (tappedItem.spoken ?? tappedItem.detail ?? tappedItem.detailClearedText ?? ""),
     });
-  const announcement = tapped?.note ?? tapped?.said ?? "";
+  const announcement = tapped?.hold ? "" : (tapped?.note ?? tapped?.said ?? "");
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -132,8 +144,15 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
                 detail={(tapped?.id === id && tapped.note) || detail}
                 onClick={() => {
                   const note = onClick();
-                  if (keepOpen) setTapped({ id, detail, said: "", note: note || undefined });
-                  else setOpen(false);
+                  if (!keepOpen) return setOpen(false);
+                  clearTimeout(repeatTimer.current);
+                  const repeat = !!note && note === announcement;
+                  setTapped({ id, detail, said: "", note: note || undefined, hold: repeat });
+                  if (repeat)
+                    repeatTimer.current = setTimeout(
+                      () => setTapped((t) => t && { ...t, hold: false }),
+                      REPEAT_ANNOUNCE_GAP_MS,
+                    );
                 }}
               >
                 {label}

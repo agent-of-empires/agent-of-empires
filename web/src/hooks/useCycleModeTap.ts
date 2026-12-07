@@ -13,11 +13,14 @@ interface Tap {
 }
 
 /**
- * A sent Cycle mode tap is pending until the session list carries a different agent_mode, or the cap passes, so a
- * stale "Now:" never invites another tap. Each sent tap refetches the list shortly after.
+ * Whether the active Session's last sent Cycle mode tap is still pending: until the list carries a different
+ * agent_mode for it, or the cap passes, so a stale "Now:" never invites another tap. Each sent tap refetches the list
+ * shortly after.
  */
-export function useCycleModeTap(refresh: () => void) {
+export function useCycleModeTap(refresh: () => void, sessionId: string | undefined, mode: string | undefined) {
   const [tap, setTap] = useState<Tap | null>(null);
+  // The first different mode completes the tap, so a later return to the old mode isn't pending again.
+  if (tap && tap.sessionId === sessionId && tap.mode !== mode) setTap(null);
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
   const refreshRef = useRef(refresh);
   useEffect(() => {
@@ -29,16 +32,13 @@ export function useCycleModeTap(refresh: () => void) {
   };
   useEffect(() => clearTimers, []);
 
-  const onSent = useCallback((sessionId: string, mode: string | undefined) => {
+  const onSent = useCallback((sentId: string, sentMode: string | undefined) => {
     clearTimers();
-    setTap({ sessionId, mode });
+    setTap({ sessionId: sentId, mode: sentMode });
     for (const ms of CYCLE_REFETCH_AFTER_MS) timers.current.push(setTimeout(() => refreshRef.current(), ms));
     timers.current.push(setTimeout(() => setTap(null), CYCLE_PENDING_MAX_MS));
   }, []);
 
-  const isPending = useCallback(
-    (sessionId: string, mode: string | undefined) => tap?.sessionId === sessionId && tap.mode === mode,
-    [tap],
-  );
-  return useMemo(() => ({ onSent, isPending }), [onSent, isPending]);
+  const pending = !!tap && tap.sessionId === sessionId && tap.mode === mode;
+  return useMemo(() => ({ onSent, pending }), [onSent, pending]);
 }

@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import { OverflowMenu } from "../OverflowMenu";
+import { OverflowMenu, REPEAT_ANNOUNCE_GAP_MS } from "../OverflowMenu";
 
 afterEach(cleanup);
 
@@ -111,6 +111,51 @@ describe("OverflowMenu", () => {
       expect(live()).toBe("");
       rerender(<OverflowMenu items={[cycle("b", "Now: accept edits")]} />);
       expect(live()).toBe("");
+    });
+
+    it("blanks the live region, then restores it, when a tap repeats the note it holds", () => {
+      vi.useFakeTimers();
+      try {
+        const refused = "Not sent: the terminal isn't connected";
+        render(<OverflowMenu items={[cycle("a", "Now: plan mode", () => refused)]} />);
+        openMenu();
+        fireEvent.click(item());
+        expect(live()).toBe(refused);
+        fireEvent.click(item());
+        expect(live()).toBe("");
+        expect(item().textContent).toContain(refused);
+        act(() => vi.advanceTimersByTime(REPEAT_ANNOUNCE_GAP_MS - 1));
+        expect(live()).toBe("");
+        act(() => vi.advanceTimersByTime(1));
+        expect(live()).toBe(refused);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("lets a different note inside the gap win, and its own repeat keeps a full gap", () => {
+      vi.useFakeTimers();
+      try {
+        let note = "Not sent: the terminal isn't connected";
+        render(<OverflowMenu items={[cycle("a", "Now: plan mode", () => note)]} />);
+        openMenu();
+        fireEvent.click(item());
+        fireEvent.click(item());
+        expect(live()).toBe("");
+        note = "Not sent: another window has control";
+        act(() => vi.advanceTimersByTime(REPEAT_ANNOUNCE_GAP_MS / 2));
+        fireEvent.click(item());
+        expect(live()).toBe(note);
+        // Repeating the new note starts its own gap; the first gap's timer doesn't cut it short.
+        fireEvent.click(item());
+        expect(live()).toBe("");
+        act(() => vi.advanceTimersByTime(REPEAT_ANNOUNCE_GAP_MS / 2));
+        expect(live()).toBe("");
+        act(() => vi.advanceTimersByTime(REPEAT_ANNOUNCE_GAP_MS / 2));
+        expect(live()).toBe(note);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("shows and announces a returned note until a tap without one, or a Session change", () => {

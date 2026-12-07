@@ -2339,7 +2339,7 @@ function AppContent({
       }}
     />
   );
-  const cycleTap = useCycleModeTap(refreshSessions);
+  const cycleTap = useCycleModeTap(refreshSessions, activeSession?.id, activeSession?.agent_mode);
   const phoneSessionItems = useMemo<OverflowItem[] | undefined>(() => {
     if (!singlePane || !activeSession) return undefined;
     const s = activeSession;
@@ -2349,7 +2349,7 @@ function AppContent({
     const cycle =
       rightPanelView === "agent"
         ? cycleModeItem(s, {
-            pending: cycleTap.isPending(s.id, s.agent_mode),
+            pending: cycleTap.pending,
             onSent: () => cycleTap.onSent(s.id, s.agent_mode),
           })
         : undefined;
