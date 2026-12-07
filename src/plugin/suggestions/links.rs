@@ -29,7 +29,7 @@ impl Drop for Starting {
     }
 }
 
-fn is_starting(session_id: &str) -> bool {
+pub(crate) fn is_starting(session_id: &str) -> bool {
     STARTING
         .lock()
         .unwrap_or_else(|p| p.into_inner())

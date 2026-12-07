@@ -70,7 +70,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
       )}
       {current && !confirming && (
         <div className="mt-2 text-xs text-text-secondary">
-          <label className="flex items-center gap-2">
+          <label className="flex flex-wrap items-center gap-2">
             At most
             <select
               aria-label="Auto start limit per refresh"
@@ -101,7 +101,10 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
             </select>
             in flight in any one Project.
           </label>
-          <p className="mt-1 text-text-dim">Each suggestion starts once, even if you dismiss or stop its Session.</p>
+          <p className="mt-1 text-text-dim">
+            Only the Sessions auto start started count; ones you start by hand never take a slot. Each suggestion starts
+            once, even if you dismiss or stop its Session.
+          </p>
         </div>
       )}
       {confirming && (
@@ -117,6 +120,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
           <p className="mt-1 text-text-secondary">
             It starts right away and from each refresh, with this kind&apos;s preset. A suggestion that resolves to no
             single Start project, or whose project&apos;s hooks need a review, stays a normal suggestion with a note.
+            Both limits are for this kind alone, and only its auto-started Sessions hold a slot.
           </p>
           <label className="mt-2 flex items-center gap-2">
             At most

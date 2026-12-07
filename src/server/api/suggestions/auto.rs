@@ -299,13 +299,24 @@ async fn sweep_criterion(
             }
         }
     };
-    let gone = {
+    // A Session a degraded reload could not read is not a Session that is gone,
+    // and dropping its attribution would undercount the Project until it reads
+    // again.
+    let gone = if *state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy {
         let instances = state.instances.read().await;
         started
             .iter()
-            .filter(|start| !start.pending && !instances.iter().any(|i| i.id == start.session_id))
+            .filter(|start| {
+                if instances.iter().any(|i| i.id == start.session_id) {
+                    return false;
+                }
+                // A claim left by a crash: nothing is provisioning it any more.
+                !start.pending || !suggestions::is_starting(&start.session_id)
+            })
             .map(|start| start.session_id.clone())
             .collect::<Vec<_>>()
+    } else {
+        Vec::new()
     };
     if !gone.is_empty() {
         run(host, move |conn, profile| {
@@ -334,24 +345,26 @@ async fn sweep_criterion(
         let mut project = None;
         let skip = match checked {
             Ok(Ok(path)) => {
-                // Read at each admission: a Session that started running while
-                // this pass awaited a create holds a slot too.
-                let held = {
-                    let instances = state.instances.read().await;
-                    in_flight_per_project(&started, &instances)
-                        .get(&path)
-                        .copied()
-                        .unwrap_or(0)
-                } + reserved.get(&path).copied().unwrap_or(0);
                 if *remaining == 0 {
                     Some(format!("the limit of {cap} per refresh was reached"))
-                } else if held >= in_flight_limit as usize {
-                    Some(format!(
-                        "the limit of {in_flight_limit} in flight in that Project was reached"
-                    ))
                 } else {
-                    project = Some(path);
-                    None
+                    // Read at each admission: a Session that started running
+                    // while this pass awaited a create holds a slot too.
+                    let held = {
+                        let instances = state.instances.read().await;
+                        in_flight_per_project(&started, &instances)
+                            .get(&path)
+                            .copied()
+                            .unwrap_or(0)
+                    } + reserved.get(&path).copied().unwrap_or(0);
+                    if held >= in_flight_limit as usize {
+                        Some(format!(
+                            "the limit of {in_flight_limit} in flight in that Project was reached"
+                        ))
+                    } else {
+                        project = Some(path);
+                        None
+                    }
                 }
             }
             Ok(Err(reason)) => Some(reason),
@@ -376,6 +389,14 @@ async fn sweep_criterion(
             continue;
         }
         *remaining -= 1;
+        // The admitted path travels with the start, so a relink between the two
+        // reads is refused rather than charged to the wrong Project.
+        let auto = project
+            .as_ref()
+            .map(|project_path| suggestions::AutoOrigin {
+                criterion: criterion.to_string(),
+                project_path: project_path.clone(),
+            });
         let response = super::start_suggestion_with(
             state,
             Ok(Json(StartBody {
@@ -386,7 +407,7 @@ async fn sweep_criterion(
                 approve_hooks: false,
                 review_fingerprint: None,
             })),
-            Some(criterion.to_string()),
+            auto,
         )
         .await;
         let status = response.status();

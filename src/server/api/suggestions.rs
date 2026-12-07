@@ -993,13 +993,13 @@ pub async fn start_suggestion(
     start_suggestion_with(&state, body, None).await
 }
 
-/// `POST /api/suggestions/start`. `auto_criterion` names the kind whose auto
-/// start asked for it, recorded against the Session so the kind's limit keeps
-/// counting it after its item stops being published.
+/// `POST /api/suggestions/start`. `auto` is set when auto start asked for the
+/// Session, carrying the kind and the Project path the sweep admitted it under,
+/// which is recorded against the Session so the kind's limit keeps counting it.
 pub(super) async fn start_suggestion_with(
     state: &Arc<AppState>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
-    auto_criterion: Option<String>,
+    auto: Option<crate::plugin::suggestions::AutoOrigin>,
 ) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
@@ -1063,6 +1063,16 @@ pub(super) async fn start_suggestion_with(
             .into_response();
     };
 
+    // The sweep admitted this Session for another Project: one relinked between
+    // the two reads would be charged to a Project it does not run in.
+    if auto.as_ref().is_some_and(|auto| auto.project_path != path) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "stale_suggestion",
+            "The suggestion's Project changed; refresh and retry",
+        );
+    }
+
     // The create gate still refuses unapproved hooks; this tells the caller what to approve.
     let profile = state.served_profile().to_string();
     let (review_profile, review_path) = (profile.clone(), path.clone());
@@ -1121,10 +1131,7 @@ pub(super) async fn start_suggestion_with(
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
-            auto_start: auto_criterion.map(|criterion| crate::plugin::suggestions::AutoOrigin {
-                criterion,
-                project_path: path.clone(),
-            }),
+            auto_start: auto,
         },
     )
     .await;

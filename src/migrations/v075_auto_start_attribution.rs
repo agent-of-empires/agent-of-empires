@@ -54,6 +54,8 @@ fn run_in(app_dir: &std::path::Path) -> Result<()> {
             AND item.provider_id = link.provider_id
             AND item.item_id = link.item_id
           WHERE json_extract(item.item_json, '$.criterion') IS NOT NULL
+            -- A wizard start is always the user's, whoever held the link before.
+            AND link.started_via <> 'wizard'
             AND EXISTS (
                 SELECT 1 FROM suggestion_auto_started AS tried
                  WHERE tried.profile = link.profile
@@ -110,14 +112,17 @@ mod tests {
              VALUES ('default', 'acme.github', 'auto', 's-auto', 0, 'start'),
                     ('default', 'acme.github', 'by-hand', 's-hand', 0, 'start'),
                     ('default', 'acme.github', 'failed', 's-late', 0, 'start'),
+                    ('default', 'acme.github', 'wizarded', 's-wizard', 0, 'wizard'),
                     ('default', 'acme.github', 'gone', 's-gone', 0, 'start');
              INSERT INTO suggestion_items (profile, provider_id, item_id, item_json)
              VALUES ('default', 'acme.github', 'auto', '{\"criterion\":\"assigned\"}'),
                     ('default', 'acme.github', 'by-hand', '{\"criterion\":\"assigned\"}'),
-                    ('default', 'acme.github', 'failed', '{\"criterion\":\"assigned\"}');
+                    ('default', 'acme.github', 'failed', '{\"criterion\":\"assigned\"}'),
+                    ('default', 'acme.github', 'wizarded', '{\"criterion\":\"assigned\"}');
              INSERT INTO suggestion_auto_started (profile, provider_id, item_id, failure)
              VALUES ('default', 'acme.github', 'auto', NULL),
                     ('default', 'acme.github', 'failed', 'Auto start failed: boom.'),
+                    ('default', 'acme.github', 'wizarded', NULL),
                     ('default', 'acme.github', 'gone', NULL);",
         )
         .unwrap();
@@ -151,7 +156,7 @@ mod tests {
         assert_eq!(
             attributed(dir.path()),
             [("s-auto".to_string(), "assigned".to_string(), None)],
-            "the attempt ledger's failure note leaves the item's later Session alone"
+            "a failed attempt and a wizard start leave the item's Session alone"
         );
     }
 
