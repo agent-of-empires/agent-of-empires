@@ -34,7 +34,8 @@ use crate::acp::state::{
     PendingWakeup, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord, SubagentState,
 };
 use crate::acp::transcript::{
-    patch_transcript_row, upsert_transcript_row, TranscriptDelta, TranscriptRow, TranscriptRowKind,
+    merge_transcript_rows, patch_transcript_row, upsert_transcript_row, TranscriptDelta,
+    TranscriptRow, TranscriptRowKind,
 };
 
 #[derive(Debug, Clone)]
@@ -276,9 +277,7 @@ impl AcpTranscript {
     /// by id. Idempotent, so the connect snapshot overlapping the initial
     /// replay is a no-op. See [`upsert_transcript_row`].
     pub fn merge_server_rows(&mut self, rows: Vec<TranscriptRow>) {
-        for row in rows {
-            upsert_transcript_row(&mut self.server_rows, row);
-        }
+        merge_transcript_rows(&mut self.server_rows, rows);
         self.projection_revision += 1;
     }
 

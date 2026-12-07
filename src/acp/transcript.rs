@@ -1066,17 +1066,52 @@ pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: Tra
         rows.push(incoming);
         return;
     };
-    let row = &mut rows[idx];
-    if row.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
-        if let (Some(prev_tool), Some(inc_tool)) = (row.tool.as_ref(), incoming.tool.as_ref()) {
+    let row = merge_into(&rows[idx], incoming);
+    rows[idx] = row;
+}
+
+/// [`upsert_transcript_row`] for a whole snapshot: one id index for the rows
+/// already held, so merging N rows costs one scan instead of N. A connect
+/// replays the session's entire transcript, so the per-row scan made every
+/// structured mount quadratic in the session's length.
+pub(crate) fn merge_transcript_rows(
+    rows: &mut Vec<TranscriptRow>,
+    incoming: impl IntoIterator<Item = TranscriptRow>,
+) {
+    use std::collections::HashMap;
+
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        // `position` finds the first of a repeated id, so the index keeps it.
+        index.entry(row.id.clone()).or_insert(idx);
+    }
+    for incoming in incoming {
+        match index.get(incoming.id.as_str()).copied() {
+            // A repeated id, whether it was held already or earlier in this
+            // same batch, keeps its first position, as the per-row upsert does.
+            Some(idx) => rows[idx] = merge_into(&rows[idx], incoming),
+            None => {
+                index.insert(incoming.id.clone(), rows.len());
+                rows.push(incoming);
+            }
+        }
+    }
+}
+
+/// The row to store for `incoming`: itself, or an existing row updated from a
+/// repeated tool start, which carries richer data than the repeat does.
+fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
+    if prev.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
+        if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
             let merged = merge_tool_start(prev_tool, inc_tool);
+            let mut row = prev.clone();
             row.text = merged.name.clone();
             row.at = merged.started_at;
             row.tool = Some(merged);
-            return;
+            return row;
         }
     }
-    *row = incoming;
+    incoming
 }
 
 /// Replace the row with `row.id` by the server's full row, appending when absent.
@@ -1133,6 +1168,60 @@ mod tests {
         assert_eq!(
             merge_tool_start(&prev, &bookkeeping).prompt.as_deref(),
             Some("full prompt")
+        );
+    }
+
+    /// A batch merge is the per-row upsert the snapshot path used, in the same
+    /// order: repeats inside one batch and against rows already held land in
+    /// their first position, and a repeated tool start still merges.
+    #[test]
+    fn a_merged_snapshot_matches_upserting_each_row_in_turn() {
+        let start = |id: &str, prompt: Option<&str>| {
+            let mut row = TranscriptRow::new(
+                format!("start-{id}"),
+                format!("tool-{id}"),
+                TranscriptRowKind::ToolStart,
+                "Task".into(),
+            );
+            let mut call = tool(id, "Task");
+            call.prompt = prompt.map(str::to_owned);
+            row.tool = Some(call);
+            row
+        };
+        let message = |id: &str, text: &str| {
+            TranscriptRow::new(
+                id.into(),
+                format!("g-{id}"),
+                TranscriptRowKind::Message,
+                text.into(),
+            )
+        };
+
+        let mut held = vec![message("m-1", "one"), start("a", Some("full prompt"))];
+        let batch = vec![
+            message("m-1", "one, replaced"),
+            message("m-2", "two"),
+            start("a", None),
+            message("m-2", "two, again"),
+            message("m-3", "three"),
+        ];
+
+        let mut sequential = held.clone();
+        for row in batch.clone() {
+            upsert_transcript_row(&mut sequential, row);
+        }
+        merge_transcript_rows(&mut held, batch);
+
+        assert_eq!(held, sequential);
+        assert_eq!(
+            held.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["m-1", "start-a", "m-2", "m-3"],
+            "an id keeps the position it first landed in"
+        );
+        assert_eq!(
+            held[1].tool.as_ref().and_then(|t| t.prompt.as_deref()),
+            Some("full prompt"),
+            "a sparse repeat keeps the richer tool start"
         );
     }
 
