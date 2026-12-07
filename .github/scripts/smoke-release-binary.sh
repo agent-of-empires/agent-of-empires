@@ -22,6 +22,7 @@ PREFIX=("$@")
 # Short path: the daemon's Unix socket path must fit in 104 bytes on macOS.
 TMP="$(mktemp -d /tmp/aoe-smoke.XXXXXX)"
 export HOME="$TMP/home"
+export XDG_CONFIG_HOME="$HOME/.config"
 export AOE_TMUX_SOCKET="$TMP/tmux.sock"
 mkdir -p "$HOME" "$TMP/pkg"
 # Run the binary under its shipped name, as users do (see #6113).
@@ -46,7 +47,7 @@ cleanup() {
   status=$?
   set +e
   if [ "$status" -ne 0 ]; then
-    tail -n 40 "$HOME"/.agent-of-empires/*.log 2>/dev/null
+    tail -n 40 "$HOME"/.agent-of-empires/*.log "$HOME"/.config/agent-of-empires/*.log 2>/dev/null
   fi
   if [ "$STARTED" = 1 ]; then
     aoe serve --stop >/dev/null 2>&1
