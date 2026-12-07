@@ -16,6 +16,7 @@ function renderSheet(draftKey: string, delivered = true) {
       bottomInset={0}
       onSubmit={onSubmit}
       notSentReason="Not sent: terminal not connected."
+      canSend={false}
       onClose={onClose}
     />,
   );
@@ -60,23 +61,27 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("keep-b").text.value).toBe("");
   });
 
-  it("keeps the reason given at the refusal while the terminal's state changes, until the next edit", () => {
+  it("keeps the reason given at the refusal while Send still can't work, and drops it once Send would", () => {
     const sheet = renderSheet("reason-snapshot", false);
     sheet.type("hello");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    sheet.rerender(
-      <TerminalComposeSheet
-        readOnly={false}
-        draftKey="reason-snapshot"
-        bottomInset={0}
-        onSubmit={sheet.onSubmit}
-        notSentReason="Not sent. Take control to type."
-        onClose={sheet.onClose}
-      />,
-    );
-    expect(screen.getByRole("alert").textContent).toBe("Not sent: terminal not connected.");
-    sheet.type("hello!");
-    expect(screen.queryByRole("alert")).toBeNull();
+    const rerender = (notSentReason: string, canSend: boolean) =>
+      sheet.rerender(
+        <TerminalComposeSheet
+          readOnly={false}
+          draftKey="reason-snapshot"
+          bottomInset={0}
+          onSubmit={sheet.onSubmit}
+          notSentReason={notSentReason}
+          canSend={canSend}
+          onClose={sheet.onClose}
+        />,
+      );
+    rerender("Not sent. Take control to type.", false);
+    expect(screen.getByRole("alert").textContent, "still refused").toBe("Not sent: terminal not connected.");
+    rerender("Not sent. Take control to type.", true);
+    expect(screen.queryByRole("alert"), "Send would work").toBeNull();
+    expect(sheet.text.value, "draft kept").toBe("hello");
   });
 
   it("stays open with the draft and says why when the pane cannot take the paste, until the next edit", () => {
