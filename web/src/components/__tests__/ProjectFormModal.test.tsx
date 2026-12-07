@@ -274,6 +274,13 @@ describe("ProjectFormModal", () => {
       expect(mockAgents).toHaveBeenCalledWith("served");
     });
 
+    it("shows a stored agent under its plain name while the agent list loads", () => {
+      mockAgents.mockReturnValue(new Promise(() => {}));
+      editProject("legacy");
+      expect(screen.getByRole("option", { name: "legacy" })).toBeTruthy();
+      expect(screen.queryByRole("option", { name: "legacy (not available)" })).toBeNull();
+    });
+
     it.each([
       ["the profile does not offer it", [claude], "legacy", "legacy (not available)"],
       ["the agent list fails to load", null, "claude", "claude"],
