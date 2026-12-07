@@ -11,24 +11,16 @@ export function isSecretPrompt(row: string): boolean {
   return SECRET_PROMPT.test(row.trimEnd());
 }
 
-/** Whether the line ending at row `at` is a secret prompt. Soft-wrapped rows before it join it, and text the bar
- *  shows as typed is cut from its end first, since a prompt never echoes it. */
-export function isSecretPromptAt(
-  rows: readonly string[],
-  wrapped: readonly number[] | undefined,
-  at: number,
-  typed: { text: string; composing: string },
-): boolean {
+/** Whether the line ending at row `at` is a secret prompt, joining the soft-wrapped rows before it. Nothing typed is
+ *  cut from its end, so a command echoed at the cursor that ends like a prompt (`echo password:`) counts as one until
+ *  the line changes. */
+export function isSecretPromptAt(rows: readonly string[], wrapped: readonly number[] | undefined, at: number): boolean {
   let first = at;
   while (first > 0 && wrapped?.includes(first - 1)) first--;
-  const line = rows
-    .slice(first, at + 1)
-    .map(stripAnsi)
-    .join("")
-    .trimEnd();
-  const tail = typed.text.slice(typed.text.lastIndexOf("\n") + 1);
-  for (const echoed of [tail + typed.composing, tail].map((s) => s.trimEnd())) {
-    if (echoed && line.endsWith(echoed)) return isSecretPrompt(line.slice(0, -echoed.length));
-  }
-  return isSecretPrompt(line);
+  return isSecretPrompt(
+    rows
+      .slice(first, at + 1)
+      .map(stripAnsi)
+      .join(""),
+  );
 }
