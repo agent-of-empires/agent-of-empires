@@ -297,7 +297,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                             "protocolVersion": 1,
                             "agentCapabilities": {},
                             "_meta": {"aoe": {"proxy": {
-                                "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 2
+                                "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
                             }}},
                         }),
                     },
@@ -3020,7 +3020,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
                         "protocolVersion": 1,
                         "agentCapabilities": {},
                         "_meta": {"aoe": {"proxy": {
-                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 2
+                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
                         }}},
                     });
                     control_protocol::write_frame(&mut peer, &ControlBody::Initialized { result })
@@ -3158,7 +3158,7 @@ async fn an_established_reattach_ending_in_a_non_control_error_settles_the_carri
                         "protocolVersion": 1,
                         "agentCapabilities": {},
                         "_meta": {"aoe": {"proxy": {
-                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 2
+                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
                         }}},
                     }),
                 },
