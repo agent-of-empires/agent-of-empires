@@ -5068,7 +5068,7 @@ mod tests {
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
                     protocol_version: 1,
-                    primitive_schema_version: 2,
+                    primitive_schema_version: 3,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),
@@ -5316,7 +5316,7 @@ mod tests {
              [agent_integrations.acp]\nid = \"helper-acp\"\ndisplay_name = \"Helper\"\n\
              failure_policy = \"refuse\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 2\n",
+             protocol_version = 1\nprimitive_schema_version = 3\n",
         )
         .unwrap();
         let capabilities = capability_strings(&manifest).unwrap();
