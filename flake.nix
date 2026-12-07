@@ -63,7 +63,6 @@
                 ./tests/fixtures/persisted-shapes.json
                 ./tests/fixtures/pull-progress
                 ./tests/fixtures/pull-stderr
-                ./web/src/lib/generated/runtimeProtocol.ts
                 ./web/tests/helpers/fakeAcpAgent.mjs
               ];
             };

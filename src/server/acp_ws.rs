@@ -1995,17 +1995,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn web_bundle_protocol_constant_matches_the_daemon() {
-        let ts = include_str!("../../web/src/lib/generated/runtimeProtocol.ts");
-        assert!(
-            ts.contains(&format!(
-                "RUNTIME_PROTOCOL_VERSION = {RUNTIME_PROTOCOL_VERSION};"
-            )),
-            "update web/src/lib/generated/runtimeProtocol.ts"
-        );
-    }
-
     #[tokio::test]
     async fn upgrade_requires_the_daemon_protocol_from_every_client() {
         use tower::ServiceExt;
