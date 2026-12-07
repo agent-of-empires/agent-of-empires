@@ -36,9 +36,15 @@ export function TerminalComposeSheet({
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const [empty, setEmpty] = useState(() => !drafts.get(draftKey)?.trim());
-  // The reason as it was at the refusal, kept until Send would work again.
+  // The reason as it was at the refusal, kept until the text changes or Send becomes possible again.
   const [refused, setRefused] = useState<string | null>(null);
-  if (canSend && refused !== null) setRefused(null);
+  // Only the change to sendable clears it: canSend is a snapshot, and a Send refused while it still reads true
+  // (a socket already closing) must keep its reason.
+  const [wasSendable, setWasSendable] = useState(canSend);
+  if (canSend !== wasSendable) {
+    setWasSendable(canSend);
+    if (canSend) setRefused(null);
+  }
 
   const grow = useCallback(() => {
     const ta = textRef.current;
