@@ -797,7 +797,7 @@ pub struct AcpState {
     /// `has_active_background_agent()`.
     #[serde(default)]
     pub turn_active: bool,
-    /// Sidebar projection input; rebuilt from the log, so never serialized.
+    /// Sidebar projection input. Off the wire; a checkpoint persists it.
     #[serde(skip)]
     pub sidebar_phase: SidebarPhase,
     /// A mid-turn prompt is injected into the running turn rather than queued.

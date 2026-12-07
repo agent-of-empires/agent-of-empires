@@ -1,7 +1,7 @@
 //! Boot seeds structured sessions from their control checkpoints instead of
 //! replaying their logs (#6686).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_of_empires::acp::{event_store::EventStore, state::Event};
 use agent_of_empires::session::{Instance, Status, View};
@@ -95,8 +95,7 @@ fn a_second_boot_seeds_from_checkpoints_without_replaying_logs() {
     });
     h.run_cli_ok(&["serve", "--stop"]);
 
-    // A session added while the daemon was down has no checkpoint: its full
-    // replay shows the second boot's fold logging works.
+    // A session added while the daemon was down has no checkpoint, so it replays.
     let control = structured_row(&h, "BootControl");
     seed_log(&store, &control.id);
     let control_id = control.id.clone();
@@ -105,14 +104,11 @@ fn a_second_boot_seeds_from_checkpoints_without_replaying_logs() {
     let debug_log = app_dir.join("debug.log");
     let offset = std::fs::metadata(&debug_log).map_or(0, |m| m.len()) as usize;
 
-    let started = Instant::now();
     let port = h.start_daemon();
     let listed = wait_until(Duration::from_secs(30), Duration::from_millis(100), || {
         session_count(port)
     });
-    let ready = started.elapsed();
     assert_eq!(listed, SESSIONS + 1);
-    assert!(ready < Duration::from_secs(30), "ready after {ready:?}");
 
     let replayed = wait_until(Duration::from_secs(30), Duration::from_millis(200), || {
         let log = std::fs::read(&debug_log).map_err(|e| e.to_string())?;

@@ -793,7 +793,9 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
     .await
     .unwrap_or_default();
     // Rows that were busy fold first: they are the likeliest to be wrong.
-    deferred.sort_by_key(|(_, status, _)| *status == Status::Idle);
+    deferred.sort_by_key(|(_, status, _)| {
+        !matches!(status, Status::Running | Status::Waiting | Status::Error)
+    });
     let ids = {
         let mut seeds = lock_boot_seeds(&state.boot_seeds);
         deferred
