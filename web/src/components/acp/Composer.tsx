@@ -11,7 +11,14 @@ import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft, discardSavedDraft, matchesSavedDraft, sendSavedDraft, useSavedDraft } from "../../lib/acpDrafts";
+import {
+  clearDraft,
+  discardSavedDraft,
+  getDraft,
+  matchesSavedDraft,
+  sendSavedDraft,
+  useSavedDraft,
+} from "../../lib/acpDrafts";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
@@ -158,11 +165,13 @@ export function Composer(props: Props) {
 
   const detachSavedInput = useCallback(
     async (raw: string, files: PromptAttachmentInput[]) => {
-      if (!taRef.current) return;
-      if (draftTextRef.current === raw) {
-        client.setText("");
+      const textarea = taRef.current;
+      if ((textarea ? draftTextRef.current : getDraft(sessionId)) === raw) {
+        if (textarea) {
+          client.setText("");
+          textarea.style.height = "auto";
+        }
         clearDraft(sessionId);
-        taRef.current.style.height = "auto";
       }
       if (files.length) await detachPendingAttachments(files);
     },

@@ -8,9 +8,17 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
-import { requestComposerPrefill } from "../../lib/composerPrefill";
+import {
+  detachDraftAttachments,
+  getDraft,
+  getDraftAttachments,
+  setDraft,
+  setDraftAttachments,
+} from "../../lib/acpDrafts";
 import type { PluginUiEntry } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
+import * as attachmentStore from "../../lib/attachmentStore";
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
 import { Composer } from "./Composer";
 
@@ -137,6 +145,53 @@ describe("toolbar and send", () => {
     expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("detaches saved input after unmount (newer draft: %s)", async (newerDraft) => {
+    const sessionId = `unmounted-save-${newerDraft}`;
+    const file = { kind: "image" as const, mimeType: "image/png", name: "sent.png", dataB64: "AQID" };
+    const files = [file];
+    const newerFiles = newerDraft ? [{ ...file, name: "new.png" }] : [];
+    const save = attachmentStore.savePromptDraft;
+    const release = Promise.withResolvers<void>();
+    const heldSave = vi.spyOn(attachmentStore, "savePromptDraft").mockImplementationOnce(async (...args) => {
+      await release.promise;
+      return save(...args);
+    });
+    setDraft(sessionId, "submitted text");
+    await setDraftAttachments(sessionId, files);
+    const enqueuePrompt = vi.fn(async () => true);
+    const view = mount({
+      sessionId,
+      queueClearState: "pending",
+      promptCapabilities: { image: true, audio: false, embeddedContext: false },
+      pendingAttachments: files,
+      detachPendingAttachments: (sent) =>
+        detachDraftAttachments(
+          sessionId,
+          files,
+          files.filter((file) => !sent.includes(file)),
+        ),
+      enqueuePrompt,
+    });
+    try {
+      await waitFor(() => expect(view.textarea().value).toBe("submitted text"));
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(heldSave).toHaveBeenCalledOnce());
+      expect(enqueuePrompt).not.toHaveBeenCalled();
+      view.unmount();
+      if (newerDraft) {
+        setDraft(sessionId, "newer text");
+        await setDraftAttachments(sessionId, newerFiles);
+      }
+    } finally {
+      release.resolve();
+    }
+    await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith("submitted text", files, expect.anything()));
+    await waitFor(async () => expect(await attachmentStore.loadSavedPrompt(sessionId)).toBeUndefined());
+    expect(getDraft(sessionId)).toBe(newerDraft ? "newer text" : "");
+    expect(await getDraftAttachments(sessionId)).toEqual(newerFiles);
+    await setDraftAttachments(sessionId, []);
   });
 
   it.each([
