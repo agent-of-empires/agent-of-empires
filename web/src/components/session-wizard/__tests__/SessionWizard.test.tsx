@@ -2366,6 +2366,43 @@ describe("SessionWizard create failures", () => {
     return { message, label, restore: onReopenFailure.mock.calls[0]![0] };
   };
 
+  it("Reopen keeps a Create without setup choice for Allow and launch", async () => {
+    const toastAction = vi.fn();
+    toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: toastAction };
+    let finish!: (r: unknown) => void;
+    createSession
+      .mockResolvedValueOnce(failure("hook_failed", "running_hooks", "An on_create hook exited with code 1."))
+      .mockReturnValueOnce(new Promise((r) => (finish = r)));
+    const onReopenFailure = vi.fn();
+    render(
+      <SessionWizard
+        servedProfile="default"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onCreatedInBackground={vi.fn()}
+        onReopenFailure={onReopenFailure}
+        prefill={{ path: "/tmp/proj", tool: "claude" }}
+      />,
+    );
+    await launch();
+    fireEvent.click(await screen.findByTestId("create-failure-create_without_setup"));
+    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+    await act(async () => finish(failure("agent_hooks_not_approved", "starting", "not approved")));
+    await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
+    toastBus.handler = null;
+    toastAction.mock.calls[0]![2]();
+    cleanup();
+    const restore = onReopenFailure.mock.calls[0]![0];
+
+    createSession.mockClear();
+    createSession.mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+    approveAgentHooks.mockResolvedValueOnce(null);
+    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={restore} />);
+    fireEvent.click(await screen.findByTestId("create-failure-allow_hooks"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().skip_on_create).toBe(true);
+  });
+
   it("a background failure toasts its title and reference, and Reopen restores the box", async () => {
     const sent = failure(
       "working_dir_missing",

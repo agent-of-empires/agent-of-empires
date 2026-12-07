@@ -267,6 +267,8 @@ export interface WizardRestore {
   suggestion?: WizardPrefill["suggestion"];
   /** The source text the Issue text switch offers; the reopened wizard has no prefill to read it from. */
   issueText?: string;
+  /** The failed create was a Create without setup, which Allow and launch resends. */
+  skipOnCreate?: boolean;
 }
 
 interface Props {
@@ -866,6 +868,7 @@ export function SessionWizard({
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
             issueText,
+            skipOnCreate: !!body.skip_on_create,
           };
           const { title } = failureView(failure, { sandboxEnabled: restored.data.sandboxEnabled, runtimeDown: false });
           const reference = failure.reference ? ` Reference ${failure.reference.slice(0, 8)}… · in debug.log` : "";
@@ -901,7 +904,7 @@ export function SessionWizard({
   // `overrides` and `runtimeUp` were dispatched in the same event, which `state` doesn't hold yet.
   // `skipOnCreate` stays out of the form, so a reopened or later Launch runs setup again.
   // The ref holds the last send's choice for Allow and launch, which resends that request.
-  const sentSkipOnCreateRef = useRef(false);
+  const sentSkipOnCreateRef = useRef(restore?.skipOnCreate ?? false);
   const handleSubmit = async (
     overrides: Partial<WizardData> = {},
     runtimeUp = false,

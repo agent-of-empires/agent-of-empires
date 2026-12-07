@@ -16187,7 +16187,7 @@ async fn cli_fork_inherits_a_custom_identity_instead_of_its_builtin_token() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
+async fn cli_structured_hook_refusal_comes_before_create_hooks_and_replays() {
     use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
     let app = crate::session::get_app_dir().unwrap();
@@ -16231,7 +16231,7 @@ async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
         .as_str()
         .unwrap()
         .contains("aoe hooks approve"));
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
+    assert!(!marker.exists(), "setup ran before the refusal");
     assert!(state.instances.read().await.is_empty());
 
     crate::session::config::update_app_state(|app| {
@@ -16241,13 +16241,13 @@ async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
     let (status, code, _) = post_create_raw(&state, body.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code.as_deref(), Some("agent_hooks_not_approved"));
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
+    assert!(!marker.exists());
     assert!(state.instances.read().await.is_empty());
 
     body["idempotency_key"] = serde_json::json!("consent-new-intention");
     let (status, created) = post_create(&state, body).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\nx\n");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
 }
 
 #[tokio::test]
