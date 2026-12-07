@@ -4028,6 +4028,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deferred_boot_fold_leaves_a_checkpoint_for_the_next_boot() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let inst = stopped_structured_instance();
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let store = &state.acp_event_store;
+        for (seq, event) in [prompt("go"), stopped("end_turn"), prompt("again")]
+            .into_iter()
+            .enumerate()
+        {
+            store.record(&id, seq as u64 + 1, &event).unwrap();
+        }
+        seed_acp_statuses(state.clone()).await.await.unwrap();
+        assert_eq!(state.instances.read().await[0].status, Status::Running);
+
+        state.acp_control_cache.forget(&id);
+        let before = store.rows_read();
+        seed_acp_statuses(state.clone()).await.await.unwrap();
+        assert_eq!(store.rows_read() - before, 0);
+        assert!(!state.acp_control_cache.is_hydrated(&id));
+    }
+
+    #[tokio::test]
     async fn a_deferred_seed_leaves_a_row_that_moved_since_boot() {
         use crate::acp::state::test_support::prompt;
         for (boot_status, want) in [

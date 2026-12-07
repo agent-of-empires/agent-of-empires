@@ -7,8 +7,8 @@ use super::event_store::EventStore;
 use super::state::{AcpSessionId, AcpState, AgentName, Event, FOLD_VERSION};
 use crate::session::Status;
 
-/// Folded events between periodic checkpoints, and the longest replay a
-/// hydrate does without writing one.
+/// Folded events between periodic checkpoints, and the longest tail a hydrate
+/// replays after a checkpoint without writing a new one.
 pub const CHECKPOINT_INTERVAL: u64 = 1000;
 
 /// A session's folded control state and how far it has been folded.
@@ -163,7 +163,7 @@ impl ControlStateCache {
 
 /// Fold a session from its checkpoint plus the events after it, or from the
 /// whole log when there is no usable checkpoint. Returns the fold and the last
-/// seq read. A long replay leaves a checkpoint behind.
+/// seq read. A replay from the start or a long tail leaves a checkpoint behind.
 pub fn hydrate(
     store: &EventStore,
     session_id: &str,
@@ -215,7 +215,12 @@ pub fn hydrate(
         last_seq,
         "hydrated a cold control fold"
     );
-    if replayed >= CHECKPOINT_INTERVAL {
+    let write = if from_checkpoint {
+        replayed >= CHECKPOINT_INTERVAL
+    } else {
+        replayed > 0
+    };
+    if write {
         match state.to_checkpoint() {
             Ok(json) => {
                 store.write_checkpoint(session_id, last_seq, state.sidebar_status(), &json);
@@ -334,9 +339,17 @@ mod tests {
             assert!(AcpState::from_checkpoint(&rewritten.state_json).is_ok());
         }
 
-        // Deleting the log deletes its checkpoint.
+        // Deleting the log deletes its checkpoint, on either path.
         store.delete_session("s-1");
         assert!(store.load_checkpoint("s-1").is_none());
+        store.record("s-2", 1, &prompt("go")).unwrap();
+        hydrate(&store, "s-2", claude(), None);
+        assert!(
+            store.load_checkpoint("s-2").is_some(),
+            "a full replay checkpoints"
+        );
+        store.delete_session_checked("s-2").unwrap();
+        assert!(store.load_checkpoint("s-2").is_none());
     }
 
     /// An un-hydrated session must not start folding mid-stream: the

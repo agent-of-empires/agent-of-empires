@@ -479,6 +479,18 @@ impl Persister {
                 if let Some(persisted) = persisted {
                     let _ = persisted.send(stored);
                 }
+                // After the receipt, so no publisher waits on it. On this
+                // thread, so it lands before later events for the session.
+                if let Some(due) = self.control_cache.take_due_checkpoint(&session_id) {
+                    blocking_io(|| {
+                        self.event_store.write_checkpoint(
+                            &session_id,
+                            due.last_seq,
+                            due.sidebar_status,
+                            &due.state_json,
+                        )
+                    });
+                }
             }
             Job::Flush(done) => {
                 let _ = done.send(());
@@ -568,18 +580,6 @@ impl Persister {
             worker_generation,
             sidebar_status,
         });
-        // After the broadcast, so the frame never waits on it. On this thread,
-        // so it lands before later events for the session.
-        if let Some(due) = self.control_cache.take_due_checkpoint(session_id) {
-            blocking_io(|| {
-                self.event_store.write_checkpoint(
-                    session_id,
-                    due.last_seq,
-                    due.sidebar_status,
-                    &due.state_json,
-                )
-            });
-        }
         persisted
     }
 }
