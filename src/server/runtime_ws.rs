@@ -566,6 +566,7 @@ fn build_snapshot(
                     path: project.path,
                     scope: ProjectScope::Global,
                     default_base_branch: project.default_base_branch,
+                    default_tool: None,
                     registered: true,
                 })
                 .collect::<Vec<_>>(),
@@ -755,6 +756,7 @@ fn load_profile_projects(name: &str) -> Result<Vec<ProjectRead>, ()> {
                     path: project.path,
                     scope: ProjectScope::Profile,
                     default_base_branch: project.default_base_branch,
+                    default_tool: None,
                     registered: true,
                 })
                 .collect()
@@ -920,6 +922,7 @@ fn add_session_projects(
             path,
             scope: ProjectScope::Profile,
             default_base_branch: None,
+            default_tool: None,
             registered: false,
         });
     }
