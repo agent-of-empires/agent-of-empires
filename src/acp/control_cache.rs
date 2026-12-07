@@ -174,14 +174,15 @@ pub fn hydrate(
         let state = (stored.fold_version == FOLD_VERSION)
             .then(|| AcpState::from_checkpoint(&stored.state_json).ok())
             .flatten()
-            // The seed comes from the Instance, not the log, so a changed one
-            // needs the full replay.
-            .filter(|state| state.agent.0 == agent.0 && state.model == model);
+            // Agent switches are logged, so a differing agent means the
+            // Instance and the log disagree: replay in full.
+            .filter(|state| state.agent.0 == agent.0);
         if state.is_none() {
             tracing::debug!(target: "acp.control_fold", session = %session_id, version = stored.fold_version, "dropped an unusable control checkpoint");
             store.delete_checkpoint(session_id);
         }
-        state.map(|state| (state, stored.last_seq))
+        // No event sets the model, so a full replay would carry the Instance's.
+        state.map(|state| (AcpState { model: model.clone(), ..state }, stored.last_seq))
     });
     let fresh = || {
         AcpState::new(
@@ -307,29 +308,33 @@ mod tests {
         }
         assert_eq!(comparable(&state), comparable(&full));
 
+        // The model picker changes the seed model without a log event.
+        let (state, last_seq, rows) = counted(Some("opus".into()));
+        assert_eq!(
+            (last_seq, rows),
+            (1003, 2),
+            "a new model reads only the tail"
+        );
+        assert_eq!(state.model.as_deref(), Some("opus"));
+
         let cases = [
             (
                 "corrupt blob",
                 "UPDATE acp_control_checkpoint SET state_json = '{'",
-                None,
             ),
             (
                 "another fold version",
                 "UPDATE acp_control_checkpoint SET fold_version = fold_version + 1",
-                None,
             ),
             (
                 "ahead of the log",
                 "UPDATE acp_control_checkpoint SET last_seq = 5000",
-                None,
             ),
-            ("another seed model", "", Some("opus".to_string())),
         ];
-        for (name, sql, model) in cases {
+        for (name, sql) in cases {
             store.hold_writer().execute_batch(sql).unwrap();
-            let (state, last_seq, rows) = counted(model.clone());
+            let (_, last_seq, rows) = counted(None);
             assert_eq!((last_seq, rows), (1003, 1003), "{name}: full replay");
-            assert_eq!(state.model, model, "{name}");
             let rewritten = store.load_checkpoint("s-1").unwrap();
             assert_eq!(
                 (rewritten.last_seq, rewritten.fold_version),
