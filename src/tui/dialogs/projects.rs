@@ -36,8 +36,9 @@ pub struct ProjectsDialog {
     add_smart_rename_override: Option<bool>,
     add_sandbox_override: Option<bool>,
     add_default_tool: Option<String>,
+    tools: Vec<String>,
     /// 0=path, 1=base-branch, 2=scope, 3=allow-override, 4=worktree-override,
-    /// 5=smart-rename-override, 6=sandbox-override.
+    /// 5=smart-rename-override, 6=sandbox-override, 7=default-agent.
     add_focused: usize,
     error: Option<String>,
     info: Option<String>,
@@ -70,6 +71,7 @@ impl ProjectsDialog {
             add_smart_rename_override: None,
             add_sandbox_override: None,
             add_default_tool: None,
+            tools: Vec::new(),
             add_focused: 0,
             error: None,
             info: None,
@@ -105,7 +107,8 @@ impl ProjectsDialog {
         self.close_on_add_cancel = close_on_cancel;
     }
 
-    pub fn with_tools(self, _tools: &crate::tmux::AvailableTools) -> Self {
+    pub fn with_tools(mut self, tools: &crate::tmux::AvailableTools) -> Self {
+        self.tools = tools.available_list().to_vec();
         self
     }
 
@@ -235,11 +238,11 @@ impl ProjectsDialog {
                 DialogResult::Continue
             }
             KeyCode::Tab => {
-                self.add_focused = super::cycle_focus(self.add_focused, 7, false);
+                self.add_focused = super::cycle_focus(self.add_focused, 8, false);
                 DialogResult::Continue
             }
             KeyCode::BackTab => {
-                self.add_focused = super::cycle_focus(self.add_focused, 7, true);
+                self.add_focused = super::cycle_focus(self.add_focused, 8, true);
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 2 => {
@@ -301,6 +304,17 @@ impl ProjectsDialog {
                 };
                 DialogResult::Continue
             }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 7 => {
+                let position = self
+                    .add_default_tool
+                    .as_ref()
+                    .and_then(|name| self.tools.iter().position(|t| t == name))
+                    .map_or(0, |i| i + 1);
+                let next =
+                    super::cycle_focus(position, self.tools.len() + 1, key.code == KeyCode::Left);
+                self.add_default_tool = next.checked_sub(1).map(|i| self.tools[i].clone());
+                DialogResult::Continue
+            }
             KeyCode::Enter => {
                 let path = self.add_input.value().trim().to_string();
                 if path.is_empty() {
@@ -338,6 +352,7 @@ impl ProjectsDialog {
                     worktree_enabled: self.add_worktree_override,
                     smart_rename: self.add_smart_rename_override,
                     sandbox_enabled: self.add_sandbox_override,
+                    default_tool: self.add_default_tool.clone(),
                     ..Default::default()
                 };
                 let project =
@@ -630,6 +645,22 @@ impl ProjectsDialog {
                         Style::default().fg(theme.accent).bold(),
                     ),
                 ]);
+                let default_agent_label_style = if self.add_focused == 7 {
+                    Style::default().fg(theme.accent).underlined()
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                let default_agent_value = self
+                    .add_default_tool
+                    .as_deref()
+                    .unwrap_or("(use profile default)");
+                let default_agent_line = Line::from(vec![
+                    Span::styled("Default agent: ", default_agent_label_style),
+                    Span::styled(
+                        format!("< {} >", default_agent_value),
+                        Style::default().fg(theme.accent).bold(),
+                    ),
+                ]);
                 let mut lines = vec![
                     path_line,
                     base_line,
@@ -638,6 +669,7 @@ impl ProjectsDialog {
                     worktree_line,
                     smart_rename_line,
                     sandbox_line,
+                    default_agent_line,
                 ];
                 if let Some(err) = &self.error {
                     lines.push(Line::from(Span::styled(
@@ -652,7 +684,7 @@ impl ProjectsDialog {
                     height: 1,
                     ..chunks[2]
                 };
-                self.field_rects = (0..7).map(row).collect();
+                self.field_rects = (0..8).map(row).collect();
                 if self.add_focused == 0 {
                     set_prefixed_input_cursor_position(frame, row(0), "Path: ", &self.add_input);
                 } else if self.add_focused == 1 {
