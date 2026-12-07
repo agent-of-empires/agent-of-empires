@@ -155,7 +155,7 @@ export function useLiveTerminal(
     setState(() => INITIAL_STATE);
 
     let disposed = false;
-    let dialedAt = 0;
+    let resumeWindowEnd = 0;
     const stats: LiveStats = { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 };
     let inflater: FrameInflater | null = null;
     const disposeInflater = () => {
@@ -165,7 +165,6 @@ export function useLiveTerminal(
 
     function connect() {
       if (disposed) return;
-      dialedAt = Date.now();
       disposeInflater();
       ownerKnownRef.current = false;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -372,8 +371,12 @@ export function useLiveTerminal(
       if (redialRef.current) return;
       const ws = wsRef.current;
       const readyState = ws?.readyState;
-      // A dial that started as this resume began is already the redial it asked for.
-      if (resumed && readyState === WebSocket.CONNECTING && Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
+      const now = Date.now();
+      const live = readyState === WebSocket.OPEN || readyState === WebSocket.CONNECTING;
+      // A socket this resume dialed is the redial it asked for, even once it opens: the events of one
+      // resume arrive seconds apart.
+      if (resumed && live && now < resumeWindowEnd) return;
+      if (resumed) resumeWindowEnd = now + RESUME_DIAL_GRACE_MS;
       if (readyState === WebSocket.OPEN && ws) {
         if (!resumed) return;
         // Let the server release this socket's size claim before the redial asks for it. A stalled

@@ -290,13 +290,33 @@ describe("reconnect", () => {
     }
   });
 
-  it("redials once for the visibilitychange and pageshow of one resume", () => {
+  it("redials once for the visibilitychange and pageshow of one resume, even once the redial opens", () => {
     vi.useFakeTimers();
     try {
       mount(false);
       act(() => vi.advanceTimersByTime(2_001));
       act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(FakeWS.sockets).toHaveLength(2);
+      FakeWS.sockets[1]!.open();
+
       act(() => document.dispatchEvent(new Event("visibilitychange")));
+      expect(FakeWS.sockets).toHaveLength(2);
+      expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.OPEN);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("redials on the deadline when a resumed socket's close handshake stalls", () => {
+    vi.useFakeTimers();
+    try {
+      mount();
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      // The browser reports the close as sent but never delivers onclose.
+      expect(FakeWS.sockets).toHaveLength(1);
+
+      act(() => vi.advanceTimersByTime(2_001));
       expect(FakeWS.sockets).toHaveLength(2);
     } finally {
       vi.clearAllTimers();
