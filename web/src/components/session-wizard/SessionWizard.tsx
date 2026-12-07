@@ -1188,6 +1188,8 @@ export function SessionWizard({
       suggestion: prefill?.suggestion ?? restore?.suggestion,
       idempotency_key: newRandomId(),
     };
+    // Taken before any await, so every path that sends this body keeps later edits as the draft.
+    sentDataRef.current = { ...state.data, ...overrides };
     // A failed preview counts as nothing to confirm, so it never blocks creation.
     if (d.sandboxEnabled && !d.scratch && d.path) {
       const preview = await fetchVolumeIgnoresPreview(d.path, d.profile || undefined);
@@ -1196,7 +1198,6 @@ export function SessionWizard({
         return;
       }
     }
-    sentDataRef.current = { ...state.data, ...overrides };
     await runCreate(body, d.tool, undefined, d);
   };
 
@@ -1261,7 +1262,7 @@ export function SessionWizard({
     if (!pending) return;
     if (dontShowAgain) await markVolumeIgnoresGlobsAcknowledged();
     setGlobConfirm(null);
-    await runCreate(pending.body, state.data.tool, undefined, pending.sent);
+    await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
   };
 
   const handleHooksTrustConfirm = async () => {

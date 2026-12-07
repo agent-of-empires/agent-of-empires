@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
-import { fetchCreateProgress } from "../../../lib/api";
+import { fetchCreateProgress, fetchVolumeIgnoresPreview } from "../../../lib/api";
 
 /** Launch is gated until the wizard's profile defaults have settled, the
  *  way a real click is; wait for it the same way. */
@@ -425,6 +425,26 @@ describe("SessionWizard last-project memory", () => {
       await act(async () => finish({ ok: true, session: { id: "s1" } }));
       expect(createSession.mock.calls[0][0]).toMatchObject({ initial_prompt: "sent", yolo_mode: true });
       expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "typed during the wait"]]);
+    });
+
+    it("an edit made while a create waits on the volume-ignores confirm is kept as the draft", async () => {
+      vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValueOnce({
+        acknowledged: false,
+        globs: [{ pattern: "**/bin", matched_paths: ["/tmp/proj/bin"] }],
+      });
+      createSession.mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+      const { getByText } = renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "sent" } });
+      fireEvent.click(screen.getByTestId("wizard-more-options"));
+      fireEvent.click(screen.getByRole("switch", { name: "Run in a safe container" }));
+      await clickLaunch(getByText);
+      await screen.findByTestId("volume-ignores-glob-dialog");
+      fireEvent.change(message(), { target: { value: "typed while confirming" } });
+      fireEvent.click(screen.getByTestId("volume-ignores-glob-proceed"));
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ initial_prompt: "sent" });
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "typed while confirming"]]);
     });
 
     it("a create that finishes after its form closed leaves a newer form's draft", async () => {
