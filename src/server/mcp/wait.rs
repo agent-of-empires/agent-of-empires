@@ -182,8 +182,10 @@ impl McpServer {
                 break false;
             }
             current = match self.next_change(&id, &mut changes, deadline).await {
-                // Only Unknown can read differently to Clients; see `Instance::shown_status`.
-                Woke::Changed(status) if status != Status::Unknown => status,
+                // Unknown and Idle can read differently to Clients; see `Instance::shown_status`.
+                Woke::Changed(status) if !matches!(status, Status::Unknown | Status::Idle) => {
+                    status
+                }
                 Woke::Changed(_) | Woke::Lagged => {
                     self.status_of(&id).await.ok_or_else(|| not_found(&id))?
                 }

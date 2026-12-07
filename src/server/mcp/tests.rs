@@ -2422,27 +2422,30 @@ async fn wait_for_sees_a_session_without_detection_as_running() {
     assert_eq!(first["status"], "Running", "{first}");
     assert_eq!(first["timed_out"], false);
 
-    move_status(&state, id, Status::Idle).await;
-    let subscribers = state.status_tx.receiver_count();
-    let waiter = tokio::spawn({
-        let app = app.clone();
-        async move {
-            call(
-                &app,
-                "wait_for",
-                json!({"session_id": id, "states": ["Running"], "timeout_s": 300}),
-            )
+    // Polling reads a pane it has no detector for as Unknown or Idle; both wake the wait.
+    for polled in [Status::Unknown, Status::Idle] {
+        move_status(&state, id, Status::Stopped).await;
+        let subscribers = state.status_tx.receiver_count();
+        let waiter = tokio::spawn({
+            let app = app.clone();
+            async move {
+                call(
+                    &app,
+                    "wait_for",
+                    json!({"session_id": id, "states": ["Running"], "timeout_s": 300}),
+                )
+                .await
+            }
+        });
+        await_subscriber(&state, subscribers).await;
+        move_status(&state, id, polled).await;
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
             .await
-        }
-    });
-    await_subscriber(&state, subscribers).await;
-    move_status(&state, id, Status::Unknown).await;
-    let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
-        .await
-        .expect("wait_for returned on the broadcast")
-        .unwrap();
-    assert_eq!(woke["status"], "Running", "{woke}");
-    assert_eq!(woke["timed_out"], false);
+            .expect("wait_for returned on the broadcast")
+            .unwrap();
+        assert_eq!(woke["status"], "Running", "{polled:?} {woke}");
+        assert_eq!(woke["timed_out"], false);
+    }
 }
 
 /// With `after_seq`, an `Idle` read before that turn ended is the previous turn's, so the

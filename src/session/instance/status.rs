@@ -102,7 +102,7 @@ pub(super) const UNKNOWN_ERROR_WINDOW_CONFIRMED_PRESENT: std::time::Duration =
 
 impl Instance {
     /// The status the Daemon reports to Clients. A live pane whose agent cannot report status
-    /// reads Running; the stored status stays Unknown so hooks and transitions never see it.
+    /// reads Running; the stored status is left alone so hooks and transitions never see it.
     pub fn shown_status(&self) -> Status {
         if self.is_live_without_detection() {
             Status::Running
@@ -111,11 +111,17 @@ impl Instance {
         }
     }
 
-    /// Unknown on a live pane whose agent cannot report status, such as a shell or a custom
-    /// agent with neither `agent_detect_as` nor status rules.
+    /// A live pane whose agent cannot report status, such as a shell or a custom agent with
+    /// neither `agent_detect_as` nor status rules. Polling reads it as Unknown, or as Idle
+    /// when the pane holds output, which would tell a Client the agent had finished.
     fn is_live_without_detection(&self) -> bool {
-        // An archived pane is not polled, so its Unknown says nothing about liveness.
-        if self.status != Status::Unknown || self.is_archived() {
+        let live_pane = match self.status {
+            // An archived pane is not polled, so its Unknown says nothing about liveness.
+            Status::Unknown => !self.is_archived(),
+            Status::Idle => !self.is_structured() && !self.is_archived(),
+            _ => false,
+        };
+        if !live_pane {
             return false;
         }
         let tool = crate::tmux::status_rules::detection_tool(
@@ -179,12 +185,15 @@ mod tests {
     }
 
     #[test]
-    fn only_an_agent_without_detection_shows_unknown_as_running() {
+    fn only_a_live_pane_without_detection_shows_as_running() {
         let cases = [
             ("my-shell", "", Status::Unknown, Status::Running),
-            ("my-shell", "", Status::Idle, Status::Idle),
+            ("my-shell", "", Status::Idle, Status::Running),
+            ("my-shell", "", Status::Stopped, Status::Stopped),
             ("my-shell", "claude", Status::Unknown, Status::Unknown),
+            ("my-shell", "claude", Status::Idle, Status::Idle),
             ("claude", "", Status::Unknown, Status::Unknown),
+            ("claude", "", Status::Idle, Status::Idle),
         ];
         for (tool, detect_as, status, want) in cases {
             let mut inst = Instance::new("s", "/tmp");
@@ -206,6 +215,13 @@ mod tests {
         archived.status = Status::Unknown;
         archived.archived_at = Some(crate::time::Timestamp::now());
         assert_eq!(archived.shown_status(), Status::Unknown, "archived");
+
+        // In Structured view Idle is the agent's own report.
+        let mut structured = Instance::new("s", "/tmp");
+        structured.tool = "my-shell".into();
+        structured.status = Status::Idle;
+        structured.view = crate::session::View::Structured;
+        assert_eq!(structured.shown_status(), Status::Idle, "structured");
     }
 
     /// A plugin that owns the detection alias can leave Unknown, so it stays Unknown.
