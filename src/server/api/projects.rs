@@ -194,23 +194,17 @@ async fn commit_project(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .inventory = loaded.inventory;
     }
-    let default_profile = state
-        .canonical_metadata
-        .read()
-        .await
-        .default_profile
-        .clone();
+    let metadata = state.canonical_metadata.read().await;
+    let default_profile = metadata.default_profile.clone();
     let selected_profile = if profile.is_some() || scope == ProjectScope::Profile {
-        match profile_index(
-            &state.canonical_metadata.read().await.profiles,
-            profile.as_deref(),
-        ) {
+        match profile_index(&metadata.profiles, profile.as_deref()) {
             Ok(index) => Some(index),
             Err(response) => return response,
         }
     } else {
         None
     };
+    drop(metadata);
     let worker_state = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let result = (|| -> Result<_, RegistryError> {
