@@ -727,10 +727,13 @@ fn resolve_project_tool(
     if let Some(name) = crate::agents::canonical_agent_name(tool) {
         return Ok(name.to_string());
     }
-    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-        profile,
-        project_path,
-    );
+    let config =
+        crate::session::config::repo_config::resolve_config_with_repo(profile, project_path)
+            .map_err(|error| {
+                crate::logging::redact(&format!(
+                    "Can't check tool '{tool}': the configuration did not load: {error:#}"
+                ))
+            })?;
     Err(super::sessions::unknown_agent_message(
         &format!("Unknown tool: {tool}"),
         config
@@ -1707,6 +1710,17 @@ provider_versions = ["^18"]
             assert!(listed.contains(&"claude") && listed.contains(&"my-agent"));
             assert!(!listed.contains(&"blank-agent") && !listed.contains(&"b-agent"));
         }
+
+        let broken = home.path().join("broken");
+        std::fs::create_dir_all(broken.join(".agent-of-empires")).unwrap();
+        std::fs::write(broken.join(".agent-of-empires/config.toml"), "[session\n").unwrap();
+        let message = super::resolve_project_tool("my-agent", "default", &broken).unwrap_err();
+        assert!(
+            message.starts_with("Can't check tool 'my-agent': the configuration did not load")
+                && message.contains("config.toml")
+                && !message.contains("Unknown tool"),
+            "{message}"
+        );
     }
 
     struct ToolFixture {
