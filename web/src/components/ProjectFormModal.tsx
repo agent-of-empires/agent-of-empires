@@ -1,6 +1,6 @@
-import { useState } from "react";
-import type { ProjectInfo } from "../lib/types";
-import { createProject, projectTarget, updateProject } from "../lib/api";
+import { useEffect, useId, useState } from "react";
+import type { AgentInfo, ProjectInfo } from "../lib/types";
+import { createProject, fetchAgents, projectTarget, updateProject } from "../lib/api";
 import { DirectoryBrowser } from "./DirectoryBrowser";
 import { type PluginSettingsDraft, ProjectPluginSettings } from "./ProjectPluginSettings";
 import { hasFinePointer } from "../lib/platform";
@@ -42,6 +42,20 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   const [smartRenameOverride, setSmartRenameOverride] = useState<OverrideChoice>(initialSmartRenameChoice);
   const [sandboxOverride, setSandboxOverride] = useState<OverrideChoice>(initialSandboxChoice);
   const [pluginDraft, setPluginDraft] = useState<PluginSettingsDraft>({});
+  const initialDefaultTool = initial?.overrides?.default_tool ?? "";
+  const [defaultTool, setDefaultTool] = useState(initialDefaultTool);
+  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const defaultToolId = useId();
+
+  useEffect(() => {
+    let live = true;
+    void fetchAgents(profile).then((list) => {
+      if (live) setAgents((list ?? []).filter((a) => a.kind === "custom" || a.installed));
+    });
+    return () => {
+      live = false;
+    };
+  }, [profile]);
 
   const close = () => {
     if (submitting) return;
@@ -56,6 +70,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         worktreeOverride !== initialWorktreeChoice ||
         smartRenameOverride !== initialSmartRenameChoice ||
         sandboxOverride !== initialSandboxChoice ||
+        defaultTool !== initialDefaultTool ||
         Object.keys(pluginDraft).length > 0;
       const toPatchValue = (c: OverrideChoice): boolean | null => (c === "inherit" ? null : c === "on");
       const result = await updateProject(initial.path, projectTarget(initial.scope, profile), {
@@ -66,6 +81,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
                 worktree_enabled: toPatchValue(worktreeOverride),
                 smart_rename: toPatchValue(smartRenameOverride),
                 sandbox_enabled: toPatchValue(sandboxOverride),
+                ...(defaultTool !== initialDefaultTool ? { default_tool: defaultTool || null } : {}),
                 ...(Object.keys(pluginDraft).length > 0 ? { plugin_settings: pluginDraft } : {}),
               },
             }
@@ -96,6 +112,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         worktree_enabled: worktreeOverride === "inherit" ? undefined : worktreeOverride === "on",
         smart_rename: smartRenameOverride === "inherit" ? undefined : smartRenameOverride === "on",
         sandbox_enabled: sandboxOverride === "inherit" ? undefined : sandboxOverride === "on",
+        default_tool: defaultTool || undefined,
         plugin_settings: Object.keys(pluginDraft).length > 0 ? pluginDraft : undefined,
       },
     });
@@ -218,11 +235,31 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
       <select
         value={sandboxOverride}
         onChange={(e) => setSandboxOverride(e.target.value as OverrideChoice)}
-        className={`${INPUT} mb-4`}
+        className={fieldClass}
       >
         <option value="inherit">Use global default</option>
         <option value="on">On</option>
         <option value="off">Off</option>
+      </select>
+
+      <label htmlFor={defaultToolId} className={labelClass}>
+        Default agent
+      </label>
+      <select
+        id={defaultToolId}
+        value={defaultTool}
+        onChange={(e) => setDefaultTool(e.target.value)}
+        className={`${INPUT} mb-4`}
+      >
+        <option value="">Use profile default</option>
+        {agents.map((a) => (
+          <option key={a.name} value={a.name}>
+            {a.display_name}
+          </option>
+        ))}
+        {initialDefaultTool && !agents.some((a) => a.name === initialDefaultTool) && (
+          <option value={initialDefaultTool}>{initialDefaultTool} (not available)</option>
+        )}
       </select>
 
       <ProjectPluginSettings
