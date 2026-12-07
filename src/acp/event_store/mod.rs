@@ -317,12 +317,15 @@ impl EventStore {
             RETENTION_PINNED_EVENT_DISCRIMINANTS,
         );
         if self.max_events_per_session != 0 && seq.is_multiple_of(COMPLETED_WORK_SWEEP_INTERVAL) {
-            prune_completed_background_work(
+            if let Some(cutoff) = events::retention_cutoff(
                 &conn,
                 &self.schema,
                 session_id,
                 self.max_events_per_session,
-            );
+            ) {
+                prune_completed_background_work(&conn, &self.schema, session_id, cutoff);
+                prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
+            }
         }
         Ok(())
     }
@@ -493,6 +496,27 @@ fn replace_run_progress(
     Ok(())
 }
 
+/// Deletes every `TurnStarted` past the retention cutoff except the newest,
+/// which the cold fold keeps as the live turn token.
+fn prune_superseded_turn_starts(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    cutoff: i64,
+) {
+    let sql = format!(
+        "DELETE FROM {t} WHERE session_id = ?1
+           AND discriminant = 'TurnStarted'
+           AND seq <= ?2
+           AND seq < (SELECT MAX(seq) FROM {t} WHERE session_id = ?1
+             AND discriminant = 'TurnStarted')",
+        t = schema.events_table()
+    );
+    if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
+        warn!(target: "acp.event_store", "prune superseded turn starts {session_id}: {e}");
+    }
+}
+
 /// Deletes background work that has ended and fell past the retention cutoff,
 /// leaving open work pinned. Starts go first, so an end is never removed while
 /// its start survives (that start would then read as open).
@@ -500,24 +524,9 @@ fn prune_completed_background_work(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
-    max_events: usize,
+    cutoff: i64,
 ) {
     let events = schema.events_table();
-    // The same cutoff `events::prune_retention` uses.
-    let cutoff: Option<i64> = conn
-        .query_row(
-            &format!(
-                "SELECT seq FROM {events} WHERE session_id = ?1
-                 ORDER BY seq DESC LIMIT 1 OFFSET ?2"
-            ),
-            rusqlite::params![session_id, max_events as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
-    let Some(cutoff) = cutoff else {
-        return;
-    };
     // Pinned progress of an ended run goes before its end can be deleted.
     let delete_progress = format!(
         "DELETE FROM {events} AS progress
