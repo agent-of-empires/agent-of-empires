@@ -336,6 +336,66 @@ describe("reconnect", () => {
     }
   });
 
+  it("redials on the next show when a resume's close settles while the page is hidden", () => {
+    vi.useFakeTimers();
+    try {
+      mount();
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      setVisibility("hidden");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
+      expect(FakeWS.sockets).toHaveLength(2);
+      FakeWS.sockets[1]!.open();
+
+      // The hidden dial belongs to a resume the hide ended, so the show redials it.
+      setVisibility("visible");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
+      act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
+      expect(FakeWS.sockets).toHaveLength(3);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for the show when the network returns while the page is hidden", () => {
+    vi.useFakeTimers();
+    try {
+      mount(false);
+      act(() => vi.advanceTimersByTime(2_001));
+      setVisibility("hidden");
+      act(() => window.dispatchEvent(new Event("online")));
+      expect(FakeWS.sockets).toHaveLength(1);
+
+      setVisibility("visible");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      expect(FakeWS.sockets).toHaveLength(2);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps no resume grace for a manual reconnect's replacement", () => {
+    vi.useFakeTimers();
+    try {
+      const { result } = mount();
+      act(() => result.current.manualReconnect());
+      act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
+      expect(FakeWS.sockets).toHaveLength(2);
+      FakeWS.sockets[1]!.open();
+
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("redials a resume that follows a hide inside the previous resume's grace", () => {
     vi.useFakeTimers();
     try {

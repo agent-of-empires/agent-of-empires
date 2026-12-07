@@ -156,8 +156,10 @@ export function useLiveTerminal(
 
     let disposed = false;
     let resumeWindowEnd = 0;
-    // Set while the redial a resume asked for is still to be dialed, after its close settles.
-    let resumeRedial = false;
+    // Bumped on every hide, so a hide voids the redial an earlier resume asked for.
+    let resumeEpoch = 0;
+    // Epoch of the resume redial still waiting for its socket's close, -1 when none is pending.
+    let resumeRedial = -1;
     const stats: LiveStats = { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 };
     let inflater: FrameInflater | null = null;
     const disposeInflater = () => {
@@ -168,10 +170,8 @@ export function useLiveTerminal(
     function connect() {
       if (disposed) return;
       // A dial that answers this resume keeps its grace open for the resume's later events.
-      if (resumeRedial) {
-        resumeRedial = false;
-        resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
-      }
+      if (resumeRedial === resumeEpoch) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
+      resumeRedial = -1;
       disposeInflater();
       ownerKnownRef.current = false;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -351,7 +351,6 @@ export function useLiveTerminal(
         if (paneDead) {
           retryCountRef.current = MAX_RETRIES;
         } else if (redial) {
-          resumeRedial = true;
           connect();
           return;
         }
@@ -392,11 +391,11 @@ export function useLiveTerminal(
         if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
         retryCountRef.current = 0;
         redialRef.current = ws;
+        resumeRedial = resumeEpoch;
         setState((prev) => ({ ...prev, retryCount: 0 }));
         retryTimerRef.current = setTimeout(() => {
           if (redialRef.current !== ws) return;
           redialRef.current = null;
-          resumeRedial = true;
           setState((prev) => ({
             ...prev,
             connected: false,
@@ -423,10 +422,17 @@ export function useLiveTerminal(
       }
       connect();
     };
-    const onResume = () => tryAutoReconnect(true);
+    const onResume = () => {
+      // A hidden page redials when it becomes visible, not on the network event it saw meanwhile.
+      if (document.visibilityState !== "visible") return;
+      tryAutoReconnect(true);
+    };
     const onVisibility = () => {
-      // A new hide gives the next resume its own dial, even inside the previous resume's grace.
-      if (document.visibilityState === "hidden") resumeWindowEnd = 0;
+      if (document.visibilityState === "hidden") {
+        // A hide gives the next show its own dial, even inside this resume's grace.
+        resumeEpoch += 1;
+        resumeWindowEnd = 0;
+      }
       if (document.visibilityState === "visible") onResume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
