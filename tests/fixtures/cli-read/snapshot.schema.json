@@ -175,7 +175,7 @@
     "project_read": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "path", "merge_key", "scope", "default_base_branch", "registered"],
+      "required": ["name", "path", "merge_key", "scope", "default_base_branch", "default_tool", "registered"],
       "properties": {
         "name": { "type": "string" },
         "path": { "$ref": "#/$defs/session_project_path" },
@@ -187,6 +187,9 @@
           "properties": { "kind": { "type": "string", "enum": ["global", "profile"] } }
         },
         "default_base_branch": {
+          "type": ["string", "null"]
+        },
+        "default_tool": {
           "type": ["string", "null"]
         },
         "registered": {

@@ -846,6 +846,8 @@ fn render_projects(
             scope: &'static str,
             #[serde(skip_serializing_if = "Option::is_none")]
             default_base_branch: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            default_tool: Option<String>,
         }
         let rows: Vec<ProjectJson> = projects
             .iter()
@@ -854,6 +856,7 @@ fn render_projects(
                 path: project.path.clone(),
                 scope: project.scope.as_str(),
                 default_base_branch: project.default_base_branch.clone(),
+                default_tool: project.default_tool.clone(),
             })
             .collect();
         return json_lines(&rows);
@@ -871,6 +874,9 @@ fn render_projects(
         ));
         if let Some(branch) = &project.default_base_branch {
             output.push_str(&format!("      base branch: {}\n", terminal_text(branch)));
+        }
+        if let Some(tool) = &project.default_tool {
+            output.push_str(&format!("      default tool: {}\n", terminal_text(tool)));
         }
     }
     let count = projects.len();
