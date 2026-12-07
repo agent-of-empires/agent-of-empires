@@ -610,6 +610,28 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
     .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolIdentity {
+    Configured,
+    Bundled,
+}
+
+/// What `tool` names for a create. A configured agent wins over the bundled one of the
+/// same name, since the agent list offers only the configured row then.
+pub(super) fn session_tool_identity(
+    tool: &str,
+    profile: &str,
+    project_path: &std::path::Path,
+) -> Option<ToolIdentity> {
+    if validate_session_tool_identity(tool, profile, project_path) {
+        Some(ToolIdentity::Configured)
+    } else if tool == crate::acp::quickstart::BUNDLED_AGENT {
+        Some(ToolIdentity::Bundled)
+    } else {
+        None
+    }
+}
+
 pub(super) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
@@ -1815,6 +1837,17 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
+    let Some(identity) = session_tool_identity(
+        &body.tool,
+        validation_profile,
+        std::path::Path::new(&body.path),
+    ) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!("Unknown agent '{}'", body.tool),
+        );
+    };
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
@@ -1823,7 +1856,7 @@ pub(crate) async fn create_session_with(
     // it as a preference.
     // The bundled agent is an ACP registry entry with no terminal UI, so its view is never
     // a fallback-eligible default.
-    let bundled = body.tool == crate::acp::quickstart::BUNDLED_AGENT;
+    let bundled = identity == ToolIdentity::Bundled;
     let implicit_view = body.view.is_none() && !bundled;
     if body.view.is_none() {
         body.view = Some(if bundled {
@@ -1837,19 +1870,6 @@ pub(crate) async fn create_session_with(
             StatusCode::BAD_REQUEST,
             "validation_failed",
             format!("{} runs only in Structured view", body.tool),
-        );
-    }
-    if !bundled
-        && !validate_session_tool_identity(
-            &body.tool,
-            validation_profile,
-            std::path::Path::new(&body.path),
-        )
-    {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            format!("Unknown agent '{}'", body.tool),
         );
     }
 

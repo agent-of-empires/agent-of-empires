@@ -8041,6 +8041,43 @@ fn session_tool_identity_accepts_builtins_and_non_empty_custom_agents() {
     }
 }
 
+/// A custom agent named like the bundled one is the configured agent, so the bundled
+/// agent's Structured-only rule leaves its Terminal create alone.
+#[test]
+#[serial_test::serial]
+fn a_configured_agent_wins_over_the_bundled_agent_of_the_same_name() {
+    for (custom_agents, agent, expected) in [
+        ("", "aoe-agent", Some(ToolIdentity::Bundled)),
+        (
+            "aoe-agent = \"my-agent --tui\"",
+            "aoe-agent",
+            Some(ToolIdentity::Configured),
+        ),
+        ("aoe-agent = \"\"", "aoe-agent", Some(ToolIdentity::Bundled)),
+        ("", "claude", Some(ToolIdentity::Configured)),
+        ("", "surprise-agent", None),
+    ] {
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
+        let app_dir = crate::session::get_app_dir().expect("isolated app dir");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        if !custom_agents.is_empty() {
+            std::fs::write(
+                app_dir.join("config.toml"),
+                format!("[session.custom_agents]\n{custom_agents}\n"),
+            )
+            .unwrap();
+        }
+        let project = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            session_tool_identity(agent, "default", project.path()),
+            expected,
+            "agent={agent} custom_agents={custom_agents:?}"
+        );
+    }
+}
+
 /// A custom agent declared under one profile is invisible from another, and
 /// one declared by a repo does not exist at all (#3154).
 #[test]
