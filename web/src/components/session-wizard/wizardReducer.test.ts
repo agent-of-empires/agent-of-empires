@@ -102,6 +102,28 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
     });
   });
 
+  it("a late skipIfDirty apply that names the edited fields seeds the rest of the profile", () => {
+    const seeded = { tool: "codex", extraEnv: ["A=1"], agentModel: "gpt", agentEffort: "high", yoloMode: false };
+    const yolo = reducer(makeState(), set("yoloMode", true));
+    expect(reducer(yolo, defaults({ ...seeded, edited: ["yoloMode"] })).data).toMatchObject({
+      yoloMode: true,
+      tool: "codex",
+      extraEnv: ["A=1"],
+      agentModel: "gpt",
+      agentEffort: "high",
+      profileDirty: true,
+    });
+    // A chosen agent keeps its own model; the profile's describes another agent.
+    const agent = reducer(reducer(makeState(), set("tool", "opencode")), set("agentModel", "mine"));
+    expect(reducer(agent, defaults({ ...seeded, yoloMode: true, edited: ["tool", "agentModel"] })).data).toMatchObject({
+      yoloMode: true,
+      tool: "opencode",
+      extraEnv: ["A=1"],
+      agentModel: "mine",
+      agentEffort: "",
+    });
+  });
+
   it("a remembered tool the list drops is reset without blocking a late defaults apply", () => {
     const state = makeState();
     Object.assign(state.data, { tool: "gone", agentModel: "m", agentEffort: "high" });

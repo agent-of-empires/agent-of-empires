@@ -477,6 +477,20 @@ describe("SessionWizard last-project memory", () => {
       expect(createSession.mock.calls[0][0]).toMatchObject({ sandbox_image: "custom:1" });
     });
 
+    it("a draft that edited only Yolo opens on the profile's agent", async () => {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify([["yoloMode", true]]));
+      fetchProfileAgents.mockResolvedValue([
+        ...structured,
+        { name: "codex", display_name: "codex", installed: true, acp_capable: true },
+      ]);
+      fetchSettings.mockResolvedValue({ session: { default_tool: "codex" } });
+      const { getByText } = renderWizard();
+      await ready();
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ tool: "codex", yolo_mode: true });
+    });
+
     it("a refused launch keeps it", async () => {
       createSession.mockResolvedValue({ ok: false, error: "nope" });
       const { getByText } = renderWizard();

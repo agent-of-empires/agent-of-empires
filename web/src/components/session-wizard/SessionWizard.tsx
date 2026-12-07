@@ -749,6 +749,8 @@ export function SessionWizard({
             ? defaults.sandboxEnabled
             : (prefill?.sandboxEnabled ?? defaults.sandboxEnabled),
           skipIfDirty: !resetDefaults,
+          // A restored draft marks the profile dirty before these arrive; only what it edited stays.
+          edited: draft.length > 0 ? [...editedRef.current] : undefined,
         });
         resetImplicitDefaults.current = false;
       })
