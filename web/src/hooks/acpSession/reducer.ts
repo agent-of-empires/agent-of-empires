@@ -8,6 +8,7 @@ import {
   emptyAcpState,
   mergePrependedActivity,
   mergeServerRows,
+  mergeSnapshotRows,
   patchServerRow,
   reduceFrames,
   summarizeAnswers,
@@ -243,7 +244,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
     }
     case "transcript_snapshot":
       if (action.rows.length === 0) return state;
-      return withServerRows(state, mergeServerRows(state.activity, action.rows));
+      return withServerRows(state, mergeSnapshotRows(state.activity, action.rows));
     case "transcript_append":
       return withServerRows(state, mergeServerRows(state.activity, [action.row]));
     case "transcript_patch":

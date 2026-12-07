@@ -278,10 +278,9 @@ export function useAcpConnection(
     };
 
     // While a lost-cursor tail reload is in flight it is the ordered baseline: the socket snapshot is held as a
-    // fallback and live actions wait, so neither lands before or reorders the tail.
+    // fallback and live actions wait, so neither lands before the tail.
     let recovering = false;
     let awaitingSnapshot = false;
-    let tailApplied = false;
     let fallback: Action | null = null;
     let held: { action: Action; seq?: number }[] = [];
     // Head of the committed tail's rows. Deltas at or below it are already rendered, including socket catch-up replays.
@@ -320,17 +319,15 @@ export function useAcpConnection(
           const controller = new AbortController();
           replayAbortRef.current = controller;
           clearRecovery();
-          tailApplied = false;
           const gen = recoveryGen;
           recovering = true;
           awaitingSnapshot = true;
-          let committed = false;
-          // Held live actions replay in order once recovery ends, with the tail or else the snapshot fallback first.
+          // Held live actions replay in order once recovery ends, with the held snapshot merged around the tail first.
           const finish = () => {
             if (cancelled || gen !== recoveryGen) return;
             clearTimeout(tailTimer);
             recovering = false;
-            if (!committed && fallback) dispatch(fallback);
+            if (fallback) dispatch(fallback);
             fallback = null;
             const queued = held;
             held = [];
@@ -344,9 +341,7 @@ export function useAcpConnection(
           tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
           const onCommitted = (rowsHead: number) => {
             if (cancelled || gen !== recoveryGen) return;
-            committed = true;
             rowsWatermark = rowsHead;
-            tailApplied = true;
             finish();
           };
           void recoverFromLostCursor(
@@ -386,7 +381,7 @@ export function useAcpConnection(
           if (awaitingSnapshot) {
             awaitingSnapshot = false;
             if (recovering) fallback = snapshot;
-            else if (!tailApplied) dispatch(snapshot);
+            else dispatch(snapshot);
             return;
           }
           dispatch(snapshot);

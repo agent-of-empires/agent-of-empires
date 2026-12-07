@@ -821,30 +821,41 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
       return { ...hook, loseCursor, releaseTail: () => releaseTail(), setFailure: (f: TailFailure) => (failure = f) };
     }
 
-    it("keeps the tail's rows in order when the tail lands before the snapshot", async () => {
+    it("inserts snapshot rows older than the tail before it when the tail lands first", async () => {
       const { result, loseCursor } = await setup();
       await loseCursor(false);
       await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
 
-      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
-      await flushAsync();
-      expect(ids(result)).toEqual(["t2"]);
-
-      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t2"), row("t3")] });
-      await flushAsync();
-      expect(ids(result)).toEqual(["t2", "t3"]);
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t0"), row("t1"), row("t2")] });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t0", "t1", "t2"]));
     });
 
-    it("keeps the tail's rows in order when the snapshot lands before the tail", async () => {
+    it("places a held snapshot around the tail, rows newer than the tail rows head after it", async () => {
       const { result, loseCursor, releaseTail } = await setup();
       await loseCursor(true);
 
-      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2"), row("t3")] });
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("live") } });
       await flushAsync();
       expect(ids(result)).toEqual([]);
 
       releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2", "t3", "live"]));
+    });
+
+    it("orders a later lagged-repair snapshot's older rows before the settled tail", async () => {
+      const { result, loseCursor } = await setup();
+      await loseCursor(false);
       await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("live") } });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live"]));
+
+      lastSocket().message({
+        kind: "transcript_snapshot",
+        rows: [row("t0"), row("t1"), row("t2"), row("live"), row("t3")],
+      });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t0", "t1", "t2", "live", "t3"]));
     });
 
     it.each<[string, TailFailure]>([
@@ -1016,16 +1027,16 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
       await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live"]));
     });
 
-    it("keeps the tail over the snapshot fallback when a lagged frame aborts the pending handshake", async () => {
+    it("keeps the merged tail and snapshot when a lagged frame aborts the pending handshake", async () => {
       const { result, loseCursor, hung } = await setup("handshake");
       loseCursor();
       lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
       await vi.waitFor(() => expect(hung()).toBe(1));
-      expect(ids(result)).toEqual(["t2"]);
+      expect(ids(result)).toEqual(["t1", "t2"]);
 
       lastSocket().message({ kind: "lagged", skipped: 1 });
       await flushAsync(20);
-      expect(ids(result)).toEqual(["t2"]);
+      expect(ids(result)).toEqual(["t1", "t2"]);
     });
 
     it("applies the snapshot fallback and held deltas when the tail request stalls past the timeout", async () => {
