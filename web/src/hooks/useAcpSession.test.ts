@@ -780,7 +780,10 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
 
     type TailFailure = "none" | "not-ok" | "rejected";
 
-    async function setup(initialFailure: TailFailure = "none") {
+    type TailShape = { rows?: string[]; rowsHead?: number; framesHead?: number };
+
+    async function setup(initialFailure: TailFailure = "none", shape: TailShape = {}) {
+      const { rows: tailIds = ["t2"], rowsHead = 50, framesHead = 50 } = shape;
       let failure = initialFailure;
       let lost = false;
       let tailStarted = false;
@@ -797,9 +800,9 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
           if (failure === "not-ok") return new Response("boom", { status: 500 });
           return json({
             frames: [],
-            rows: rows ? [row("t2")] : null,
+            rows: rows ? tailIds.map(row) : null,
             lost: false,
-            highest_seq: 50,
+            highest_seq: rows ? rowsHead : framesHead,
             next_cursor: 40,
             has_more: false,
           });
@@ -884,16 +887,42 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     });
 
     it("drops held deltas the tail already covers and applies the newer ones", async () => {
-      const { result, loseCursor, releaseTail } = await setup();
+      const { result, loseCursor, releaseTail } = await setup("none", { rows: ["t2", "covered"] });
       await loseCursor(true);
 
-      lastSocket().message({ kind: "transcript_delta", seq: 50, delta: { Append: row("covered") } });
+      lastSocket().message({
+        kind: "transcript_delta",
+        seq: 50,
+        delta: { Append: { ...row("covered"), text: "stale" } },
+      });
       lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("newer") } });
       await flushAsync();
       expect(ids(result)).toEqual([]);
 
       releaseTail();
-      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "newer"]));
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "covered", "newer"]));
+      expect(JSON.stringify(result.current.state.activity)).not.toContain("stale");
+    });
+
+    it("applies a held delta past the rows head even when the frames head covers it", async () => {
+      const { result, loseCursor, releaseTail } = await setup("none", { rowsHead: 49, framesHead: 50 });
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_delta", seq: 50, delta: { Append: row("missed") } });
+      await flushAsync();
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "missed"]));
+    });
+
+    it("drops a live delta the tail rows cover once recovery has settled", async () => {
+      const { result, loseCursor } = await setup("none", { rows: ["t2", "covered"] });
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "covered"]));
+
+      lastSocket().message({ kind: "transcript_delta", seq: 50, delta: { Append: row("replayed") } });
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("newer") } });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "covered", "newer"]));
     });
 
     it("keeps every held delta when the snapshot fallback applies", async () => {

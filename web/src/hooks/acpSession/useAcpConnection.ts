@@ -284,6 +284,8 @@ export function useAcpConnection(
     let tailApplied = false;
     let fallback: Action | null = null;
     let held: { action: Action; seq?: number }[] = [];
+    // Head of the committed tail's rows. Deltas at or below it are already rendered, including socket catch-up replays.
+    let rowsWatermark = -1;
     let recoveryGen = 0;
     let tailTimer: ReturnType<typeof setTimeout> | undefined;
     const clearRecovery = () => {
@@ -293,8 +295,10 @@ export function useAcpConnection(
       awaitingSnapshot = false;
       fallback = null;
       held = [];
+      rowsWatermark = -1;
     };
     const gated = (action: Action, seq?: number) => {
+      if (seq !== undefined && seq <= rowsWatermark) return;
       if (recovering) held.push({ action, seq });
       else dispatch(action);
     };
@@ -332,15 +336,16 @@ export function useAcpConnection(
             held = [];
             // The committed tail already holds every row up to its head, so replaying an older delta would reorder it.
             queued.forEach(({ action, seq }) => {
-              if (committed && seq !== undefined && seq <= lastSeqRef.current) return;
+              if (seq !== undefined && seq <= rowsWatermark) return;
               dispatch(action);
             });
           };
           // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
           tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
-          const onCommitted = () => {
+          const onCommitted = (rowsHead: number) => {
             if (cancelled || gen !== recoveryGen) return;
             committed = true;
+            rowsWatermark = rowsHead;
             tailApplied = true;
             finish();
           };

@@ -81,7 +81,7 @@ export async function fetchReplay(
 /**
  * Drop state tied to a cursor the server no longer retains, then reload the tail and adopt its head as the
  * cursor. Not recursive: a second lost report ends the attempt. Resolves whether the tail was applied;
- * `onCommitted` fires as soon as it is, before the optional handshake backfill.
+ * `onCommitted` fires as soon as it is, with the head the transcript rows cover, before the optional handshake backfill.
  */
 export async function recoverFromLostCursor(
   sid: string,
@@ -89,7 +89,7 @@ export async function recoverFromLostCursor(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
-  onCommitted?: () => void,
+  onCommitted?: (rowsHead: number) => void,
 ): Promise<boolean> {
   dispatch({ kind: "reset" });
   lastSeq.current = 0;
@@ -110,7 +110,7 @@ async function fetchTail(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
-  onCommitted?: () => void,
+  onCommitted?: (rowsHead: number) => void,
 ): Promise<boolean> {
   const applyFrames = catchUp === null;
   const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${REPLAY_PAGE_SIZE}`, signal);
@@ -118,7 +118,8 @@ async function fetchTail(
   const tail = (await tailRes.json()) as ReplayPageResponse;
   signal.throwIfAborted();
   if (!tailRowsRes.ok) return false;
-  let rows = toActivityRows(await readRows(tailRowsRes), sid);
+  const tailRows = (await tailRowsRes.json()) as ReplayPageResponse;
+  let rows = toActivityRows(tailRows.rows ?? [], sid);
   let cursor = tail.next_cursor ?? 0;
   let hasMore = tail.has_more ?? false;
   // The handshake lives at the start of the log, which row pages do not carry.
@@ -158,7 +159,7 @@ async function fetchTail(
   if (reached !== null && reached > lastSeq.current) lastSeq.current = reached;
   setHasMoreOlder(hasMore);
   if (applyFrames && tail.highest_seq > lastSeq.current) lastSeq.current = tail.highest_seq;
-  onCommitted?.();
+  onCommitted?.(tailRows.highest_seq);
   if (needsHandshake) {
     try {
       const hsRes = await getReplay(sid, `since=0&limit=${HANDSHAKE_PREFIX_SIZE}`, signal);
