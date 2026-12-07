@@ -35,6 +35,51 @@ async function openQueue(page: Page, clearStatus = 204) {
   return { mock, composer, started, release, cleared };
 }
 
+test("Clear all works without Promise.withResolvers", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(Promise, "withResolvers", { value: undefined }));
+  const { started, release } = await openQueue(page);
+  try {
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await started.promise;
+  } finally {
+    release.resolve();
+  }
+  await expect(page.getByTestId("queued-strip")).toHaveCount(0);
+});
+
+for (const accepted of [true, false]) {
+  test(`a recalled edit stays out of new submissions until Clear is ${accepted ? "confirmed" : "refused"}`, async ({
+    page,
+  }) => {
+    const { mock, composer, started, release } = await openQueue(page, accepted ? 204 : 403);
+    await page.route("**/api/sessions/*/queue/old-1", (route) => route.fulfill({ status: 204 }));
+    await composer.fill("original draft");
+    await composer.evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(0, 0));
+    await composer.press("ArrowUp");
+    await expect(composer).toHaveValue("second follow-up");
+    await composer.fill("edited follow-up");
+    try {
+      await page.getByRole("button", { name: "Clear all" }).click();
+      await started.promise;
+      await composer.press("Enter");
+      await expect(composer).toHaveValue("edited follow-up");
+    } finally {
+      release.resolve();
+    }
+    if (accepted) {
+      await expect(composer).toHaveValue("original draft");
+    } else {
+      await expect(page.getByRole("button", { name: "second follow-up" })).toBeVisible();
+      const patch = page.waitForRequest(
+        (request) => request.method() === "PATCH" && request.url().endsWith("/queue/old-1"),
+      );
+      await composer.press("Enter");
+      expect((await patch).postDataJSON()).toEqual({ text: "edited follow-up" });
+    }
+    expect(mock.promptBodies).toEqual([]);
+  });
+}
+
 test("restores the draft and attachment bytes when the page reloads before Clear answers", async ({ page }) => {
   const { mock, composer, started, release, cleared } = await openQueue(page);
   const bytes = Buffer.from("recover this exact file");

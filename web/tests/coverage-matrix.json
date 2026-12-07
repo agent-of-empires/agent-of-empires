@@ -5843,7 +5843,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/lib/acpDrafts.ts"
       ],
-      "notes": "Enter and Send retain a draft during Clear all. Reload restores the text and attachment bytes, an acknowledgment preserves newer edits, and earlier queue admissions stay out of the editor and keyboard recall while Clear is pending."
+      "notes": "Enter and Send retain a draft during Clear all. Reload restores the text and attachment bytes, an acknowledgment preserves newer edits, and earlier queue admissions stay out of the editor and keyboard recall while Clear is pending. Clear works without Promise.withResolvers, and a recalled edit stays out of new sends during Clear."
     },
     {
       "id": "acp.story.queue-recall-arrow",

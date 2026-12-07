@@ -227,8 +227,9 @@ function startQueueClear(sessionId: string): void {
   const order = admissionOrder(sessionId);
   if (order.clear) return;
   const earlier = Promise.allSettled(order.pending);
-  const ready = Promise.withResolvers<boolean>();
-  const clear = { state: "pending" as QueueClearState, allowAdmission: ready.promise };
+  let release!: (allow: boolean) => void;
+  const allowAdmission = new Promise<boolean>((resolve) => (release = resolve));
+  const clear = { state: "pending" as QueueClearState, allowAdmission };
   order.clear = clear;
   bumpQueueMutations();
   notifyQueueClears();
@@ -237,7 +238,7 @@ function startQueueClear(sessionId: string): void {
     bumpQueueMutations();
     order.clear = undefined;
     forgetSettledOrder(sessionId, order);
-    ready.resolve(true);
+    release(true);
     notifyQueueClears();
   };
   const settle = (result: Awaited<ReturnType<typeof clearServerQueue>>) => {
@@ -266,7 +267,7 @@ function startQueueClear(sessionId: string): void {
       }
       // A deadline or transport failure does not stop an issued DELETE on the daemon.
       clear.state = "unconfirmed";
-      ready.resolve(false);
+      release(false);
       notifyQueueClears();
       if (result === undefined) void deletion.then(settle);
     })(),

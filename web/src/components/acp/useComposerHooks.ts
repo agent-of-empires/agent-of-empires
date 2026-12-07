@@ -1,7 +1,7 @@
 // State hooks behind the Composer: the stable composer client, queue recall,
 // draft persistence, touch-input detection, trigger adapters, and attachments.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useAui, useAuiState } from "@assistant-ui/react";
 import type { Unstable_TriggerAdapter, Unstable_TriggerItem } from "@assistant-ui/core";
 
@@ -196,6 +196,7 @@ export function useQueueRecall(
   queuedPrompts: QueuedPrompt[],
   client: ComposerClient,
   loadText: (text: string) => void,
+  clearing: boolean,
 ) {
   const recallRef = useRef<RecallCursor | null>(null);
   const [recallInfo, setRecallInfo] = useState<{ pos: number; total: number } | null>(null);
@@ -238,6 +239,18 @@ export function useQueueRecall(
     loadText(cur.stashedDraft);
     applyRecall(null);
   }, [loadText, applyRecall]);
+  const restoreClearedRecall = useEffectEvent(() => {
+    const cursor = recallRef.current;
+    if (cursor && !queuedPrompts.some((row) => row.id === cursor.id)) cancelToDraft();
+  });
+  const wasClearing = useRef(false);
+  useEffect(() => {
+    const settled = wasClearing.current && !clearing;
+    wasClearing.current = clearing;
+    // The Clear receipt can settle after the click handler or the original view is gone.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (settled) restoreClearedRecall();
+  }, [clearing]);
   return { recallRef, recallInfo, applyRecall, recall, cancelToDraft };
 }
 

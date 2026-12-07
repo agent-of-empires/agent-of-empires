@@ -127,7 +127,8 @@ export function Composer(props: Props) {
   const { keyboardOpen } = useMobileKeyboard();
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
-  const recall = useQueueRecall(queuedPrompts, client, loadText);
+  const clearing = props.queueClearState !== null;
+  const recall = useQueueRecall(queuedPrompts, client, loadText, clearing);
   const clearPending = props.queueClearState === "pending";
   const draftSending = useDeferredDraft(sessionId, composerText, attachments.supported, clearPending);
   const clearUnconfirmed = props.queueClearState === "unconfirmed";
@@ -137,6 +138,7 @@ export function Composer(props: Props) {
     !draftSending &&
     !clearUnconfirmed &&
     !waitingForAttachments &&
+    !(clearing && recall.recallInfo) &&
     (composerText.trim().length > 0 || attachments.supported.length > 0);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
   let sendStatus = null;
@@ -148,6 +150,7 @@ export function Composer(props: Props) {
     if (draftSending || clearUnconfirmed || waitingForAttachments || props.blockedReason) return;
     const cur = recall.recallRef.current;
     if (cur) {
+      if (clearing) return;
       recall.applyRecall(null);
       const text = client.getState().text.trim();
       // Submitting while browsing edits in place; if the entry drained, send normally so nothing is lost.
@@ -187,6 +190,7 @@ export function Composer(props: Props) {
     draftSending,
     clearPending,
     clearUnconfirmed,
+    clearing,
     waitingForAttachments,
   ]);
 
@@ -238,7 +242,7 @@ export function Composer(props: Props) {
       browsing: recall.recallRef.current != null,
       queueLen: queuedPrompts.length,
     });
-    if (recallAction !== "default") {
+    if (!clearing && recallAction !== "default") {
       e.preventDefault();
       e.stopPropagation();
       recall.recall(recallAction);
@@ -270,7 +274,7 @@ export function Composer(props: Props) {
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
           <ComposerPrimitive.Root
             onSubmit={(e) => {
-              if (!props.queueClearState && !draftSending) return;
+              if (!clearing && !draftSending && !recall.recallRef.current) return;
               e.preventDefault();
               submitComposer();
             }}
@@ -286,7 +290,11 @@ export function Composer(props: Props) {
                   <Pencil className="h-3.5 w-3.5 text-brand-400" />
                   Editing queued message {recall.recallInfo.pos} of {recall.recallInfo.total}
                 </span>
-                <span className="text-text-dim">Enter saves · Esc restores draft · ↑ ↓ to browse</span>
+                <span className="text-text-dim">
+                  {clearing
+                    ? "Waiting for Clear all… · Esc restores draft"
+                    : "Enter saves · Esc restores draft · ↑ ↓ to browse"}
+                </span>
               </div>
             )}
 
