@@ -3618,6 +3618,14 @@
       ]
     },
     {
+      "id": "acp.cursor-recovery",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/hooks/acpSession/replay.test.ts", "src/hooks/useAcpSession.test.ts"],
+      "components": ["web/src/hooks/acpSession/replay.ts", "web/src/hooks/acpSession/useAcpConnection.ts"],
+      "notes": "A replay cursor outside the daemon's retained history, reported by REST lost or the cursor_outside_retained_history socket frame, resets state, reloads the tail once and adopts the daemon head. An overlap start below the window retries from the real cursor first."
+    },
+    {
       "id": "acp.clear-fold-remount",
       "kind": "vitest",
       "risk": "high",

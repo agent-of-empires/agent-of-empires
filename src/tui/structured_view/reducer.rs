@@ -339,6 +339,14 @@ impl AcpTranscript {
         self.projection_revision += 1;
     }
 
+    /// Forget the cursor and rows when the server reports our cursor is
+    /// outside its retained history. The snapshots that follow carry the
+    /// retained head, which may be below the old cursor, and must be applied.
+    pub fn reset_for_resync(&mut self) {
+        self.last_seq = 0;
+        self.drop_rows();
+    }
+
     /// Optimistically clear an approval card by nonce after the resolve
     /// POST succeeded (204) or the daemon reported the nonce already gone
     /// (404), instead of waiting on the `ApprovalResolved` broadcast, which
@@ -1142,6 +1150,30 @@ mod tests {
         assert!(t.turn_active, "a lag does not end the running turn");
         assert_eq!(t.pending_approvals.len(), 1, "the shelf survives a lag");
         assert_eq!(t.last_seq, 4, "the reconnect cursor survives a lag");
+    }
+
+    #[test]
+    fn reset_for_resync_accepts_a_snapshot_below_the_old_cursor() {
+        let mut t = AcpTranscript::new("s-1");
+        t.apply_reduced_state(20, reduced(&[]), &[]);
+        t.merge_server_rows(server_rows(&[Event::AgentMessageChunk {
+            text: "gone".into(),
+            message_id: None,
+        }]));
+
+        t.reset_for_resync();
+        let mut head = reduced(&[]);
+        head.turn_active = true;
+        t.apply_reduced_state(8, head, &[]);
+        assert_eq!(t.last_seq, 8);
+        assert!(t.turn_active, "the head-8 snapshot is applied");
+        assert!(t.server_rows.is_empty(), "stale rows are dropped");
+
+        let mut next = reduced(&[]);
+        next.turn_active = false;
+        t.apply_reduced_state(9, next, &[]);
+        assert_eq!(t.last_seq, 9);
+        assert!(!t.turn_active, "the following frame is applied");
     }
 
     #[test]
