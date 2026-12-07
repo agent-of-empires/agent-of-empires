@@ -24,6 +24,7 @@ import {
   removeServerQueuedPrompt,
   reportAcpInteraction,
   setSessionSnooze,
+  WRITE_RECEIPT_DEADLINE_MS,
   type ServerQueuedPrompt,
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
@@ -31,6 +32,7 @@ import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection
 import { cacheGet, cacheSet, flushPersist, sweepExpiredStorage } from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
+import { reportError } from "../lib/toastBus";
 import { useLatestRef } from "./useLatestRef";
 
 export { reducer, transcriptDeltaAction, type Action } from "./acpSession/reducer";
@@ -166,9 +168,11 @@ interface QueuePosts {
   edited: Map<string, string>;
 }
 const queuePosts = new Map<string, QueuePosts>();
+
+type QueueClearState = "pending" | "unconfirmed";
 interface QueueAdmissionOrder {
   pending: Set<Promise<unknown>>;
-  clear?: Promise<unknown>;
+  clear?: { state: QueueClearState; allowAdmission: Promise<boolean> };
 }
 const queueAdmissionOrder = new Map<string, QueueAdmissionOrder>();
 const queueClearListeners = new Set<() => void>();
@@ -182,28 +186,90 @@ function notifyQueueClears(): void {
   for (const listener of queueClearListeners) listener();
 }
 
-// Clear waits for earlier admissions, including a fallback POST, and gates later
-// ones. Without a clear, prompt responses do not block other prompts.
-function orderQueueAdmission<T>(sessionId: string, kind: "prompt" | "clear", task: () => Promise<T>): Promise<T> {
-  const entry: QueueAdmissionOrder = queueAdmissionOrder.get(sessionId) ?? { pending: new Set() };
-  const before = kind === "clear" ? Promise.allSettled(entry.pending) : entry.clear;
-  const run = before ? before.then(task, task) : task();
-  entry.pending.add(run);
-  queueAdmissionOrder.set(sessionId, entry);
-  if (kind === "clear") {
-    entry.clear = run;
-    notifyQueueClears();
-  }
+function admissionOrder(sessionId: string): QueueAdmissionOrder {
+  let order = queueAdmissionOrder.get(sessionId);
+  if (!order) queueAdmissionOrder.set(sessionId, (order = { pending: new Set() }));
+  return order;
+}
+
+function forgetSettledOrder(sessionId: string, order: QueueAdmissionOrder): void {
+  if (!order.clear && !order.pending.size) queueAdmissionOrder.delete(sessionId);
+}
+
+function orderQueueAdmission<T>(sessionId: string, task: () => Promise<T>): Promise<T | undefined> {
+  const order = admissionOrder(sessionId);
+  const clear = order.clear;
+  const run = clear ? clear.allowAdmission.then((allow) => (allow ? task() : undefined)) : task();
+  order.pending.add(run);
   const settle = () => {
-    entry.pending.delete(run);
-    if (entry.clear === run) {
-      entry.clear = undefined;
-      notifyQueueClears();
-    }
-    if (!entry.pending.size) queueAdmissionOrder.delete(sessionId);
+    order.pending.delete(run);
+    forgetSettledOrder(sessionId, order);
   };
   void run.then(settle, settle);
   return run;
+}
+
+async function beforeClearDeadline<T>(task: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(resolve, WRITE_RECEIPT_DEADLINE_MS);
+  });
+  try {
+    return await Promise.race([task, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function startQueueClear(sessionId: string, ids: string[]): void {
+  const order = admissionOrder(sessionId);
+  if (order.clear) return;
+  const earlier = Promise.allSettled(order.pending);
+  const ready = Promise.withResolvers<boolean>();
+  const clear = { state: "pending" as QueueClearState, allowAdmission: ready.promise };
+  order.clear = clear;
+  markQueuedRemoved(sessionId, ids);
+  dispatchQueueAction(sessionId, { kind: "clear_queue" });
+  bumpQueueMutations();
+  notifyQueueClears();
+
+  const finish = () => {
+    bumpQueueMutations();
+    order.clear = undefined;
+    forgetSettledOrder(sessionId, order);
+    ready.resolve(true);
+    notifyQueueClears();
+  };
+  const settle = (result: Awaited<ReturnType<typeof clearServerQueue>>) => {
+    if (result === "uncertain") return;
+    if (result === "rejected") {
+      reportError("Could not clear queued messages. Try again.");
+    }
+    finish();
+  };
+  trackQueueWrite(
+    sessionId,
+    (async () => {
+      if (!(await beforeClearDeadline(earlier))) {
+        reportError("Clear all timed out waiting for earlier messages. Try again.");
+        finish();
+        return;
+      }
+      // An earlier admission may have added a row since the optimistic clear.
+      dispatchQueueAction(sessionId, { kind: "clear_queue" });
+      const deletion = clearServerQueue(sessionId);
+      const result = await beforeClearDeadline(deletion);
+      if (result === "cleared" || result === "rejected") {
+        settle(result);
+        return;
+      }
+      // A deadline or transport failure does not stop an issued DELETE on the daemon.
+      clear.state = "unconfirmed";
+      ready.resolve(false);
+      notifyQueueClears();
+      if (result === undefined) void deletion.then(settle);
+    })(),
+  );
 }
 
 // Send queue updates to mounted hooks or the stored Session state.
@@ -285,7 +351,7 @@ async function postQueuedRow(
 function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<void> {
   // Pending rows seen during Clear belong to earlier admissions.
   if (rows.length === 0 || queueAdmissionOrder.get(sessionId)?.clear) return Promise.resolve();
-  return orderQueueAdmission(sessionId, "prompt", () =>
+  return orderQueueAdmission(sessionId, () =>
     postQueuedInOrder(sessionId, async (entry) => {
       for (const q of rows) {
         await postQueuedRow(sessionId, entry, { id: q.id, text: q.text, attachments: q.attachments });
@@ -373,10 +439,10 @@ export function useAcpSession(
 ) {
   sweepExpiredStorage();
   const [state, dispatch] = useReducer(reducer, sessionId, initialState);
-  const queueClearPending = useSyncExternalStore(
+  const queueClearState = useSyncExternalStore(
     subscribeQueueClears,
-    () => sessionId !== null && !!queueAdmissionOrder.get(sessionId)?.clear,
-    () => false,
+    () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear?.state ?? null)),
+    () => null,
   );
   const archivedAtRef = useLatestRef(archivedAt);
   const snoozedUntilRef = useLatestRef(snoozedUntil);
@@ -556,7 +622,7 @@ export function useAcpSession(
       }
       const deferred = !!queueAdmissionOrder.get(sessionId)?.clear;
       const update: Dispatch<Action> = deferred ? (action) => dispatchQueueAction(sessionId, action) : dispatch;
-      return orderQueueAdmission(sessionId, "prompt", async () => {
+      const accepted = await orderQueueAdmission(sessionId, async () => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           update({
@@ -574,6 +640,7 @@ export function useAcpSession(
         if (result.kind === "worker_not_ready") return enqueueServer(sessionId, text, attachments, hasDraft);
         return result.kind === "dispatched";
       });
+      return accepted ?? false;
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow],
   );
@@ -670,7 +737,7 @@ export function useAcpSession(
       cancelled = true;
       clearTimeout(retry);
     };
-  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount]);
+  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount, queueClearState]);
 
   // Queue mutations are optimistic; a failed server call is corrected by the next hydrate.
   const removeQueuedPrompt = useCallback(
@@ -696,21 +763,11 @@ export function useAcpSession(
   );
 
   const clearQueue = useCallback(() => {
-    dispatch({ kind: "clear_queue" });
-    if (!sessionId) return;
-    markQueuedRemoved(
-      sessionId,
-      queuedPromptsRef.current.map((q) => q.id),
-    );
-    bumpQueueMutations();
-    trackQueueWrite(
-      sessionId,
-      orderQueueAdmission(sessionId, "clear", async () => {
-        // An earlier admission may have added a row since the optimistic clear.
-        dispatchQueueAction(sessionId, { kind: "clear_queue" });
-        await clearServerQueue(sessionId);
-      }),
-    );
+    if (sessionId)
+      startQueueClear(
+        sessionId,
+        queuedPromptsRef.current.map((q) => q.id),
+      );
   }, [sessionId, queuedPromptsRef]);
 
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.
@@ -744,7 +801,7 @@ export function useAcpSession(
       // The daemon consumes the row once it accepts the send, so the drain can't also deliver it
       // and a plugin-sent row keeps the sender it stored.
       dispatch({ kind: "dequeue_prompt", id: prompt.id });
-      await orderQueueAdmission(sid, "prompt", async () => {
+      await orderQueueAdmission(sid, async () => {
         const result = await dispatchPromptNow(prompt.text, prompt.attachments, prompt.id);
         // The daemon keeps the row until it accepts the send.
         if (result.kind === "queued") {
@@ -806,7 +863,7 @@ export function useAcpSession(
 
   return {
     state,
-    queueClearPending,
+    queueClearState,
     ...connection,
     maxRetries: ACP_MAX_RETRIES,
     resolveApproval,

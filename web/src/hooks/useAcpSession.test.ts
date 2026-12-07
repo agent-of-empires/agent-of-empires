@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { emptyAcpState } from "../lib/acpTypes";
 import { STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
-import { listServerQueue, reportAcpInteraction, type ServerQueuedPrompt } from "../lib/api";
+import { listServerQueue, reportAcpInteraction, WRITE_RECEIPT_DEADLINE_MS, type ServerQueuedPrompt } from "../lib/api";
 import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet } from "./acpSession/stateCache";
@@ -1013,7 +1013,7 @@ describe("server queue", () => {
   let queuePostUncommitted: Promise<void> | null;
   // Holds a DELETE before it is applied.
   let queueDeleteHeld: Promise<void> | null;
-  let queueClearFails: boolean;
+  let queueClearError: number | "network" | null;
   // Holds a PATCH before it is applied.
   let queuePatchHeld: Promise<void> | null;
   const row = (id: string, text: string, extra: Partial<ServerQueuedPrompt> = {}): ServerQueuedPrompt => ({
@@ -1039,7 +1039,7 @@ describe("server queue", () => {
     deliveredOnPost = new Set();
     queuePostUncommitted = null;
     queueDeleteHeld = null;
-    queueClearFails = false;
+    queueClearError = null;
     queuePatchHeld = null;
     vi.mocked(reportAcpInteraction).mockClear();
     vi.mocked(listServerQueue).mockClear();
@@ -1083,7 +1083,8 @@ describe("server queue", () => {
         if (method === "DELETE") {
           const apply = () => {
             if (!item) {
-              if (queueClearFails) return new Response("unavailable", { status: 503 });
+              if (queueClearError === "network") throw new Error("connection lost");
+              if (queueClearError) return new Response("clear failed", { status: queueClearError });
               queue.clear();
             } else if (!queue.delete(decodeURIComponent(item))) {
               return new Response("queued prompt not found", { status: 404 });
@@ -1150,7 +1151,7 @@ describe("server queue", () => {
     serverQueue.set("old", row("old", "before clear"));
     serverBusy = true;
     workerDown = fallback;
-    queueClearFails = clearFails;
+    queueClearError = clearFails ? 403 : null;
     const first = await openSession(id);
     await waitFor(() =>
       expect(first.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["before clear"]),
@@ -1190,6 +1191,85 @@ describe("server queue", () => {
     await waitFor(() =>
       expect(reopened.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(expected),
     );
+  });
+
+  it.each([false, true])(
+    "cancels Clear before DELETE if an earlier admission stalls (fallback: %s)",
+    async (fallback) => {
+      vi.useFakeTimers();
+      const id = `sess-clear-admission-timeout-${fallback}`;
+      serverQueue.set("old", row("old", "already queued"));
+      serverBusy = true;
+      workerDown = fallback;
+      const hook = await openSession(id);
+      const earlier = Promise.withResolvers<void>();
+      if (fallback) queuePostUncommitted = earlier.promise;
+      else promptPostHeld = earlier.promise;
+      try {
+        act(() => void hook.result.current.sendPrompt("stalled"));
+        await flushAsync();
+        expect(posts(fallback ? "/queue" : "/acp/prompt")).toHaveLength(1);
+        expect(textsOnServer()).toEqual(["already queued"]);
+        queuePostUncommitted = null;
+        promptPostHeld = null;
+
+        act(() => hook.result.current.clearQueue());
+        act(() => void hook.result.current.sendPrompt("new draft", undefined, true));
+        await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 1));
+        expect(hook.result.current.queueClearState).toBe("pending");
+        expect(clearRequests(id)).toEqual([]);
+        expect(textsOnServer()).toEqual(["already queued"]);
+
+        await act(() => vi.advanceTimersByTimeAsync(1));
+        expect(hook.result.current.queueClearState).toBeNull();
+        expect(textsOnServer()).toEqual(["already queued", "new draft"]);
+      } finally {
+        await act(async () => earlier.resolve());
+      }
+      expect(clearRequests(id)).toEqual([]);
+      expect(hook.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(textsOnServer());
+    },
+  );
+
+  it("ends the wait for an issued DELETE and requires a new submit after its late confirmation", async () => {
+    vi.useFakeTimers();
+    const id = "sess-clear-delete-timeout";
+    serverQueue.set("old", row("old", "already queued"));
+    serverBusy = true;
+    const hook = await openSession(id);
+    const release = Promise.withResolvers<void>();
+    queueDeleteHeld = release.promise;
+    try {
+      act(() => hook.result.current.clearQueue());
+      await flushAsync();
+      expect(clearRequests(id)).toHaveLength(1);
+      const sent = hook.result.current.sendPrompt("new draft", undefined, true);
+      await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+      expect(hook.result.current.queueClearState).toBe("unconfirmed");
+      expect(await sent).toBe(false);
+      expect(await hook.result.current.sendPrompt("new draft", undefined, true)).toBe(false);
+      expect(posts("/acp/prompt")).toEqual([]);
+    } finally {
+      await act(async () => release.resolve());
+    }
+    expect(hook.result.current.queueClearState).toBeNull();
+    expect(textsOnServer()).toEqual([]);
+    expect(posts("/acp/prompt")).toEqual([]);
+    await act(() => hook.result.current.sendPrompt("new draft"));
+    expect(textsOnServer()).toEqual(["new draft"]);
+  });
+
+  it.each([503, "network"] as const)("keeps a Clear fence after an ambiguous %s result", async (error) => {
+    const id = `sess-clear-uncertain-${error}`;
+    const hook = await openSession(id);
+    queueClearError = error;
+    act(() => hook.result.current.clearQueue());
+    await waitFor(() => expect(hook.result.current.queueClearState).toBe("unconfirmed"));
+    hook.unmount();
+    const reopened = await openSession(id);
+    expect(reopened.result.current.queueClearState).toBe("unconfirmed");
+    expect(await reopened.result.current.sendPrompt("still a draft", undefined, true)).toBe(false);
+    expect(posts("/acp/prompt")).toEqual([]);
   });
 
   it.each([

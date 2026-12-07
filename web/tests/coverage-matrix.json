@@ -5831,15 +5831,19 @@
       "risk": "high",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
       "components": ["web/src/hooks/useAcpSession.ts", "web/src/components/acp/StructuredView.tsx"],
-      "notes": "A follow-up submitted while Clear all is pending stays in the Daemon queue and appears when the session is reopened. Hook tests cover both prompt admission paths and the ordering of older writes. #6602."
+      "notes": "A follow-up submitted while Clear all is pending stays in the Daemon queue and appears when the session is reopened. Hook tests cover both admission paths, earlier writes and both Clear deadlines, including a late DELETE. #6602."
     },
     {
       "id": "acp.story.queue-clear-draft",
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/acp-queue-clear.spec.ts"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/lib/acpDrafts.ts"],
-      "notes": "Enter and Send retain a draft during Clear all. Reload restores the text and exact attachment bytes, a later acknowledgment preserves newer edits, and a held receipt permits a different prompt."
+      "components": [
+        "web/src/components/acp/Composer.tsx",
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/lib/acpDrafts.ts"
+      ],
+      "notes": "Enter and Send retain a draft during Clear all. Reload restores the text and attachment bytes, an acknowledgment preserves newer edits, and a held receipt permits sending a different prompt. A refusal restores the old rows and reports the error."
     },
     {
       "id": "acp.story.queue-recall-arrow",

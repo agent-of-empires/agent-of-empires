@@ -65,6 +65,7 @@ import {
 import { useDictationBurstGuard } from "./useDictationBurstGuard";
 import { useProviderSwitch } from "./useProviderSwitch";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
+import type { AcpContext } from "./AcpRuntime";
 
 interface Props {
   /** False for a hidden or covered retained view: it takes no focus requests. */
@@ -98,7 +99,7 @@ interface Props {
   /** Mid-turn the textarea stays editable and sends go through the queue. */
   turnActive: boolean;
   enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[], hasDraft?: boolean) => Promise<boolean>;
-  queueClearPending: boolean;
+  queueClearState: AcpContext["queueClearState"];
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
   pendingAttachments: PromptAttachmentInput[];
@@ -127,21 +128,24 @@ export function Composer(props: Props) {
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
   const recall = useQueueRecall(queuedPrompts, client, loadText);
-  const clearPending = props.queueClearPending;
+  const clearPending = props.queueClearState === "pending";
   const draftSending = useDeferredDraft(sessionId, composerText, attachments.supported, clearPending);
+  const clearUnconfirmed = props.queueClearState === "unconfirmed";
   const waitingForAttachments = clearPending && attachments.supported.length > 0 && !props.attachmentsSaved;
   const canSend =
     !props.blockedReason &&
     !draftSending &&
+    !clearUnconfirmed &&
     !waitingForAttachments &&
     (composerText.trim().length > 0 || attachments.supported.length > 0);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
   let sendStatus = null;
-  if (waitingForAttachments) sendStatus = "Attachments must finish saving before sending during Clear all.";
+  if (clearUnconfirmed) sendStatus = "Clear all is unconfirmed. Sending is paused while your draft stays editable.";
+  else if (waitingForAttachments) sendStatus = "Attachments must finish saving before sending during Clear all.";
   else if (draftSending) sendStatus = clearPending ? "Waiting for Clear all…" : "Sending saved draft…";
 
   const submitComposer = useCallback(() => {
-    if (draftSending || waitingForAttachments || props.blockedReason) return;
+    if (draftSending || clearUnconfirmed || waitingForAttachments || props.blockedReason) return;
     const cur = recall.recallRef.current;
     if (cur) {
       recall.applyRecall(null);
@@ -182,6 +186,7 @@ export function Composer(props: Props) {
     recall,
     draftSending,
     clearPending,
+    clearUnconfirmed,
     waitingForAttachments,
   ]);
 
@@ -265,7 +270,7 @@ export function Composer(props: Props) {
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
           <ComposerPrimitive.Root
             onSubmit={(e) => {
-              if (!clearPending && !draftSending) return;
+              if (!props.queueClearState && !draftSending) return;
               e.preventDefault();
               submitComposer();
             }}

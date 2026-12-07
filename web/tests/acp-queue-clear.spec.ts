@@ -2,7 +2,7 @@ import type { Page } from "@playwright/test";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { expect, test } from "./helpers/mockedTest";
 
-async function openQueue(page: Page) {
+async function openQueue(page: Page, clearStatus = 204) {
   const mock = await mockAcpSession(page, {
     title: "story-clear-queue",
     initialEvents: [
@@ -25,9 +25,9 @@ async function openQueue(page: Page) {
     if (method !== "DELETE") return route.fallback();
     started.resolve();
     await release.promise;
-    rows = [];
+    if (clearStatus === 204) rows = [];
     cleared.resolve();
-    await route.fulfill({ status: 204 });
+    await route.fulfill({ status: clearStatus });
   });
   await openStructuredSession(page, mock);
   const composer = page.locator("[data-session-composer] textarea");
@@ -118,4 +118,20 @@ test("a deferred Send is submitted once and leaves an edit made while waiting in
   await expect(composer).toHaveValue("next draft");
   await page.reload();
   await expect(composer).toHaveValue("next draft");
+});
+
+test("a refused Clear restores the old rows and reports the failure as the deferred prompt posts", async ({ page }) => {
+  const { mock, composer, started, release } = await openQueue(page, 403);
+  try {
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await started.promise;
+    await composer.fill("during refused clear");
+    await composer.press("Enter");
+    await expect(page.getByText("Waiting for Clear all…")).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+  await expect.poll(() => mock.promptBodies).toMatchObject([{ text: "during refused clear" }]);
+  await expect(page.getByText("Could not clear queued messages. Try again.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "first follow-up", exact: true })).toBeVisible();
 });
