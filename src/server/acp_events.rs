@@ -226,17 +226,29 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             }
         }
 
-        // Approval pushes bypass active-session suppression.
+        // Approval pushes bypass active-session suppression but wait out the configured
+        // response window first, so answering from the TUI or dashboard sends nothing.
         if let crate::acp::state::Event::ApprovalRequested { approval } = frame.event.as_ref() {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
             let approval_title = approval.tool_call.name.clone();
             let destructive = approval.destructive;
             let seq = frame.seq;
+            let wait = state.web_config.notify_wait_for_response_secs;
             state
                 .runtime
                 .work
-                .spawn("server.acp_event_effect", async move {
+                .spawn("server.acp_attention_push", async move {
+                    if wait > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        if state_for_push
+                            .acp_event_store
+                            .unresolved_approval_nonces(&session_id)
+                            .is_empty()
+                        {
+                            return;
+                        }
+                    }
                     acp_ws::trigger_approval_push(
                         &state_for_push,
                         &session_id,
@@ -262,17 +274,28 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 });
         }
 
-        // Questions use the same push policy as approvals.
+        // Questions use the same push policy as approvals, including the response window.
         if let crate::acp::state::Event::ElicitationRequested { elicitation } = frame.event.as_ref()
         {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
             let question = elicitation.message.clone();
             let seq = frame.seq;
+            let wait = state.web_config.notify_wait_for_response_secs;
             state
                 .runtime
                 .work
-                .spawn("server.acp_event_effect", async move {
+                .spawn("server.acp_attention_push", async move {
+                    if wait > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        if state_for_push
+                            .acp_event_store
+                            .unresolved_elicitation_nonces(&session_id)
+                            .is_empty()
+                        {
+                            return;
+                        }
+                    }
                     acp_ws::trigger_question_push(&state_for_push, &session_id, &question, seq)
                         .await;
                 });

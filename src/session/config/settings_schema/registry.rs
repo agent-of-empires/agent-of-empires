@@ -309,6 +309,7 @@ mod tests {
             "web.notify_on_idle",
             "web.notify_on_waiting",
             "web.notify_on_wake_fire",
+            "web.notify_wait_for_response_secs",
         ];
         assert_eq!(paths_where(|d| d.restart), restart);
         assert_eq!(
