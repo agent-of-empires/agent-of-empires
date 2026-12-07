@@ -13,12 +13,11 @@ import { useAcpSession } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearDraft,
+  detachDraftAttachments,
   exclusiveRestore,
   getDraftAttachments,
-  hasDraftAttachments,
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
-  subscribeDeferredDraftSent,
 } from "../../lib/acpDrafts";
 import { MAX_ATTACHMENTS } from "./composerInput";
 import { isVisiblyBusy } from "../../lib/acpTypes";
@@ -70,8 +69,8 @@ export interface AcpContext {
   stopTurn: () => void;
   /** Staged for the next send; owned here so assistant-ui's `onNew` can send them. */
   pendingAttachments: PromptAttachmentInput[];
-  attachmentsSaved: boolean;
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
+  detachPendingAttachments: (sent: PromptAttachmentInput[]) => Promise<void>;
   forceEndTurn: () => Promise<void>;
   cancelSubagent: (childId: string) => Promise<void>;
   lastActivityRef: Session["lastActivityRef"];
@@ -114,46 +113,33 @@ function RuntimeHost({ adapter, children }: { adapter: ExternalStoreAdapter<Thre
  *  and for functional updates, so persistence happens in the setter instead of an effect. */
 function usePendingAttachments(sessionId: string) {
   const [pendingAttachments, setState] = useState<PromptAttachmentInput[]>([]);
-  const [attachmentsSaved, setAttachmentsSaved] = useState(false);
   const pendingAttachmentsRef = useRef<PromptAttachmentInput[]>(pendingAttachments);
   // The view remounts per session. Writes wait for the async restore so the empty initial
   // state cannot delete the stored draft.
   const hydratedRef = useRef(false);
-  const persist = useCallback(
-    (files: PromptAttachmentInput[]) => {
-      setAttachmentsSaved(files.length === 0);
-      void setDraftAttachments(sessionId, files).then(() => {
-        if (files === pendingAttachmentsRef.current && files.length > 0) {
-          setAttachmentsSaved(hasDraftAttachments(sessionId));
-        }
-      });
-    },
-    [sessionId],
-  );
   const setPendingAttachments = useCallback(
     (action: SetStateAction<PromptAttachmentInput[]>) => {
       const next = typeof action === "function" ? action(pendingAttachmentsRef.current) : action;
+      if (next === pendingAttachmentsRef.current) return;
       pendingAttachmentsRef.current = next;
       setState(next);
-      if (hydratedRef.current) persist(next);
+      if (hydratedRef.current) void setDraftAttachments(sessionId, next);
     },
-    [persist],
+    [sessionId],
+  );
+  const detachPendingAttachments = useCallback(
+    async (sent: PromptAttachmentInput[]) => {
+      const before = pendingAttachmentsRef.current;
+      const remaining = before.filter((file) => !sent.includes(file));
+      if (remaining.length === before.length) return;
+      pendingAttachmentsRef.current = remaining;
+      setState(remaining);
+      if (hydratedRef.current) await detachDraftAttachments(sessionId, before, remaining);
+    },
+    [sessionId],
   );
   useEffect(() => {
     let cancelled = false;
-    let restoring = true;
-    let sent = false;
-    const unsubscribe = subscribeDeferredDraftSent(sessionId, {
-      sent: (_text, attachments) => {
-        if (!attachments) return;
-        sent = true;
-        // Files staged during this mount's restore belong to the next draft.
-        if (hydratedRef.current) {
-          pendingAttachmentsRef.current = [];
-          setState([]);
-        }
-      },
-    });
     void exclusiveRestore(sessionId, async () => {
       const stored = await getDraftAttachments(sessionId);
       // A failed read leaves the runtime unhydrated, so a staged attachment cannot overwrite
@@ -165,9 +151,8 @@ function usePendingAttachments(sessionId: string) {
       // Anything staged while the read was in flight goes after the restored set, and near the
       // cap the older stored files yield.
       const staged = pendingAttachmentsRef.current;
-      const restored = sent ? [] : stored;
       const merged =
-        staged.length === 0 ? restored : restored.slice(0, Math.max(0, MAX_ATTACHMENTS - staged.length)).concat(staged);
+        staged.length === 0 ? stored : stored.slice(0, Math.max(0, MAX_ATTACHMENTS - staged.length)).concat(staged);
       if (cancelled) {
         // Navigated away mid-read: still persist what was staged, but leave the shared state alone.
         if (staged.length > 0) void setDraftAttachments(sessionId, merged);
@@ -176,18 +161,14 @@ function usePendingAttachments(sessionId: string) {
       hydratedRef.current = true;
       pendingAttachmentsRef.current = merged;
       setState(merged);
-      if (staged.length > 0) persist(merged);
-      else setAttachmentsSaved(true);
-    }).finally(() => {
-      restoring = false;
-      if (cancelled) unsubscribe();
+      // Without staged files the merge is exactly what storage already holds.
+      if (staged.length > 0) void setDraftAttachments(sessionId, merged);
     });
     return () => {
       cancelled = true;
-      if (!restoring) unsubscribe();
     };
-  }, [sessionId, persist]);
-  return { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, attachmentsSaved };
+  }, [sessionId]);
+  return { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, detachPendingAttachments };
 }
 
 export function AcpRuntime({
@@ -201,7 +182,7 @@ export function AcpRuntime({
 }: Props) {
   const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil, queuedCount);
   const agentProfile = useAgentProfile();
-  const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, attachmentsSaved } =
+  const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, detachPendingAttachments } =
     usePendingAttachments(sessionId);
   const onCancel = useCancelEscalation(
     sessionId,
@@ -286,8 +267,8 @@ export function AcpRuntime({
         retryRejectedPrompt: acp.retryRejectedPrompt,
         stopTurn: () => void onCancel(),
         pendingAttachments,
-        attachmentsSaved,
         setPendingAttachments,
+        detachPendingAttachments,
         forceEndTurn: acp.forceEndTurn,
         cancelSubagent: acp.cancelSubagent,
         lastActivityRef: acp.lastActivityRef,

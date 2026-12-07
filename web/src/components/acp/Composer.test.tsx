@@ -59,8 +59,8 @@ function Harness({
         queueClearState={null}
         promptCapabilities={null}
         pendingAttachments={[]}
-        attachmentsSaved
         setPendingAttachments={() => {}}
+        detachPendingAttachments={async () => {}}
         queuedPrompts={[]}
         editQueuedPrompt={() => {}}
         {...overrides}

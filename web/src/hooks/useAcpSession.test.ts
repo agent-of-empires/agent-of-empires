@@ -58,6 +58,7 @@ async function openSession(...args: HookArgs) {
 }
 
 const posts = (fragment: string) => calls.filter((c) => c.method === "POST" && c.url.includes(fragment));
+const draftRetry = (id = "saved-draft") => ({ id, retryQueue: false, markQueueAttempted: async () => true });
 
 describe("reconnect (#1130)", () => {
   beforeEach(() => {
@@ -1122,6 +1123,33 @@ describe("server queue", () => {
   const clearRequests = (sessionId: string) =>
     calls.filter((call) => call.method === "DELETE" && call.url === `/api/sessions/${sessionId}/queue`);
 
+  it("keeps a saved fallback on the same session queue tail as later fallbacks", async () => {
+    const hook = await openSession("sess-ordered-saved-fallback");
+    workerDown = true;
+    const commit = Promise.withResolvers<void>();
+    const firstPost = Promise.withResolvers<void>();
+    const firstPrompt = hook.result.current.sendPrompt("saved", undefined, draftRetry());
+    queuePostUncommitted = commit.promise;
+    queuePostStarted = firstPost.resolve;
+    let secondPrompt: Promise<boolean> | undefined;
+    try {
+      await firstPost.promise;
+      queuePostUncommitted = null;
+      secondPrompt = hook.result.current.sendPrompt("later");
+      await waitFor(() => expect(posts("/acp/prompt")).toHaveLength(2));
+      await flushAsync();
+      expect(posts("/queue").map((call) => JSON.parse(call.body!).text)).toEqual(["saved"]);
+      expect(textsOnServer()).toEqual([]);
+    } finally {
+      await act(async () => {
+        commit.resolve();
+        await firstPrompt;
+        await secondPrompt;
+      });
+    }
+    expect(textsOnServer()).toEqual(["saved", "later"]);
+  });
+
   it("reports a refused draft submission in the reopened session", async () => {
     const id = "sess-clear-refused-draft";
     const original = await openSession(id);
@@ -1130,7 +1158,7 @@ describe("server queue", () => {
     promptRefused = true;
     act(() => original.result.current.clearQueue());
     await waitFor(() => expect(clearRequests(id)).toHaveLength(1));
-    const sent = original.result.current.sendPrompt("retry from the draft", undefined, true);
+    const sent = original.result.current.sendPrompt("retry from the draft", undefined, draftRetry());
     original.unmount();
     const reopened = await openSession(id);
     await act(async () => {
@@ -1214,7 +1242,7 @@ describe("server queue", () => {
         promptPostHeld = null;
 
         act(() => hook.result.current.clearQueue());
-        act(() => void hook.result.current.sendPrompt("new draft", undefined, true));
+        act(() => void hook.result.current.sendPrompt("new draft", undefined, draftRetry()));
         await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 1));
         expect(hook.result.current.queueClearState).toBe("pending");
         expect(clearRequests(id)).toEqual([]);
@@ -1244,11 +1272,11 @@ describe("server queue", () => {
       act(() => hook.result.current.clearQueue());
       await flushAsync();
       expect(clearRequests(id)).toHaveLength(1);
-      const sent = hook.result.current.sendPrompt("new draft", undefined, true);
+      const sent = hook.result.current.sendPrompt("new draft", undefined, draftRetry());
       await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
       expect(hook.result.current.queueClearState).toBe("unconfirmed");
       expect(await sent).toBe(false);
-      expect(await hook.result.current.sendPrompt("new draft", undefined, true)).toBe(false);
+      expect(await hook.result.current.sendPrompt("new draft", undefined, draftRetry())).toBe(false);
       expect(posts("/acp/prompt")).toEqual([]);
     } finally {
       await act(async () => release.resolve());
@@ -1292,7 +1320,7 @@ describe("server queue", () => {
     hook.unmount();
     const reopened = await openSession(id);
     expect(reopened.result.current.queueClearState).toBe("unconfirmed");
-    expect(await reopened.result.current.sendPrompt("still a draft", undefined, true)).toBe(false);
+    expect(await reopened.result.current.sendPrompt("still a draft", undefined, draftRetry())).toBe(false);
     expect(posts("/acp/prompt")).toEqual([]);
   });
 

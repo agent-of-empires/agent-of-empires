@@ -31,6 +31,7 @@ import {
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
 import { cacheGet, cacheSet, flushPersist, sweepExpiredStorage } from "./acpSession/stateCache";
+import type { DraftQueueRetry } from "../lib/acpDrafts";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
 import { reportError } from "../lib/toastBus";
@@ -164,6 +165,7 @@ async function postReportingErrors(
 // to the POST, or after it when the POST was already in flight.
 interface QueuePosts {
   tail: Promise<unknown>;
+  pending: number;
   posted: Set<string>;
   removed: Set<string>;
   edited: Map<string, string>;
@@ -255,6 +257,9 @@ function startQueueClear(sessionId: string): void {
     sessionId,
     (async () => {
       if (!(await beforeClearDeadline(earlier))) {
+        // There will be no DELETE. A stalled older fallback must not hold later sends here.
+        const posts = queuePosts.get(sessionId);
+        if (posts) posts.tail = Promise.resolve();
         reportError("Clear all timed out waiting for earlier messages. Try again.");
         finish();
         return;
@@ -308,15 +313,18 @@ function showServerQueued(sessionId: string, id: string, text: string, attachmen
 function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Promise<T>): Promise<T> {
   const entry = queuePosts.get(sessionId) ?? {
     tail: Promise.resolve(),
+    pending: 0,
     posted: new Set<string>(),
     removed: new Set<string>(),
     edited: new Map<string, string>(),
   };
   const run = entry.tail.then(() => task(entry));
   entry.tail = run;
+  entry.pending += 1;
   queuePosts.set(sessionId, entry);
   const settle = () => {
-    if (queuePosts.get(sessionId)?.tail === run) queuePosts.delete(sessionId);
+    entry.pending -= 1;
+    if (entry.pending === 0) queuePosts.delete(sessionId);
   };
   run.then(settle, settle);
   return run;
@@ -375,29 +383,34 @@ async function enqueueServer(
   sessionId: string,
   text: string,
   attachments: PromptAttachmentInput[] | undefined,
-  hasDraft: boolean,
+  draft?: DraftQueueRetry,
 ): Promise<boolean> {
-  const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const id = draft?.id ?? `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   reportAcpInteraction("prompt_queued");
   const row = { id, text, attachments };
-  if (hasDraft) {
-    const saved = await enqueueServerPrompt(sessionId, row);
-    if (saved) {
-      if (!("delivered" in saved)) showServerQueued(sessionId, id, text, attachments);
+  if (!draft) dispatchQueueAction(sessionId, { kind: "enqueue_prompt", ...row });
+  return postQueuedInOrder(sessionId, async (entry) => {
+    if (draft) {
+      // Record the queue route before sending, so retry can reuse its id after a lost reply.
+      const canPost = draft.retryQueue || (await draft.markQueueAttempted());
+      const saved = canPost ? await enqueueServerPrompt(sessionId, row) : null;
+      if (saved) {
+        if ("delivered" in saved) {
+          bumpQueueMutations();
+          dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+        } else {
+          showServerQueued(sessionId, id, text, attachments);
+        }
+        return true;
+      }
+    } else if (await postQueuedRow(sessionId, entry, row)) {
       return true;
     }
     dispatchQueueAction(sessionId, {
       kind: "error",
-      message: "Couldn't queue your message on the server. Your draft is still here.",
-    });
-    return false;
-  }
-  dispatchQueueAction(sessionId, { kind: "enqueue_prompt", ...row });
-  return postQueuedInOrder(sessionId, async (entry) => {
-    if (await postQueuedRow(sessionId, entry, row)) return true;
-    dispatchQueueAction(sessionId, {
-      kind: "error",
-      message: "Couldn't queue your message on the server; it may not send. Remove it and try again.",
+      message: draft
+        ? "Couldn't queue your message on the server. Your draft is still here."
+        : "Couldn't queue your message on the server; it may not send. Remove it and try again.",
     });
     return false;
   });
@@ -623,14 +636,14 @@ export function useAcpSession(
   );
 
   const sendPrompt = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[], hasDraft = false): Promise<boolean> => {
+    async (text: string, attachments?: PromptAttachmentInput[], draft?: DraftQueueRetry): Promise<boolean> => {
       if (!sessionId) return false;
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
         dispatch({ kind: "error", message: "session is archived; unarchive it first" });
         return false;
       }
-      const deferred = !!queueAdmissionOrder.get(sessionId)?.clear;
+      const deferred = draft || queueAdmissionOrder.get(sessionId)?.clear;
       const update: Dispatch<Action> = deferred ? (action) => dispatchQueueAction(sessionId, action) : dispatch;
       const accepted = await orderQueueAdmission(sessionId, async () => {
         // The reconciler skips snoozed sessions, so wake them before sending.
@@ -641,13 +654,14 @@ export function useAcpSession(
           });
           return false;
         }
-        const result = await dispatchPromptNow(text, attachments, undefined, update, hasDraft);
+        if (draft?.retryQueue) return enqueueServer(sessionId, text, attachments, draft);
+        const result = await dispatchPromptNow(text, attachments, undefined, update, !!draft);
         if (result.kind === "queued") {
           showServerQueued(sessionId, result.queuedId, text, attachments);
           reportAcpInteraction("prompt_queued");
           return true;
         }
-        if (result.kind === "worker_not_ready") return enqueueServer(sessionId, text, attachments, hasDraft);
+        if (result.kind === "worker_not_ready") return enqueueServer(sessionId, text, attachments, draft);
         return result.kind === "dispatched";
       });
       return accepted ?? false;

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } fro
 import { useAui, useAuiState } from "@assistant-ui/react";
 import type { Unstable_TriggerAdapter, Unstable_TriggerItem } from "@assistant-ui/core";
 
-import { getDraft, setDraft, subscribeDeferredDraftSent } from "../../lib/acpDrafts";
+import { getDraft, setDraft } from "../../lib/acpDrafts";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { fileToBase64, fitTextareaFallback, kindSupported, MAX_ATTACHMENTS, mimeToKind } from "./composerInput";
@@ -92,16 +92,7 @@ export function useDraftPersistence(
     window.addEventListener("beforeunload", flush);
     window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", onHidden);
-    const unsubscribe = subscribeDeferredDraftSent(sessionId, {
-      flushText: flush,
-      sent: (text) => {
-        if (draftTextRef.current !== text) return;
-        client.setText("");
-        if (taRef.current) taRef.current.style.height = "auto";
-      },
-    });
     return () => {
-      unsubscribe();
       window.removeEventListener("beforeunload", flush);
       window.removeEventListener("pagehide", flush);
       document.removeEventListener("visibilitychange", onHidden);

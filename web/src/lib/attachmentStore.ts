@@ -1,6 +1,4 @@
-// Staged composer attachments in IndexedDB, one record per session id. localStorage's ~5 MB
-// quota cannot hold a photo's base64, IndexedDB's can. Every call rejects when IndexedDB is
-// unavailable or the write fails, so callers decide how to degrade.
+// Composer attachments and submitted drafts use IndexedDB for the file bytes.
 
 import type { PromptAttachmentInput } from "./acpTypes";
 
@@ -104,12 +102,12 @@ export async function deleteLegacyDatabase(): Promise<void> {
 }
 
 /** Reads the current record inside one readwrite transaction and lets `apply` mutate or skip. */
-async function mutate(sessionId: string, apply: (store: IDBObjectStore, current: StoredDraft | undefined) => void) {
+async function mutate<T>(key: IDBValidKey, apply: (store: IDBObjectStore, current: T | undefined) => void) {
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite");
     const store = tx.objectStore(STORE);
-    const read = store.get(sessionId) as IDBRequest<StoredDraft | undefined>;
+    const read = store.get(key) as IDBRequest<T | undefined>;
     let failure: unknown;
     read.onsuccess = () => {
       try {
@@ -133,9 +131,38 @@ export async function saveAttachments(
   rev: Revision = nextRevision(),
 ): Promise<void> {
   const record: StoredDraft = { rev, attachments };
-  await mutate(sessionId, (store, current) => {
+  await mutate<StoredDraft>(sessionId, (store, current) => {
     if (current && compareRevisions(current.rev, rev) > 0) return;
     store.put(record, sessionId);
+  });
+}
+
+export function sameDraftFiles(a: readonly PromptAttachmentInput[], b: readonly PromptAttachmentInput[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((file, i) => {
+      const other = b[i];
+      return (
+        other?.kind === file.kind &&
+        other.mimeType === file.mimeType &&
+        other.name === file.name &&
+        other.dataB64 === file.dataB64
+      );
+    })
+  );
+}
+
+/** A submitted copy may only consume the editable files it actually saw. */
+export async function replaceMatchingAttachments(
+  sessionId: string,
+  before: readonly PromptAttachmentInput[],
+  after: readonly PromptAttachmentInput[],
+  rev: Revision,
+): Promise<void> {
+  await mutate<StoredDraft>(sessionId, (store, current) => {
+    if (current && compareRevisions(current.rev, rev) <= 0 && sameDraftFiles(current.attachments, before)) {
+      store.put({ attachments: after, rev } satisfies StoredDraft, sessionId);
+    }
   });
 }
 
@@ -144,7 +171,7 @@ export async function saveAttachments(
  *  draft was cleared after it was issued. */
 export async function clearAttachments(sessionId: string, rev: Revision): Promise<void> {
   const tombstone: StoredDraft = { rev, attachments: [] };
-  await mutate(sessionId, (store, current) => {
+  await mutate<StoredDraft>(sessionId, (store, current) => {
     if (current && compareRevisions(current.rev, rev) > 0) return;
     store.put(tombstone, sessionId);
   });
@@ -153,7 +180,7 @@ export async function clearAttachments(sessionId: string, rev: Revision): Promis
 /** Removes the record unless a revision newer than `upTo` is there: the fallback that still frees
  *  the bytes when a tombstone does not fit. */
 export async function deleteAttachmentsUpTo(sessionId: string, upTo: Revision): Promise<void> {
-  await mutate(sessionId, (store, current) => {
+  await mutate<StoredDraft>(sessionId, (store, current) => {
     if (current && compareRevisions(current.rev, upTo) > 0) return;
     store.delete(sessionId);
   });
@@ -167,4 +194,50 @@ export async function deleteAttachments(sessionId: string): Promise<void> {
 export async function listAttachmentSessionIds(): Promise<string[]> {
   const keys = await run("readonly", (s) => s.getAllKeys());
   return keys.filter((k): k is string => typeof k === "string");
+}
+
+export interface SavedPromptDraft {
+  id: string;
+  text: string;
+  files: PromptAttachmentInput[];
+  triedQueue?: true;
+}
+
+// Tuple keys keep submitted copies separate from the editable files' Session keys.
+const savedPromptKey = (sessionId: string): IDBValidKey => ["submitted-prompt", sessionId];
+
+export function loadSavedPrompt(sessionId: string): Promise<SavedPromptDraft | undefined> {
+  return run("readonly", (store) => store.get(savedPromptKey(sessionId)));
+}
+
+export async function savePromptDraft(sessionId: string, draft: SavedPromptDraft): Promise<boolean> {
+  const key = savedPromptKey(sessionId);
+  let saved = false;
+  await mutate<SavedPromptDraft>(key, (store, current) => {
+    if (current && current.id !== draft.id) return;
+    store.put(draft, key);
+    saved = true;
+  });
+  return saved;
+}
+
+export async function deleteSavedPrompt(sessionId: string, id: string): Promise<void> {
+  const key = savedPromptKey(sessionId);
+  await mutate<SavedPromptDraft>(key, (store, current) => {
+    if (current?.id === id) store.delete(key);
+  });
+}
+
+export async function sweepSavedPrompts(activeSessionIds: ReadonlySet<string>): Promise<void> {
+  const keys = await run("readonly", (store) => store.getAllKeys());
+  for (const key of keys) {
+    if (
+      Array.isArray(key) &&
+      key[0] === "submitted-prompt" &&
+      typeof key[1] === "string" &&
+      !activeSessionIds.has(key[1])
+    ) {
+      await run("readwrite", (store) => store.delete(key));
+    }
+  }
 }

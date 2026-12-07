@@ -4,7 +4,7 @@ import { useAui } from "@assistant-ui/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { getDraftAttachments, retainDraftForSubmission, setDraftAttachments } from "../../../lib/acpDrafts";
+import { getDraftAttachments, sendSavedDraft, setDraftAttachments } from "../../../lib/acpDrafts";
 import { toastBus } from "../../../lib/toastBus";
 import { emptyAcpState, type ActivityRow, type PromptAttachmentInput } from "../../../lib/acpTypes";
 
@@ -187,18 +187,25 @@ describe("AcpRuntime", () => {
     await act(async () => session.releaseSend?.());
   });
 
-  it.each([
-    { sentFiles: false, unmountDuringRestore: false },
-    { sentFiles: true, unmountDuringRestore: false },
-    { sentFiles: true, unmountDuringRestore: true },
-  ])(
-    "preserves unsent files during a held restore (sent files: $sentFiles, unmounted: $unmountDuringRestore)",
-    async ({ sentFiles, unmountDuringRestore }) => {
-      session.activity = [];
-      const id = `sess-deferred-restore-${sentFiles}-${unmountDuringRestore}`;
-      await setDraftAttachments(id, [stored]);
-      // Simulate the earlier mount's pending send when it included the stored file.
-      const finish = retainDraftForSubmission(id, "message", sentFiles ? [stored] : [], sentFiles)!;
+  it.each([false, true])(
+    "keeps the editable files when a saved send answers during restore (unmounted: %s)",
+    async (unmount) => {
+      const id = `sess-saved-restore-${unmount}`;
+      await setDraftAttachments(id, [staged]);
+      const started = Promise.withResolvers<void>();
+      const accepted = Promise.withResolvers<boolean>();
+      const sending = sendSavedDraft(
+        id,
+        async (_text, files) => {
+          expect(files).toEqual([stored]);
+          started.resolve();
+          return accepted.promise;
+        },
+        () => {},
+        { text: "saved message", files: [stored] },
+      );
+      await started.promise;
+
       const snapshot = Promise.withResolvers<unknown>();
       const release = Promise.withResolvers<void>();
       store.holdSnapshot = (files) => {
@@ -207,17 +214,18 @@ describe("AcpRuntime", () => {
       };
       const view = mount(id);
       try {
-        expect(await snapshot.promise).toEqual([stored]);
-        if (sentFiles) await click(view, "stage");
-        if (unmountDuringRestore) view.unmount();
-        act(() => finish(true));
+        expect(await snapshot.promise).toEqual([staged]);
+        if (unmount) view.unmount();
+        await act(async () => {
+          accepted.resolve(true);
+          await sending;
+        });
       } finally {
         store.holdSnapshot = null;
         release.resolve();
       }
-      const remaining = sentFiles ? staged : stored;
-      if (!unmountDuringRestore) await vi.waitFor(() => expect(names(view)).toBe(remaining.name));
-      await vi.waitFor(async () => expect(await getDraftAttachments(id)).toEqual([remaining]));
+      if (!unmount) await vi.waitFor(() => expect(names(view)).toBe(staged.name));
+      expect(await getDraftAttachments(id)).toEqual([staged]);
     },
   );
 

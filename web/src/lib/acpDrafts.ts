@@ -1,6 +1,6 @@
 // Structured view composer drafts in localStorage (`acp:draft:<session_id>`) with pub/sub for UI such as the sidebar draft dot.
 
-import { useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 import type { PromptAttachmentInput } from "./acpTypes";
 import {
@@ -14,10 +14,18 @@ import {
   compareRevisions,
   loadState,
   deleteLegacyDatabase,
+  deleteSavedPrompt,
+  loadSavedPrompt,
+  savePromptDraft,
+  sameDraftFiles,
+  replaceMatchingAttachments,
+  sweepSavedPrompts,
+  type SavedPromptDraft,
   type Revision,
 } from "./attachmentStore";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
-import { toastBus } from "./toastBus";
+import { reportError, toastBus } from "./toastBus";
+import { newRandomId } from "./randomId";
 
 const DRAFT_KEY_PREFIX = "acp:draft:";
 // Attachments use their own key: text writes are debounced per keystroke while attachments write on stage/remove.
@@ -134,76 +142,130 @@ export function clearDraft(sessionId: string): void {
   setDraft(sessionId, "");
 }
 
-const deferredDrafts = new Map<string, { text: string; files: readonly PromptAttachmentInput[] }>();
-interface DraftSentListener {
-  sent: (text: string, attachments: boolean) => void;
-  flushText?: () => void;
-}
-const draftSentListeners = new Map<DraftSentListener, string>();
-
-export function subscribeDeferredDraftSent(sessionId: string, listener: DraftSentListener): () => void {
-  draftSentListeners.set(listener, sessionId);
-  return () => draftSentListeners.delete(listener);
+export interface DraftQueueRetry {
+  id: string;
+  retryQueue: boolean;
+  markQueueAttempted: () => Promise<boolean>;
 }
 
-export function useDeferredDraft(
-  sessionId: string,
-  text: string,
-  files: readonly PromptAttachmentInput[],
-  clearPending: boolean,
-): boolean {
+type SendDraft = (text: string, files: PromptAttachmentInput[], retry: DraftQueueRetry) => Promise<boolean>;
+type NewSubmission = Pick<SavedPromptDraft, "text" | "files">;
+interface SavedDraftState {
+  prompt: SavedPromptDraft;
+  status: "saving" | "sending" | "ready";
+}
+
+const savedDrafts = new Map<string, SavedDraftState | null>();
+
+function setSavedDraft(sessionId: string, state: SavedDraftState | null): void {
+  savedDrafts.set(sessionId, state);
+  notify(sessionId);
+}
+
+export function useSavedDraft(sessionId: string): SavedDraftState | null {
   const subscribe = useMemo(() => {
     const filter = new Set([sessionId]);
     return (onChange: Listener) => subscribeDrafts(onChange, filter);
   }, [sessionId]);
+  useEffect(() => {
+    if (savedDrafts.has(sessionId)) return;
+    let cancelled = false;
+    void loadSavedPrompt(sessionId).then(
+      (prompt) => {
+        if (!cancelled && !savedDrafts.has(sessionId))
+          setSavedDraft(sessionId, prompt ? { prompt, status: "ready" } : null);
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId]);
   return useSyncExternalStore(
     subscribe,
-    () => {
-      const draft = deferredDrafts.get(sessionId);
-      if (!draft) return false;
-      if (clearPending) return true;
-      if (draft.text.trim() !== text.trim() || draft.files.length !== files.length) return false;
-      return draft.files.every((file, i) => {
-        const current = files[i];
-        return (
-          current === file ||
-          (current?.kind === file.kind &&
-            current.mimeType === file.mimeType &&
-            current.name === file.name &&
-            current.dataB64 === file.dataB64)
-        );
-      });
-    },
-    () => false,
+    () => savedDrafts.get(sessionId) ?? null,
+    () => null,
   );
 }
 
-/** Keep one submission in the ordinary draft until the Daemon accepts it. */
-export function retainDraftForSubmission(
-  sessionId: string,
+export function matchesSavedDraft(
+  prompt: SavedPromptDraft | undefined,
   text: string,
   files: readonly PromptAttachmentInput[],
-  clearAttachmentsOnAcceptance: boolean,
-): ((accepted: boolean) => void) | undefined {
-  if (deferredDrafts.has(sessionId)) return undefined;
-  const attachmentMarker = safeGetItem(attachmentKey(sessionId));
-  deferredDrafts.set(sessionId, { text, files });
-  setDraft(sessionId, text);
-  return (accepted) => {
-    const listeners = [...draftSentListeners].filter(([, id]) => id === sessionId).map(([listener]) => listener);
-    // Capture edits that have not made it through the typing debounce yet.
-    if (accepted && getDraft(sessionId) === text) {
-      for (const listener of listeners) listener.flushText?.();
+): boolean {
+  return !!prompt && prompt.text.trim() === text.trim() && sameDraftFiles(prompt.files, files);
+}
+
+/** The submitted copy owns its exact bytes before the editable draft is cleared. */
+export async function sendSavedDraft(
+  sessionId: string,
+  send: SendDraft,
+  onSaved: () => Promise<void> | void,
+  submission?: NewSubmission,
+): Promise<void> {
+  const current = savedDrafts.get(sessionId);
+  if (current && (current.status !== "ready" || submission)) return;
+  let prompt: SavedPromptDraft | undefined =
+    current?.prompt ?? (submission && { id: newRandomId(), text: submission.text, files: submission.files });
+  if (!prompt) return;
+  setSavedDraft(sessionId, { prompt, status: "saving" });
+  let saved = !!current;
+  try {
+    if (submission) {
+      saved = await savePromptDraft(sessionId, prompt);
+      if (!saved) {
+        prompt = await loadSavedPrompt(sessionId);
+        saved = !!prompt;
+        reportError("This session already has a saved message. Send or discard it first.");
+        return;
+      }
+    } else {
+      const stored = await loadSavedPrompt(sessionId);
+      if (stored?.id !== prompt.id) {
+        prompt = stored;
+        saved = !!stored;
+        return;
+      }
+      prompt = stored;
     }
-    const sameAttachments = attachmentMarker === safeGetItem(attachmentKey(sessionId));
-    if (accepted && getDraft(sessionId) === text && sameAttachments) {
-      clearDraft(sessionId);
-      if (clearAttachmentsOnAcceptance) void setDraftAttachments(sessionId, []);
-      for (const listener of listeners) listener.sent(text, clearAttachmentsOnAcceptance);
+    await onSaved();
+    setSavedDraft(sessionId, { prompt, status: "sending" });
+    const original = prompt;
+    if (
+      await send(original.text.trim(), original.files, {
+        id: original.id,
+        retryQueue: original.triedQueue === true,
+        markQueueAttempted: async () => {
+          const withQueueAttempt = { ...original, triedQueue: true } as const;
+          if (!(await savePromptDraft(sessionId, withQueueAttempt))) return false;
+          prompt = withQueueAttempt;
+          return true;
+        },
+      })
+    ) {
+      await deleteSavedPrompt(sessionId, original.id);
+      saved = false;
     }
-    deferredDrafts.delete(sessionId);
-    notify(sessionId);
-  };
+  } catch {
+    reportError(
+      saved ? "Could not update the saved message." : "Could not save this message. Your draft is still here.",
+    );
+  } finally {
+    setSavedDraft(sessionId, saved && prompt ? { prompt, status: "ready" } : null);
+  }
+}
+
+export async function discardSavedDraft(sessionId: string, id: string): Promise<void> {
+  const current = savedDrafts.get(sessionId);
+  if (current?.prompt.id !== id || current.status !== "ready") return;
+  setSavedDraft(sessionId, { ...current, status: "saving" });
+  try {
+    await deleteSavedPrompt(sessionId, id);
+    setSavedDraft(sessionId, null);
+  } catch {
+    setSavedDraft(sessionId, current);
+    reportError("Could not discard the saved message.");
+  }
 }
 
 function isPromptAttachmentKind(kind: unknown): kind is PromptAttachmentInput["kind"] {
@@ -332,6 +394,18 @@ export function setDraftAttachments(sessionId: string, attachments: readonly Pro
   });
 }
 
+export function detachDraftAttachments(
+  sessionId: string,
+  before: readonly PromptAttachmentInput[],
+  after: readonly PromptAttachmentInput[],
+): Promise<void> {
+  const rev = nextRevision();
+  return chainAttachmentWrite(sessionId, async () => {
+    await replaceMatchingAttachments(sessionId, before, after, rev);
+    await reconcileMarker(sessionId);
+  });
+}
+
 /** Restores for one session run one at a time, so a replacement mount reads only after the
  *  previous mount's reconciliation has queued its write. */
 const restoreLocks = new Map<string, Promise<void>>();
@@ -371,7 +445,11 @@ export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
     // localStorage blocked; the sweep is best-effort.
   }
   if (toRemove.length > 0) notify(null);
+  for (const sessionId of savedDrafts.keys()) {
+    if (!activeSessionIds.has(sessionId)) savedDrafts.delete(sessionId);
+  }
   void sweepOrphanAttachmentRecords(activeSessionIds);
+  void sweepSavedPrompts(activeSessionIds).catch(() => {});
   void deleteLegacyDatabase().catch(() => {});
 }
 

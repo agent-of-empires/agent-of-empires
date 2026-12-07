@@ -128,6 +128,63 @@ test("a follow-up added during Clear all survives reopening the session", async 
   await expect(strip.getByTestId("queued-strip-header")).toContainText("Queued (1)");
 });
 
+test("retry after a lost fallback reply keeps one Daemon row across reload", async ({ page, spawnServe }) => {
+  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "queue-retry");
+  await queue("old first");
+  await queue("old second");
+  const sessionUrl = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`;
+  const queueUrl = `${sessionUrl}/queue`;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const ids: string[] = [];
+  const statuses: number[] = [];
+  let promptPosts = 0;
+  await page.route(`${sessionUrl}/acp/prompt`, (route) => {
+    promptPosts++;
+    return route.fulfill({ status: 503, body: "worker_not_ready" });
+  });
+  await page.route(queueUrl, async (route) => {
+    if (route.request().method() === "DELETE") {
+      started.resolve();
+      await release.promise;
+      return route.continue();
+    }
+    if (route.request().method() !== "POST") return route.fallback();
+    const row = route.request().postDataJSON() as { id: string };
+    ids.push(row.id);
+    const response = await route.fetch();
+    statuses.push(response.status());
+    if (ids.length === 1) return route.abort();
+    await route.fulfill({ response });
+  });
+  const saved = page.getByTestId("saved-prompt-draft");
+  const text = "saved in the queue";
+  const readQueue = async () => {
+    const response = await fetch(queueUrl);
+    expect(response.ok).toBe(true);
+    const rows = (await response.json()) as Array<{ id: string; text: string }>;
+    return rows.map(({ id, text }) => ({ id, text }));
+  };
+  try {
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await started.promise;
+    await queue(text);
+    await expect(page.getByText("Waiting for Clear all…")).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+  await expect(saved).toContainText(text);
+  await expect.poll(readQueue).toEqual([{ id: ids[0], text }]);
+  await page.reload();
+  await saved.getByRole("button", { name: "Send saved message" }).click();
+  await expect.poll(() => statuses).toEqual([200, 200]);
+  await expect(page.getByText("Sending saved draft…")).toHaveCount(0);
+  await expect(saved).toHaveCount(0);
+  expect(ids).toEqual([ids[0], ids[0]]);
+  expect(await readQueue()).toEqual([{ id: ids[0], text }]);
+  expect(promptPosts).toBe(1);
+});
+
 test("a queued follow-up drains while its chat is closed", async ({ page, spawnServe }) => {
   // #3331: never return to the session; `page.goto` reloads, exercising the localStorage rearm path.
   const queuedText = "drained-while-away";

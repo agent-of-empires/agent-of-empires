@@ -608,8 +608,8 @@ function ComposerDock({
           queueClearState={ctx.queueClearState}
           promptCapabilities={state.promptCapabilities}
           pendingAttachments={ctx.pendingAttachments}
-          attachmentsSaved={ctx.attachmentsSaved}
           setPendingAttachments={ctx.setPendingAttachments}
+          detachPendingAttachments={ctx.detachPendingAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}

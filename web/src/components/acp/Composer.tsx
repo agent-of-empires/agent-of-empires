@@ -2,7 +2,7 @@
 // `/` command trigger popovers, attachments, queue recall, and draft persistence.
 
 import { ComposerPrimitive } from "@assistant-ui/react";
-import { MENU } from "../../lib/surfaces";
+import { BUTTON_GHOST_SM, BUTTON_INLINE, MENU } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { AtSign, Paperclip, Pencil, Slash } from "lucide-react";
@@ -11,7 +11,7 @@ import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft, retainDraftForSubmission, useDeferredDraft } from "../../lib/acpDrafts";
+import { clearDraft, discardSavedDraft, matchesSavedDraft, sendSavedDraft, useSavedDraft } from "../../lib/acpDrafts";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
@@ -98,13 +98,13 @@ interface Props {
   connecting?: boolean;
   /** Mid-turn the textarea stays editable and sends go through the queue. */
   turnActive: boolean;
-  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[], hasDraft?: boolean) => Promise<boolean>;
+  enqueuePrompt: AcpContext["sendPrompt"];
   queueClearState: AcpContext["queueClearState"];
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
   pendingAttachments: PromptAttachmentInput[];
-  attachmentsSaved: boolean;
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
+  detachPendingAttachments: AcpContext["detachPendingAttachments"];
   /** Replaces the text and focuses; a fresh `id` re-applies the same text. */
   primerPrefill?: { id: string; text: string } | null;
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
@@ -115,7 +115,15 @@ interface Props {
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
-  const { sessionId, turnActive, connected, promptCapabilities, queuedPrompts } = props;
+  const {
+    sessionId,
+    turnActive,
+    connected,
+    promptCapabilities,
+    queuedPrompts,
+    detachPendingAttachments,
+    enqueuePrompt,
+  } = props;
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { client, composerText, draftTextRef } = useComposerClient();
@@ -130,24 +138,47 @@ export function Composer(props: Props) {
   const clearing = props.queueClearState !== null;
   const recall = useQueueRecall(queuedPrompts, client, loadText, clearing);
   const clearPending = props.queueClearState === "pending";
-  const draftSending = useDeferredDraft(sessionId, composerText, attachments.supported, clearPending);
+  const saved = useSavedDraft(sessionId);
+  const matchesSaved = matchesSavedDraft(saved?.prompt, composerText, attachments.supported);
   const clearUnconfirmed = props.queueClearState === "unconfirmed";
-  const waitingForAttachments = clearPending && attachments.supported.length > 0 && !props.attachmentsSaved;
+  const sendBlocked =
+    !!props.blockedReason ||
+    clearUnconfirmed ||
+    saved?.status === "saving" ||
+    (saved?.status === "sending" && (clearPending || matchesSaved));
   const canSend =
-    !props.blockedReason &&
-    !draftSending &&
-    !clearUnconfirmed &&
-    !waitingForAttachments &&
+    !sendBlocked &&
+    (!clearPending || !saved || matchesSaved) &&
     !(clearing && recall.recallInfo) &&
     (composerText.trim().length > 0 || attachments.supported.length > 0);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
   let sendStatus = null;
   if (clearUnconfirmed) sendStatus = "Clear all is unconfirmed. Sending is paused while your draft stays editable.";
-  else if (waitingForAttachments) sendStatus = "Attachments must finish saving before sending during Clear all.";
-  else if (draftSending) sendStatus = clearPending ? "Waiting for Clear all…" : "Sending saved draft…";
+  else if (saved?.status === "sending") sendStatus = clearPending ? "Waiting for Clear all…" : "Sending saved draft…";
+
+  const detachSavedInput = useCallback(
+    async (raw: string, files: PromptAttachmentInput[]) => {
+      if (!taRef.current) return;
+      if (draftTextRef.current === raw) {
+        client.setText("");
+        clearDraft(sessionId);
+        taRef.current.style.height = "auto";
+      }
+      if (files.length) await detachPendingAttachments(files);
+    },
+    [client, detachPendingAttachments, draftTextRef, sessionId],
+  );
+
+  const retrySaved = useCallback(() => {
+    const raw = client.getState().text;
+    const files = attachments.supported;
+    void sendSavedDraft(sessionId, enqueuePrompt, () => {
+      if (matchesSavedDraft(saved?.prompt, raw, files)) return detachSavedInput(raw, files);
+    });
+  }, [attachments.supported, client, detachSavedInput, enqueuePrompt, saved, sessionId]);
 
   const submitComposer = useCallback(() => {
-    if (draftSending || clearUnconfirmed || waitingForAttachments || props.blockedReason) return;
+    if (sendBlocked) return;
     const cur = recall.recallRef.current;
     if (cur) {
       if (clearing) return;
@@ -163,19 +194,19 @@ export function Composer(props: Props) {
     }
     const raw = client.getState().text;
     const text = raw.trim();
-    const files = attachments.supported.length > 0 ? attachments.supported : undefined;
-    if (!text && !files) return;
-    if (clearPending) {
-      const finish = retainDraftForSubmission(
-        sessionId,
-        raw,
-        attachments.supported,
-        files?.length === props.pendingAttachments.length,
-      );
-      if (finish) void props.enqueuePrompt(text, files, true).then(finish);
+    const files = attachments.supported;
+    if (!text && files.length === 0) return;
+    if (matchesSavedDraft(saved?.prompt, raw, files)) {
+      if (saved?.status === "ready") retrySaved();
       return;
     }
-    void props.enqueuePrompt(text, files);
+    if (clearPending) {
+      if (!saved) {
+        void sendSavedDraft(sessionId, enqueuePrompt, () => detachSavedInput(raw, files), { text: raw, files });
+      }
+      return;
+    }
+    void enqueuePrompt(text, files.length > 0 ? files : undefined);
     client.setText("");
     clearDraft(sessionId);
     props.setPendingAttachments([]);
@@ -187,11 +218,13 @@ export function Composer(props: Props) {
     attachments.supported,
     queuedPrompts,
     recall,
-    draftSending,
     clearPending,
-    clearUnconfirmed,
     clearing,
-    waitingForAttachments,
+    detachSavedInput,
+    enqueuePrompt,
+    retrySaved,
+    saved,
+    sendBlocked,
   ]);
 
   usePluginDraftOperations(sessionId, client, taRef);
@@ -274,7 +307,7 @@ export function Composer(props: Props) {
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
           <ComposerPrimitive.Root
             onSubmit={(e) => {
-              if (!clearing && !draftSending && !recall.recallRef.current) return;
+              if (!clearing && !saved && !recall.recallRef.current) return;
               e.preventDefault();
               submitComposer();
             }}
@@ -376,6 +409,36 @@ export function Composer(props: Props) {
             </ComposerPrimitive.Input>
 
             <AttachmentChips attachments={attachments.supported} onRemove={attachments.remove} />
+            {saved?.status === "ready" && (
+              <div
+                data-testid="saved-prompt-draft"
+                className="flex items-center gap-2 px-4 text-xs text-text-secondary"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="truncate">{saved.prompt.text || "Saved message"}</p>
+                  {saved.prompt.files.length > 0 && (
+                    <p className="truncate text-text-muted">
+                      {saved.prompt.files.map((file) => file.name ?? file.kind).join(", ")}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className={BUTTON_INLINE}
+                  disabled={clearUnconfirmed || !!props.blockedReason}
+                  onClick={retrySaved}
+                >
+                  Send saved message
+                </button>
+                <button
+                  type="button"
+                  className={BUTTON_GHOST_SM}
+                  onClick={() => void discardSavedDraft(sessionId, saved.prompt.id)}
+                >
+                  Discard
+                </button>
+              </div>
+            )}
             {sendStatus && (
               <div role="status" className="px-4 text-xs text-text-muted">
                 {sendStatus}
