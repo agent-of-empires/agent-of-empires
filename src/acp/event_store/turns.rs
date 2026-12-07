@@ -1728,16 +1728,24 @@ mod tests {
                 events.push(agent_chunk("x"));
             }
             events.extend(tail);
-            let live_seq = events
-                .iter()
-                .position(
-                    |event| matches!(event, Event::TurnStarted { ordinal, .. } if *ordinal == live),
-                )
-                .unwrap() as u64
-                + 1;
+            let seq_of = |wanted: u64| {
+                events
+                    .iter()
+                    .position(|event| {
+                        matches!(event, Event::TurnStarted { ordinal, .. } if *ordinal == wanted)
+                    })
+                    .unwrap() as u64
+                    + 1
+            };
+            let (live_seq, oldest_kept_seq) = (seq_of(live), seq_of(kept[0]));
             record_from(&store, "s-1", 1, events);
 
             assert_eq!(started_ordinals(&store, "s-1"), kept, "{label}: s-1 starts");
+            assert_eq!(
+                store.lowest_seq("s-1"),
+                Some(oldest_kept_seq),
+                "{label}: lowest_seq"
+            );
             assert_eq!(
                 started_ordinals(&store, "s-2"),
                 (1..=5).collect::<Vec<_>>(),
