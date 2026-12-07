@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
@@ -15,10 +15,13 @@ function typingBarEdgeGap(): number {
 }
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
-import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
+import {
+  invalidateRetainedImeContext,
+  invalidateRetainedImeContextWhenIdle,
+  resetHiddenInput,
+} from "../lib/mobileKeyboardProxy";
 import { isSecretPromptAt } from "../lib/secretPrompt";
 import { cursorLineIndex } from "../lib/liveMouse";
-import { EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
@@ -174,34 +177,17 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return () => observer.disconnect();
   }, [keyRowEl]);
   const transientRowHeight = keyRowShown && keyRowEl && mobileKeyBar === "keyboard" ? keyRowSpace : 0;
-  const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
   const notOwner = live.state.ownerKnown && !live.state.isOwner;
-  // A reconnect keeps the line, as tmux does; another Session, a view-only switch or another window taking
-  // control starts it over.
-  const typedScope = `${session.id}:${readOnly}:${notOwner}`;
-  const [typedFor, setTypedFor] = useState(typedScope);
-  if (typedScope !== typedFor) {
-    setTypedFor(typedScope);
-    onTyped({ type: "clear" });
-  }
-  // A password prompt ending at the cursor hides the bar's copy of the line. A frame without a reliable cursor keeps
-  // the last answer, so a prompt stays masked until a frame shows it gone.
+  // A password prompt ending at the cursor hides Compose. A frame without a reliable cursor keeps the last answer, so
+  // a prompt counts until a frame shows it gone.
   const frame = live.state.frame;
   const frameRows = frame?.cursor ? (frame.lines ?? frameLines(frame.content)) : null;
   const [secretPrompt, setSecretPrompt] = useState(false);
   const atSecretPrompt =
     frame?.cursor && frameRows
-      ? isSecretPromptAt(
-          frameRows,
-          frame.wrapped,
-          cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y),
-          typedLine,
-        )
+      ? isSecretPromptAt(frameRows, frame.wrapped, cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y))
       : secretPrompt;
-  if (atSecretPrompt !== secretPrompt) {
-    setSecretPrompt(atSecretPrompt);
-    onTyped({ type: "mask", on: atSecretPrompt });
-  }
+  if (atSecretPrompt !== secretPrompt) setSecretPrompt(atSecretPrompt);
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
   useLayoutEffect(() => {
@@ -353,7 +339,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const sendArrow = useCallback(
     (sequence: string) => {
       invalidateRetainedImeContext(inputRef.current);
-      if (sendDataOrReport(sequence)) onTyped({ type: "clear" });
+      sendDataOrReport(sequence);
     },
     [sendDataOrReport],
   );
@@ -365,43 +351,17 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         return false;
       }
       invalidateRetainedImeContext(inputRef.current);
-      onTyped(submit ? { type: "clear" } : { type: "paste", text });
       return true;
     },
     [submitPaste, noteBlocked],
   );
-  const sendToolbarKeys = useCallback(
-    (data: string) => {
-      const ok = sendDataOrReport(data);
-      if (ok) onTyped(typedLineEventForKeys(data));
-      return ok;
-    },
-    [sendDataOrReport],
-  );
-  const sendToolbarPaste = useCallback(
-    (text: string, submit: boolean) => {
-      const ok = sendPasteOrReport(text, submit);
-      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
-      return ok;
-    },
-    [sendPasteOrReport],
-  );
-  // The pane line may change while the keyboard is closed, so each open starts from an empty bar.
-  const onInputFocusChange = useCallback((focused: boolean) => {
-    setInputFocused(focused);
-    onTyped({ type: "clear" });
-  }, []);
-  const onProxyFocusChange = useCallback((focused: boolean) => {
-    setProxyFocused(focused);
-    onTyped({ type: "clear" });
-  }, []);
-  // What was typed at a password prompt also sits in the hidden inputs as IME context: drop it on entering and on
-  // leaving, so none of it stays in the page. Only the foreground terminal may reset App's proxy.
+  // Drop the hidden inputs' IME context on entering and leaving a password prompt, so none of it stays in the page.
+  // Only the foreground terminal may reset App's proxy.
   const maskedRef = useRef(false);
   useLayoutEffect(() => {
     if (maskedRef.current === secretPrompt) return;
     maskedRef.current = secretPrompt;
-    if (active) invalidateRetainedImeContext(inputRef.current);
+    if (active) invalidateRetainedImeContextWhenIdle(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
@@ -689,12 +649,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           ctrlActiveRef={ctrlActiveRef}
           clearCtrl={clearCtrl}
           inputRef={inputRef}
-          onInputFocusChange={onInputFocusChange}
+          onInputFocusChange={setInputFocused}
           chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
           transientRowHeight={transientRowHeight}
-          onTyped={onTyped}
-          onProxyFocusChange={onProxyFocusChange}
+          onProxyFocusChange={setProxyFocused}
           inputDescription={coarse ? `Message ${session.title}` : undefined}
         />
         {!readOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
@@ -721,7 +680,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           disabled={!live.state.connected}
           waiting={surface === "agent" && session.status === "Waiting"}
           keyboardOpen={inputFocused || proxyFocused}
-          typed={typedLine}
+          secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
           onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
@@ -735,10 +694,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
           disabled={!live.state.connected || !active}
           captureWriteAdmission={captureWriteAdmission}
-          sendData={sendToolbarKeys}
-          sendPaste={sendToolbarPaste}
+          sendData={sendDataOrReport}
+          sendPaste={sendPasteOrReport}
           onCompose={openCompose}
-          secretPrompt={typedLine.masked}
+          secretPrompt={secretPrompt}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
           compact={!keyboardOpen && !inputFocused}
