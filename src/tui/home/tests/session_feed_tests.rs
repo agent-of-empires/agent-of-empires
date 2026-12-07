@@ -1786,9 +1786,14 @@ fn check_recovery_handoff(replace_generation: bool) {
         .session_feed
         .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
     env.view.apply_session_feed();
+    assert!(env.view.take_native_attachment().is_none());
+    assert!(
+        env.view.info_dialog.is_none(),
+        "the pane check runs off-thread"
+    );
     if replace_generation {
-        // The result is already queued. Apply a later run under the same name
-        // while the physical pane still passes the foreground process probe.
+        // Change the generation after the probe has been scheduled, while the
+        // physical pane still passes it.
         let next = std::sync::Arc::make_mut(&mut snapshot);
         next.cursor.revision += 1;
         next.contents.sessions[0].lifecycle_generation += 1;
@@ -1798,7 +1803,18 @@ fn check_recovery_handoff(replace_generation: bool) {
         env.view.apply_session_feed();
     }
 
-    assert!(env.view.take_native_attachment().is_none());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while env.view.info_dialog.is_none() {
+        assert!(env.view.take_native_attachment().is_none());
+        if env.view.info_dialog.is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recovery did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(
         env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
         Some(if replace_generation {

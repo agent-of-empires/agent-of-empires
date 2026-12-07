@@ -65,6 +65,7 @@ pub(super) struct PendingNativeAttachment {
     terminal_mode: TerminalMode,
     intent: PaneIntent,
     preparation: crate::tui::session_feed::NativePreparation,
+    checking_recovery: bool,
 }
 
 impl HomeView {
@@ -218,6 +219,7 @@ impl HomeView {
             terminal_mode: self.get_terminal_mode(id),
             intent,
             preparation,
+            checking_recovery: false,
         });
         Ok(())
     }
@@ -328,10 +330,10 @@ impl HomeView {
         if matches!(result, Err(TryRecvError::Empty)) {
             return None;
         }
-        let pending = self.pending_native_attachment.take()?;
+        let mut pending = self.pending_native_attachment.take()?;
         let error = match result {
             Ok(Ok(ready)) if pending.preparation.lease.is_valid() => {
-                if let Some(recovery) = &ready.recovery {
+                if let Some(recovery) = ready.recovery.as_ref() {
                     let current = self.session_feed.applied_session(&pending.id);
                     if !current.is_some_and(|row| {
                         row.lifecycle_generation == recovery.generation
@@ -344,18 +346,44 @@ impl HomeView {
                             "The prepared agent changed before input could be delivered.",
                         );
                     }
-                    // The receipt predates the applied snapshot. Probe the actual
-                    // input target just before handing control to Live Send or Send.
-                    let deadline = crate::tmux::TmuxCommandDeadline::until(
-                        std::time::Instant::now() + std::time::Duration::from_millis(250),
-                    );
-                    if !crate::tmux::Session::from_name(&ready.tmux_name)
-                        .confirms_live_agent_in(&recovery.pane_id, &deadline)
-                    {
-                        return self.refuse_native_attachment(
-                            pending,
-                            "Could not confirm the agent is still running in the prepared pane.",
-                        );
+                    if !pending.checking_recovery {
+                        // Wait off the UI thread, then recheck the applied row above
+                        // before handing the result to any continuation.
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let lease = pending.preparation.lease.clone();
+                        let spawn = std::thread::Builder::new().spawn(move || {
+                            if tx.is_closed() || !lease.is_valid() {
+                                return;
+                            }
+                            let Some(recovery) = ready.recovery.as_ref() else {
+                                return;
+                            };
+                            let deadline = crate::tmux::TmuxCommandDeadline::until(
+                                std::time::Instant::now() + std::time::Duration::from_millis(250),
+                            );
+                            let confirmed = crate::tmux::Session::from_name(&ready.tmux_name)
+                                .confirms_live_agent_in(&recovery.pane_id, &deadline);
+                            let result = if confirmed {
+                                Ok(ready)
+                            } else {
+                                Err(concat!(
+                                    "Could not confirm the agent is still running ",
+                                    "in the prepared pane."
+                                )
+                                .into())
+                            };
+                            let _ = tx.send(result);
+                        });
+                        if let Err(error) = spawn {
+                            return self.refuse_native_attachment(
+                                pending,
+                                &format!("Could not start the agent pane check: {error}"),
+                            );
+                        }
+                        pending.checking_recovery = true;
+                        pending.preparation.result = rx;
+                        self.pending_native_attachment = Some(pending);
+                        return None;
                     }
                 }
                 return Some(ReadyNativeAttachment {
@@ -458,6 +486,7 @@ impl HomeView {
                     pane: NativePane::Agent,
                     intent: PaneIntent::Attach,
                     preparation,
+                    checking_recovery: false,
                 });
                 self.restart_in_flight.insert(id.into());
             }
