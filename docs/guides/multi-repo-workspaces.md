@@ -100,7 +100,7 @@ Pin from the TUI project view (`g`, Repository grouping, then `p` on a header or
 
 ## CLI
 
-Use `aoe project list`, `aoe project add <path>` and `aoe project remove <name-or-path>` to manage registrations. See the [CLI Reference](../cli/reference.md) for scope, naming, override and JSON flags.
+Use `aoe project list`, `aoe project add <path>`, `aoe project edit <name-or-path>` and `aoe project remove <name-or-path>` to manage registrations. See the [CLI Reference](../cli/reference.md) for scope, naming, override and JSON flags.
 
 `--repo` accepts literal paths and can be mixed with registered `--project` names. Duplicate repo names, including the same repo reached through two paths, are refused. `aoe list --json` reports `workspace_repos`, empty for single-repo sessions.
 

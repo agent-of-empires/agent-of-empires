@@ -72,6 +72,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe project`↴](#aoe-project)
 * [`aoe project list`↴](#aoe-project-list)
 * [`aoe project add`↴](#aoe-project-add)
+* [`aoe project edit`↴](#aoe-project-edit)
 * [`aoe project remove`↴](#aoe-project-remove)
 * [`aoe sandbox`↴](#aoe-sandbox)
 * [`aoe sandbox reclaim`↴](#aoe-sandbox-reclaim)
@@ -1222,6 +1223,7 @@ Manage the project registry used by multi-repo session pickers
 
 * `list` — List registered projects
 * `add` — Add a project to the registry
+* `edit` — Change a registered project's default tool
 * `remove` — Remove a project from the registry
 
 
@@ -1263,6 +1265,28 @@ Add a project to the registry
 
 * `--allow-override` — Allow the same canonical path in the global and selected profile scopes. The profile entry shadows the global entry in merged views
 * `--base-branch <BASE_BRANCH>` — Default base branch for new worktree branches created against this project, whether it is the launch repo or an extra repo in a multi-repo workspace. An explicit session base wins; when omitted, falls back to the global/profile `worktree.default_base_branch`, then the repo's detected default branch
+* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions in this project start with, in place of the profile's default tool
+
+
+
+## `aoe project edit`
+
+Change a registered project's default tool
+
+**Usage:** `aoe project edit [OPTIONS] <--default-tool <DEFAULT_TOOL>|--clear-default-tool> <NAME_OR_PATH>`
+
+###### **Arguments:**
+
+* `<NAME_OR_PATH>` — Project name or path to edit
+
+###### **Options:**
+
+* `--scope <SCOPE>` — Registry scope the project is in. When omitted: defaults to GLOBAL, unless `-p <profile>` was passed at the top level, in which case it defaults to PROFILE
+
+  Possible values: `global`, `profile`
+
+* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions in this project start with
+* `--clear-default-tool` — Remove the project's default tool, so the profile's default tool applies
 
 
 
