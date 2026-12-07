@@ -23,6 +23,7 @@ import { toolCallMeta } from "./aoeMeta.ts";
 import { classifyKind } from "./toolKind.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
+import { shellInvocation } from "./shell.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -216,17 +217,22 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
       description:
         "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported.",
       inputSchema: z.object({
-        command: z.string().describe("Shell command to run."),
+        command: z
+          .string()
+          .describe(
+            "Command line to run under `/bin/sh -c`, so pipes, `&&` and globs work.",
+          ),
         args: z
           .array(z.string())
           .optional()
-          .describe("Arguments passed to the command."),
+          .describe(
+            "Optional arguments to `command`, each passed as one word. Omit to run `command` as a script.",
+          ),
       }),
       execute: async ({ command, args }) => {
         const { terminalId } = await client.request("terminal/create", {
           sessionId,
-          command,
-          args: args ?? [],
+          ...shellInvocation(command, args),
         });
         try {
           const exit = await client.request("terminal/wait_for_exit", {
