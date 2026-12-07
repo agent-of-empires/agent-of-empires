@@ -1299,14 +1299,14 @@ mod tests {
         add(
             "default",
             ProjectScope::Global,
-            Project::new(&second_path, &first_path, ProjectScope::Global),
+            Project::new("second", &second_path, ProjectScope::Global),
             false,
         )
         .unwrap();
         add(
             "default",
             ProjectScope::Global,
-            Project::new("second", &second_path, ProjectScope::Global),
+            Project::new(&second_path, &first_path, ProjectScope::Global),
             false,
         )
         .unwrap();
@@ -1327,7 +1327,7 @@ mod tests {
             &second_path,
             tool_patch("codex"),
         )?;
-        assert_eq!(tools()?, [Some("codex".to_owned()), None]);
+        assert_eq!(tools()?, [None, Some("codex".to_owned())]);
 
         let before = fs::read_to_string(global_path()?).unwrap();
         let refused = update_guarded(
@@ -1355,7 +1355,7 @@ mod tests {
         )?;
         assert_eq!(
             tools()?,
-            [Some("codex".to_owned()), Some("opencode".to_owned())]
+            [Some("opencode".to_owned()), Some("codex".to_owned())]
         );
         Ok(())
     }

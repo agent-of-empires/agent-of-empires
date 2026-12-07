@@ -1903,8 +1903,8 @@ provider_versions = ["^18"]
     #[serial_test::serial]
     async fn patch_matches_a_name_before_the_anchored_path_and_not_found_wins_over_validation() {
         let fx = ToolFixture::new().await;
-        fx.add("alpha");
         let beta = fx.add("beta");
+        fx.add("alpha");
 
         let (code, body) = fx
             .patch(
