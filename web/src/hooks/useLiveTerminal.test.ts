@@ -255,6 +255,55 @@ describe("reconnect", () => {
     }
   });
 
+  it("redials a socket the browser still reports OPEN after a resume, once its old claim is released", () => {
+    vi.useFakeTimers();
+    try {
+      const { result, ws } = mount();
+      ws.deliver({ type: "size_owner", is_owner: true });
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      expect(ws.readyState).toBe(FakeWS.CLOSED);
+      // The redial waits for this socket's close so the server releases its size claim first.
+      expect(FakeWS.sockets).toHaveLength(1);
+
+      act(() => ws.onclose?.(new CloseEvent("close")));
+      expect(FakeWS.sockets).toHaveLength(2);
+      FakeWS.sockets[1]!.open();
+      FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
+      expect(result.current.state).toMatchObject({ connected: true, isOwner: true });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("redials a dial left CONNECTING through a resume, without waiting for it", () => {
+    vi.useFakeTimers();
+    try {
+      mount(false);
+      act(() => vi.advanceTimersByTime(2_001));
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(FakeWS.sockets).toHaveLength(2);
+      expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.CLOSED);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("redials once for the visibilitychange and pageshow of one resume", () => {
+    vi.useFakeTimers();
+    try {
+      mount(false);
+      act(() => vi.advanceTimersByTime(2_001));
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      expect(FakeWS.sockets).toHaveLength(2);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("replays the desired grid, window and cadence on the new socket", () => {
     vi.useFakeTimers();
     try {

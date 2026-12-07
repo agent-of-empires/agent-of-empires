@@ -18,6 +18,8 @@ const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
 // A close handshake can stall for a minute on a dead network, so a redial stops waiting for it.
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
+// A resume fires visibilitychange, pageshow and online together; only the first may redial.
+const RESUME_DIAL_GRACE_MS = 2000;
 
 export interface LiveStats {
   frames: number;
@@ -153,6 +155,7 @@ export function useLiveTerminal(
     setState(() => INITIAL_STATE);
 
     let disposed = false;
+    let dialedAt = 0;
     const stats: LiveStats = { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 };
     let inflater: FrameInflater | null = null;
     const disposeInflater = () => {
@@ -162,6 +165,7 @@ export function useLiveTerminal(
 
     function connect() {
       if (disposed) return;
+      dialedAt = Date.now();
       disposeInflater();
       ownerKnownRef.current = false;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -361,20 +365,58 @@ export function useLiveTerminal(
     connectRef.current = connect;
     connect();
 
-    const tryAutoReconnect = () => {
+    // A suspended page can leave its socket reporting OPEN or CONNECTING while it is dead, so a resume
+    // must redial whatever the browser claims.
+    const tryAutoReconnect = (resumed = false) => {
       // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
       if (redialRef.current) return;
-      const readyState = wsRef.current?.readyState;
-      if (readyState === WebSocket.OPEN || readyState === WebSocket.CONNECTING) return;
+      const ws = wsRef.current;
+      const readyState = ws?.readyState;
+      // A dial that started as this resume began is already the redial it asked for.
+      if (resumed && readyState === WebSocket.CONNECTING && Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
+      if (readyState === WebSocket.OPEN && ws) {
+        if (!resumed) return;
+        // Let the server release this socket's size claim before the redial asks for it. A stalled
+        // close handshake still redials on the deadline.
+        if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+        retryCountRef.current = 0;
+        redialRef.current = ws;
+        setState((prev) => ({ ...prev, retryCount: 0 }));
+        retryTimerRef.current = setTimeout(() => {
+          if (redialRef.current !== ws) return;
+          redialRef.current = null;
+          setState((prev) => ({
+            ...prev,
+            connected: false,
+            isOwner: false,
+            ownerKnown: false,
+            ownerKind: null,
+            reconnecting: true,
+            retryCount: 0,
+          }));
+          connect();
+        }, REDIAL_CLOSE_TIMEOUT_MS);
+        ws.close();
+        return;
+      }
+      if (readyState === WebSocket.CONNECTING && !resumed) return;
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       retryCountRef.current = 0;
+      if (ws && readyState === WebSocket.CONNECTING) {
+        // It never claimed the pane, so nothing has to be released.
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.close();
+      }
       connect();
     };
+    const onResume = () => tryAutoReconnect(true);
     const onVisibility = () => {
-      if (document.visibilityState === "visible") tryAutoReconnect();
+      if (document.visibilityState === "visible") onResume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
-    const stopNetwork = listen(tryAutoReconnect, [window, "online"], [window, "pageshow"]);
+    const stopNetwork = listen(onResume, [window, "online"], [window, "pageshow"]);
 
     return () => {
       disposed = true;

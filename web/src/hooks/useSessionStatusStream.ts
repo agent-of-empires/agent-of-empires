@@ -5,6 +5,7 @@ import type { StatusSoundEvent } from "../lib/statusSounds";
 import { useServerDown } from "../lib/connectionState";
 import { retryDelayMs } from "../lib/wsBackoff";
 import { acpSocketProtocols } from "./acpSession/useAcpConnection";
+import { listen } from "./domEvents";
 import { useLatestRef } from "./useLatestRef";
 import { useSnapshotStore } from "./useSnapshotStore";
 
@@ -17,6 +18,9 @@ export interface SessionStatusStreamHandlers {
 }
 
 const SOUND_EVENTS: readonly string[] = ["waiting", "idle", "error"];
+
+// A resume fires visibilitychange, pageshow and online together; only the first may redial.
+const RESUME_DIAL_GRACE_MS = 2000;
 
 /** Null while the stream is open. */
 export interface StreamOutage {
@@ -48,9 +52,11 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     let stopped = false;
+    let dialedAt = 0;
 
     const connect = () => {
       timer = undefined;
+      dialedAt = Date.now();
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       const socket = new WebSocket(
         `${protocol}://${window.location.host}/api/sessions/status/ws`,
@@ -119,9 +125,18 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       if (timer !== undefined) redial();
     };
 
+    // A socket the browser still reports open can be dead after a suspend, so a resume redials it.
+    const resume = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
+      redial();
+    };
+    const stopResume = listen(resume, [document, "visibilitychange"], [window, "pageshow"], [window, "online"]);
+
     connect();
     return () => {
       stopped = true;
+      stopResume();
       clearTimeout(timer);
       ws?.close();
     };

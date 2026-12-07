@@ -151,6 +151,23 @@ describe("useSessionStatusStream", () => {
     expect(result.current.delayed).toBe(false);
   });
 
+  it("redials a stream the browser never closed once the page is resumed, and only once per resume", () => {
+    const { handlers } = mount();
+    const ws = FakeSocket.all[0]!;
+    act(() => ws.onopen?.());
+    act(() => void vi.advanceTimersByTime(2_001));
+
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(ws.close).toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(2);
+
+    // The pageshow that accompanies the same resume must not close the fresh socket.
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(FakeSocket.all[1]!.close).not.toHaveBeenCalled();
+    expect(handlers.onResync).not.toHaveBeenCalled();
+  });
+
   it("redials at once when the Daemon answers again instead of waiting out the backoff", () => {
     const loaded = Date.now();
     const { result } = mount();
