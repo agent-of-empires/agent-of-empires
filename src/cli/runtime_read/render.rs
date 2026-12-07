@@ -1931,10 +1931,7 @@ mod tests {
         );
         assert!(!without_block.contains("default tool"), "{text}");
 
-        let rows: Vec<serde_json::Value> = render(true)
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("each line is JSON"))
-            .collect();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&render(true)).unwrap();
         assert_eq!(rows[0]["default_tool"], "claude");
         assert!(rows[1].get("default_tool").is_none(), "{:?}", rows[1]);
     }

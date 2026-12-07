@@ -1584,6 +1584,7 @@ mod tests {
             "merge_key": "/srv/alpha",
             "scope": {"kind": "profile"},
             "default_base_branch": null,
+            "default_tool": null,
             "registered": true,
         });
         let mut absent = named.clone();
