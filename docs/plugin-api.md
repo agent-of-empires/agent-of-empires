@@ -80,6 +80,8 @@ These declarations require API 21 and a host that implements them. API 20 hosts 
 
 Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 
+The example gathers every launch extension into one entry, so its minimum is `api_version >= 39`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
+
 ```toml
 capabilities = ["session.integration"]
 
