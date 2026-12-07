@@ -57,6 +57,11 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", FakeWS);
 });
 
+/** jsdom reports the page visible; a resume test drives its own hide and show. */
+function setVisibility(state: "visible" | "hidden") {
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
+}
+
 /** Render the hook and return it with its (optionally opened) socket. */
 function mount(openSocket = true) {
   const hook = renderHook(() => useLiveTerminal("s1", false, "live-ws"));
@@ -324,6 +329,31 @@ describe("reconnect", () => {
       expect(FakeWS.sockets).toHaveLength(2);
       expect(FakeWS.sockets[1]!.readyState).not.toBe(FakeWS.CLOSED);
     } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("redials a resume that follows a hide inside the previous resume's grace", () => {
+    vi.useFakeTimers();
+    try {
+      mount(false);
+      act(() => vi.advanceTimersByTime(2_001));
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      FakeWS.sockets[1]!.open();
+
+      act(() => vi.advanceTimersByTime(500));
+      setVisibility("hidden");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      setVisibility("visible");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+
+      // The second show redials the socket the first resume left open, after its claim is released.
+      expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
+      act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
+      expect(FakeWS.sockets).toHaveLength(3);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }

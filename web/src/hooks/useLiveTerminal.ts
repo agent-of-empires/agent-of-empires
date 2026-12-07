@@ -418,6 +418,8 @@ export function useLiveTerminal(
     };
     const onResume = () => tryAutoReconnect(true);
     const onVisibility = () => {
+      // A new hide gives the next resume its own dial, even inside the previous resume's grace.
+      if (document.visibilityState === "hidden") resumeWindowEnd = 0;
       if (document.visibilityState === "visible") onResume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
