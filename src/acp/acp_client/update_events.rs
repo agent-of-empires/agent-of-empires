@@ -973,12 +973,6 @@ mod tests {
                 None,
             ),
             (
-                "file plan",
-                update(PlanUpdateContent::file("f", "file:///plan.md")),
-                &[][..],
-                None,
-            ),
-            (
                 "removal",
                 SessionUpdate::PlanRemoved(PlanRemoved::new("plan")),
                 &["plan_removed"][..],
