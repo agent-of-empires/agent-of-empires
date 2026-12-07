@@ -220,13 +220,13 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
         command: z
           .string()
           .describe(
-            "Command line to run under `/bin/sh -c`, so pipes, `&&` and globs work.",
+            "Shell line to run under `/bin/sh -c`, so pipes, `&&` and globs work. With `args`, this is instead the program to run, on its own.",
           ),
         args: z
           .array(z.string())
           .optional()
           .describe(
-            "Optional arguments to `command`, each passed as one word. Omit to run `command` as a script.",
+            "Arguments for a program named in `command`, each passed as one word. Requires `command` to be just the program; omit `args` to run `command` as a shell line.",
           ),
       }),
       execute: async ({ command, args }) => {
