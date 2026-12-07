@@ -2,7 +2,7 @@ import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage"
 import type { WizardData } from "./wizardReducer";
 
 // Per-browser view state: what a plain New session held when it closed without launching,
-// so closing it by accident loses nothing. Cleared once a create is accepted.
+// so closing it by accident loses nothing. A create that is accepted leaves only later edits.
 export const SESSION_DRAFT_KEY = "aoe-new-session-draft";
 
 /** Fields a user edits in order, replayed through the reducer so each sets its dirty flag again. */
@@ -69,4 +69,19 @@ export function saveDraft(data: WizardData, edited: Iterable<string>, own: strin
 /** Clears the draft only while it is still `own`, so a newer form's draft, here or in another tab, stays. */
 export function clearDraft(own: string | null): void {
   if (own !== null && safeGetItem(SESSION_DRAFT_KEY) === own) safeRemoveItem(SESSION_DRAFT_KEY);
+}
+
+/** Ends a launched form's draft. Fields edited since `sent` was read were neither sent nor
+ *  saved, so they become the draft; a newer form's draft still wins. */
+export function settleDraft(
+  data: WizardData,
+  sent: WizardData | null,
+  edited: Iterable<string>,
+  own: string | null,
+): string | null {
+  const after = sent ? [...edited].filter((f) => JSON.stringify(data[f]) !== JSON.stringify(sent[f])) : [];
+  const stored = safeGetItem(SESSION_DRAFT_KEY);
+  if (after.length > 0 && (stored === null || stored === own)) return saveDraft(data, after, own);
+  clearDraft(own);
+  return null;
 }

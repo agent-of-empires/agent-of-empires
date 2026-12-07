@@ -63,7 +63,7 @@ Renaming a profile in either Settings surface refreshes the served-profile
 authority before an implicit wizard reads profile settings or projects. Failed
 refreshes keep Launch disabled and offer Retry server profile without discarding edits.
 
-Closing a plain New session without launching keeps what you entered (the First message, project, agent, and any More options you changed, except environment values, extra args and a command override, which can carry secrets) as a draft in this browser; the next plain New session opens with it, and launching clears it. A suggestion's form, or one reopened from a failure, neither uses nor replaces the draft.
+Closing a plain New session without launching keeps what you entered (the First message, project, agent, and any More options you changed, except environment values, extra args and a command override, which can carry secrets) as a draft in this browser; the next plain New session opens with it, and launching clears it. Anything you change while a launch is still running was not sent, so it stays as the draft. The draft's own changes win over the profile's defaults; everything else opens on them. A suggestion's form, or one reopened from a failure, neither uses nor replaces the draft.
 
 A plain New session opens on the project you last launched from this browser, or on Scratch if that session was a scratch one. With nothing to remember it picks your only registered Project, if there is just one; otherwise the Project row reads **Choose a project**, and Launch opens the Project panel instead of creating the session.
 

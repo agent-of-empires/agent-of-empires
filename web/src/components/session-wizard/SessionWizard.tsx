@@ -73,7 +73,7 @@ import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, Switc
 import { MCP_ACCESS_SUMMARY } from "../../lib/mcpAccess";
 import { LaunchFooter } from "./LaunchFooter";
 import { agentsView, applyEdits, initialData, reducer, type WizardData } from "./wizardReducer";
-import { clearDraft, loadDraft, saveDraft } from "./sessionDraft";
+import { loadDraft, saveDraft, settleDraft } from "./sessionDraft";
 import { slugifyBranch } from "./sessionNames";
 import { buildCreateRequest, launchEligible } from "./createRequest";
 import { commandMapsFromSettings, EMPTY_COMMAND_MAPS, type CommandMaps } from "./commandMaps";
@@ -586,10 +586,12 @@ export function SessionWizard({
     },
     [plain],
   );
+  // The form as Launch read it. It stays editable while the create runs.
+  const sentDataRef = useRef<WizardData | null>(null);
   const dropDraft = () => {
     if (!plain || draftDoneRef.current) return;
     draftDoneRef.current = true;
-    clearDraft(ownDraftRef.current);
+    ownDraftRef.current = settleDraft(dataRef.current, sentDataRef.current, editedRef.current, ownDraftRef.current);
   };
   const [resolvingServedProfile, setResolvingServedProfile] = useState(
     !servedProfile && !prefill?.profile && Boolean(onRetryServedProfile),
@@ -1194,6 +1196,7 @@ export function SessionWizard({
         return;
       }
     }
+    sentDataRef.current = { ...state.data, ...overrides };
     await runCreate(body, d.tool, undefined, d);
   };
 

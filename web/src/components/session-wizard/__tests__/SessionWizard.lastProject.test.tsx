@@ -411,6 +411,22 @@ describe("SessionWizard last-project memory", () => {
       expect(localStorage.getItem(DRAFT_KEY)).toBe(newer);
     });
 
+    it("an edit made while the create runs is kept as the draft", async () => {
+      let finish!: (r: unknown) => void;
+      createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
+      const { getByText } = renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "sent" } });
+      fireEvent.click(screen.getByTestId("wizard-more-options"));
+      fireEvent.click(yolo());
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      fireEvent.change(message(), { target: { value: "typed during the wait" } });
+      await act(async () => finish({ ok: true, session: { id: "s1" } }));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ initial_prompt: "sent", yolo_mode: true });
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "typed during the wait"]]);
+    });
+
     it("a create that finishes after its form closed leaves a newer form's draft", async () => {
       let finish!: (r: unknown) => void;
       createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
