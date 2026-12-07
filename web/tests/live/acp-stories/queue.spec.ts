@@ -77,6 +77,57 @@ test("edit a queued follow-up before it fires", async ({ page, spawnServe }) => 
   await expect(page.getByRole("button", { name: /^original queued text$/ })).toHaveCount(0);
 });
 
+test("a follow-up added during Clear all survives reopening the session", async ({ page, spawnServe }) => {
+  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "queue-clear-order");
+  const sessionPath = `/api/sessions/${encodeURIComponent(sessionId)}`;
+  const queueUrl = `${serve.baseUrl}${sessionPath}/queue`;
+  const queuedTexts = async () =>
+    ((await fetch(queueUrl).then((res) => res.json())) as Array<{ text: string }>).map((row) => row.text);
+  const oldTexts = ["old first", "old second"];
+  for (const text of oldTexts) await queue(text);
+  await expect.poll(async () => (await queuedTexts()).sort()).toEqual(oldTexts);
+
+  // Observe fetch at invocation, before the network can reorder the POST and DELETE.
+  const promptPosts = await page.evaluateHandle((promptPath) => {
+    let count = 0;
+    const fetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      if (input === promptPath && init?.method === "POST") count++;
+      return fetch(input, init);
+    };
+    return () => count;
+  }, `${sessionPath}/acp/prompt`);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route(queueUrl, async (route) => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    started.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  const cleared = page.waitForResponse((res) => res.url() === queueUrl && res.request().method() === "DELETE");
+  let postedBeforeClear: number;
+  try {
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await started.promise;
+    await expect(page.getByTestId("queued-strip")).toHaveCount(0);
+    await queue("keep after clear");
+    postedBeforeClear = await promptPosts.evaluate((readCount) => readCount());
+  } finally {
+    release.resolve();
+  }
+  expect((await cleared).status()).toBe(204);
+  expect(postedBeforeClear).toBe(0);
+  await expect.poll(queuedTexts).toEqual(["keep after clear"]);
+
+  await leaveForSettings(page, serve);
+  await page.goto(`${serve.baseUrl}/session/${encodeURIComponent(sessionId)}`);
+  await waitForStructuredView(page);
+  const strip = page.getByTestId("queued-strip");
+  await expect(strip.getByRole("button", { name: "keep after clear", exact: true })).toBeVisible();
+  await expect(strip.getByTestId("queued-strip-header")).toContainText("Queued (1)");
+});
+
 test("a queued follow-up drains while its chat is closed", async ({ page, spawnServe }) => {
   // #3331: never return to the session; `page.goto` reloads, exercising the localStorage rearm path.
   const queuedText = "drained-while-away";

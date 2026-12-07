@@ -5823,6 +5823,14 @@
       "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
     },
     {
+      "id": "acp.story.queue-clear-order",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/queue.spec.ts"],
+      "components": ["web/src/hooks/useAcpSession.ts", "web/src/components/acp/StructuredView.tsx"],
+      "notes": "A follow-up submitted while Clear all is pending stays in the Daemon queue and appears when the session is reopened. Hook tests cover both prompt admission paths and the ordering of older writes. #6602."
+    },
+    {
       "id": "acp.story.queue-recall-arrow",
       "kind": "vitest",
       "risk": "medium",
