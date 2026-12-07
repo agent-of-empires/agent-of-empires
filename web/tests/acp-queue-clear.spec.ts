@@ -135,3 +135,47 @@ test("a refused Clear restores the old rows and reports the failure as the defer
   await expect(page.getByText("Could not clear queued messages. Try again.")).toBeVisible();
   await expect(page.getByRole("button", { name: "first follow-up", exact: true })).toBeVisible();
 });
+
+test("an older admission cannot expose queue editors or recall while Clear waits for a second admission", async ({
+  page,
+}) => {
+  const { composer, started, release } = await openQueue(page);
+  const old = ["first in flight", "second in flight"].map((text) => ({
+    text,
+    posted: Promise.withResolvers<void>(),
+    reply: Promise.withResolvers<void>(),
+  }));
+  await page.route("**/api/sessions/*/acp/prompt", async (route) => {
+    const { text, prompt_id: id } = route.request().postDataJSON() as { text: string; prompt_id: string };
+    const admission = old.find((candidate) => candidate.text === text);
+    if (!admission) return route.fallback();
+    admission.posted.resolve();
+    await admission.reply.promise;
+    await route.fulfill({ status: 202, json: { disposition: "queued", queued_id: id } });
+  });
+  const strip = page.getByTestId("queued-strip");
+  const firstBubble = page.getByText(old[0]!.text, { exact: true });
+  try {
+    for (const admission of old) {
+      await composer.fill(admission.text);
+      await composer.press("Enter");
+      await admission.posted.promise;
+    }
+    await expect(firstBubble).toBeVisible();
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await expect(strip).toHaveCount(0);
+
+    old[0]!.reply.resolve();
+    await expect(firstBubble).toHaveCount(0);
+    await expect(strip).toHaveCount(0);
+    await composer.press("ArrowUp");
+    await expect(composer).toHaveValue("");
+
+    old[1]!.reply.resolve();
+    await started.promise;
+  } finally {
+    for (const admission of old) admission.reply.resolve();
+    release.resolve();
+  }
+  await expect(composer).toBeFocused();
+});

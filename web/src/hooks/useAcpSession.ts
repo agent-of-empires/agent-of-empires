@@ -2,6 +2,7 @@
 // Failed actions surface through `state.lastError` rather than being silently lost.
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useSyncExternalStore, type Dispatch } from "react";
+import { flushSync } from "react-dom";
 import {
   emptyAcpState,
   SANDBOX_LOGIN_REQUIRED_CODE,
@@ -173,6 +174,7 @@ type QueueClearState = "pending" | "unconfirmed";
 interface QueueAdmissionOrder {
   pending: Set<Promise<unknown>>;
   clear?: { state: QueueClearState; allowAdmission: Promise<boolean> };
+  migration?: Promise<boolean | undefined>;
 }
 const queueAdmissionOrder = new Map<string, QueueAdmissionOrder>();
 const queueClearListeners = new Set<() => void>();
@@ -221,15 +223,13 @@ async function beforeClearDeadline<T>(task: Promise<T>): Promise<T | undefined> 
   }
 }
 
-function startQueueClear(sessionId: string, ids: string[]): void {
+function startQueueClear(sessionId: string): void {
   const order = admissionOrder(sessionId);
   if (order.clear) return;
   const earlier = Promise.allSettled(order.pending);
   const ready = Promise.withResolvers<boolean>();
   const clear = { state: "pending" as QueueClearState, allowAdmission: ready.promise };
   order.clear = clear;
-  markQueuedRemoved(sessionId, ids);
-  dispatchQueueAction(sessionId, { kind: "clear_queue" });
   bumpQueueMutations();
   notifyQueueClears();
 
@@ -242,7 +242,10 @@ function startQueueClear(sessionId: string, ids: string[]): void {
   };
   const settle = (result: Awaited<ReturnType<typeof clearServerQueue>>) => {
     if (result === "uncertain") return;
-    if (result === "rejected") {
+    if (result === "cleared") {
+      // Commit queue removal before a reopened view can resume cache migration.
+      flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue" }));
+    } else {
       reportError("Could not clear queued messages. Try again.");
     }
     finish();
@@ -255,8 +258,6 @@ function startQueueClear(sessionId: string, ids: string[]): void {
         finish();
         return;
       }
-      // An earlier admission may have added a row since the optimistic clear.
-      dispatchQueueAction(sessionId, { kind: "clear_queue" });
       const deletion = clearServerQueue(sessionId);
       const result = await beforeClearDeadline(deletion);
       if (result === "cleared" || result === "rejected") {
@@ -348,16 +349,25 @@ async function postQueuedRow(
   return true;
 }
 
-function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<void> {
-  // Pending rows seen during Clear belong to earlier admissions.
-  if (rows.length === 0 || queueAdmissionOrder.get(sessionId)?.clear) return Promise.resolve();
-  return orderQueueAdmission(sessionId, () =>
+function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<boolean | undefined> {
+  if (rows.length === 0) return Promise.resolve(true);
+  const order = admissionOrder(sessionId);
+  if (order.migration) return order.migration;
+  const migration = orderQueueAdmission(sessionId, () =>
     postQueuedInOrder(sessionId, async (entry) => {
       for (const q of rows) {
+        if (order.clear) return false;
         await postQueuedRow(sessionId, entry, { id: q.id, text: q.text, attachments: q.attachments });
       }
+      return true;
     }),
   );
+  order.migration = migration;
+  const settle = () => {
+    order.migration = undefined;
+  };
+  void migration.then(settle, settle);
+  return migration;
 }
 
 async function enqueueServer(
@@ -390,11 +400,6 @@ async function enqueueServer(
     });
     return false;
   });
-}
-
-function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
-  const entry = queuePosts.get(sessionId);
-  if (entry) for (const id of ids) entry.removed.add(id);
 }
 
 function markQueuedEdited(sessionId: string, id: string, text: string): void {
@@ -443,6 +448,10 @@ export function useAcpSession(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear?.state ?? null)),
     () => null,
+  );
+  const visibleState = useMemo(
+    () => (queueClearState ? { ...state, queuedPrompts: [] } : state),
+    [queueClearState, state],
   );
   const archivedAtRef = useLatestRef(archivedAt);
   const snoozedUntilRef = useLatestRef(snoozedUntil);
@@ -669,7 +678,7 @@ export function useAcpSession(
   // poll). The first list per session waits for rows the server never confirmed to be re-sent,
   // once each; a rerun must not cancel that. A confirmed row missing from the server was
   // drained and must not be re-created.
-  const queueMigrationRef = useRef<Map<string, Promise<void>>>(new Map());
+  const queueMigrationRef = useRef(new Map<string, ReturnType<typeof migrateQueue>>());
   useEffect(() => {
     if (!sessionId) return;
     const targets = queueAckTargets.get(sessionId) ?? new Set<Dispatch<Action>>();
@@ -691,10 +700,10 @@ export function useAcpSession(
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- syncs reducer state to the sidebar's store
     if (!sessionId || status !== "open" || !queueListedRef.current) return;
-    setLiveQueueCount(sessionId, state.queuedPrompts.length);
-  }, [sessionId, status, state.queuedPrompts]);
+    setLiveQueueCount(sessionId, visibleState.queuedPrompts.length);
+  }, [sessionId, status, visibleState.queuedPrompts]);
   useEffect(() => {
-    if (!sessionId || status !== "open") return;
+    if (!sessionId || status !== "open" || queueClearState) return;
     let cancelled = false;
     let migration = queueMigrationRef.current.get(sessionId);
     if (!migration) {
@@ -704,10 +713,12 @@ export function useAcpSession(
       );
       queueMigrationRef.current.set(sessionId, migration);
     }
-    const migrated = migration;
     let retry: ReturnType<typeof setTimeout> | undefined;
     void (async () => {
-      await migrated;
+      if (!(await migration)) {
+        if (queueMigrationRef.current.get(sessionId) === migration) queueMigrationRef.current.delete(sessionId);
+        return;
+      }
       for (const delay of [...QUEUE_LIST_RETRY_MS, null]) {
         let rows: ServerQueuedPrompt[] | null;
         let mutations: number;
@@ -721,6 +732,7 @@ export function useAcpSession(
           // An overlapping list can miss a mutation.
         } while (rows !== null && queueMutations !== mutations);
         if (rows !== null) {
+          if (queueAdmissionOrder.get(sessionId)?.clear) return;
           queueListedRef.current = true;
           dispatch({ kind: "hydrate_server_queue", rows });
           return;
@@ -744,7 +756,7 @@ export function useAcpSession(
     (id: string) => {
       dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
-      markQueuedRemoved(sessionId, [id]);
+      queuePosts.get(sessionId)?.removed.add(id);
       bumpQueueMutations();
       trackQueueWrite(sessionId, removeServerQueuedPrompt(sessionId, id));
     },
@@ -763,12 +775,8 @@ export function useAcpSession(
   );
 
   const clearQueue = useCallback(() => {
-    if (sessionId)
-      startQueueClear(
-        sessionId,
-        queuedPromptsRef.current.map((q) => q.id),
-      );
-  }, [sessionId, queuedPromptsRef]);
+    if (sessionId) startQueueClear(sessionId);
+  }, [sessionId]);
 
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.
   const cancelPrompt = useCallback(async () => {
@@ -862,7 +870,7 @@ export function useAcpSession(
   );
 
   return {
-    state,
+    state: visibleState,
     queueClearState,
     ...connection,
     maxRetries: ACP_MAX_RETRIES,
