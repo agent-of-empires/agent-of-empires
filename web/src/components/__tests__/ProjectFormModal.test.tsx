@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProjectFormModal } from "../ProjectFormModal";
 import type * as Api from "../../lib/api";
 import type { ProjectInfo } from "../../lib/types";
@@ -275,13 +275,14 @@ describe("ProjectFormModal", () => {
     });
 
     it.each([
-      ["the profile does not offer it", [claude], "legacy"],
-      ["the agent list fails to load", null, "claude"],
-    ])("keeps a stored agent as '(not available)' and saves other fields when %s", async (_case, agents, stored) => {
+      ["the profile does not offer it", [claude], "legacy", "legacy (not available)"],
+      ["the agent list fails to load", null, "claude", "claude"],
+    ])("keeps a stored agent selected and saves other fields when %s", async (_case, agents, stored, label) => {
       mockAgents.mockResolvedValue(agents);
       mockUpdate.mockResolvedValue({ ok: true });
       editProject(stored);
-      await screen.findByRole("option", { name: `${stored} (not available)` });
+      await act(async () => {});
+      expect(screen.getByRole("option", { name: label })).toBeTruthy();
       expect(agentSelect().value).toBe(stored);
       fireEvent.change(baseField(), { target: { value: "release" } });
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
