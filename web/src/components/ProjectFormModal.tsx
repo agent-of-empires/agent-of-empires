@@ -44,7 +44,8 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   const [pluginDraft, setPluginDraft] = useState<PluginSettingsDraft>({});
   const initialDefaultTool = initial?.overrides?.default_tool ?? "";
   const [defaultTool, setDefaultTool] = useState(initialDefaultTool);
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [agents, setAgents] = useState<AgentInfo[] | null>(null);
+  const defaultToolChanged = defaultTool !== initialDefaultTool;
   const defaultToolId = useId();
 
   useEffect(() => {
@@ -70,7 +71,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         worktreeOverride !== initialWorktreeChoice ||
         smartRenameOverride !== initialSmartRenameChoice ||
         sandboxOverride !== initialSandboxChoice ||
-        defaultTool !== initialDefaultTool ||
+        defaultToolChanged ||
         Object.keys(pluginDraft).length > 0;
       const toPatchValue = (c: OverrideChoice): boolean | null => (c === "inherit" ? null : c === "on");
       const result = await updateProject(initial.path, projectTarget(initial.scope, profile), {
@@ -81,7 +82,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
                 worktree_enabled: toPatchValue(worktreeOverride),
                 smart_rename: toPatchValue(smartRenameOverride),
                 sandbox_enabled: toPatchValue(sandboxOverride),
-                ...(defaultTool !== initialDefaultTool ? { default_tool: defaultTool || null } : {}),
+                ...(defaultToolChanged ? { default_tool: defaultTool || null } : {}),
                 ...(Object.keys(pluginDraft).length > 0 ? { plugin_settings: pluginDraft } : {}),
               },
             }
@@ -252,13 +253,15 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         className={`${INPUT} mb-4`}
       >
         <option value="">Use profile default</option>
-        {agents.map((a) => (
+        {agents?.map((a) => (
           <option key={a.name} value={a.name}>
             {a.display_name}
           </option>
         ))}
-        {initialDefaultTool && !agents.some((a) => a.name === initialDefaultTool) && (
-          <option value={initialDefaultTool}>{initialDefaultTool} (not available)</option>
+        {initialDefaultTool && !agents?.some((a) => a.name === initialDefaultTool) && (
+          <option value={initialDefaultTool}>
+            {agents ? `${initialDefaultTool} (not available)` : initialDefaultTool}
+          </option>
         )}
       </select>
 

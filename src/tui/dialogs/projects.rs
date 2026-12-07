@@ -947,6 +947,16 @@ mod tests {
         assert_eq!(dialog.add_focused, 7);
     }
 
+    fn saved_default_tool(name: &str) -> Option<String> {
+        crate::session::projects::load_merged("test")
+            .expect("load projects")
+            .into_iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("{name} should be saved"))
+            .overrides
+            .default_tool
+    }
+
     fn drawn(dialog: &mut ProjectsDialog) -> String {
         use crate::tui::dialogs::test_render::{draw, text};
         text(&draw(100, 40, |f, theme| dialog.render(f, f.area(), theme)))
@@ -1005,16 +1015,7 @@ mod tests {
             }
             dialog.handle_key(key(KeyCode::Enter), None);
 
-            let saved = crate::session::projects::load_merged("test").expect("load projects");
-            let project = saved
-                .iter()
-                .find(|p| p.name == name)
-                .unwrap_or_else(|| panic!("{name} should be saved"));
-            assert_eq!(
-                project.overrides.default_tool.as_deref(),
-                expected,
-                "{name}"
-            );
+            assert_eq!(saved_default_tool(name).as_deref(), expected, "{name}");
         }
     }
 
@@ -1041,12 +1042,7 @@ mod tests {
         }
 
         dialog.handle_key(key(KeyCode::Enter), None);
-        let saved = crate::session::projects::load_merged("test").expect("load projects");
-        let project = saved
-            .iter()
-            .find(|p| p.name == "no-tools")
-            .expect("project should be saved");
-        assert_eq!(project.overrides.default_tool, None);
+        assert_eq!(saved_default_tool("no-tools"), None);
     }
 
     #[test]

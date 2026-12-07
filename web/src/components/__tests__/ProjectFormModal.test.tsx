@@ -271,6 +271,7 @@ describe("ProjectFormModal", () => {
         "Mine",
       ]);
       expect(screen.getByRole("option", { name: "Use profile default" })).toBeTruthy();
+      expect(mockAgents).toHaveBeenCalledWith("served");
     });
 
     it.each([
