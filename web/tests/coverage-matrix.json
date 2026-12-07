@@ -7004,6 +7004,23 @@
       "notes": "On a phone, the bottom row's 48px Type in terminal button (Reply in terminal while the Agent waits, with no highlight) opens the keyboard inside the tap, and keys go straight into the agent's own prompt; nothing in the row mirrors them. While the keyboard is up the button steps aside for 'Typing in terminal' and a Hide keyboard button. It never opens the keyboard by itself. It and the key row are there, disabled, before the socket opens, so tmux's first size leaves room for both. A Compose button beside it opens the compose sheet (see terminal.compose-and-keys); it isn't offered at a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, judged from the frame alone, so a command echoed at the cursor that ends like a prompt ('echo password:') hides it too until the line changes. The hidden inputs drop what was typed when a prompt starts or ends. An arrow joystick, when given, goes last in the row. With no key row below it (an empty key list), the row keeps the key row's gap above the screen edge plus the home-indicator inset. #6433, #6470, #6446, #6561."
     },
     {
+      "id": "terminal.free-text-enter",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": [
+        "tests/free-text-enter.spec.ts",
+        "src/lib/__tests__/freeTextOption.test.ts",
+        "src/components/__tests__/MobileTerminalToolbar.test.tsx"
+      ],
+      "components": [
+        "web/src/lib/freeTextOption.ts",
+        "web/src/components/MobileTerminalToolbar.tsx",
+        "web/src/components/LiveTerminalView.tsx",
+        "web/src/lib/agentProfile.ts"
+      ],
+      "notes": "On a phone, while an Agent waits and the keyboard is closed, the key row's Enter on the lowest highlighted option sends Enter and focuses the terminal input in the same tap, so the keyboard opens, when that option is one of the Agent profile's free_text_options by the rule in docs/plugin-api.md (wrapped rows joined, marker, number and trailing spaces dropped, starts with a label, case included). A fixed option, a Session that isn't waiting, or a profile without the field leaves Enter as before. #6437, #6561."
+    },
+    {
       "id": "terminal.key-bar-visibility",
       "kind": "mocked-playwright",
       "risk": "low",

@@ -32,6 +32,7 @@ function renderToolbar(
     secretPrompt?: boolean;
     disabled?: boolean;
     hasDraft?: boolean;
+    enterOpensKeyboard?: () => boolean;
   } = {},
 ) {
   const sendData = vi.fn<(data: string) => boolean>(() => true);
@@ -53,6 +54,7 @@ function renderToolbar(
       ctrlActive={false}
       onCtrlToggle={onCtrlToggle}
       onCtrlClear={vi.fn()}
+      enterOpensKeyboard={opts.enterOpensKeyboard}
       disabled={disabled}
     />
   );
@@ -389,5 +391,25 @@ describe("MobileTerminalToolbar before the socket opens", () => {
       expect(toolbar.sendData.mock.calls.length, label).toBe(sends);
       toolbar.unmount();
     }
+  });
+});
+
+describe("MobileTerminalToolbar Enter on a free-text choice", () => {
+  it.each([
+    { case: "a free-text choice, keyboard closed", keyboardOpen: false, answer: true, focused: true, asked: true },
+    { case: "a fixed choice, keyboard closed", keyboardOpen: false, answer: false, focused: false, asked: true },
+    { case: "keyboard already open", keyboardOpen: true, answer: true, focused: true, asked: false },
+  ])("focuses the input inside the tap only on a match: $case", ({ keyboardOpen, answer, focused, asked }) => {
+    const input = document.createElement("textarea");
+    document.body.append(input);
+    if (keyboardOpen) input.focus();
+    const check = vi.fn(() => answer);
+    const { sendData } = renderToolbar({ keys: ["enter"], inputEl: input, keyboardOpen, enterOpensKeyboard: check });
+    // fireEvent.click returns once the handler has run, so focus read here moved inside the tap.
+    fireEvent.click(screen.getByRole("button", { name: "Enter" }));
+    expect(sendData).toHaveBeenCalledWith("\r");
+    expect(document.activeElement === input, "focused in the tap").toBe(focused);
+    expect(check.mock.calls.length > 0, "asked").toBe(asked);
+    input.remove();
   });
 });

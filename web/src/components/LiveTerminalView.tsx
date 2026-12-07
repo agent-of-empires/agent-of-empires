@@ -22,6 +22,9 @@ import {
   resetHiddenInput,
 } from "../lib/mobileKeyboardProxy";
 import { isSecretPromptAt } from "../lib/secretPrompt";
+import { stripAnsi } from "../lib/ansi";
+import { usableAgentProfile } from "../lib/agentProfile";
+import { highlightsFreeTextOption } from "../lib/freeTextOption";
 import { cursorLineIndex } from "../lib/liveMouse";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
@@ -190,6 +193,16 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       ? isSecretPromptAt(frameRows, frame.wrapped, cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y))
       : secretPrompt;
   if (atSecretPrompt !== secretPrompt) setSecretPrompt(atSecretPrompt);
+  // Only an Agent waiting on one of its option prompts; read inside Enter's tap, from the screen as drawn.
+  const freeText =
+    surface === "agent" && session.status === "Waiting"
+      ? usableAgentProfile(session.agent_profile).free_text_options
+      : null;
+  const enterOpensKeyboard = useCallback(() => {
+    if (!freeText || !frame) return false;
+    const rows = frame.lines ?? frameLines(frame.content);
+    return highlightsFreeTextOption(rows.slice(-frame.rows).map(stripAnsi), freeText);
+  }, [freeText, frame]);
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
   useLayoutEffect(() => {
@@ -729,6 +742,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           ctrlActive={ctrlActive}
           onCtrlToggle={() => setCtrlActive((v) => !v)}
           onCtrlClear={clearCtrl}
+          enterOpensKeyboard={enterOpensKeyboard}
           rowRef={setKeyRowEl}
         />
       )}
