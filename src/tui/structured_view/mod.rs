@@ -1453,19 +1453,24 @@ fn pending_url_resolution(
         );
         return None;
     }
-    url_resolution(state, toast_deadline, value, url)
+    url_resolution(state, toast_deadline, nonce, value, url)
 }
 
 /// The answer to a URL picker row. Open only follows a successful open, so
 /// a failed open toasts and returns `None`, leaving the elicitation pending.
+/// A link already launched for `nonce` is not launched again on a retry.
 fn url_resolution(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
+    nonce: &str,
     value: &str,
     url: &str,
 ) -> Option<ElicitationResolution> {
     if value != URL_OPEN {
         return Some(ElicitationResolution::Decline);
+    }
+    if state.opened_link_nonce.as_deref() == Some(nonce) {
+        return Some(ElicitationResolution::Open);
     }
     let opened = if crate::acp::elicitations::is_http_url(url) {
         crate::util::open_url::open_url(url)
@@ -1476,7 +1481,10 @@ fn url_resolution(
         ))
     };
     match opened {
-        Ok(()) => Some(ElicitationResolution::Open),
+        Ok(()) => {
+            state.opened_link_nonce = Some(nonce.to_string());
+            Some(ElicitationResolution::Open)
+        }
         Err(e) => {
             set_toast(
                 state,
@@ -2896,16 +2904,22 @@ mod tests {
         assert_eq!(url, "https://example.com/auth?x=1");
         let url = url.clone();
 
-        let accept = url_resolution(&mut state, &mut deadline, URL_OPEN, &url);
+        let accept = url_resolution(&mut state, &mut deadline, "n-1", URL_OPEN, &url);
         assert!(matches!(accept, Some(ElicitationResolution::Open)));
         assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{url}\n"));
 
-        let decline = url_resolution(&mut state, &mut deadline, "decline", &url);
+        let decline = url_resolution(&mut state, &mut deadline, "n-1", "decline", &url);
         assert!(matches!(decline, Some(ElicitationResolution::Decline)));
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
 
         // A non-http link is refused before any opener runs.
-        let refused = url_resolution(&mut state, &mut deadline, URL_OPEN, "file:///etc/passwd");
+        let refused = url_resolution(
+            &mut state,
+            &mut deadline,
+            "n-2",
+            URL_OPEN,
+            "file:///etc/passwd",
+        );
         assert!(refused.is_none());
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
         std::env::remove_var("AOE_OPEN_URL_TO");
@@ -2923,7 +2937,13 @@ mod tests {
             .transcript
             .pending_elicitations
             .push(pending_url("n-1"));
-        let resolution = url_resolution(&mut state, &mut deadline, URL_OPEN, "https://example.com");
+        let resolution = url_resolution(
+            &mut state,
+            &mut deadline,
+            "n-1",
+            URL_OPEN,
+            "https://example.com",
+        );
         std::env::remove_var("AOE_OPEN_URL_TO");
         assert!(resolution.is_none());
         assert_eq!(state.transcript.pending_elicitations.len(), 1);
@@ -3014,7 +3034,6 @@ mod tests {
         }
     }
 
-    /// Enter on the picker's Open row.
     /// Spends tokio's per-poll budget without yielding, so a ready `recv()`
     /// polled once reports pending, as it can mid-burst.
     async fn exhaust_coop_budget() {
@@ -3027,6 +3046,7 @@ mod tests {
         }
     }
 
+    /// Enter on the picker's Open row.
     async fn press_open(state: &mut StructuredViewState) {
         accept_choice(state, &mut None).await;
     }
@@ -3063,6 +3083,25 @@ mod tests {
         open_url_picker(&mut state);
         press_open(&mut state).await;
         assert_eq!(hook.opened(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn url_open_retry_after_a_failed_post_does_not_relaunch_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = OpenHook::new(&dir);
+        let mut state = offline_state();
+        apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
+        open_url_picker(&mut state);
+        press_open(&mut state).await;
+        assert_eq!(hook.opened(), 1);
+        assert!(state.choice.is_none(), "the picker closed before the POST");
+        assert_eq!(state.transcript.pending_elicitations.len(), 1);
+
+        start_elicitation_answer(&mut state, &mut None);
+        assert!(state.choice.is_some());
+        press_open(&mut state).await;
+        assert_eq!(hook.opened(), 1, "the retry only repeats the POST");
     }
 
     #[tokio::test]

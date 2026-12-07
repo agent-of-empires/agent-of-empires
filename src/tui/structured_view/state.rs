@@ -123,6 +123,8 @@ pub struct StructuredViewState {
     pub mouse_targets: std::cell::RefCell<MouseTargets>,
     /// Set by render: the open URL picker could not show its whole link.
     pub link_clipped: std::cell::Cell<bool>,
+    /// Nonce whose URL elicitation link was already launched.
+    pub opened_link_nonce: Option<String>,
     /// The button under the pointer. Visual only; never moves keyboard focus.
     pub hover: HoverState,
     /// Floating single-choice picker: the permission-mode picker (Shift+Tab), or
@@ -489,6 +491,7 @@ impl StructuredViewState {
             layout: None,
             mouse_targets: Default::default(),
             link_clipped: Default::default(),
+            opened_link_nonce: None,
             hover: HoverState::default(),
             choice: None,
             auto_presented_elicitation: None,
