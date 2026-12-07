@@ -589,7 +589,8 @@ export function SessionWizard({
   // The form as Launch read it. It stays editable while the create runs.
   const sentDataRef = useRef<WizardData | null>(null);
   const dropDraft = () => {
-    if (!plain || draftDoneRef.current) return;
+    // An adopted create is an earlier form's: this form sent nothing, so its draft stays.
+    if (!plain || draftDoneRef.current || !sentDataRef.current) return;
     draftDoneRef.current = true;
     ownDraftRef.current = settleDraft(dataRef.current, sentDataRef.current, editedRef.current, ownDraftRef.current);
   };

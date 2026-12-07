@@ -1255,6 +1255,21 @@ describe("SessionWizard unknown create outcome", () => {
     expect(payload(createSession.mock.calls.length - 1).idempotency_key).toBe(key);
   });
 
+  it("an adopted create that succeeds leaves the open form's draft", async () => {
+    const { key } = await launchInBackgroundAndClose();
+    const draft = JSON.stringify([["initialPrompt", "newer"]]);
+    localStorage.setItem("aoe-new-session-draft", draft);
+    const onCreated = vi.fn();
+    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={onCreated} />);
+    await waitFor(() => expect(screen.getByText(/may still be created/)).toBeTruthy());
+
+    createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
+    await launch();
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith({ id: "s1" }));
+    expect(payload(createSession.mock.calls.length - 1).idempotency_key).toBe(key);
+    expect(localStorage.getItem("aoe-new-session-draft")).toBe(draft);
+  });
+
   it("the app-level owner reconciles a closed wizard's create once the server answers", async () => {
     const onCreatedByOwner = vi.fn();
     startPendingCreates({ onCreated: onCreatedByOwner, onFailed: vi.fn(), onUnknown: vi.fn() });
