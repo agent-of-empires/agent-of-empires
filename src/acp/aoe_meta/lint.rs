@@ -141,6 +141,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     EnvelopeError::BadLeaseTtl(_) => "bad_lease_ttl",
                     EnvelopeError::BlankId(_) => "blank_id",
                     EnvelopeError::BadLifecycleTtl(..) => "bad_lifecycle_ttl",
+                    EnvelopeError::OutcomeOnStart(_) => "outcome_on_start",
                     EnvelopeError::BadProgress => "bad_progress",
                     EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
                     EnvelopeError::EphemeralLifecycle => "ephemeral_lifecycle",
@@ -267,7 +268,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
 mod tests {
     use super::*;
 
-    const HELLO: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":2}}}}}"#;
+    const HELLO: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}}}"#;
 
     fn update_of(kind: &str, meta: &str) -> String {
         format!(
@@ -299,7 +300,7 @@ mod tests {
 
     #[test]
     fn lint_cases() {
-        let ok_lease = update(r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":100}}"#);
+        let ok_lease = update(r#"{"v":3,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":100}}"#);
         // (name, stream, require_hello, expected finding codes)
         let cases: Vec<(&str, Vec<String>, bool, Vec<&str>)> = vec![
             ("clean", vec![HELLO.into(), ok_lease.clone()], true, vec![]),
@@ -330,26 +331,26 @@ mod tests {
             ),
             (
                 "missing key",
-                vec![update(r#"{"v":2}"#)],
+                vec![update(r#"{"v":3}"#)],
                 false,
                 vec!["bad_envelope"],
             ),
             (
                 "empty key",
-                vec![update(r#"{"v":2,"key":""}"#)],
+                vec![update(r#"{"v":3,"key":""}"#)],
                 false,
                 vec!["empty_key"],
             ),
             (
                 "future version",
-                vec![update(r#"{"v":3,"key":"a"}"#)],
+                vec![update(r#"{"v":9,"key":"a"}"#)],
                 false,
                 vec!["unsupported_version"],
             ),
             (
                 "acquire without ttl",
                 vec![update(
-                    r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy"}}"#,
+                    r#"{"v":3,"key":"a","lease":{"id":"l","kind":"busy"}}"#,
                 )],
                 false,
                 vec!["bad_lease_ttl"],
@@ -357,7 +358,7 @@ mod tests {
             (
                 "renew unknown lease",
                 vec![update(
-                    r#"{"v":2,"key":"a","lease":{"id":"l","kind":"task","op":"renew","ttl_ms":5}}"#,
+                    r#"{"v":3,"key":"a","lease":{"id":"l","kind":"task","op":"renew","ttl_ms":5}}"#,
                 )],
                 false,
                 vec!["lease_unknown"],
@@ -365,8 +366,8 @@ mod tests {
             (
                 "same key same payload",
                 vec![
-                    update(r#"{"v":2,"key":"a","ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"a","ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"a","ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"a","ephemeral":true}"#),
                 ],
                 false,
                 vec![],
@@ -374,8 +375,8 @@ mod tests {
             (
                 "same key other payload",
                 vec![
-                    update(r#"{"v":2,"key":"a","ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"a","ephemeral":false}"#),
+                    update(r#"{"v":3,"key":"a","ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"a","ephemeral":false}"#),
                 ],
                 false,
                 vec!["key_conflict"],
@@ -383,10 +384,10 @@ mod tests {
             (
                 "key reused for a different update after a new session",
                 vec![
-                    tool_call("t1", r#"{"v":2,"key":"k"}"#),
+                    tool_call("t1", r#"{"v":3,"key":"k"}"#),
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
                     r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", tool_call("t2", r#"{"v":2,"key":"k"}"#)),
+                    in_session("s2", tool_call("t2", r#"{"v":3,"key":"k"}"#)),
                 ],
                 false,
                 vec![],
@@ -395,10 +396,10 @@ mod tests {
                 "a late old-session frame is not checked in the new key space",
                 vec![
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", tool_call("t1", r#"{"v":2,"key":"k"}"#)),
+                    in_session("s1", tool_call("t1", r#"{"v":3,"key":"k"}"#)),
                     r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", tool_call("t2", r#"{"v":2,"key":"k"}"#)),
-                    in_session("s1", tool_call("t3", r#"{"v":2,"key":"k"}"#)),
+                    in_session("s2", tool_call("t2", r#"{"v":3,"key":"k"}"#)),
+                    in_session("s1", tool_call("t3", r#"{"v":3,"key":"k"}"#)),
                 ],
                 false,
                 vec![],
@@ -410,9 +411,9 @@ mod tests {
                     r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
                     in_session(
                         "s2",
-                        update(r#"{"v":2,"key":"t","after_adapter_sequence":1,"ephemeral":true}"#),
+                        update(r#"{"v":3,"key":"t","after_adapter_sequence":1,"ephemeral":true}"#),
                     ),
-                    in_session("s1", update(r#"{"v":2,"key":"late"}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"late"}"#)),
                 ],
                 false,
                 vec![],
@@ -421,9 +422,9 @@ mod tests {
                 "key reused for a different update in the same session",
                 vec![
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", tool_call("t1", r#"{"v":2,"key":"k"}"#)),
+                    in_session("s1", tool_call("t1", r#"{"v":3,"key":"k"}"#)),
                     r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", tool_call("t2", r#"{"v":2,"key":"k"}"#)),
+                    in_session("s1", tool_call("t2", r#"{"v":3,"key":"k"}"#)),
                 ],
                 false,
                 vec!["key_conflict"],
@@ -431,8 +432,8 @@ mod tests {
             (
                 "an invalid anchored frame is not an adapter frame",
                 vec![
-                    update(r#"{"v":2,"key":"","after_adapter_sequence":1}"#),
-                    update(r#"{"v":2,"key":"t","after_adapter_sequence":1,"ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"","after_adapter_sequence":1}"#),
+                    update(r#"{"v":3,"key":"t","after_adapter_sequence":1,"ephemeral":true}"#),
                 ],
                 false,
                 vec!["empty_key", "sequence_beyond_stream"],
@@ -440,8 +441,8 @@ mod tests {
             (
                 "same envelope on a different tool call",
                 vec![
-                    tool_call("t1", r#"{"v":2,"key":"k"}"#),
-                    tool_call("t2", r#"{"v":2,"key":"k"}"#),
+                    tool_call("t1", r#"{"v":3,"key":"k"}"#),
+                    tool_call("t2", r#"{"v":3,"key":"k"}"#),
                 ],
                 false,
                 vec!["key_conflict"],
@@ -449,8 +450,8 @@ mod tests {
             (
                 "identical retransmission of a tool call",
                 vec![
-                    tool_call("t1", r#"{"v":2,"key":"k"}"#),
-                    tool_call("t1", r#"{"v":2,"key":"k"}"#),
+                    tool_call("t1", r#"{"v":3,"key":"k"}"#),
+                    tool_call("t1", r#"{"v":3,"key":"k"}"#),
                 ],
                 false,
                 vec![],
@@ -458,8 +459,8 @@ mod tests {
             (
                 "anchor past the end",
                 vec![
-                    update(r#"{"v":2,"key":"a","after_adapter_sequence":2,"ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"b"}"#),
+                    update(r#"{"v":3,"key":"a","after_adapter_sequence":2,"ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"b"}"#),
                 ],
                 false,
                 vec!["sequence_beyond_stream"],
@@ -467,9 +468,9 @@ mod tests {
             (
                 "a retransmitted adapter frame still takes its number",
                 vec![
-                    update(r#"{"v":2,"key":"k","ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"k","ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"t","after_adapter_sequence":2,"ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"k","ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"k","ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"t","after_adapter_sequence":2,"ephemeral":true}"#),
                 ],
                 false,
                 vec![],
@@ -477,8 +478,8 @@ mod tests {
             (
                 "anchor reached",
                 vec![
-                    update(r#"{"v":2,"key":"a","after_adapter_sequence":1,"ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"b"}"#),
+                    update(r#"{"v":3,"key":"a","after_adapter_sequence":1,"ephemeral":true}"#),
+                    update(r#"{"v":3,"key":"b"}"#),
                 ],
                 false,
                 vec![],
@@ -488,12 +489,12 @@ mod tests {
         let flood: Vec<String> = (0..=super::super::ordering::MAX_HELD)
             .map(|n| {
                 update(&format!(
-                    r#"{{"v":2,"key":"h{n}","after_adapter_sequence":2,"ephemeral":true}}"#
+                    r#"{{"v":3,"key":"h{n}","after_adapter_sequence":2,"ephemeral":true}}"#
                 ))
             })
             .chain([
-                update(r#"{"v":2,"key":"p1"}"#),
-                update(r#"{"v":2,"key":"p2"}"#),
+                update(r#"{"v":3,"key":"p1"}"#),
+                update(r#"{"v":3,"key":"p2"}"#),
             ])
             .collect();
         let mut cases = cases;
@@ -507,9 +508,9 @@ mod tests {
             (
                 "replayed release is dropped like at runtime",
                 vec![
-                    update(r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"r","lease":{"id":"l","kind":"busy","op":"release"}}"#),
-                    update(r#"{"v":2,"key":"r","lease":{"id":"l","kind":"busy","op":"release"}}"#),
+                    update(r#"{"v":3,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#),
+                    update(r#"{"v":3,"key":"r","lease":{"id":"l","kind":"busy","op":"release"}}"#),
+                    update(r#"{"v":3,"key":"r","lease":{"id":"l","kind":"busy","op":"release"}}"#),
                 ],
                 false,
                 vec![],
@@ -517,9 +518,9 @@ mod tests {
             (
                 "anchored renewal that precedes its acquire on the wire",
                 vec![
-                    update(r#"{"v":2,"key":"r","after_adapter_sequence":2,"lease":{"id":"l","kind":"busy","op":"renew","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"x"}"#),
-                    update(r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#),
+                    update(r#"{"v":3,"key":"r","after_adapter_sequence":2,"lease":{"id":"l","kind":"busy","op":"renew","ttl_ms":5}}"#),
+                    update(r#"{"v":3,"key":"x"}"#),
+                    update(r#"{"v":3,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#),
                 ],
                 false,
                 vec![],
@@ -527,33 +528,33 @@ mod tests {
             ("too many frames wait on an anchor", flood, false, vec!["hold_overflow"]),
             (
                 "plan proposal off a tool call",
-                vec![update(r#"{"v":2,"key":"a","plan_proposal":{"markdown":"- a"}}"#)],
+                vec![update(r#"{"v":3,"key":"a","plan_proposal":{"markdown":"- a"}}"#)],
                 false,
                 vec!["primitive_on_wrong_update"],
             ),
             (
                 "lifecycle primitives on a plain update",
                 vec![
-                    update(r#"{"v":2,"key":"a","background_task":{"id":"b","state":"started","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5,"progress":{"completed":1,"total":2}}}"#),
-                    update(r#"{"v":2,"key":"c","wakeup":{"at":"2026-01-01T00:00:00Z"},"monitor":{}}"#),
-                    update(r#"{"v":2,"key":"d","background_task":{"id":"b","state":"ended"}}"#),
-                    update(r#"{"v":2,"key":"e","workflow_run":{"id":"w","state":"ended"}}"#),
+                    update(r#"{"v":3,"key":"a","background_task":{"id":"b","state":"started","ttl_ms":5}}"#),
+                    update(r#"{"v":3,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5,"progress":{"completed":1,"total":2}}}"#),
+                    update(r#"{"v":3,"key":"c","wakeup":{"at":"2026-01-01T00:00:00Z"},"monitor":{}}"#),
+                    update(r#"{"v":3,"key":"d","background_task":{"id":"b","state":"ended","status":"failed","exit_code":2}}"#),
+                    update(r#"{"v":3,"key":"e","workflow_run":{"id":"w","state":"ended"}}"#),
                 ],
                 false,
                 vec![],
             ),
             (
                 "ended without a start",
-                vec![update(r#"{"v":2,"key":"a","background_task":{"id":"b","state":"ended"}}"#)],
+                vec![update(r#"{"v":3,"key":"a","background_task":{"id":"b","state":"ended"}}"#)],
                 false,
                 vec!["lifecycle_unknown"],
             ),
             (
                 "a task end does not close a run of the same id",
                 vec![
-                    update(r#"{"v":2,"key":"a","workflow_run":{"id":"x","state":"started","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"b","background_task":{"id":"x","state":"ended"}}"#),
+                    update(r#"{"v":3,"key":"a","workflow_run":{"id":"x","state":"started","ttl_ms":5}}"#),
+                    update(r#"{"v":3,"key":"b","background_task":{"id":"x","state":"ended"}}"#),
                 ],
                 false,
                 vec!["lifecycle_unknown"],
@@ -561,9 +562,9 @@ mod tests {
             (
                 "ended after its end",
                 vec![
-                    update(r#"{"v":2,"key":"a","background_task":{"id":"b","state":"started","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"b","background_task":{"id":"b","state":"ended"}}"#),
-                    update(r#"{"v":2,"key":"c","background_task":{"id":"b","state":"ended"}}"#),
+                    update(r#"{"v":3,"key":"a","background_task":{"id":"b","state":"started","ttl_ms":5}}"#),
+                    update(r#"{"v":3,"key":"b","background_task":{"id":"b","state":"ended"}}"#),
+                    update(r#"{"v":3,"key":"c","background_task":{"id":"b","state":"ended"}}"#),
                 ],
                 false,
                 vec!["lifecycle_unknown"],
@@ -571,22 +572,24 @@ mod tests {
             (
                 "invalid lifecycle envelopes",
                 vec![
-                    update(r#"{"v":2,"key":"a","background_task":{"id":" ","state":"ended"}}"#),
-                    update(r#"{"v":2,"key":"b","background_task":{"id":"b","state":"started"}}"#),
-                    update(r#"{"v":2,"key":"c","workflow_run":{"id":"w","state":"started","ttl_ms":5,"progress":{"completed":3,"total":2}}}"#),
-                    update(r#"{"v":2,"key":"d","wakeup":{"at":"soon"}}"#),
-                    update(r#"{"v":2,"key":"e","ephemeral":true,"monitor":{}}"#),
+                    update(r#"{"v":3,"key":"a","background_task":{"id":" ","state":"ended"}}"#),
+                    update(r#"{"v":3,"key":"b","background_task":{"id":"b","state":"started"}}"#),
+                    update(r#"{"v":3,"key":"c","workflow_run":{"id":"w","state":"started","ttl_ms":5,"progress":{"completed":3,"total":2}}}"#),
+                    update(r#"{"v":3,"key":"d","wakeup":{"at":"soon"}}"#),
+                    update(r#"{"v":3,"key":"e","ephemeral":true,"monitor":{}}"#),
+                    update(r#"{"v":3,"key":"f","background_task":{"id":"f","state":"started","ttl_ms":5,"exit_code":1}}"#),
+                    update(r#"{"v":3,"key":"g","background_task":{"id":"g","state":"ended","status":"running"}}"#),
                 ],
                 false,
-                vec!["blank_id", "bad_lifecycle_ttl", "bad_progress", "bad_wakeup_at", "ephemeral_lifecycle"],
+                vec!["blank_id", "bad_lifecycle_ttl", "bad_progress", "bad_wakeup_at", "ephemeral_lifecycle", "outcome_on_start", "bad_envelope"],
             ),
             (
                 "a run started in one session is not open in the next",
                 vec![
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
                     r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", update(r#"{"v":2,"key":"b","workflow_run":{"id":"w","state":"ended"}}"#)),
+                    in_session("s2", update(r#"{"v":3,"key":"b","workflow_run":{"id":"w","state":"ended"}}"#)),
                 ],
                 false,
                 vec!["lifecycle_unknown"],
@@ -595,9 +598,9 @@ mod tests {
                 "a lease held in one session is not held in the next",
                 vec![
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#)),
                     r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", update(r#"{"v":2,"key":"b","lease":{"id":"l","kind":"busy","op":"renew","ttl_ms":5}}"#)),
+                    in_session("s2", update(r#"{"v":3,"key":"b","lease":{"id":"l","kind":"busy","op":"renew","ttl_ms":5}}"#)),
                 ],
                 false,
                 vec!["lease_unknown"],
@@ -606,10 +609,10 @@ mod tests {
                 "the same run started in two sessions and ended in the second",
                 vec![
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
                     r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", update(r#"{"v":2,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
-                    in_session("s2", update(r#"{"v":2,"key":"c","workflow_run":{"id":"w","state":"ended"}}"#)),
+                    in_session("s2", update(r#"{"v":3,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
+                    in_session("s2", update(r#"{"v":3,"key":"c","workflow_run":{"id":"w","state":"ended"}}"#)),
                 ],
                 false,
                 vec![],
@@ -618,9 +621,9 @@ mod tests {
                 "start, renew and end in one session",
                 vec![
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
-                    in_session("s1", update(r#"{"v":2,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
-                    in_session("s1", update(r#"{"v":2,"key":"c","workflow_run":{"id":"w","state":"ended"}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"c","workflow_run":{"id":"w","state":"ended"}}"#)),
                 ],
                 false,
                 vec![],
@@ -628,9 +631,9 @@ mod tests {
             (
                 "first result names a different session than the earlier updates",
                 vec![
-                    in_session("s1", update(r#"{"v":2,"key":"a","background_task":{"id":"x","state":"started","ttl_ms":5}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"a","background_task":{"id":"x","state":"started","ttl_ms":5}}"#)),
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", update(r#"{"v":2,"key":"b","background_task":{"id":"x","state":"ended"}}"#)),
+                    in_session("s2", update(r#"{"v":3,"key":"b","background_task":{"id":"x","state":"ended"}}"#)),
                 ],
                 false,
                 vec!["lifecycle_unknown"],
@@ -638,16 +641,16 @@ mod tests {
             (
                 "first result matches the earlier updates",
                 vec![
-                    in_session("s1", update(r#"{"v":2,"key":"a","background_task":{"id":"x","state":"started","ttl_ms":5}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"a","background_task":{"id":"x","state":"started","ttl_ms":5}}"#)),
                     r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"b","background_task":{"id":"x","state":"ended"}}"#)),
+                    in_session("s1", update(r#"{"v":3,"key":"b","background_task":{"id":"x","state":"ended"}}"#)),
                 ],
                 false,
                 vec![],
             ),
             (
                 "plan proposal on a tool call",
-                vec![update_of("tool_call", r#"{"v":2,"key":"a","plan_proposal":{"markdown":"- a"}}"#)],
+                vec![update_of("tool_call", r#"{"v":3,"key":"a","plan_proposal":{"markdown":"- a"}}"#)],
                 false,
                 vec![],
             ),

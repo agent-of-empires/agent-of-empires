@@ -10,7 +10,14 @@ function renderSheet(draftKey: string, delivered = true) {
   const onSubmit = vi.fn<(text: string, submit: boolean) => boolean>(() => delivered);
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
   const utils = render(
-    <TerminalComposeSheet readOnly={false} draftKey={draftKey} bottomInset={0} onSubmit={onSubmit} onClose={onClose} />,
+    <TerminalComposeSheet
+      readOnly={false}
+      draftKey={draftKey}
+      bottomInset={0}
+      onSubmit={onSubmit}
+      notSentReason="Not sent: terminal not connected."
+      onClose={onClose}
+    />,
   );
   const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
   const type = (value: string) => fireEvent.input(text, { target: { value } });
@@ -53,12 +60,36 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("keep-b").text.value).toBe("");
   });
 
-  it("stays open with the draft when the pane cannot take the paste", () => {
+  it("keeps the reason given at the refusal while the terminal's state changes, until the next edit", () => {
+    const sheet = renderSheet("reason-snapshot", false);
+    sheet.type("hello");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    sheet.rerender(
+      <TerminalComposeSheet
+        readOnly={false}
+        draftKey="reason-snapshot"
+        bottomInset={0}
+        onSubmit={sheet.onSubmit}
+        notSentReason="Not sent. Take control to type."
+        onClose={sheet.onClose}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toBe("Not sent: terminal not connected.");
+    sheet.type("hello!");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("stays open with the draft and says why when the pane cannot take the paste, until the next edit", () => {
     const sheet = renderSheet("undelivered", false);
     sheet.type("still here");
+    expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(sheet.onSubmit).toHaveBeenCalledWith("still here", true);
     expect(sheet.onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toBe("Not sent: terminal not connected.");
+    sheet.type("still here!");
+    expect(screen.queryByRole("alert")).toBeNull();
+    sheet.type("still here");
     sheet.unmount();
     expect(renderSheet("undelivered").text.value).toBe("still here");
   });

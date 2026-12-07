@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `36`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `37`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 36
+api_version = 37
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,7 +30,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `36`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `37`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -38,7 +38,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, and the blocked-markers extension requires API 36, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, and the `acp` table requires API 37 and `acp.agent.provide`, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -164,6 +164,59 @@ Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; 
 
 `display_name` and `icon` on an `[[agent_integrations]]` entry require `api_version >= 33`. `display_name` names the agent in the TUI new-session tool cycler, the no-agents hint, web push titles, the web dashboard's agent names and `/api/agents`; the web new-session picker and the TUI default-tool setting do not use it. `icon` is only reported by `/api/agents`; no TUI or web surface renders it yet. `display_name` is 1 to 40 printable characters without surrounding whitespace and defaults to `tool`. `icon` is a lucide kebab-case icon name. A plugin that takes over a bundled fallback shows "Replaces bundled <name> support" in its approval and update previews.
 
+### ACP agent contribution (API 37)
+
+An `[[agent_integrations]]` entry may carry an `acp` table that supplies the agent's ACP adapter, launched behind a plugin proxy (see [ACP proxies](#acp-proxies)). It requires `api_version >= 37` and the `acp.agent.provide` capability. The host resolves the table into its ACP agent registry; the plugin supplies data and the proxy executable.
+
+```toml
+[agent_integrations.acp]
+id = "example-acp"
+aliases = ["example"]
+display_name = "Example"
+failure_policy = "neutral_boot"
+
+[agent_integrations.acp.proxy]
+command = "bin/example-proxy"
+protocol_version = 1
+primitive_schema_version = 3
+
+[agent_integrations.acp.adapter]
+upstream_package = "@example/example-acp"
+upstream_pin = "2.1.0"
+package_dir = "adapter"
+
+[agent_integrations.acp.adapter.binary]
+digests = "sha256_asset"
+assets = { "aarch64-apple-darwin" = "example-acp-darwin-arm64" }
+
+[agent_integrations.acp.env]
+allowlist = ["EXAMPLE_API_KEY", "EXAMPLE_HOME"]
+host_only = ["EXAMPLE_HOME"]
+defaults = { EXAMPLE_REGION = "eu" }
+
+[agent_integrations.acp.compat]
+expected_agent_name = "@example/example-acp"
+min_version = "2.0.0"
+capability_min_versions = { steering = "2.1.0" }
+
+[[agent_integrations.acp.profile.modes]]
+id = "auto"
+approval_class = "unattended"
+```
+
+- `id` is 1 to 64 lowercase letters, digits, `-` or `_`. `aliases` hold at most 64 further ids, unique and distinct from `id`. `display_name` is 1 to 40 printable characters without surrounding whitespace. The agent is spawned for structured sessions of the entry's `tool`.
+- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `1` and `primitive_schema_version` must be `3`, what the host speaks.
+- `adapter` is optional. `upstream_package` is a package name (`name` or `@scope/name`). The host acts only on that name today: it launches the package's unscoped binary name behind the proxy. `upstream_pin` (an exact semver version, not a range) and `package_dir` (a plugin-relative path for the lockfile and install inputs) are validated metadata the host does not act on yet; installation lands in #5320. Without `adapter`, a plugin that takes over a bundled agent keeps that agent's adapter; any other plugin launches a command named like the tool.
+- `adapter.binary` is accepted metadata the host does not act on yet (installation lands in #5320). `assets` is a nonempty map from a Rust target triple, such as `aarch64-apple-darwin`, to a release asset name; neither contains whitespace, `/` or `\`. `digests` is `sha256_asset` (a `<asset>.sha256` file in the same release) or `release_api` (the digest the release API reports).
+- `env.allowlist` holds at most 64 exact variable names the host forwards to the adapter. `env.host_only` must be a subset of the allowlist and names variables kept out of sandboxed containers. `env.defaults` (at most 64) sets a value that applies to every launch of the adapter unless a higher layer sets the same variable. On the host, the layers over a default are the host variables core inherits (a graphical login's desktop and session variables, every variable its policy permits when `session.inherit_host_environment` is on, and `XDG_CONFIG_HOME` and `SSH_AUTH_SOCK`), then the host value of a variable in `allowlist`, then the session's provider environment. Any other host variable is not forwarded and does not displace the default. In a sandboxed container the order is the session's provider environment, then the allowlisted host value, then the default. The manifest refuses a name the host denies: `AOE_*`, `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `TERM`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PYTHONPATH`, `PYTHONSTARTUP`, `GIT_SSH_COMMAND`, `SHELL` and `TMPDIR`. The host also drops names its provider-environment policy denies at resolution. A reserved-namespace takeover that omits `env` keeps the bundled adapter's allowlist; your approval covers that inherited env, and AoE asks for approval again when it changes.
+- `compat` holds `expected_agent_name` (the `agentInfo.name` the adapter must report), `min_version` (the lowest accepted semver version), and `capability_min_versions`, a map from a capability name to the lowest version that offers it. `steering` is the only accepted key: it floors the adapter's `_session/steering` support, and any other key is refused. An adapter outside the compat is an invalid hello. Without a `compat` table, the host's built-in checks for the adapter command still apply, and a table replaces them.
+- `profile.modes` lists adapter mode ids, each unique, with an `approval_class` of `interactive`, `guarded` or `unattended`. `yolo`, `bypassPermissions`, `acceptEdits` and `agent-full-access` stay unattended even when declared `interactive` or `guarded`; any other mode follows its declared class. A request that omits the mode is classified as the riskiest class the plugin declares, after those floors, because the adapter then starts in a mode of its own choosing. A plugin on an agent the host has not reviewed that declares only interactive modes is still treated as unattended on omission, so such an agent needs an explicit `mode_id` to run interactively.
+- `failure_policy` is `neutral_boot` (start the session on the neutral bundled boot) or `refuse` (fail the session) for when the proxy or adapter cannot start or fails its hello. It applies to failures during startup only; when the host cannot find the adapter before the session is created and no preparation hook applies, the session is refused regardless of this setting.
+
+A plugin that claims the same id, alias or tool as another plugin loses both, and a built-in id or alias always wins. The exception is a takeover: an `acp` table on a bundled fallback tool, such as `claude`, replaces that tool's built-in ACP agents, and only a plugin in the reserved `aoe.*` or `agent-of-empires.*` namespace may do it. A takeover's `acp.id` must equal the tool name, because sessions, profiles and pins key on the built-in id; any other id is ignored with a warning. For any other built-in tool name the table is ignored with a warning.
+
+The install and update previews list the id, aliases, proxy, adapter and pin, forwarded and default env (host-only marked; a takeover that declares no `env` shows the bundled adapter's, which it keeps), compat, modes and failure policy. A change to the `acp` table needs re-approval, as any other agent declaration does.
+
 ### Hooks and folder trust (API 28)
 
 `[agent_integrations.hooks]` and `[agent_integrations.trust]` let a declared agent get the status hooks and pre-trusted folders a built-in agent has. Both require `api_version >= 28` and a nonblank `command`; a manifest below 28 that declares either is rejected. The host runs its own installer and writer, so the plugin supplies data, never code. The approval prompt shows the declared paths as `~/...` or `$VAR/...` templates, without resolving a session `agent_config_dir`. `aoe hooks status` lists the resolved hooks files, and the resolved trust files that are written only when `session.pre_trust_agent_folders` is on.
@@ -222,7 +275,7 @@ Shell-hook sidecars and native-plugin reports remain distinct transports. Native
 
 ## ACP proxies
 
-A proxy is a per-session process between the runner and an ACP adapter; the wire contract is in [the primitive contract](development/internals/acp-primitive-contract.md). The manifest field that declares one is not available yet (#5319), so the declaration source, its failure policy and its compat are not exposed to plugins. What a proxy process must do once launched:
+A proxy is a per-session process between the runner and an ACP adapter; the wire contract is in [the primitive contract](development/internals/acp-primitive-contract.md). A plugin declares one with the [`acp` table](#acp-agent-contribution-api-37), whose `failure_policy` and `compat` apply to it. What a proxy process must do once launched:
 
 - It runs in the agent's process group as the direct child of the runner. Its argv is its declared args followed by the full adapter argv, including the `docker exec` wrapper for a sandboxed session. It must start that adapter argv unchanged as a child process in the same process group (no `setsid`, no daemonizing), relay the adapter's stdin and stdout, and stay running to add the hello and translate frames. It cannot `exec` into the adapter. The runner kills the group, which is how the adapter dies with it. If the runner is killed with SIGKILL, the adapter can be orphaned.
 - `AOE_PROXY_LAUNCH_CONFIG` holds the path of an owner-only JSON file, removed when the session ends: `{"version": 1, "session_id": "...", "container_id": "..." | null, "store_root": "..."}`. It holds no secrets. Strip the variable from the adapter's environment.
@@ -259,7 +312,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `composer.read` | Reading a click-scoped snapshot of the active ACP composer draft from a `composer-action`. |
 | `composer.write` | Publishing a host-validated draft edit from a `composer-action` UI-state payload. |
 | `acp.capabilities.read` | Discovering available agents and their advertised models/modes via `acp.capabilities.get` (`api_version >= 9`). |
-| `acp.capabilities.probe` | Triggering a handshake-only catalog probe via `acp.capabilities.probe`: the host spawns the agent adapter, runs initialize + `session/new` (no prompt turn, so no tokens), records the advertised models/modes/thought-levels, and tears it down. Distinct from `acp.capabilities.read` because it spawns a real process (`api_version >= 11`). |
+| `acp.capabilities.probe` | Triggering a handshake-only catalog probe via `acp.capabilities.probe`: the host spawns the agent adapter, runs initialize + `session/new` (no prompt turn, so no tokens), records the advertised models/modes/thought-levels, and tears it down. Distinct from `acp.capabilities.read` because it spawns a real process (`api_version >= 11`). An agent row that declares a proxy is not probed or listed in process (the probe spawns the adapter directly), so its catalog appears only after a real session runs; a Claude takeover also does not offer the bundled disk import of Claude conversations, and `aoe session import --structured` refuses it. |
 | `session.create` | Creating a host-owned structured session via `sessions.create` (`api_version >= 9`). |
 | `session.prompt` | Delivering a turn to a session the plugin created via `sessions.turn.send`, and the initial turn on `sessions.create` (`api_version >= 9`). |
 | `session.unattended` | Creating a session in a host-classified *unattended* approval mode. A distinct, high-severity grant, never implied by `session.create` or `session.prompt` (`api_version >= 9`). See [Session-driving RPCs](#session-driving-rpcs). |
@@ -268,6 +321,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
 | `session.transcript.read` | Reading agent text from **any** structured session via `sessions.last_turn.get`. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
+| `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -483,7 +537,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 
 **Sandbox (`api_version >= 11`).** `sandbox: true` runs the session in the host's container sandbox, on the host's own configured image. It only narrows what the agent can reach, so it needs no grant beyond `session.create`. The create fails synchronously when no runtime is installed, but the container starts asynchronously, so image-pull problems surface on the session later.
 
-**Approval-mode classification.** The plugin proposes a `mode_id`; the **host** decides its security class. A mode is *interactive* (omitted, adapter default), *guarded* (a reviewed read-only or plan preset), or *unattended* (a bypass or auto-write mode, plus every mode the host does not recognize, which fail closed). An unattended mode requires `session.unattended` on top of `session.create`.
+**Approval-mode classification.** The plugin proposes a `mode_id`; the **host** decides its security class. A mode is *interactive* (the agent asks before acting), *guarded* (a reviewed read-only or plan preset), or *unattended* (a bypass or auto-write mode, plus every mode the host does not recognize, which fail closed). A request that omits the mode is classified as the riskiest class the plugin declares for the adapter the host will launch, after the unattended floors (`yolo`, `bypassPermissions`, `acceptEdits`, `agent-full-access`); with no declared modes it is interactive for a reviewed built-in adapter and unattended for an unreviewed one. The class follows the adapter the host actually launches (the picker result, such as the configured default agent, `agent_acp_cmd` or `agent_detect_as`), not the request string alone. An unattended mode requires `session.unattended` on top of `session.create`.
 
 **Repository trust holds regardless of grants.** A session against a repository whose hooks need approval is refused even with `session.unattended`; a plugin cannot pre-approve trust. See [Unattended sessions](development/internals/plugin-system.md#unattended-plugin-sessions).
 

@@ -38,7 +38,6 @@ export {
   clearAcpCache,
   useActivity,
   useBackgroundAgents,
-  useBackgroundShells,
   useBackgroundTasks,
   useSubagents,
   useLifecycleRuns,
