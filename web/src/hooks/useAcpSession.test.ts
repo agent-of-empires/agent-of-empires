@@ -821,13 +821,42 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
       return { ...hook, loseCursor, releaseTail: () => releaseTail(), setFailure: (f: TailFailure) => (failure = f) };
     }
 
-    it("inserts snapshot rows older than the tail before it when the tail lands first", async () => {
+    it("drops snapshot rows older than the tail, which loadOlder fetches", async () => {
       const { result, loseCursor } = await setup();
       await loseCursor(false);
       await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
 
       lastSocket().message({ kind: "transcript_snapshot", rows: [row("t0"), row("t1"), row("t2")] });
-      await vi.waitFor(() => expect(ids(result)).toEqual(["t0", "t1", "t2"]));
+      await flushAsync();
+      expect(ids(result)).toEqual(["t2"]);
+    });
+
+    it("keeps the tail copy of a row when the snapshot was read before the tail head", async () => {
+      const { result, loseCursor } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      lastSocket().message({
+        kind: "transcript_snapshot",
+        seq: 45,
+        rows: [{ ...row("t2"), text: "partial" }, row("t3")],
+      });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "t3"]));
+      expect(result.current.state.activity[0]!.text).toBe("t2");
+    });
+
+    it("lets a snapshot read after the tail head win and appends newer rows", async () => {
+      const { result, loseCursor } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      lastSocket().message({
+        kind: "transcript_snapshot",
+        seq: 55,
+        rows: [{ ...row("t2"), text: "newer" }, row("t3")],
+      });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "t3"]));
+      expect(result.current.state.activity[0]!.text).toBe("newer");
     });
 
     it("places a held snapshot around the tail, rows newer than the tail rows head after it", async () => {
@@ -840,10 +869,10 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
       expect(ids(result)).toEqual([]);
 
       releaseTail();
-      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2", "t3", "live"]));
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "t3", "live"]));
     });
 
-    it("orders a later lagged-repair snapshot's older rows before the settled tail", async () => {
+    it("drops a later lagged-repair snapshot's older rows and appends its newer ones", async () => {
       const { result, loseCursor } = await setup();
       await loseCursor(false);
       await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
@@ -855,7 +884,7 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
         kind: "transcript_snapshot",
         rows: [row("t0"), row("t1"), row("t2"), row("live"), row("t3")],
       });
-      await vi.waitFor(() => expect(ids(result)).toEqual(["t0", "t1", "t2", "live", "t3"]));
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live", "t3"]));
     });
 
     it.each<[string, TailFailure]>([
@@ -1032,11 +1061,11 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
       loseCursor();
       lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
       await vi.waitFor(() => expect(hung()).toBe(1));
-      expect(ids(result)).toEqual(["t1", "t2"]);
+      expect(ids(result)).toEqual(["t2"]);
 
       lastSocket().message({ kind: "lagged", skipped: 1 });
       await flushAsync(20);
-      expect(ids(result)).toEqual(["t1", "t2"]);
+      expect(ids(result)).toEqual(["t2"]);
     });
 
     it("applies the snapshot fallback and held deltas when the tail request stalls past the timeout", async () => {

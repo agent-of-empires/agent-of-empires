@@ -8,6 +8,7 @@ import {
   type ReducedState,
   type TranscriptDelta,
   type TranscriptRow,
+  type ActivityRow,
 } from "../../lib/acpTypes";
 import { getOrCreateDeviceBindingSecret } from "../../lib/deviceBinding";
 import { getToken } from "../../lib/token";
@@ -49,7 +50,7 @@ type ServerMessage =
       unchanged?: string[];
       seq?: number;
     }
-  | { kind: "transcript_snapshot"; rows?: TranscriptRow[] }
+  | { kind: "transcript_snapshot"; rows?: TranscriptRow[]; seq?: number }
   | { kind: "transcript_delta"; seq?: number; delta?: TranscriptDelta };
 
 function closeQuietly(ws: WebSocket): void {
@@ -281,7 +282,7 @@ export function useAcpConnection(
     // fallback and live actions wait, so neither lands before the tail.
     let recovering = false;
     let awaitingSnapshot = false;
-    let fallback: Action | null = null;
+    let fallback: { rows: ActivityRow[]; seq?: number } | null = null;
     let held: { action: Action; seq?: number }[] = [];
     // Head of the committed tail's rows. Deltas at or below it are already rendered, including socket catch-up replays.
     let rowsWatermark = -1;
@@ -296,6 +297,12 @@ export function useAcpConnection(
       held = [];
       rowsWatermark = -1;
     };
+    // A snapshot read at or before the tail's head can hold older copies of rows the tail already has.
+    const snapshotAction = (rows: ActivityRow[], seq?: number): Action => ({
+      kind: "transcript_snapshot",
+      rows,
+      keepExisting: seq !== undefined && seq <= rowsWatermark,
+    });
     const gated = (action: Action, seq?: number) => {
       if (seq !== undefined && seq <= rowsWatermark) return;
       if (recovering) held.push({ action, seq });
@@ -327,7 +334,7 @@ export function useAcpConnection(
             if (cancelled || gen !== recoveryGen) return;
             clearTimeout(tailTimer);
             recovering = false;
-            if (fallback) dispatch(fallback);
+            if (fallback) dispatch(snapshotAction(fallback.rows, fallback.seq));
             fallback = null;
             const queued = held;
             held = [];
@@ -375,16 +382,17 @@ export function useAcpConnection(
           return;
         }
         case "transcript_snapshot": {
-          const rows = toActivityRows((data as { rows?: TranscriptRow[] }).rows ?? [], sessionId);
+          const { rows: raw, seq } = data as { rows?: TranscriptRow[]; seq?: number };
+          const rows = toActivityRows(raw ?? [], sessionId);
           lastActivityRef.current = Date.now();
-          const snapshot: Action = { kind: "transcript_snapshot", rows };
           if (awaitingSnapshot) {
             awaitingSnapshot = false;
-            if (recovering) fallback = snapshot;
-            else dispatch(snapshot);
-            return;
+            if (recovering) {
+              fallback = { rows, seq };
+              return;
+            }
           }
-          dispatch(snapshot);
+          dispatch(snapshotAction(rows, seq));
           return;
         }
         case "transcript_delta": {

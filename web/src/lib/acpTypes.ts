@@ -1095,37 +1095,39 @@ export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]
 }
 
 /**
- * Merge a server-ordered snapshot by id. Unseen rows go right after the preceding snapshot row, or before the
- * first snapshot row already present, so older history lands before a recovered tail instead of after it.
+ * Merge a server-ordered snapshot by id. Unseen rows go right after the preceding snapshot row. Unseen rows
+ * before the first present one are dropped: they are older than the loaded window, and `loadOlder` fetches them.
+ * With no snapshot row present, everything is appended. `keepExisting` leaves matched rows untouched, for a
+ * snapshot taken before the existing copies were read.
  */
-export function mergeSnapshotRows(existing: ActivityRow[], snapshot: ActivityRow[]): ActivityRow[] {
+export function mergeSnapshotRows(
+  existing: ActivityRow[],
+  snapshot: ActivityRow[],
+  keepExisting = false,
+): ActivityRow[] {
   if (snapshot.length === 0) return existing;
   const indexById = new Map<string, number>();
   existing.forEach((r, i) => indexById.set(r.id, i));
+  const anyPresent = snapshot.some((r) => indexById.has(r.id));
   const out = existing.slice();
-  const before = new Map<number, ActivityRow[]>();
   const after = new Map<number, ActivityRow[]>();
-  let leading: ActivityRow[] = [];
+  const tail: ActivityRow[] = [];
   let anchor: number | null = null;
   for (const row of snapshot) {
     const idx = indexById.get(row.id);
     if (idx === undefined) {
-      if (anchor === null) leading.push(row);
-      else (after.get(anchor) ?? after.set(anchor, []).get(anchor)!).push(row);
+      if (!anyPresent) tail.push(row);
+      else if (anchor !== null) (after.get(anchor) ?? after.set(anchor, []).get(anchor)!).push(row);
       continue;
     }
-    out[idx] = mergeServerRow(out[idx]!, row);
-    if (anchor === null && leading.length > 0) {
-      before.set(idx, leading);
-      leading = [];
-    }
+    if (!keepExisting) out[idx] = mergeServerRow(out[idx]!, row);
     anchor = idx;
   }
   const result: ActivityRow[] = [];
   out.forEach((r, i) => {
-    result.push(...(before.get(i) ?? []), r, ...(after.get(i) ?? []));
+    result.push(r, ...(after.get(i) ?? []));
   });
-  return result.concat(leading);
+  return result.concat(tail);
 }
 
 /** Replace (or append) the row with `row.id`, keeping the earliest `raw_name` on a `tool_start`. */

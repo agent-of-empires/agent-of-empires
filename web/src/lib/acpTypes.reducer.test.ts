@@ -7,6 +7,7 @@ import {
   webRendersServerRow,
   emptyAcpState,
   isVisiblyBusy,
+  mergePrependedActivity,
   mergeServerRows,
   mergeSnapshotRows,
   patchServerRow,
@@ -982,8 +983,20 @@ describe("mergeSnapshotRows", () => {
     const existing = [msg("c"), msg("d")];
     expect(mergeSnapshotRows(existing, [])).toBe(existing);
     const merged = mergeSnapshotRows(existing, [msg("a"), msg("b"), msg("c", "new"), msg("x"), msg("d"), msg("e")]);
-    expect(ids(merged)).toEqual(["a", "b", "c", "x", "d", "e"]);
-    expect(merged[2]!.text).toBe("new");
+    expect(ids(merged)).toEqual(["c", "x", "d", "e"]);
+    expect(merged[0]!.text).toBe("new");
+  });
+
+  it("drops leading unseen rows when a later one is present, so a prepended page does not duplicate them", () => {
+    const merged = mergeSnapshotRows([msg("t2")], [msg("t0"), msg("t1"), msg("t2")]);
+    expect(ids(merged)).toEqual(["t2"]);
+    expect(ids(mergePrependedActivity([msg("t0"), msg("t1")], merged))).toEqual(["t0", "t1", "t2"]);
+  });
+
+  it("keepExisting leaves matched rows untouched but still inserts unseen later rows", () => {
+    const merged = mergeSnapshotRows([msg("c", "full")], [msg("a"), msg("c", "partial"), msg("d")], true);
+    expect(ids(merged)).toEqual(["c", "d"]);
+    expect(merged[0]!.text).toBe("full");
   });
 
   it("appends the snapshot when none of it is present", () => {
