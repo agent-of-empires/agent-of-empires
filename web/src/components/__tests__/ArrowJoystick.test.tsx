@@ -7,30 +7,29 @@ import {
   JOYSTICK_FAST_REPEAT_MS,
   JOYSTICK_FIRST_REPEAT_MS,
   JOYSTICK_FULL_SPEED_PX,
-  JOYSTICK_LONG_PRESS_MS,
   JOYSTICK_SLOW_REPEAT_MS,
   joystickDirection,
   joystickRepeatMs,
-  parseJoystickSpot,
-  placeJoystick,
-  snapJoystickSpot,
 } from "../../lib/arrowJoystick";
 
 const RIGHT = "\x1b[C";
 const UP = "\x1b[A";
+const DOWN = "\x1b[B";
+const LEFT = "\x1b[D";
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
-  localStorage.clear();
 });
 
-function mount() {
+function mount({ disabled = false } = {}) {
   vi.useFakeTimers();
   const onArrow = vi.fn<(sequence: string) => void>();
-  render(<ArrowJoystick onArrow={onArrow} />);
-  const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
+  const { container, rerender } = render(<ArrowJoystick onArrow={onArrow} disabled={disabled} />);
+  const pad = container.querySelector<HTMLElement>("[data-arrow-joystick]")!;
+  const capture = vi.fn();
+  pad.setPointerCapture = capture;
   const at = (dx: number, dy: number, pointerId = 1) => ({
     pointerId,
     isPrimary: true,
@@ -38,7 +37,10 @@ function mount() {
     clientY: 100 + dy,
   });
   return {
+    pad,
+    capture,
     onArrow,
+    setDisabled: (next: boolean) => rerender(<ArrowJoystick onArrow={onArrow} disabled={next} />),
     down: (pointerId = 1) => fireEvent.pointerDown(pad, at(0, 0, pointerId)),
     move: (dx: number, dy: number, pointerId = 1) => fireEvent.pointerMove(pad, at(dx, dy, pointerId)),
     up: (pointerId = 1) => fireEvent.pointerUp(pad, at(0, 0, pointerId)),
@@ -59,38 +61,6 @@ describe("joystick math", () => {
     [20, 20, "down"],
   ])("(%i, %i) points %s", (dx, dy, expected) => {
     expect(joystickDirection(dx, dy)).toBe(expected);
-  });
-
-  it.each([
-    ["left half", { x: 100, y: 300 }, { side: "left", bottom: 176 }],
-    ["exact middle", { x: 195, y: 300 }, { side: "right", bottom: 176 }],
-    ["right half, below its floor", { x: 300, y: 476 }, { side: "right", bottom: 60 }],
-    ["left half, below the area", { x: 100, y: 700 }, { side: "left", bottom: 8 }],
-    ["left half, above the area", { x: 100, y: -50 }, { side: "left", bottom: 444 }],
-  ])("snaps a drop on the %s to that side at its height", (_label, center, expected) => {
-    expect(snapJoystickSpot(center, { width: 390, height: 500 })).toEqual(expected);
-  });
-
-  it.each([
-    ["left, at its floor", { side: "left", bottom: 0 }, 500, { left: 8, top: 444 }],
-    ["right, above the corner button", { side: "right", bottom: 0 }, 500, { left: 334, top: 392 }],
-    ["above the top gap", { side: "left", bottom: 900 }, 500, { left: 8, top: 8 }],
-    ["in a box too short for both", { side: "right", bottom: 30 }, 80, { left: 334, top: -28 }],
-  ] as const)("places a spot %s", (_label, spot, height, expected) => {
-    expect(placeJoystick(spot, { width: 390, height })).toEqual(expected);
-  });
-
-  it.each([
-    ['{"side":"left","bottom":120}', { side: "left", bottom: 120 }],
-    [null, null],
-    ["not json", null],
-    ["null", null],
-    ['{"side":"up","bottom":120}', null],
-    ['{"side":"left","bottom":-1}', null],
-    ['{"side":"left"}', null],
-    ['{"side":"left","bottom":"120"}', null],
-  ])("reads %s as a stored spot", (raw, expected) => {
-    expect(parseJoystickSpot(raw)).toEqual(expected);
   });
 
   it("repeats faster with distance, clamped at both ends", () => {
@@ -195,12 +165,11 @@ describe("ArrowJoystick", () => {
     j.down(1);
     j.move(30, 0);
     // No end event for pointer 1, and the next touch reuses its ID 60px left of the first.
-    const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
-    fireEvent.pointerDown(pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 100 });
+    fireEvent.pointerDown(j.pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 100 });
     j.wait(2000);
     expect(j.sent()).toEqual([RIGHT]);
     // 30px up from the new press, still left of the old origin.
-    fireEvent.pointerMove(pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 70 });
+    fireEvent.pointerMove(j.pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 70 });
     j.up(1);
     j.wait(2000);
     expect(j.sent()).toEqual([RIGHT, UP]);
@@ -232,8 +201,7 @@ describe("ArrowJoystick", () => {
     const j = mount();
     j.down(1);
     j.move(30, 0);
-    const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
-    fireEvent.pointerDown(pad, { pointerId: 2, isPrimary: false, clientX: 0, clientY: 0 });
+    fireEvent.pointerDown(j.pad, { pointerId: 2, isPrimary: false, clientX: 0, clientY: 0 });
     fireEvent.pointerUp(window, { pointerId: 2 });
     j.wait(JOYSTICK_FIRST_REPEAT_MS);
     expect(j.sent()).toEqual([RIGHT, RIGHT]);
@@ -253,145 +221,66 @@ describe("ArrowJoystick", () => {
     const onWindowTouch = vi.fn();
     window.addEventListener("touchstart", onWindowTouch);
     window.addEventListener("touchmove", onWindowTouch);
-    const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
-    fireEvent.touchStart(pad);
-    fireEvent.touchMove(pad);
+    fireEvent.touchStart(j.pad);
+    fireEvent.touchMove(j.pad);
     expect(onWindowTouch).not.toHaveBeenCalled();
     window.removeEventListener("touchstart", onWindowTouch);
     window.removeEventListener("touchmove", onWindowTouch);
     expect(j.onArrow).not.toHaveBeenCalled();
   });
+  it("sends nothing at 10px and the arrow at 13px, the dead zone's edge", () => {
+    const j = mount();
+    j.down();
+    j.move(10, 0);
+    expect(j.sent()).toEqual([]);
+    j.move(13, 0);
+    expect(j.sent()).toEqual([RIGHT]);
+  });
+
+  it("captures the pointer, so a drag that leaves the 48px pad keeps steering it", () => {
+    const j = mount();
+    j.down(7);
+    expect(j.capture).toHaveBeenCalledWith(7);
+  });
+
+  it("ends a hold in progress when it turns disabled, and sends nothing while disabled", () => {
+    const j = mount();
+    j.down();
+    j.move(30, 0);
+    act(() => j.setDisabled(true));
+    j.wait(2000);
+    expect(j.sent()).toEqual([RIGHT]);
+    j.up();
+    j.down();
+    j.move(0, -30);
+    j.wait(2000);
+    expect(j.sent()).toEqual([RIGHT]);
+  });
 });
 
-describe("ArrowJoystick placement", () => {
-  const AREA = { width: 390, height: 500 };
-  const KEY = "aoe-arrow-joystick-spot";
+describe("ArrowJoystick arrow buttons", () => {
+  it("hides the pad from assistive tech and offers four arrow buttons, each sending its arrow once", () => {
+    const j = mount();
+    expect(j.pad.getAttribute("aria-hidden")).toBe("true");
+    const group = screen.getByRole("group", { name: "Arrow keys" });
+    for (const [name, seq] of [
+      ["Up", UP],
+      ["Down", DOWN],
+      ["Left", LEFT],
+      ["Right", RIGHT],
+    ] as const) {
+      j.onArrow.mockClear();
+      fireEvent.click(within(group).getByRole("button", { name }));
+      j.wait(2000);
+      expect(j.sent()).toEqual([seq]);
+    }
+  });
 
-  function mountPlaced(stored?: string) {
-    if (stored !== undefined) localStorage.setItem(KEY, stored);
-    vi.useFakeTimers();
-    let resize: (height: number) => void = () => {};
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        cb: ResizeObserverCallback;
-        constructor(cb: ResizeObserverCallback) {
-          this.cb = cb;
-        }
-        observe() {
-          resize = (height) =>
-            this.cb([{ contentRect: { width: AREA.width, height } } as ResizeObserverEntry], this as never);
-          resize(AREA.height);
-        }
-        disconnect() {}
-      },
-    );
-    const onArrow = vi.fn<(sequence: string) => void>();
-    const { container } = render(<ArrowJoystick onArrow={onArrow} />);
-    container.getBoundingClientRect = () => ({ left: 0, top: 0, ...AREA }) as DOMRect;
-    const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
-    const place = () => ({ left: parseFloat(pad.style.left), top: parseFloat(pad.style.top) });
-    pad.getBoundingClientRect = () => ({ ...place(), width: 48, height: 48 }) as DOMRect;
-    const at = (x: number, y: number) => ({ pointerId: 1, isPrimary: true, clientX: x, clientY: y });
-    const centre = () => ({ x: place().left + 24, y: place().top + 24 });
-    return {
-      pad,
-      place,
-      onArrow,
-      down: () => fireEvent.pointerDown(pad, at(centre().x, centre().y)),
-      move: (x: number, y: number) => fireEvent.pointerMove(pad, at(x, y)),
-      up: (x: number, y: number) => fireEvent.pointerUp(pad, at(x, y)),
-      wait: (ms: number) => act(() => vi.advanceTimersByTime(ms)),
-      resize: (height: number) => act(() => resize(height)),
-    };
-  }
-
-  it("a long-press picks the pad up, and it then moves without sending arrows", () => {
-    const j = mountPlaced();
-    expect(j.place()).toEqual({ left: 334, top: 392 });
-    j.down();
-    j.wait(JOYSTICK_LONG_PRESS_MS - 1);
-    expect(j.pad.dataset.moving).toBeUndefined();
-    j.wait(1);
-    expect(j.pad.dataset.moving).toBe("true");
-    j.move(60, 200);
-    j.wait(2000);
-    expect(j.place()).toEqual({ left: 36, top: 176 });
+  it("disabled buttons say so and send nothing", () => {
+    const j = mount({ disabled: true });
+    const up = screen.getByRole("button", { name: "Up" });
+    expect(up.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(up);
     expect(j.onArrow).not.toHaveBeenCalled();
-  });
-
-  it("a pad being moved stays inside an area that shrinks mid-move", () => {
-    const j = mountPlaced();
-    j.down();
-    j.wait(JOYSTICK_LONG_PRESS_MS);
-    expect(j.place()).toEqual({ left: 334, top: 392 });
-    j.resize(300);
-    expect(j.place()).toEqual({ left: 334, top: 252 });
-    j.move(-100, 900);
-    expect(j.place()).toEqual({ left: 0, top: 252 });
-  });
-
-  it("on release it snaps to the nearer side at the dropped height, and remembers it", () => {
-    const j = mountPlaced();
-    j.down();
-    j.wait(JOYSTICK_LONG_PRESS_MS);
-    j.move(60, 200);
-    j.up(60, 200);
-    expect(j.pad.dataset.moving).toBeUndefined();
-    expect(j.place()).toEqual({ left: 8, top: 176 });
-    expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual({ side: "left", bottom: 276 });
-  });
-
-  it("a pad moved in one terminal moves the other mounted pad too", () => {
-    const j = mountPlaced();
-    const other = within(render(<ArrowJoystick onArrow={vi.fn()} />).container).getByRole("group", {
-      name: "Arrow keys joystick",
-    });
-    const otherPlace = () => ({ left: parseFloat(other.style.left), top: parseFloat(other.style.top) });
-    expect(otherPlace()).toEqual({ left: 334, top: 392 });
-    j.down();
-    j.wait(JOYSTICK_LONG_PRESS_MS);
-    j.move(60, 200);
-    j.up(60, 200);
-    expect(otherPlace()).toEqual({ left: 8, top: 176 });
-  });
-
-  it("a drag past the dead zone before the long-press sends arrows and never picks the pad up", () => {
-    const j = mountPlaced();
-    j.down();
-    j.move(358 + 30, 416);
-    j.wait(JOYSTICK_LONG_PRESS_MS * 2);
-    expect(j.pad.dataset.moving).toBeUndefined();
-    expect(j.onArrow.mock.calls[0]).toEqual([RIGHT]);
-    j.up(358 + 30, 416);
-    expect(j.place()).toEqual({ left: 334, top: 392 });
-    expect(localStorage.getItem(KEY)).toBeNull();
-  });
-
-  it.each([
-    ["a stored spot", '{"side":"left","bottom":200}', { left: 8, top: 252 }],
-    ["the default for a broken one", "{broken", { left: 334, top: 392 }],
-  ])("starts at %s", (_label, stored, expected) => {
-    expect(mountPlaced(stored).place()).toEqual(expected);
-  });
-
-  it("a move that ends without a release still snaps", () => {
-    const j = mountPlaced();
-    j.down();
-    j.wait(JOYSTICK_LONG_PRESS_MS);
-    j.move(60, 200);
-    act(() => void fireEvent(window, new Event("blur")));
-    expect(j.pad.dataset.moving).toBeUndefined();
-    expect(j.place()).toEqual({ left: 8, top: 176 });
-  });
-
-  it("stays inside a shrinking terminal area and returns when there is room, keeping the stored spot", () => {
-    const j = mountPlaced('{"side":"left","bottom":400}');
-    expect(j.place()).toEqual({ left: 8, top: 52 });
-    j.resize(300);
-    expect(j.place()).toEqual({ left: 8, top: 8 });
-    j.resize(500);
-    expect(j.place()).toEqual({ left: 8, top: 52 });
-    expect(localStorage.getItem(KEY)).toBe('{"side":"left","bottom":400}');
   });
 });

@@ -673,9 +673,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           onProxyFocusChange={setProxyFocused}
           inputDescription={coarse ? `Message ${session.title}` : undefined}
         />
-        {!readOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
-          <ArrowJoystick onArrow={sendArrow} />
-        )}
       </div>
 
       <LiveControlStrip
@@ -701,6 +698,12 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           onOpen={openKeyboard}
           onClose={closeKeyboard}
           onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          joystick={
+            webSettings.showArrowJoystick ? (
+              // Same rule as the key row: a hidden terminal stays mounted, so going inactive ends a drag in progress.
+              <ArrowJoystick onArrow={sendArrow} disabled={!live.state.connected || !active} />
+            ) : undefined
+          }
           bottomEdge={!keyRowShown}
         />
       )}
