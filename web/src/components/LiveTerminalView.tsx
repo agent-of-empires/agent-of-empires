@@ -263,24 +263,25 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [],
   );
+  const blockedReason = readOnly
+    ? "Not sent: this Daemon is read-only."
+    : notOwner
+      ? "Not sent. Take control to type."
+      : live.state.connected && !live.state.ownerKnown
+        ? "Not sent: still connecting."
+        : "Not sent: terminal not connected.";
   const noteBlocked = useCallback(() => {
-    setBlockedHold(
-      readOnly
-        ? "Not sent: this Daemon is read-only."
-        : notOwner
-          ? "Not sent. Take control to type."
-          : "Not sent: terminal not connected.",
-    );
+    setBlockedHold(blockedReason);
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = setTimeout(() => {
       holdTimerRef.current = null;
       setBlockedHold(null);
     }, BLOCKED_HOLD_MS);
-  }, [notOwner, readOnly]);
+  }, [blockedReason]);
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
     blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
-  const { sendData, sendPaste, manualReconnect, reconnectAndClaim } = live;
+  const { sendData, sendPaste, submitPaste, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
     clearPipeNoticeDismissal();
@@ -356,14 +357,18 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [sendDataOrReport],
   );
+  // A queued paste is dropped if the Daemon then names another owner, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string, submit: boolean) => {
+      if (!submitPaste(text, submit)) {
+        noteBlocked();
+        return false;
+      }
       invalidateRetainedImeContext(inputRef.current);
-      const ok = sendPasteOrReport(text, submit);
-      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
-      return ok;
+      onTyped(submit ? { type: "clear" } : { type: "paste", text });
+      return true;
     },
-    [sendPasteOrReport],
+    [submitPaste, noteBlocked],
   );
   const sendToolbarKeys = useCallback(
     (data: string) => {
@@ -727,7 +732,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       {keyRowShown && (
         <MobileTerminalToolbar
           keys={webSettings.mobileToolbarKeys}
-          disabled={!live.state.connected}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={!live.state.connected || !active}
           captureWriteAdmission={captureWriteAdmission}
           sendData={sendToolbarKeys}
           sendPaste={sendToolbarPaste}
@@ -749,6 +755,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           bottomInset={keyboardHeight}
           readOnly={readOnly}
           onSubmit={submitCompose}
+          notSentReason={blockedReason}
           onClose={closeCompose}
         />
       )}

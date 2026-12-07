@@ -1789,7 +1789,7 @@ const ACP: &str = "[agent_integrations.acp]\n\
     [agent_integrations.acp.proxy]\n\
     command = \"bin/proxy\"\n\
     protocol_version = 1\n\
-    primitive_schema_version = 2\n\
+    primitive_schema_version = 3\n\
     [agent_integrations.acp.adapter]\n\
     upstream_package = \"@example/acp\"\n\
     upstream_pin = \"1.2.3\"\n\
@@ -1855,7 +1855,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
-        ("primitive_schema_version = 2", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),

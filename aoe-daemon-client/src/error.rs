@@ -31,6 +31,8 @@ pub enum ApiErrorCode {
     ProfileMismatch,
     PendingTargetGone,
     TlsRequired,
+    /// A native client did not name the Daemon's runtime protocol version.
+    ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
     ManagedResumeRefused(ManagedResumeCause),
@@ -125,6 +127,7 @@ impl ApiErrorCode {
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
             Self::PurgeFailed => "purge_failed",
             Self::TlsRequired => "tls_required",
+            Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
@@ -233,7 +236,7 @@ impl ApiErrorCode {
             Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
-            Self::TlsRequired => StatusCode::UPGRADE_REQUIRED,
+            Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
@@ -308,6 +311,7 @@ impl ApiErrorCode {
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"tls_required" => Self::TlsRequired,
+            b"protocol_mismatch" => Self::ProtocolMismatch,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
             b"create_outcome_unknown" => Self::CreateOutcomeUnknown,
             b"pin_selection_refused" => Self::PinSelectionRefused,
@@ -969,6 +973,7 @@ mod tests {
             SandboxMigrationFailed,
             PurgeFailed,
             TlsRequired,
+            ProtocolMismatch,
             RuntimeEpochMismatch,
             ResumeFailed,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
