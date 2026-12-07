@@ -68,6 +68,39 @@ fn after_failed_commit_for_test(storage: &Storage) {
     }
 }
 
+async fn settle_deferred_release<F>(
+    retry: bool,
+    shutdown: &tokio_util::sync::CancellationToken,
+    mut attempt: impl FnMut() -> F,
+) where
+    F: std::future::Future<Output = Result<Result<()>, tokio::task::JoinError>>,
+{
+    let mut delay = std::time::Duration::from_secs(1);
+    let mut reported = None;
+    loop {
+        let error = match attempt().await {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => error,
+            Err(error) => {
+                anyhow::Error::new(error).context("native reservation release task failed")
+            }
+        };
+        let detail = format!("{error:#}");
+        if reported.as_ref() != Some(&detail) {
+            tracing::warn!(target: "session.lifecycle", error = %detail, "native reservation release failed");
+            reported = Some(detail);
+        }
+        if !retry {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(std::time::Duration::from_secs(60));
+    }
+}
+
 // The caller retains namespace and operation exclusion on a blocking worker.
 pub(crate) struct NativeSessionStore {
     storage: Storage,
@@ -574,45 +607,30 @@ impl SessionStore for NativeSessionStore {
         work.spawn("lifecycle reservation release", async move {
             let mut namespace = namespace;
             let source = Arc::new((self, id));
-            let mut delay = std::time::Duration::from_secs(1);
-            let mut reported = None;
-            loop {
-                let fresh_namespace = if namespace.is_none() {
-                    Some(source.0.state.profile_namespace.clone().read_owned().await)
-                } else {
-                    None
-                };
+            let retry = matches!(
+                release,
+                crate::session::LifecycleRelease::IndeterminateLaunch(_)
+            );
+            settle_deferred_release(retry, &shutdown, || {
+                let source = Arc::clone(&source);
                 let namespace = namespace.take();
-                let attempt = Arc::clone(&source);
-                let retry = matches!(release, crate::session::LifecycleRelease::IndeterminateLaunch(_));
                 let release = release.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let _namespace = (namespace, fresh_namespace);
-                    attempt.0.release_lifecycle_reservation(&attempt.1, release, generation, None)
-                }).await;
-                match result {
-                    Ok(Ok(())) => break,
-                    Ok(Err(error)) => {
-                        let detail = format!("{error:#}");
-                        if reported.as_ref() != Some(&detail) {
-                            tracing::warn!(target: "session.lifecycle", error = %detail, "native reservation release failed");
-                            reported = Some(detail);
-                        }
-                        if !retry {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(target: "session.lifecycle", %error, "native reservation release task failed");
-                        break;
-                    }
+                async move {
+                    let fresh_namespace = if namespace.is_none() {
+                        Some(source.0.state.profile_namespace.clone().read_owned().await)
+                    } else {
+                        None
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let _namespace = (namespace, fresh_namespace);
+                        source
+                            .0
+                            .release_lifecycle_reservation(&source.1, release, generation, None)
+                    })
+                    .await
                 }
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                delay = (delay * 2).min(std::time::Duration::from_secs(60));
-            }
+            })
+            .await;
         });
     }
 
@@ -951,6 +969,31 @@ fn mark_checkpoint_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deferred_indeterminate_release_retries_after_worker_panics() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        for retry in [false, true] {
+            let mut attempts = 0;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                settle_deferred_release(retry, &shutdown, || {
+                    attempts += 1;
+                    let n = attempts;
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            assert_ne!(n, 1, "release worker panicked before settlement");
+                            Ok(())
+                        })
+                        .await
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts, if retry { 2 } else { 1 });
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial]

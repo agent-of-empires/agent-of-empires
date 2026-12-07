@@ -717,8 +717,7 @@ impl Instance {
                 Err(error) => {
                     if error.is::<LaunchIndeterminateCause>() {
                         let expected = self.conversation_state();
-                        let _ = self
-                            .restore_capture_after_refused_revival(storage, generation, expected);
+                        self.restore_capture_after_refused_revival(storage, generation, expected);
                     }
                     self.fail_reserved_launch(storage, generation, &error, None, None);
                     return Err(error);
@@ -947,14 +946,7 @@ impl Instance {
             let generation = self.lifecycle_generation;
             if let Err(error) = self.kill_for_revival_locked(revival) {
                 if error.is::<LaunchIndeterminateCause>() {
-                    match self.restore_capture_after_refused_revival(storage, generation, expected)
-                    {
-                        Ok(PollerStart::Started) => {}
-                        Ok(outcome) => tracing::warn!(target: "session.store", session = %self.id,
-                            ?outcome, "retained runtime capture is not yet running after revival refusal"),
-                        Err(restore) => tracing::warn!(target: "session.store", session = %self.id,
-                            error = %format_args!("{restore:#}"), "retained runtime capture could not be restored"),
-                    }
+                    self.restore_capture_after_refused_revival(storage, generation, expected);
                 }
                 return Err(error);
             }
@@ -1008,8 +1000,23 @@ impl Instance {
         Ok(prepared)
     }
 
-    /// A pre-removal refusal may restore only its still-current captured producer.
     fn restore_capture_after_refused_revival(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        generation: u64,
+        expected: ConversationState,
+    ) {
+        match self.try_restore_capture_after_refused_revival(storage, generation, expected) {
+            Ok(PollerStart::Started) => {}
+            Ok(outcome) => tracing::warn!(target: "session.store", session = %self.id,
+                ?outcome, "retained runtime capture is not yet running after revival refusal"),
+            Err(error) => tracing::warn!(target: "session.store", session = %self.id,
+                error = %format_args!("{error:#}"), "retained runtime capture could not be restored"),
+        }
+    }
+
+    /// A pre-removal refusal may restore only its still-current captured producer.
+    fn try_restore_capture_after_refused_revival(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
