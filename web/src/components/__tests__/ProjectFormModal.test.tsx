@@ -166,7 +166,7 @@ describe("ProjectFormModal", () => {
         { scope: "profile", profile: "served" },
         {
           default_base_branch: null,
-          overrides: { worktree_enabled: false, smart_rename: null, sandbox_enabled: expected },
+          overrides: { sandbox_enabled: expected },
         },
       ),
     );
@@ -208,7 +208,7 @@ describe("ProjectFormModal", () => {
   });
 
   describe("default agent", () => {
-    const editProject = (default_tool?: string) =>
+    const editProject = (default_tool?: string, stored?: ProjectInfo["overrides"]) =>
       render(
         <ProjectFormModal
           profile="served"
@@ -217,7 +217,7 @@ describe("ProjectFormModal", () => {
             path: "/repo/extra",
             scope: "global",
             pinned: false,
-            overrides: default_tool ? { default_tool } : undefined,
+            overrides: default_tool ? { ...stored, default_tool } : stored,
           }}
           onClose={() => {}}
           onSaved={() => {}}
@@ -241,21 +241,19 @@ describe("ProjectFormModal", () => {
     });
 
     it.each([
-      ["picking another agent", "codex", { overrides: expect.objectContaining({ default_tool: "codex" }) }],
-      ["picking 'Use profile default'", "", { overrides: expect.objectContaining({ default_tool: null }) }],
+      ["picking another agent", "codex", { default_base_branch: null, overrides: { default_tool: "codex" } }],
+      ["picking 'Use profile default'", "", { default_base_branch: null, overrides: { default_tool: null } }],
       ["leaving it untouched", undefined, { default_base_branch: null }],
-    ])("patches the stored agent when %s", async (_case, pick, expected) => {
+    ])("patches only the stored agent when %s", async (_case, pick, expected) => {
       mockAgents.mockResolvedValue([claude, codex]);
       mockUpdate.mockResolvedValue({ ok: true });
-      editProject("claude");
+      editProject("claude", { worktree_enabled: false, sandbox_enabled: true });
       await screen.findByRole("option", { name: "Codex" });
       expect(agentSelect().value).toBe("claude");
       if (pick !== undefined) fireEvent.change(agentSelect(), { target: { value: pick } });
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() => expect(mockUpdate).toHaveBeenCalledOnce());
-      const body = mockUpdate.mock.calls[0]![2];
-      expect(body).toEqual(expect.objectContaining(expected));
-      if (pick === undefined) expect(body).not.toHaveProperty("overrides");
+      expect(mockUpdate.mock.calls[0]![2]).toEqual(expected);
     });
 
     it("offers installed built-in and custom agents but not uninstalled built-ins", async () => {
@@ -374,12 +372,7 @@ describe("ProjectFormModal", () => {
         expect(init).toMatchObject({ method: "PATCH", headers: { "Content-Type": "application/json" } });
         expect(JSON.parse(String(init.body))).toEqual({
           default_base_branch: null,
-          overrides: {
-            worktree_enabled: false,
-            smart_rename: null,
-            sandbox_enabled: null,
-            plugin_settings: { "acme.kit": { label: "mine" } },
-          },
+          overrides: { plugin_settings: { "acme.kit": { label: "mine" } } },
         });
         await expect(mockUpdate.mock.results[0]!.value).resolves.toEqual({ ok: true, project: canonical });
       },
@@ -419,12 +412,7 @@ describe("ProjectFormModal", () => {
       expect(init).toMatchObject({ method: "PATCH" });
       expect(JSON.parse(String(init.body))).toEqual({
         default_base_branch: null,
-        overrides: {
-          worktree_enabled: false,
-          smart_rename: null,
-          sandbox_enabled: null,
-          plugin_settings: { "acme.kit": { label: null } },
-        },
+        overrides: { plugin_settings: { "acme.kit": { label: null } } },
       });
       await expect(mockUpdate.mock.results[0]!.value).resolves.toEqual({ ok: true, project: canonical });
     });

@@ -67,26 +67,19 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
     if (isEdit) {
       setSubmitting(true);
       setError(null);
-      const overridesChanged =
-        worktreeOverride !== initialWorktreeChoice ||
-        smartRenameOverride !== initialSmartRenameChoice ||
-        sandboxOverride !== initialSandboxChoice ||
-        defaultToolChanged ||
-        Object.keys(pluginDraft).length > 0;
       const toPatchValue = (c: OverrideChoice): boolean | null => (c === "inherit" ? null : c === "on");
+      const overrides = {
+        ...(worktreeOverride !== initialWorktreeChoice ? { worktree_enabled: toPatchValue(worktreeOverride) } : {}),
+        ...(smartRenameOverride !== initialSmartRenameChoice
+          ? { smart_rename: toPatchValue(smartRenameOverride) }
+          : {}),
+        ...(sandboxOverride !== initialSandboxChoice ? { sandbox_enabled: toPatchValue(sandboxOverride) } : {}),
+        ...(defaultToolChanged ? { default_tool: defaultTool || null } : {}),
+        ...(Object.keys(pluginDraft).length > 0 ? { plugin_settings: pluginDraft } : {}),
+      };
       const result = await updateProject(initial.path, projectTarget(initial.scope, profile), {
         default_base_branch: baseBranch.trim() || null,
-        ...(overridesChanged
-          ? {
-              overrides: {
-                worktree_enabled: toPatchValue(worktreeOverride),
-                smart_rename: toPatchValue(smartRenameOverride),
-                sandbox_enabled: toPatchValue(sandboxOverride),
-                ...(defaultToolChanged ? { default_tool: defaultTool || null } : {}),
-                ...(Object.keys(pluginDraft).length > 0 ? { plugin_settings: pluginDraft } : {}),
-              },
-            }
-          : {}),
+        ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
       });
       if (!result.ok) {
         setSubmitting(false);
