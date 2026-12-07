@@ -104,7 +104,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       <div className="flex flex-col gap-3 px-3 py-3">
         <p className="whitespace-pre-wrap break-words text-[13px] text-text-primary">{elicitation.message}</p>
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
-        {blocked && url ? (
+        {blocked && url && !stale ? (
           <a
             href={url.href}
             target="_blank"

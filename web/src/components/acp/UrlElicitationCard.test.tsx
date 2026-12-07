@@ -76,6 +76,31 @@ describe("UrlElicitationCard", () => {
     expect((button("Decline") as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("shows the fallback link as plain text once the card goes stale", () => {
+    openSpy.mockReturnValueOnce(null);
+    const elicitation: UrlElicitation = {
+      mode: "url",
+      nonce: "nonce-1",
+      message: "Sign in to continue",
+      url: URL_,
+      elicitation_id: "el-1",
+      requested_at: "2026-01-01T00:00:00Z",
+      resolved: null,
+    };
+    const onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue();
+    const { rerender } = render(<UrlElicitationCard elicitation={elicitation} stale={false} onResolve={onResolve} />);
+    fireEvent.click(button("Open link"));
+    expect(screen.getByRole("link")).toBeTruthy();
+
+    rerender(<UrlElicitationCard elicitation={elicitation} stale onResolve={onResolve} />);
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getByText(URL_)).toBeTruthy();
+    expect((button("I opened the link") as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(<UrlElicitationCard elicitation={elicitation} stale={false} onResolve={onResolve} />);
+    expect(screen.getByRole("link")).toBeTruthy();
+  });
+
   it("confirms a blocked popup without launching another window", async () => {
     openSpy.mockReturnValueOnce(null);
     const onResolve = renderCard();
