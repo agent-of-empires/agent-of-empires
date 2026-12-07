@@ -1220,6 +1220,7 @@ pub(crate) async fn start_server(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),

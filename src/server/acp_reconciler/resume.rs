@@ -384,6 +384,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
 }
 
 pub(crate) async fn seed_in_flight_status(state: &AppState, id: &str) {
+    crate::server::acp_events::seed_boot_status(state, id).await;
     let fold = state.session_service.fold_control_state(id).await;
     if fold.last_seq == 0 {
         return;
