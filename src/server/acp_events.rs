@@ -4261,14 +4261,22 @@ mod tests {
     /// corrected even after live frames without a status advance the log.
     #[tokio::test]
     async fn a_deferred_seed_corrects_a_busy_row_whose_log_ended_the_turn() {
-        use crate::acp::state::test_support::{chunk, stopped};
+        use crate::acp::state::test_support::stopped;
         let (state, id) = deferred_seed_fixture(Status::Running);
         state
             .acp_event_store
             .record(&id, 2, &stopped("end_turn"))
             .unwrap();
         let task = seed_acp_statuses(state.clone()).await;
-        publish_live(&state, &id, 3, chunk("..."));
+        let capabilities = Event::PromptCapabilities {
+            image: false,
+            audio: false,
+            embedded_context: false,
+            load_session: Some(true),
+            steering: false,
+        };
+        assert!(status_policy(&capabilities).is_none());
+        publish_live(&state, &id, 3, capabilities);
         task.await.unwrap();
         assert_eq!(state.instances.read().await[0].status, Status::Idle);
     }
