@@ -2678,6 +2678,7 @@ describe("SessionWizard create failures", () => {
         servedProfile="default"
         onClose={vi.fn()}
         onCreated={vi.fn()}
+        onOpenCreating={onOpenCreating}
         onCreatedInBackground={vi.fn()}
         onReopenFailure={onReopenFailure}
         prefill={{ path: "/tmp/proj", tool: "claude" }}
@@ -2685,7 +2686,7 @@ describe("SessionWizard create failures", () => {
     );
     await launch();
     fireEvent.click(await screen.findByTestId("create-failure-create_without_setup"));
-    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+    await sessionOpens();
     await act(async () => finish(failure("agent_hooks_not_approved", "starting", "not approved")));
     await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
     toastBus.handler = null;
