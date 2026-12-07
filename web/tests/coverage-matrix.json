@@ -562,23 +562,30 @@
       "risk": "high",
       "specs": ["src/components/__tests__/ArrowJoystick.test.tsx"],
       "components": ["web/src/components/ArrowJoystick.tsx"],
-      "notes": "A held repeat stops on pad release, an off-pad pointerup or pointercancel, window blur, pagehide, a hidden page, and unmount. A fresh primary press of the same pointer type ends a gesture whose release was lost, including one reusing the lost pointer's ID, and the new drag moves from its own origin. A second finger, its release, or a primary pointer of another type leaves the held gesture repeating."
+      "notes": "A held repeat stops on pad release, an off-pad pointerup or pointercancel, window blur, pagehide, a hidden page, unmount, and the pad turning disabled, which LiveTerminalView does when the socket closes or the terminal is deselected; a disabled pad starts nothing. The pad captures the pointer, and a 10px move sends nothing where a 13px one sends the arrow. A fresh primary press of the same pointer type ends a gesture whose release was lost, including one reusing the lost pointer's ID, and the new drag moves from its own origin. A second finger, its release, or a primary pointer of another type leaves the held gesture repeating."
     },
     {
-      "id": "terminal.arrow-joystick-placement",
+      "id": "terminal.arrow-joystick-row",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/ArrowJoystick.test.tsx"],
-      "components": ["web/src/components/ArrowJoystick.tsx", "web/src/lib/arrowJoystick.ts"],
-      "notes": "A long-press inside the dead zone picks the pad up and sends no arrows while it moves; a drag past the dead zone first stays an arrow drag. Release, or a move cut short, snaps to the nearer side at the dropped height, held inside the terminal area and above the right corner's button, and stores that spot per device. A stored spot is read back, a broken one gives the default, and a shrinking terminal area re-places the pad without rewriting the spot."
+      "specs": [
+        "src/components/__tests__/ArrowJoystick.test.tsx",
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx"
+      ],
+      "components": [
+        "web/src/components/ArrowJoystick.tsx",
+        "web/src/components/TerminalTypingBar.tsx",
+        "web/src/components/LiveTerminalView.tsx"
+      ],
+      "notes": "The joystick is the bottom row's last control with the keyboard closed and open, and nothing floats over the terminal. Before the socket opens it keeps its slot with its arrow buttons disabled. The setting off removes the pad and the buttons together. The pad is hidden from assistive tech; a group of four buttons, Up, Down, Left and Right, each sends its arrow once, and sends nothing while disabled. A drag held on a terminal that goes inactive stops repeating."
     },
     {
-      "id": "terminal.arrow-joystick-placement-browser",
+      "id": "terminal.arrow-joystick-row-browser",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/live-terminal-compose.spec.ts"],
-      "components": ["web/src/components/ArrowJoystick.tsx"],
-      "notes": "On a touch phone viewport, a long-press and drag to the lower left lands the pad on the left edge, inside the terminal area and clear of the key bar and control strip, and a fresh load puts it back there."
+      "components": ["web/src/components/ArrowJoystick.tsx", "web/src/components/TerminalTypingBar.tsx"],
+      "notes": "On a touch phone viewport the 48px pad sits at the end of the bottom row, after Compose, on the row's centre line and inside the viewport. A touch drag that starts on it and goes 80px up, well past its edge, sends Arrow up. The arrow buttons take no space until one has keyboard focus, then show as a cluster above the pad, and Enter on Up sends one Arrow up."
     },
     {
       "id": "terminal.mobile-ctrl-consumption",

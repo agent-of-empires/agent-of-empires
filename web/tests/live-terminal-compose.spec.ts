@@ -147,61 +147,56 @@ test.describe("Live terminal mobile controls", () => {
     expect(await layout()).toMatchObject({ barGap: 0, left: 8, height: 40 });
   });
 
-  test("a long-press moves the joystick to the left edge, clear of the bars below, and it stays there", async ({
+  test("the joystick ends the bottom row after Compose, a drag that leaves it keeps steering, and Tab shows its arrow buttons", async ({
     page,
   }) => {
-    await openLiveTerminal(page, { mobile: true });
-    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
-    const start = (await pad.boundingBox())!;
+    const handle = await openLiveTerminal(page, { mobile: true });
+    const pad = page.locator("[data-arrow-joystick]");
+    const row = page.locator("[data-terminal-typing-bar]");
+    const layout = await row.evaluate((bar) => {
+      const pad = bar.querySelector("[data-arrow-joystick]")!.getBoundingClientRect();
+      const compose = [...bar.querySelectorAll("button")].find((b) => b.textContent === "Compose")!;
+      const c = compose.getBoundingClientRect();
+      return {
+        last: bar.lastElementChild!.contains(bar.querySelector("[data-arrow-joystick]")),
+        afterCompose: pad.left >= c.right,
+        size: [pad.width, pad.height],
+        inside: pad.left >= 0 && pad.right <= innerWidth && pad.top >= 0 && pad.bottom <= innerHeight,
+        sameRow: Math.abs(pad.top + pad.height / 2 - (c.top + c.height / 2)) <= 1,
+      };
+    });
+    expect(layout).toEqual({ last: true, afterCompose: true, size: [48, 48], inside: true, sameRow: true });
+
+    // Up and well past the pad's top edge: pointer capture keeps the drag on the pad.
+    const box = (await pad.boundingBox())!;
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
     const cdp = await page.context().newCDPSession(page);
     const touch = (type: string, x: number, y: number) =>
       cdp.send("Input.dispatchTouchEvent", {
         type,
         touchPoints: type === "touchEnd" ? [] : [{ x, y }],
       } as never);
-    const cx = start.x + start.width / 2;
-    const cy = start.y + start.height / 2;
+    const typedBefore = handle.liveInput.length;
     await touch("touchStart", cx, cy);
-    await expect(pad).toHaveAttribute("data-moving", "true");
-    // Dropped low on the left, past the bottom of the terminal area, so the clamp has to hold it above the bars.
-    for (const step of [20, 60, 120, 200, 260]) await touch("touchMove", cx - step, cy + step);
-    await touch("touchEnd", cx - 260, cy + 260);
-    await expect(pad).not.toHaveAttribute("data-moving");
+    for (const step of [6, 20, 40, 80]) await touch("touchMove", cx, cy - step);
+    await expect.poll(() => handle.liveInput.slice(typedBefore).map((b) => b.toString())).toContain("\x1b[A");
+    await touch("touchEnd", cx, cy - 80);
 
-    const placed = async () => {
-      const r = await pad.evaluate((el) => {
-        const own = el.getBoundingClientRect();
-        const area = el.parentElement!.getBoundingClientRect();
-        const below = [...document.querySelectorAll("[data-terminal-toolbar], [data-live-control-strip]")].map(
-          (bar) => bar.getBoundingClientRect().top,
-        );
-        return {
-          leftGap: own.left - area.left,
-          top: own.top,
-          bottom: own.bottom,
-          areaTop: area.top,
-          areaBottom: area.bottom,
-          below,
-        };
-      });
-      return { ...r, clearOfBars: r.below.every((top) => r.bottom <= top) };
-    };
-    await expect.poll(async () => (await placed()).leftGap).toBe(8);
-    const dropped = await placed();
-    // Dropped below the area, it rests on the left side's floor: an 8px gap above the area's bottom.
-    expect(dropped.areaBottom - dropped.bottom).toBe(8);
-    expect(dropped.top).toBeGreaterThanOrEqual(dropped.areaTop);
-    expect(dropped.below.length).toBeGreaterThan(0);
-    expect(dropped.clearOfBars).toBe(true);
-
-    await openLiveTerminal(page, { mobile: true });
-    await expect.poll(async () => (await placed()).leftGap).toBe(8);
-    expect((await placed()).bottom).toBe(dropped.bottom);
+    const keys = page.getByRole("group", { name: "Arrow keys" });
+    expect((await keys.boundingBox())!.width).toBeLessThanOrEqual(1);
+    await page.getByRole("button", { name: "Up", exact: true }).focus();
+    await expect.poll(async () => (await keys.boundingBox())?.width ?? 0).toBeGreaterThan(100);
+    const shown = (await keys.boundingBox())!;
+    expect(shown.y + shown.height).toBeLessThanOrEqual(box.y);
+    const before = handle.liveInput.length;
+    await page.keyboard.press("Enter");
+    await expect.poll(() => handle.liveInput.slice(before).map((b) => b.toString())).toEqual(["\x1b[A"]);
   });
 
   test("dragging the joystick sends arrows and never opens the sidebar", async ({ page }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
-    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
+    const pad = page.locator("[data-arrow-joystick]");
     const box = (await pad.boundingBox())!;
     const cx = box.x + box.width / 2;
     const cy = box.y + box.height / 2;
