@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
-import { BACKDROP, BUTTON_PRIMARY, BUTTON_SECONDARY, INPUT, SHEET, SHEET_HANDLE } from "../lib/surfaces";
+import { BACKDROP, BUTTON_PRIMARY, INPUT, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import { getComposeDraft, setComposeDraft } from "../lib/terminalComposeDrafts";
 import { toastBus } from "../lib/toastBus";
 import { StrokeIcon } from "./icons";
@@ -83,7 +83,7 @@ export function TerminalComposeSheet({
       return;
     }
     setComposeDraft(draftKey, "");
-    // A tapped Send drops the keyboard; Insert and the hardware chord keep typing in the terminal.
+    // A tapped Send drops the keyboard; the hardware chord keeps typing in the terminal.
     if (!keepTyping) textRef.current?.blur();
     onClose(keepTyping);
   };
@@ -176,14 +176,6 @@ export function TerminalComposeSheet({
         {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}
         <div className="flex items-center gap-2" onMouseDown={(e) => e.preventDefault()}>
           <span className="flex-1 min-w-0 text-xs text-text-dim">Draft saved · dictate with the keyboard’s mic</span>
-          <button
-            type="button"
-            disabled={readOnly || empty}
-            className={BUTTON_SECONDARY}
-            onClick={() => deliver(false)}
-          >
-            Insert
-          </button>
           <button type="button" disabled={readOnly || empty} className={BUTTON_PRIMARY} onClick={() => deliver(true)}>
             Send
           </button>

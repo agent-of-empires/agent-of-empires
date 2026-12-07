@@ -34,24 +34,19 @@ function renderSheet(draftKey: string, delivered = true) {
 }
 
 describe("TerminalComposeSheet", () => {
-  it.each([
-    ["Send", true],
-    ["Insert", false],
-  ])("%s pastes the draft with submit=%s, then clears it", (action, submit) => {
-    const key = `deliver-${action}`;
-    const first = renderSheet(key);
+  it("Send pastes the draft with Enter, drops the keyboard, then clears it", () => {
+    const first = renderSheet("deliver");
     expect(document.activeElement).toBe(first.text);
-    expect(screen.getByRole("button", { name: action })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
 
     first.type("fix the\nbug");
-    fireEvent.click(screen.getByRole("button", { name: action }));
-    expect(first.onSubmit.mock.calls).toEqual([["fix the\nbug", submit]]);
-    // Only Insert keeps the keyboard up for the terminal.
-    expect(first.onClose).toHaveBeenCalledWith(!submit);
-    expect(document.activeElement === first.text).toBe(!submit);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(first.onSubmit.mock.calls).toEqual([["fix the\nbug", true]]);
+    expect(first.onClose).toHaveBeenCalledWith(false);
+    expect(document.activeElement === first.text).toBe(false);
     first.unmount();
 
-    expect(renderSheet(key).text.value).toBe("");
+    expect(renderSheet("deliver").text.value).toBe("");
   });
 
   it("keeps the draft per terminal across minimize, a swipe down, backdrop, and Escape", () => {
@@ -175,10 +170,10 @@ describe("TerminalComposeSheet", () => {
   it("closes on Escape from every control and keeps the draft", () => {
     const sheet = renderSheet("escape-all");
     sheet.type("keep me");
-    for (const name of [MINIMIZE, "Discard draft", "Insert", "Send"]) {
+    for (const name of [MINIMIZE, "Discard draft", "Send"]) {
       fireEvent.keyDown(screen.getByRole("button", { name }), { key: "Escape" });
     }
-    expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false], [false]]);
+    expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false]]);
     sheet.unmount();
     expect(renderSheet("escape-all").text.value).toBe("keep me");
   });

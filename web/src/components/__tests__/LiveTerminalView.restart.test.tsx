@@ -200,7 +200,6 @@ describe("read-only live consumers with the real socket and terminal", () => {
     expect(await screen.findByText("after-policy")).toBeTruthy();
     expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Insert" }).disabled).toBe(true);
     fireEvent.keyDown(screen.getByLabelText("Message"), { key: "Enter", ctrlKey: true });
     expect(socket.sent).toHaveLength(sent);
     expect(screen.queryByRole("button", { name: "Take control" })).toBeNull();

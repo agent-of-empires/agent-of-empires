@@ -180,10 +180,10 @@ while True:
     await expect(ctrl).toHaveAttribute("aria-pressed", "false");
   });
 
-  await test.step("compose Insert pastes through tmux into the pane", async () => {
+  await test.step("compose Send pastes through tmux into the pane", async () => {
     await page.getByRole("button", { name: "Compose", exact: true }).click();
     await page.getByRole("textbox", { name: "Message" }).fill("aoe-compose-marker");
-    await page.getByRole("button", { name: "Insert", exact: true }).click();
+    await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(page.locator("[data-live-content]").first()).toContainText("aoe-compose-marker", { timeout: 10_000 });
   });
 
