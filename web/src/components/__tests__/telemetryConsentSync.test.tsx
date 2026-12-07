@@ -36,3 +36,20 @@ it.each(["Settings", "the banner"])("an answer saved in %s reaches the other sur
   await waitFor(() => expect(screen.queryByRole("region", { name: "Usage counts" })).toBeNull());
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
 });
+
+it("a failed save that leaves the question unanswered keeps the banner and its retry", async () => {
+  server.use(
+    http.get("*/api/telemetry/status", () =>
+      HttpResponse.json({ enabled: false, responded: false, do_not_track: false }),
+    ),
+    http.post("*/api/telemetry/consent", () => new HttpResponse(null, { status: 500 })),
+  );
+  render(<UsageCountsBanner />);
+  const share = await screen.findByRole("button", { name: "Share" });
+  // The failed save reads the status back and reports it; that report must not end the question.
+  const reported = new Promise((resolve) => window.addEventListener("aoe:telemetry-consent", resolve, { once: true }));
+  fireEvent.click(share);
+  await reported;
+  expect((await screen.findByRole("alert")).textContent).toBe("Couldn't save. Try again.");
+  expect(screen.getByRole("button", { name: "Share" })).toBeTruthy();
+});

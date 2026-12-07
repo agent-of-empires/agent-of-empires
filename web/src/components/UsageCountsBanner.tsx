@@ -26,10 +26,12 @@ export function UsageCountsBanner({ hidden = false }: { hidden?: boolean }) {
     };
   }, [hidden, ask]);
 
-  // An answer saved in Settings > Telemetry, or by another banner, ends the question.
+  // An answer saved in Settings > Telemetry, or by another banner, ends the question. A
+  // failed save reports what the Daemon still holds, which may be no answer at all.
   useEffect(
     () =>
-      onTelemetryConsent(() => {
+      onTelemetryConsent((status) => {
+        if (!status.responded && !status.do_not_track) return;
         answeredRef.current = true;
         setAsk(false);
       }),
