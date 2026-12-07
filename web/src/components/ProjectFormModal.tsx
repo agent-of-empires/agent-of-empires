@@ -51,7 +51,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   useEffect(() => {
     let live = true;
     void fetchAgents(profile).then((list) => {
-      if (live) setAgents((list ?? []).filter((a) => a.kind === "custom" || a.installed));
+      if (live) setAgents(list ? list.filter((a) => a.kind === "custom" || a.installed) : null);
     });
     return () => {
       live = false;
