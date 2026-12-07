@@ -1666,6 +1666,101 @@ mod tests {
         assert_eq!(running, ["open", "reused"]);
     }
 
+    #[test]
+    fn the_sweep_keeps_only_the_newest_turn_started_past_the_cutoff() {
+        use crate::acp::state::TurnIdentity;
+
+        let started = |ordinal| Event::TurnStarted {
+            generation: 1,
+            ordinal,
+        };
+        let finished_turns = |count: u64| -> Vec<Event> {
+            (1..=count)
+                .flat_map(|ordinal| {
+                    [user_prompt("go"), started(ordinal)]
+                        .into_iter()
+                        .chain((0..5).map(|_| agent_chunk("x")))
+                        .chain([stopped("end_turn")])
+                })
+                .collect()
+        };
+        let started_ordinals = |store: &EventStore, session: &str| -> Vec<u64> {
+            store
+                .replay_from(session, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::TurnStarted { ordinal, .. } => Some(ordinal),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let cases: [(&str, Vec<Event>, Vec<u64>, u64); 3] = [
+            (
+                "open turn inside the window",
+                vec![started(21), agent_chunk("x"), agent_chunk("x")],
+                vec![21],
+                21,
+            ),
+            (
+                "superseded start inside the window",
+                vec![started(21), started(22), agent_chunk("x")],
+                vec![21, 22],
+                22,
+            ),
+            (
+                "newest start below the cutoff",
+                vec![started(21)]
+                    .into_iter()
+                    .chain((0..4).map(|_| agent_chunk("x")))
+                    .collect(),
+                vec![21],
+                21,
+            ),
+        ];
+
+        for (label, tail, kept, live) in cases {
+            let (_tmp, store) = open_store(3);
+            record_from(&store, "s-2", 1, finished_turns(5));
+            assert_eq!(
+                started_ordinals(&store, "s-2").len(),
+                5,
+                "{label}: s-2 seeded"
+            );
+
+            let mut events = finished_turns(20);
+            while (events.len() + tail.len()) % 64 != 0 {
+                events.push(agent_chunk("x"));
+            }
+            events.extend(tail);
+            let live_seq = events
+                .iter()
+                .position(
+                    |event| matches!(event, Event::TurnStarted { ordinal, .. } if *ordinal == live),
+                )
+                .unwrap() as u64
+                + 1;
+            record_from(&store, "s-1", 1, events);
+
+            assert_eq!(started_ordinals(&store, "s-1"), kept, "{label}: s-1 starts");
+            assert_eq!(
+                started_ordinals(&store, "s-2"),
+                (1..=5).collect::<Vec<_>>(),
+                "{label}: s-2 starts"
+            );
+            let state = fold_log(&store);
+            assert_eq!(state.turn_seq, Some(live_seq), "{label}: turn_seq");
+            assert_eq!(
+                state.turn_identity,
+                Some(TurnIdentity {
+                    generation: 1,
+                    ordinal: live
+                }),
+                "{label}: turn_identity"
+            );
+        }
+    }
+
     /// A finished shell stays replayable until it falls out of the newest
     /// `MAX_FINISHED_BACKGROUND_TASKS`, even past the retention cap.
     #[test]
