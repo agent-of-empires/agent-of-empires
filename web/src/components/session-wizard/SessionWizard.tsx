@@ -687,7 +687,7 @@ export function SessionWizard({
           });
         }
         const missing = list === "profile_not_found";
-        setAgentsStale(false);
+        // A stale list stays stale: the kept rows predate the install.
         dispatch({ type: "AGENTS_FAILED", agentsFor: agentsKey, missing });
         if (!missing) retry = setTimeout(() => load(attempt + 1), Math.min(1000 * 2 ** attempt, 15000));
       });

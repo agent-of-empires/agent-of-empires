@@ -686,6 +686,23 @@ describe("SessionWizard rows", () => {
     expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
   });
 
+  it("a failed reload after an install holds Launch until a fresh list arrives", async () => {
+    const settle = holdInstall();
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([unpinned("claude", "Claude Code")]);
+    let failed!: (answer: null) => void;
+    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (failed = r)));
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("claude", { display_name: "Claude Code" })]);
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    await settle(null);
+    const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
+    await act(async () => failed(null));
+    expect(launchButton.disabled).toBe(true);
+    // The retry's list is the first read since the install.
+    await waitFor(() => expect(launchButton.disabled).toBe(false), { timeout: 3000 });
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
+  });
+
   it("a second Agent's install keeps the Terminal view picked during the first", async () => {
     const settleClaude = holdInstall();
     holdInstall();
