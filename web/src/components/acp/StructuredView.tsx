@@ -609,7 +609,6 @@ function ComposerDock({
           promptCapabilities={state.promptCapabilities}
           pendingAttachments={ctx.pendingAttachments}
           setPendingAttachments={ctx.setPendingAttachments}
-          detachPendingAttachments={ctx.detachPendingAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
@@ -620,7 +619,7 @@ function ComposerDock({
   );
 }
 
-function EmptyState({ onPick, notRunning }: { onPick: AcpContext["sendPrompt"]; notRunning: string | null }) {
+function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<void>; notRunning: string | null }) {
   if (notRunning)
     return (
       <div data-testid="acp-empty-not-running" className="mt-12 text-center text-sm text-text-muted">

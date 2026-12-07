@@ -8,17 +8,9 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
-import {
-  detachDraftAttachments,
-  getDraft,
-  getDraftAttachments,
-  setDraft,
-  setDraftAttachments,
-} from "../../lib/acpDrafts";
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
-import * as attachmentStore from "../../lib/attachmentStore";
-import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
 import { Composer } from "./Composer";
 
@@ -63,12 +55,11 @@ function Harness({
         availableCommands={[]}
         connected
         turnActive={isRunning}
-        enqueuePrompt={async () => true}
+        enqueuePrompt={() => {}}
         queueClearState={null}
         promptCapabilities={null}
         pendingAttachments={[]}
         setPendingAttachments={() => {}}
-        detachPendingAttachments={async () => {}}
         queuedPrompts={[]}
         editQueuedPrompt={() => {}}
         {...overrides}
@@ -147,51 +138,69 @@ describe("toolbar and send", () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("detaches saved input after unmount (newer draft: %s)", async (newerDraft) => {
-    const sessionId = `unmounted-save-${newerDraft}`;
-    const file = { kind: "image" as const, mimeType: "image/png", name: "sent.png", dataB64: "AQID" };
-    const files = [file];
-    const newerFiles = newerDraft ? [{ ...file, name: "new.png" }] : [];
-    const save = attachmentStore.savePromptDraft;
-    const release = Promise.withResolvers<void>();
-    const heldSave = vi.spyOn(attachmentStore, "savePromptDraft").mockImplementationOnce(async (...args) => {
-      await release.promise;
-      return save(...args);
-    });
-    setDraft(sessionId, "submitted text");
-    await setDraftAttachments(sessionId, files);
-    const enqueuePrompt = vi.fn(async () => true);
-    const view = mount({
-      sessionId,
-      queueClearState: "pending",
-      promptCapabilities: { image: true, audio: false, embeddedContext: false },
-      pendingAttachments: files,
-      detachPendingAttachments: (sent) =>
-        detachDraftAttachments(
-          sessionId,
-          files,
-          files.filter((file) => !sent.includes(file)),
-        ),
-      enqueuePrompt,
-    });
-    try {
-      await waitFor(() => expect(view.textarea().value).toBe("submitted text"));
+  it.each(["text edited", "text restored", "file replaced", "view covered", "page left", "Clear unconfirmed"] as const)(
+    "keeps a waiting draft when the %s",
+    (changed) => {
+      const enqueuePrompt = vi.fn();
+      const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+      const props = {
+        enqueuePrompt,
+        pendingAttachments: [file],
+        setPendingAttachments: vi.fn(),
+        queueClearState: "pending" as const,
+      };
+      const { textarea, rerender } = mount(props);
+      fireEvent.change(textarea(), { target: { value: "waiting draft" } });
       fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-      await waitFor(() => expect(heldSave).toHaveBeenCalledOnce());
-      expect(enqueuePrompt).not.toHaveBeenCalled();
-      view.unmount();
-      if (newerDraft) {
-        setDraft(sessionId, "newer text");
-        await setDraftAttachments(sessionId, newerFiles);
+      expect(textarea().value).toBe("waiting draft");
+
+      if (changed === "text edited" || changed === "text restored") {
+        fireEvent.change(textarea(), { target: { value: "new draft" } });
+        if (changed === "text restored") fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+      } else if (changed === "file replaced") {
+        props.pendingAttachments = [{ ...file }];
+        rerender(<Harness {...props} />);
+      } else if (changed === "view covered") {
+        rerender(<Harness {...props} active={false} />);
+      } else if (changed === "page left") {
+        fireEvent(window, new Event("pagehide"));
+      } else {
+        rerender(<Harness {...props} queueClearState="unconfirmed" />);
+        expect(screen.getByRole("status").textContent).toMatch(/Clear all is unconfirmed/);
+        fireEvent.submit(textarea().form!);
       }
-    } finally {
-      release.resolve();
-    }
-    await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith("submitted text", files, expect.anything()));
-    await waitFor(async () => expect(await attachmentStore.loadSavedPrompt(sessionId)).toBeUndefined());
-    expect(getDraft(sessionId)).toBe(newerDraft ? "newer text" : "");
-    expect(await getDraftAttachments(sessionId)).toEqual(newerFiles);
-    await setDraftAttachments(sessionId, []);
+
+      rerender(<Harness {...props} active queueClearState={null} />);
+      expect(textarea().value).toBe(changed === "text edited" ? "new draft" : "waiting draft");
+      expect(enqueuePrompt).not.toHaveBeenCalled();
+      expect(props.setPendingAttachments).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a waiting draft when Clear settles while a selected file still loads", async () => {
+    const readAsDataURL = FileReader.prototype.readAsDataURL;
+    let finishReading!: () => void;
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (this: FileReader, file) {
+      finishReading = () => readAsDataURL.call(this, file);
+    });
+    const props = {
+      enqueuePrompt: vi.fn(),
+      setPendingAttachments: vi.fn(),
+      promptCapabilities: { image: true, audio: false, embeddedContext: false },
+    };
+    const { textarea, container, rerender } = mount({ ...props, queueClearState: "pending" });
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" })] },
+    });
+    expect(finishReading).toBeTypeOf("function");
+
+    rerender(<Harness {...props} />);
+    finishReading();
+    await waitFor(() => expect(props.setPendingAttachments).toHaveBeenCalledWith(expect.any(Function)));
+    expect(props.enqueuePrompt).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("waiting draft");
   });
 
   it.each([
@@ -535,6 +544,26 @@ describe("draft persistence", () => {
     fireEvent.change(textarea(), { target: { value: "typed then switched" } });
     unmount();
     expect(stored("sess-a")).toBe("typed then switched");
+  });
+
+  it("restores the original draft after leaving a recalled edit during Clear", async () => {
+    const sessionId = "sess-clear-recall";
+    const { textarea, rerender, unmount } = mount({
+      sessionId,
+      queuedPrompts: [{ id: "old", text: "old queued prompt", queuedAt: "2026-01-01T00:00:00Z" }],
+    });
+    fireEvent.change(textarea(), { target: { value: "original draft" } });
+    textarea().setSelectionRange(0, 0);
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    await act(async () => vi.advanceTimersByTime(50));
+    expect(textarea().value).toBe("old queued prompt");
+
+    rerender(<Harness sessionId={sessionId} queueClearState="pending" />);
+    fireEvent.change(textarea(), { target: { value: "edited queued prompt" } });
+    advance(250);
+    expect(stored(sessionId)).toBe("original draft");
+    unmount();
+    expect((await mountSession(sessionId)).textarea().value).toBe("original draft");
   });
 });
 

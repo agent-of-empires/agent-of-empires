@@ -31,7 +31,6 @@ import {
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
 import { cacheGet, cacheSet, flushPersist, sweepExpiredStorage } from "./acpSession/stateCache";
-import type { DraftQueueRetry } from "../lib/acpDrafts";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
 import { reportError } from "../lib/toastBus";
@@ -165,7 +164,6 @@ async function postReportingErrors(
 // to the POST, or after it when the POST was already in flight.
 interface QueuePosts {
   tail: Promise<unknown>;
-  pending: number;
   posted: Set<string>;
   removed: Set<string>;
   edited: Map<string, string>;
@@ -174,9 +172,8 @@ const queuePosts = new Map<string, QueuePosts>();
 
 type QueueClearState = "pending" | "unconfirmed";
 interface QueueAdmissionOrder {
-  pending: Set<Promise<unknown>>;
+  pending: Set<Promise<void>>;
   clear?: { state: QueueClearState; allowAdmission: Promise<boolean> };
-  migration?: Promise<boolean | undefined>;
 }
 const queueAdmissionOrder = new Map<string, QueueAdmissionOrder>();
 const queueClearListeners = new Set<() => void>();
@@ -200,7 +197,7 @@ function forgetSettledOrder(sessionId: string, order: QueueAdmissionOrder): void
   if (!order.clear && !order.pending.size) queueAdmissionOrder.delete(sessionId);
 }
 
-function orderQueueAdmission<T>(sessionId: string, task: () => Promise<T>): Promise<T | undefined> {
+function orderQueueAdmission(sessionId: string, task: () => Promise<void>): Promise<void> {
   const order = admissionOrder(sessionId);
   const clear = order.clear;
   const run = clear ? clear.allowAdmission.then((allow) => (allow ? task() : undefined)) : task();
@@ -228,7 +225,7 @@ async function beforeClearDeadline<T>(task: Promise<T>): Promise<T | undefined> 
 function startQueueClear(sessionId: string): void {
   const order = admissionOrder(sessionId);
   if (order.clear) return;
-  const earlier = Promise.allSettled(order.pending);
+  const earlier = Promise.allSettled([...order.pending, queuePosts.get(sessionId)?.tail]);
   let release!: (allow: boolean) => void;
   const allowAdmission = new Promise<boolean>((resolve) => (release = resolve));
   const clear = { state: "pending" as QueueClearState, allowAdmission };
@@ -257,13 +254,12 @@ function startQueueClear(sessionId: string): void {
     sessionId,
     (async () => {
       if (!(await beforeClearDeadline(earlier))) {
-        // There will be no DELETE. A stalled older fallback must not hold later sends here.
-        const posts = queuePosts.get(sessionId);
-        if (posts) posts.tail = Promise.resolve();
         reportError("Clear all timed out waiting for earlier messages. Try again.");
         finish();
         return;
       }
+      // A reload must not replay the local retries covered by the DELETE.
+      flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", pendingOnly: true }));
       const deletion = clearServerQueue(sessionId);
       const result = await beforeClearDeadline(deletion);
       if (result === "cleared" || result === "rejected") {
@@ -313,18 +309,15 @@ function showServerQueued(sessionId: string, id: string, text: string, attachmen
 function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Promise<T>): Promise<T> {
   const entry = queuePosts.get(sessionId) ?? {
     tail: Promise.resolve(),
-    pending: 0,
     posted: new Set<string>(),
     removed: new Set<string>(),
     edited: new Map<string, string>(),
   };
   const run = entry.tail.then(() => task(entry));
   entry.tail = run;
-  entry.pending += 1;
   queuePosts.set(sessionId, entry);
   const settle = () => {
-    entry.pending -= 1;
-    if (entry.pending === 0) queuePosts.delete(sessionId);
+    if (queuePosts.get(sessionId)?.tail === run) queuePosts.delete(sessionId);
   };
   run.then(settle, settle);
   return run;
@@ -358,61 +351,28 @@ async function postQueuedRow(
   return true;
 }
 
-function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<boolean | undefined> {
+function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<boolean> {
   if (rows.length === 0) return Promise.resolve(true);
-  const order = admissionOrder(sessionId);
-  if (order.migration) return order.migration;
-  const migration = orderQueueAdmission(sessionId, () =>
-    postQueuedInOrder(sessionId, async (entry) => {
-      for (const q of rows) {
-        if (order.clear) return false;
-        await postQueuedRow(sessionId, entry, { id: q.id, text: q.text, attachments: q.attachments });
-      }
-      return true;
-    }),
-  );
-  order.migration = migration;
-  const settle = () => {
-    order.migration = undefined;
-  };
-  void migration.then(settle, settle);
-  return migration;
+  return postQueuedInOrder(sessionId, async (entry) => {
+    for (const q of rows) {
+      if (queueAdmissionOrder.get(sessionId)?.clear) return false;
+      await postQueuedRow(sessionId, entry, { id: q.id, text: q.text, attachments: q.attachments });
+    }
+    return true;
+  });
 }
 
-async function enqueueServer(
-  sessionId: string,
-  text: string,
-  attachments: PromptAttachmentInput[] | undefined,
-  draft?: DraftQueueRetry,
-): Promise<boolean> {
-  const id = draft?.id ?? `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  reportAcpInteraction("prompt_queued");
+function enqueueServer(sessionId: string, text: string, attachments?: PromptAttachmentInput[]): Promise<void> {
+  const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const row = { id, text, attachments };
-  if (!draft) dispatchQueueAction(sessionId, { kind: "enqueue_prompt", ...row });
+  dispatchQueueAction(sessionId, { kind: "enqueue_prompt", ...row });
+  reportAcpInteraction("prompt_queued");
   return postQueuedInOrder(sessionId, async (entry) => {
-    if (draft) {
-      // Record the queue route before sending, so retry can reuse its id after a lost reply.
-      const canPost = draft.retryQueue || (await draft.markQueueAttempted().catch(() => false));
-      const saved = canPost ? await enqueueServerPrompt(sessionId, row) : null;
-      if (saved) {
-        if ("delivered" in saved) {
-          bumpQueueMutations();
-          dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
-        } else {
-          showServerQueued(sessionId, id, text, attachments);
-        }
-        return true;
-      }
-    } else if (await postQueuedRow(sessionId, entry, row)) {
-      return true;
-    }
+    if (await postQueuedRow(sessionId, entry, row)) return;
     dispatchQueueAction(sessionId, {
       kind: "error",
-      message: draft
-        ? "Couldn't queue your message on the server. Your draft is still here."
-        : "Couldn't queue your message on the server; it may not send. Remove it and try again.",
+      message: "Couldn't queue your message on the server; it may not send. Remove it and try again.",
     });
-    return false;
   });
 }
 
@@ -541,13 +501,7 @@ export function useAcpSession(
 
   // POST a prompt behind an optimistic overlay row keyed by its prompt_id and report the outcome.
   const dispatchPromptNow = useCallback(
-    async (
-      text: string,
-      attachments?: PromptAttachmentInput[],
-      queuedPromptId?: string,
-      update: Dispatch<Action> = dispatch,
-      hasDraft = false,
-    ): Promise<PromptSendResult> => {
+    async (text: string, attachments?: PromptAttachmentInput[], queuedPromptId?: string): Promise<PromptSendResult> => {
       if (!sessionId) return { kind: "retryable_failure" };
       const previews: AcpAttachment[] = (attachments ?? []).map((a, i) => ({
         id: `local-${Date.now()}-${i}`,
@@ -558,7 +512,7 @@ export function useAcpSession(
         url: `data:${a.mimeType};base64,${a.dataB64}`,
       }));
       const promptId = newRandomId();
-      update({ kind: "user_prompt", id: promptId, text, attachments: previews.length > 0 ? previews : undefined });
+      dispatch({ kind: "user_prompt", id: promptId, text, attachments: previews.length > 0 ? previews : undefined });
       lastActivityRef.current = Date.now();
       try {
         const res = await fetch(
@@ -582,15 +536,15 @@ export function useAcpSession(
           const body = await safeText(res, Infinity);
           const detail = body.slice(0, 200);
           if (res.status === 409 && detail.startsWith("queued_prompt_gone")) {
-            update({ kind: "rollback_optimistic_prompt", id: promptId });
+            dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
             return { kind: "queued_gone" };
           }
           const kept = keptPrompt(res.status, body);
           if (kept) {
-            update({ kind: "rollback_optimistic_prompt", id: promptId });
+            dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
             // The queue cannot advance until the login: say what to run.
             if (kept.message) {
-              update({
+              dispatch({
                 kind: "blocked_launch",
                 message: kept.message,
                 cause: kept.cause,
@@ -602,11 +556,14 @@ export function useAcpSession(
           const rejected = res.status >= 400 && res.status < 500;
           // The worker is not up yet (idle-stopped or parked): the caller re-queues it, so no banner.
           const workerNotReady = res.status === 503 && detail.startsWith("worker_not_ready");
-          if (workerNotReady || (rejected && hasDraft)) update({ kind: "rollback_optimistic_prompt", id: promptId });
-          else if (rejected) update({ kind: "prompt_send_rejected", id: promptId });
-          else update({ kind: "settle_inflight_prompt", id: promptId });
+          const settle = rejected
+            ? "prompt_send_rejected"
+            : workerNotReady
+              ? "rollback_optimistic_prompt"
+              : "settle_inflight_prompt";
+          dispatch({ kind: settle, id: promptId });
           if (!workerNotReady) {
-            update({ kind: "error", message: `Could not send prompt (${res.status}). ${detail}`.trim() });
+            dispatch({ kind: "error", message: `Could not send prompt (${res.status}). ${detail}`.trim() });
           }
           if (workerNotReady) return { kind: "worker_not_ready" };
           return { kind: rejected ? "non_retryable_failure" : "retryable_failure" };
@@ -619,52 +576,46 @@ export function useAcpSession(
         }
         if (body.disposition === "queued") {
           // Parked by the daemon: the prompt becomes a queue row, not a transcript row.
-          update({ kind: "rollback_optimistic_prompt", id: promptId });
+          dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
           return { kind: "queued", queuedId: body.queued_id ?? promptId };
         }
         return { kind: "dispatched" };
       } catch (e) {
         // Settling is the safe direction: a false idle converges on the next frame, a false active never does.
-        update({ kind: "settle_inflight_prompt", id: promptId });
-        update({ kind: "error", message: `Network error sending prompt: ${describeError(e)}` });
+        dispatch({ kind: "settle_inflight_prompt", id: promptId });
+        dispatch({ kind: "error", message: `Network error sending prompt: ${describeError(e)}` });
         return { kind: "retryable_failure" };
       } finally {
-        update({ kind: "prompt_answered", promptId });
+        dispatch({ kind: "prompt_answered", promptId });
       }
     },
     [sessionId, lastActivityRef],
   );
 
   const sendPrompt = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[], draft?: DraftQueueRetry): Promise<boolean> => {
-      if (!sessionId) return false;
+    async (text: string, attachments?: PromptAttachmentInput[]) => {
+      if (!sessionId) return;
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
         dispatch({ kind: "error", message: "session is archived; unarchive it first" });
-        return false;
+        return;
       }
-      const deferred = draft || queueAdmissionOrder.get(sessionId)?.clear;
-      const update: Dispatch<Action> = deferred ? (action) => dispatchQueueAction(sessionId, action) : dispatch;
-      const accepted = await orderQueueAdmission(sessionId, async () => {
+      await orderQueueAdmission(sessionId, async () => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
-          update({
+          dispatch({
             kind: "error",
             message: "Could not wake this session. Please retry, or unsnooze from the sidebar.",
           });
-          return false;
+          return;
         }
-        if (draft?.retryQueue) return enqueueServer(sessionId, text, attachments, draft);
-        const result = await dispatchPromptNow(text, attachments, undefined, update, !!draft);
+        const result = await dispatchPromptNow(text, attachments);
         if (result.kind === "queued") {
           showServerQueued(sessionId, result.queuedId, text, attachments);
           reportAcpInteraction("prompt_queued");
-          return true;
         }
-        if (result.kind === "worker_not_ready") return enqueueServer(sessionId, text, attachments, draft);
-        return result.kind === "dispatched";
+        if (result.kind === "worker_not_ready") await enqueueServer(sessionId, text, attachments);
       });
-      return accepted ?? false;
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow],
   );
@@ -693,7 +644,7 @@ export function useAcpSession(
   // poll). The first list per session waits for rows the server never confirmed to be re-sent,
   // once each; a rerun must not cancel that. A confirmed row missing from the server was
   // drained and must not be re-created.
-  const queueMigrationRef = useRef(new Map<string, ReturnType<typeof migrateQueue>>());
+  const queueMigrationRef = useRef(new Map<string, Promise<boolean>>());
   useEffect(() => {
     if (!sessionId) return;
     const targets = queueAckTargets.get(sessionId) ?? new Set<Dispatch<Action>>();
@@ -718,7 +669,7 @@ export function useAcpSession(
     setLiveQueueCount(sessionId, visibleState.queuedPrompts.length);
   }, [sessionId, status, visibleState.queuedPrompts]);
   useEffect(() => {
-    if (!sessionId || status !== "open" || queueClearState) return;
+    if (!sessionId || status !== "open" || queueAdmissionOrder.get(sessionId)?.clear) return;
     let cancelled = false;
     let migration = queueMigrationRef.current.get(sessionId);
     if (!migration) {
@@ -728,12 +679,13 @@ export function useAcpSession(
       );
       queueMigrationRef.current.set(sessionId, migration);
     }
+    const migrated = migration;
     let retry: ReturnType<typeof setTimeout> | undefined;
     void (async () => {
-      if (!(await migration)) {
-        if (queueMigrationRef.current.get(sessionId) === migration) queueMigrationRef.current.delete(sessionId);
-        return;
+      if (!(await migrated) && queueMigrationRef.current.get(sessionId) === migrated) {
+        queueMigrationRef.current.delete(sessionId);
       }
+      if (cancelled) return;
       for (const delay of [...QUEUE_LIST_RETRY_MS, null]) {
         let rows: ServerQueuedPrompt[] | null;
         let mutations: number;
@@ -823,8 +775,8 @@ export function useAcpSession(
       if (prompt.attachments?.some((a) => !a.dataB64)) return;
       // The daemon consumes the row once it accepts the send, so the drain can't also deliver it
       // and a plugin-sent row keeps the sender it stored.
-      dispatch({ kind: "dequeue_prompt", id: prompt.id });
       await orderQueueAdmission(sid, async () => {
+        dispatch({ kind: "dequeue_prompt", id: prompt.id });
         const result = await dispatchPromptNow(prompt.text, prompt.attachments, prompt.id);
         // The daemon keeps the row until it accepts the send.
         if (result.kind === "queued") {

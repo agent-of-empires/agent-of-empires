@@ -13,7 +13,6 @@ import { useAcpSession } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearDraft,
-  detachDraftAttachments,
   exclusiveRestore,
   getDraftAttachments,
   notifyAttachmentRestoreFailure,
@@ -62,7 +61,7 @@ export interface AcpContext {
   manualReconnect: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
-  sendPrompt: Session["sendPrompt"];
+  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<void>;
   queueClearState: Session["queueClearState"];
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;
   /** The composer's Stop, escalating a cancel the Agent ignores. */
@@ -70,7 +69,6 @@ export interface AcpContext {
   /** Staged for the next send; owned here so assistant-ui's `onNew` can send them. */
   pendingAttachments: PromptAttachmentInput[];
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
-  detachPendingAttachments: (sent: PromptAttachmentInput[]) => Promise<void>;
   forceEndTurn: () => Promise<void>;
   cancelSubagent: (childId: string) => Promise<void>;
   lastActivityRef: Session["lastActivityRef"];
@@ -120,21 +118,9 @@ function usePendingAttachments(sessionId: string) {
   const setPendingAttachments = useCallback(
     (action: SetStateAction<PromptAttachmentInput[]>) => {
       const next = typeof action === "function" ? action(pendingAttachmentsRef.current) : action;
-      if (next === pendingAttachmentsRef.current) return;
       pendingAttachmentsRef.current = next;
       setState(next);
       if (hydratedRef.current) void setDraftAttachments(sessionId, next);
-    },
-    [sessionId],
-  );
-  const detachPendingAttachments = useCallback(
-    async (sent: PromptAttachmentInput[]) => {
-      const before = pendingAttachmentsRef.current;
-      const remaining = before.filter((file) => !sent.includes(file));
-      if (remaining.length === before.length) return;
-      pendingAttachmentsRef.current = remaining;
-      setState(remaining);
-      if (hydratedRef.current) await detachDraftAttachments(sessionId, before, remaining);
     },
     [sessionId],
   );
@@ -168,7 +154,7 @@ function usePendingAttachments(sessionId: string) {
       cancelled = true;
     };
   }, [sessionId]);
-  return { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, detachPendingAttachments };
+  return { pendingAttachments, setPendingAttachments, pendingAttachmentsRef };
 }
 
 export function AcpRuntime({
@@ -182,8 +168,7 @@ export function AcpRuntime({
 }: Props) {
   const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil, queuedCount);
   const agentProfile = useAgentProfile();
-  const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, detachPendingAttachments } =
-    usePendingAttachments(sessionId);
+  const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef } = usePendingAttachments(sessionId);
   const onCancel = useCancelEscalation(
     sessionId,
     acp.state.promptSeq,
@@ -268,7 +253,6 @@ export function AcpRuntime({
         stopTurn: () => void onCancel(),
         pendingAttachments,
         setPendingAttachments,
-        detachPendingAttachments,
         forceEndTurn: acp.forceEndTurn,
         cancelSubagent: acp.cancelSubagent,
         lastActivityRef: acp.lastActivityRef,

@@ -5823,7 +5823,7 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
+      "notes": "Queue lists reconcile after Clear (#6279). Hook tests cover both admission paths, in-flight sends, separate Sessions, Clear deadlines, and retiring old cached retries before DELETE (#6602)."
     },
     {
       "id": "acp.story.queue-clear-order",
@@ -5831,27 +5831,15 @@
       "risk": "high",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
       "components": ["web/src/hooks/useAcpSession.ts", "web/src/components/acp/StructuredView.tsx"],
-      "notes": "A follow-up submitted while Clear all is pending stays in the Daemon queue and appears when the session is reopened. Hook tests cover both admission paths, earlier writes and both Clear deadlines, including a late DELETE. Retrying a saved fallback after a lost reply and reload keeps one Daemon row. #6602."
+      "notes": "A follow-up submitted while Clear all is pending stays in the Daemon queue and appears when the session is reopened (#6602)."
     },
     {
       "id": "acp.story.queue-clear-composer",
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/acp-queue-clear.spec.ts"],
-      "components": [
-        "web/src/components/acp/Composer.tsx",
-        "web/src/hooks/useAcpSession.ts",
-        "web/src/lib/acpDrafts.ts"
-      ],
-      "notes": "Clear all works without Promise.withResolvers. Saved sends retain their own text and files across reload while leaving later drafts editable. Earlier queue rows stay out of the editor and recall during Clear, and a recalled edit is never sent as a new prompt while waiting."
-    },
-    {
-      "id": "acp.story.queue-saved-draft",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/components/acp/Composer.test.tsx", "src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useAcpSession.ts"],
-      "notes": "After leaving the composer during a save, the submitted text and files are cleared and any newer draft stays saved. Later fallback prompts still reach the queue if saving a retry record fails."
+      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/useComposerHooks.ts"],
+      "notes": "Clear works without Promise.withResolvers. Send keeps the editable draft and files during Clear. Reload restores the draft for manual send. Old rows stay out of editing and recall."
     },
     {
       "id": "acp.story.queue-recall-arrow",

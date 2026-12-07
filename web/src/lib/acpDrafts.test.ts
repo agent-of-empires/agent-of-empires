@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetDraftPersistFailureNotifications,
   clearDraft,
-  detachDraftAttachments,
   getDraft,
   getDraftAttachments,
   hasDraft,
@@ -49,19 +48,6 @@ const img = (dataB64 = "AAAA", name?: string): PromptAttachmentInput => ({
   mimeType: "image/png",
   dataB64,
   ...(name ? { name } : {}),
-});
-
-it("detaches only the editable file snapshot that was submitted", async () => {
-  const id = "submit-exact-files";
-  const submitted = [img("AAAA", "some-file.png")];
-  const otherTab = [img("BBBB", "some-file.png")];
-  await setDraftAttachments(id, otherTab);
-  await detachDraftAttachments(id, submitted, []);
-  expect(await getDraftAttachments(id)).toEqual(otherTab);
-
-  await setDraftAttachments(id, submitted);
-  await detachDraftAttachments(id, submitted, []);
-  expect(await getDraftAttachments(id)).toEqual([]);
 });
 
 const throwOn = (method: "getItem" | "setItem" | "removeItem" | "key", error: unknown = new Error("blocked")) =>

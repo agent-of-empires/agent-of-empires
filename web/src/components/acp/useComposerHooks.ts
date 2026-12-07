@@ -73,8 +73,9 @@ export function useDraftPersistence(
   sessionId: string,
   client: ComposerClient,
   composerText: string,
-  draftTextRef: React.RefObject<string>,
+  readDraftText: () => string,
   taRef: TextareaRef,
+  onLeave: () => void,
 ) {
   useEffect(() => {
     const saved = getDraft(sessionId);
@@ -84,7 +85,10 @@ export function useDraftPersistence(
         if (taRef.current) fitTextareaFallback(taRef.current);
       });
     }
-    const flush = () => setDraft(sessionId, draftTextRef.current);
+    const flush = () => {
+      setDraft(sessionId, readDraftText());
+      onLeave();
+    };
     // iOS Safari fires pagehide only on real unload, not on app switch.
     const onHidden = () => {
       if (document.visibilityState === "hidden") flush();
@@ -98,13 +102,13 @@ export function useDraftPersistence(
       document.removeEventListener("visibilitychange", onHidden);
       flush();
     };
-  }, [client, sessionId, draftTextRef, taRef]);
+  }, [client, sessionId, readDraftText, taRef, onLeave]);
 
-  // Reads the ref at fire time so a write scheduled before a send persists the cleared text.
+  // Read at fire time so a write scheduled before a send persists the cleared text.
   useEffect(() => {
-    const writeTimer = window.setTimeout(() => setDraft(sessionId, draftTextRef.current), 250);
+    const writeTimer = window.setTimeout(() => setDraft(sessionId, readDraftText()), 250);
     return () => window.clearTimeout(writeTimer);
-  }, [composerText, sessionId, draftTextRef]);
+  }, [composerText, sessionId, readDraftText]);
 }
 
 /** Touch-primary with no precise pointer. An iPad with a trackpad counts as desktop
