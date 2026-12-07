@@ -2293,8 +2293,7 @@ mod tests {
         }
     }
 
-    /// A fold that starts after `ElicitationRequested` still suppresses the
-    /// elicitation tool's card, so a reconnect cannot leak a synthesized one.
+    /// A URL elicitation does not hide the tool's start row.
     #[test]
     fn url_elicitation_keeps_its_tool_row() {
         let mut url = elicitation_requested("tc-oauth");
@@ -2310,6 +2309,8 @@ mod tests {
         assert!(m.rows().iter().any(|r| r.id == "start-tc-oauth"));
     }
 
+    /// A fold that starts after `ElicitationRequested` still suppresses the
+    /// elicitation tool's card, so a reconnect cannot leak a synthesized one.
     #[test]
     fn partial_fold_keeps_elicitation_suppression() {
         let events = [
