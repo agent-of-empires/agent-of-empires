@@ -445,7 +445,7 @@ impl Instance {
             return true;
         }
         if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
-            return self.command == agent.binary;
+            return agent.matches_binary(&self.command);
         }
         declared().is_some_and(|agent| {
             agent.contribution().command.as_deref() == Some(self.command.as_str())
