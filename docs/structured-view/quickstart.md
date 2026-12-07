@@ -124,8 +124,9 @@ an Otari model for `aoe-agent`, so the first Structured session reaches Otari wi
 `ANTHROPIC_API_KEY` is set with no gateway key (the adapter's Anthropic default runs on it),
 or when `pin_model` is on with no model. Any `--model` or picker choice still wins over it.
 The launch saves it in the Session's profile, so a profile with other credentials detects its
-own, and saves nothing on a host launch whose profile has a `before_session` hook, since the
-hook may supply the key.
+own. A host launch whose profile has a `before_session` hook gets no Otari model, saved or
+not, since the hook may supply the key: it runs on the adapter's Anthropic default, so set a
+model for `aoe-agent` yourself when the hook supplies an Otari key.
 
 ## Requirements
 

@@ -29,24 +29,25 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
 /// authenticate, so its first Structured launch saves the gateway model `aoe setup`
 /// would. `config` gets it too, so this launch runs on it. The save goes to `profile`,
 /// whose credentials chose it, so another profile's launch detects its own. A host launch
-/// with a `before_session` hook saves nothing: the hook's env, which may carry the key,
-/// is not known yet.
+/// with a `before_session` hook is left on the adapter's default and saves nothing: the
+/// hook's env, which may carry the key, is not known yet.
 fn pin_bundled_gateway_model(
     agent: &str,
     profile: &str,
     config: &mut crate::session::Config,
     sandbox: Option<&crate::session::SandboxInfo>,
 ) {
+    let hook_env_unknown = !sandbox.is_some_and(|sandbox| sandbox.enabled)
+        && !config.host_hooks.before_session.is_empty();
+    if hook_env_unknown {
+        return;
+    }
     let Some(model) = launch_gateway_model_for(agent, config, sandbox) else {
         return;
     };
-    let hook_env_unknown = !sandbox.is_some_and(|sandbox| sandbox.enabled)
-        && !config.host_hooks.before_session.is_empty();
-    if !hook_env_unknown {
-        let profile = crate::session::config::effective_profile(profile);
-        if let Err(error) = save_profile_agent_model(&profile, agent, model) {
-            tracing::warn!(target: "session.spawn", agent = %agent, profile = %profile, error = %error, "could not save the gateway model");
-        }
+    let profile = crate::session::config::effective_profile(profile);
+    if let Err(error) = save_profile_agent_model(&profile, agent, model) {
+        tracing::warn!(target: "session.spawn", agent = %agent, profile = %profile, error = %error, "could not save the gateway model");
     }
     config
         .acp
@@ -1477,11 +1478,11 @@ mod tests {
         // Another profile detects its own credentials instead of inheriting the choice.
         assert_eq!(model(&resolve_config("other").unwrap()), None);
 
-        // The hook may supply the key, so this launch's guess is not saved.
+        // The hook may supply the key, so its launch gets no guessed model, saved or not.
         let mut hooked = resolve_config("hooked").unwrap();
         hooked.host_hooks.before_session = vec!["print-keys".to_string()];
         pin_bundled_gateway_model(BUNDLED_AGENT, "hooked", &mut hooked, None);
-        assert_eq!(model(&hooked).as_deref(), Some(OTARI_MODEL_EXAMPLE));
+        assert_eq!(model(&hooked), None);
         assert_eq!(saved("hooked"), None);
     }
 
