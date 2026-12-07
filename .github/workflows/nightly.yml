@@ -30,6 +30,9 @@ jobs:
       github.ref == 'refs/heads/main' &&
       vars.NIGHTLY_ENABLED == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       skip: ${{ steps.plan.outputs.skip }}
       version: ${{ steps.plan.outputs.version }}
@@ -76,6 +79,49 @@ jobs:
             echo "previous=$PREVIOUS"
           } >> "$GITHUB_OUTPUT"
 
+      # Never ship a commit whose own CI is red or still running.
+      - name: Require green tests and CI
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          WAIT_TIMEOUT_SECONDS: 5400
+        run: bash .github/scripts/require-green-workflows.sh "$SHA"
+
+  # CI tests debug builds; the shipped binary is a release-profile build, where
+  # debug_assertions is off and code under `cfg(debug_assertions)` differs.
+  release-profile-tests:
+    name: Release-profile tests
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - uses: $/.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: cargo-nextest
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Run release-profile tests
+        run: >
+          cargo nextest run --lib --cargo-profile dev-release --features web --no-tests=fail
+          -E 'test(resolve_socket) | test(control_protocol)'
+
   build:
     needs: prepare
     if: needs.prepare.outputs.skip == 'false'
@@ -86,7 +132,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [prepare, build]
+    needs: [prepare, build, release-profile-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -157,7 +203,7 @@ jobs:
               done
 
   docker:
-    needs: [prepare, build]
+    needs: [prepare, build, release-profile-tests]
     permissions:
       contents: read
       packages: write
