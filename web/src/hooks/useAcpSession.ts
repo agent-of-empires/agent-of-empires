@@ -392,7 +392,7 @@ async function enqueueServer(
   return postQueuedInOrder(sessionId, async (entry) => {
     if (draft) {
       // Record the queue route before sending, so retry can reuse its id after a lost reply.
-      const canPost = draft.retryQueue || (await draft.markQueueAttempted());
+      const canPost = draft.retryQueue || (await draft.markQueueAttempted().catch(() => false));
       const saved = canPost ? await enqueueServerPrompt(sessionId, row) : null;
       if (saved) {
         if ("delivered" in saved) {

@@ -1150,6 +1150,31 @@ describe("server queue", () => {
     expect(textsOnServer()).toEqual(["saved", "later"]);
   });
 
+  it("sends the next fallback when recording the saved draft's queue attempt fails", async () => {
+    const { result } = await openSession("sess-failed-queue-attempt");
+    workerDown = true;
+    const attempt = Promise.withResolvers<boolean>();
+    const markQueueAttempted = vi.fn(() => attempt.promise);
+    const saved = result.current.sendPrompt("saved", undefined, { ...draftRetry(), markQueueAttempted });
+    try {
+      await waitFor(() => expect(markQueueAttempted).toHaveBeenCalledOnce());
+      const later = result.current.sendPrompt("later");
+      await waitFor(() => expect(result.current.state.queuedPrompts).toMatchObject([{ text: "later", pending: true }]));
+      await act(async () => {
+        const outcomes = Promise.allSettled([saved, later]);
+        attempt.reject(new DOMException("Could not write draft", "QuotaExceededError"));
+        expect(await outcomes).toEqual([
+          { status: "fulfilled", value: false },
+          { status: "fulfilled", value: true },
+        ]);
+      });
+    } finally {
+      attempt.resolve(false);
+    }
+    expect(textsOnServer()).toEqual(["later"]);
+    expect(result.current.state.lastError).toContain("Your draft is still here.");
+  });
+
   it("reports a refused draft submission in the reopened session", async () => {
     const id = "sess-clear-refused-draft";
     const original = await openSession(id);
