@@ -16,7 +16,6 @@ import { useLatestRef } from "../useLatestRef";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
 import { fetchOlderPage, fetchReplay } from "./replay";
 import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
-import { clearProtocolReloadGuard, reloadOnProtocolMismatch } from "./protocolRefusal";
 import { cacheGet } from "./stateCache";
 
 export type ConnectionStatus = "connecting" | "open" | "closed" | "error";
@@ -356,7 +355,6 @@ export function useAcpConnection(
         const markOpen = () => {
           clearTimeout(handshakeTimer);
           opened = true;
-          clearProtocolReloadGuard();
           setStatus("open");
           setHasEverOpened(true);
           setReplayedWhileDown(false);
@@ -374,7 +372,6 @@ export function useAcpConnection(
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
-          if (!opened) void reloadOnProtocolMismatch();
           setStatus("closed");
           wsRef.current = null;
           scheduleReconnect();

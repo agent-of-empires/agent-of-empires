@@ -108,31 +108,17 @@ describe("reconnect (#1130)", () => {
     expect(result.current.retryCount).toBe(0);
   });
 
-  it("dials with the protocol version and probes the daemon only when a socket never opened", async () => {
-    render("sess-probe");
+  it("dials with the protocol version", async () => {
+    render("sess-protocol");
     await flushAsync();
     expect(new URL(lastSocket().url).searchParams.get("protocol")).toBe(String(RUNTIME_PROTOCOL_VERSION));
-    lastSocket().open();
-    lastSocket().drop();
-    await flushAsync();
-    expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(0);
-
-    await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
-    await flushAsync();
-    lastSocket().drop();
-    await flushAsync();
-    expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(1);
   });
 
   it.each([
     ["an older hello", { kind: "protocol", version: RUNTIME_PROTOCOL_VERSION - 1 }],
     ["a legacy snapshot first", { kind: "reduced_state", state: { background_tasks: ["legacy"] } }],
   ])("refuses a peer that opens with %s", async (_name, first) => {
-    sessionStorage.clear();
-    calls = installAcpFakes(({ url }) => (url === "/api/runtime" ? json({ protocol_version: 1 }) : undefined));
     FakeWebSocket.closeFiresOnClose = true;
-    const reload = vi.fn();
-    vi.stubGlobal("location", { ...window.location, reload });
     const { result } = render("sess-peer-mismatch");
     await flushAsync();
     lastSocket().openRaw();
@@ -142,16 +128,10 @@ describe("reconnect (#1130)", () => {
     expect(result.current.hasEverOpened).toBe(false);
     expect(result.current.state.backgroundTasks ?? []).toEqual([]);
     expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
-    expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(1);
-    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("refuses a peer whose first frame is not parseable", async () => {
-    sessionStorage.clear();
-    calls = installAcpFakes(({ url }) => (url === "/api/runtime" ? json({ protocol_version: 1 }) : undefined));
     FakeWebSocket.closeFiresOnClose = true;
-    const reload = vi.fn();
-    vi.stubGlobal("location", { ...window.location, reload });
     const { result } = render("sess-peer-malformed");
     await flushAsync();
     lastSocket().openRaw();
@@ -163,8 +143,6 @@ describe("reconnect (#1130)", () => {
     expect(result.current.hasEverOpened).toBe(false);
     expect(result.current.state.backgroundTasks ?? []).toEqual([]);
     expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
-    expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(1);
-    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it.each([
