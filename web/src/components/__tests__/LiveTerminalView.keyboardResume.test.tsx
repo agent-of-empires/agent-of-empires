@@ -9,6 +9,7 @@ import type { SessionResponse } from "../../lib/types";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
+import { bindHiddenInput } from "../../lib/mobileKeyboardProxy";
 import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
@@ -411,7 +412,7 @@ describe("LiveTerminalView Compose at a password prompt", () => {
     const { rerender } = render(view());
     await screen.findByRole("button", { name: TYPE });
     const cases: [string, string, number | undefined, boolean][] = [
-      ["a prompt wrapped over two rows", "Enter passphrase for key '/home/kate/.ssh/id_ed25519':", 40, true],
+      ["a prompt wrapped over two rows", "Enter passphrase for key '/home/dev/.ssh/id_ed25519':", 40, true],
       ["a command echoed at the cursor ending in password:", "$ echo password:", undefined, true],
       ["the same line once it changes", "$ echo password: x", undefined, false],
     ];
@@ -419,6 +420,38 @@ describe("LiveTerminalView Compose at a password prompt", () => {
       live.frame = frameAt(row, true, wrapAt);
       rerender(view());
       expect(compose() === null, name).toBe(hidden);
+    }
+  });
+
+  it("sends a composition open when a prompt appears before dropping the textarea's copy", async () => {
+    const view = () => (
+      <LiveTerminalView
+        readOnly={false}
+        session={makeSession({ status: "Running" })}
+        surface="paired-host"
+        terminalIndex={0}
+      />
+    );
+    const { rerender } = render(view());
+    await screen.findByRole("button", { name: TYPE });
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
+    const deliver = vi.fn(() => true);
+    const unbind = bindHiddenInput(input, deliver, "test");
+    try {
+      live.frame = frameAt("$ echo ");
+      rerender(view());
+      input.dispatchEvent(new CompositionEvent("compositionstart"));
+      input.value = HIDDEN_INPUT_SENTINEL + "日本";
+      input.dispatchEvent(new InputEvent("input", { isComposing: true }));
+      live.frame = frameAt("$ echo password:");
+      rerender(view());
+      expect(compose(), "at the prompt").toBeNull();
+      expect(input.value, "kept while composing").toBe(HIDDEN_INPUT_SENTINEL + "日本");
+      input.dispatchEvent(new CompositionEvent("compositionend", { data: "日本" }));
+      expect(deliver.mock.calls).toEqual([[{ inputType: "edit", deleted: 0, data: "日本" }]]);
+      expect(input.value, "dropped once sent").toBe(HIDDEN_INPUT_SENTINEL);
+    } finally {
+      unbind();
     }
   });
 

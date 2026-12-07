@@ -49,10 +49,10 @@ describe("isSecretPromptAt", () => {
   it("joins the wrapped rows that end at the cursor and cuts nothing typed, so an echoed command ending like a prompt counts", () => {
     // (case, rows, wrapped, at, secret)
     const cases: [string, string[], number[], number, boolean][] = [
-      ["a prompt on one row", ["$ sudo ls", "[sudo] password for kate:"], [], 1, true],
+      ["a prompt on one row", ["$ sudo ls", "[sudo] password for dev:"], [], 1, true],
       [
         "a prompt wrapped over two rows",
-        ["$ ssh-add", "Enter passphrase for key '/home/kate/.s", "sh/id_ed25519':"],
+        ["$ ssh-add", "Enter passphrase for key '/home/dev/.s", "sh/id_ed25519':"],
         [1],
         2,
         true,

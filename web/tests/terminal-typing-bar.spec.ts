@@ -149,7 +149,7 @@ test("at a password prompt Compose isn't offered, and nothing typed there stays 
   await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
   const row = page.locator("[data-terminal-typing-bar]");
   await expect(row.getByRole("button", { name: "Compose" })).toBeVisible();
-  const prompt = "kate@build-01's password: ";
+  const prompt = "dev@build-01's password: ";
   await handle.pushLiveFrame({
     content: `$ ssh build-01\n${prompt}\n`,
     rows: 24,
@@ -161,6 +161,9 @@ test("at a password prompt Compose isn't offered, and nothing typed there stays 
   await page.getByRole("button", { name: TYPE, exact: true }).tap();
   await expect(page.locator(INPUT)).toBeFocused();
   await page.keyboard.type("hunter2");
+  // Sent, and still held as context, so the check after the prompt shows that leaving it clears the textarea.
+  await expect.poll(() => handle.liveMessages.map((m) => m.toString("utf8")).join("")).toContain("hunter2");
+  await expect(page.locator(INPUT)).toHaveValue(/hunter2/);
   // ?livedebug's input trace, on in mocked tests, logs raw keystrokes for bug reports; nothing else may show them.
   const shown = () =>
     page.evaluate(() => {

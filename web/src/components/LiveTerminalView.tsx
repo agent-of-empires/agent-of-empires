@@ -15,7 +15,11 @@ function typingBarEdgeGap(): number {
 }
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
-import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
+import {
+  invalidateRetainedImeContext,
+  invalidateRetainedImeContextWhenIdle,
+  resetHiddenInput,
+} from "../lib/mobileKeyboardProxy";
 import { isSecretPromptAt } from "../lib/secretPrompt";
 import { cursorLineIndex } from "../lib/liveMouse";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
@@ -351,13 +355,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [submitPaste, noteBlocked],
   );
-  // What was typed at a password prompt also sits in the hidden inputs as IME context: drop it on entering and on
-  // leaving, so none of it stays in the page. Only the foreground terminal may reset App's proxy.
+  // Drop the hidden inputs' IME context on entering and leaving a password prompt, so none of it stays in the page.
+  // Only the foreground terminal may reset App's proxy.
   const maskedRef = useRef(false);
   useLayoutEffect(() => {
     if (maskedRef.current === secretPrompt) return;
     maskedRef.current = secretPrompt;
-    if (active) invalidateRetainedImeContext(inputRef.current);
+    if (active) invalidateRetainedImeContextWhenIdle(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
