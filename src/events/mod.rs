@@ -289,7 +289,7 @@ pub fn count_since(
     Ok(count.max(0) as u64)
 }
 
-pub fn retention_cutoff(
+pub(crate) fn retention_cutoff(
     conn: &Connection,
     schema: &Schema,
     topic: &str,

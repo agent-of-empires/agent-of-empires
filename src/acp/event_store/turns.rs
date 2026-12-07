@@ -1695,18 +1695,16 @@ mod tests {
                 .collect()
         };
 
-        let cases: [(&str, Vec<Event>, Vec<u64>, u64); 3] = [
+        let cases: [(&str, Vec<Event>, Vec<u64>); 3] = [
             (
                 "open turn inside the window",
                 vec![started(21), agent_chunk("x"), agent_chunk("x")],
                 vec![21],
-                21,
             ),
             (
                 "superseded start inside the window",
                 vec![started(21), started(22), agent_chunk("x")],
                 vec![21, 22],
-                22,
             ),
             (
                 "newest start below the cutoff",
@@ -1715,21 +1713,18 @@ mod tests {
                     .chain((0..4).map(|_| agent_chunk("x")))
                     .collect(),
                 vec![21],
-                21,
             ),
         ];
 
-        for (label, tail, kept, live) in cases {
+        for (label, tail, kept) in cases {
+            let live = *kept.last().unwrap();
             let (_tmp, store) = open_store(3);
             record_from(&store, "s-2", 1, finished_turns(5));
-            assert_eq!(
-                started_ordinals(&store, "s-2").len(),
-                5,
-                "{label}: s-2 seeded"
-            );
 
             let mut events = finished_turns(20);
-            while (events.len() + tail.len()) % 64 != 0 {
+            while !((events.len() + tail.len()) as u64)
+                .is_multiple_of(super::super::COMPLETED_WORK_SWEEP_INTERVAL)
+            {
                 events.push(agent_chunk("x"));
             }
             events.extend(tail);

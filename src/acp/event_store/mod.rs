@@ -56,8 +56,8 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str)] = &[
     ("WorkflowRunStarted", "WorkflowRunFinished", "run_id"),
 ];
 
-/// How often (in seqs) a session's completed background work is swept, which
-/// amortizes the delete scans.
+/// How often (in seqs) a session's completed background work and superseded
+/// `TurnStarted` rows are swept, which amortizes the delete scans.
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
