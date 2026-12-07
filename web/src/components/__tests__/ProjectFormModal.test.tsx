@@ -164,27 +164,21 @@ describe("ProjectFormModal", () => {
       expect(updateProject).toHaveBeenCalledWith(
         "/repo/extra",
         { scope: "profile", profile: "served" },
-        {
-          default_base_branch: null,
-          overrides: { sandbox_enabled: expected },
-        },
+        { overrides: { sandbox_enabled: expected } },
       ),
     );
   });
 
-  it("omits unchanged overrides while updating the base branch", async () => {
-    vi.mocked(updateProject).mockResolvedValue({ ok: true });
+  it.each([
+    ["nothing changed", "develop", []],
+    ["the base branch is cleared", "", [{ default_base_branch: null }]],
+  ])("patches only an edited base branch when %s", async (_case, value, expected) => {
+    mockUpdate.mockResolvedValue({ ok: true });
     render(<Form />);
+    fireEvent.change(baseField(), { target: { value } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(updateProject).toHaveBeenCalledWith(
-        "/repo/extra",
-        { scope: "profile", profile: "alpha" },
-        {
-          default_base_branch: "develop",
-        },
-      ),
-    );
+    await screen.findByText("Closed");
+    expect(mockUpdate.mock.calls.map((call) => call[2])).toEqual(expected);
   });
 
   it("pre-selects 'Off' for smart-rename when the project has that override set", () => {
@@ -241,16 +235,15 @@ describe("ProjectFormModal", () => {
     });
 
     it.each([
-      ["picking another agent", "codex", { default_base_branch: null, overrides: { default_tool: "codex" } }],
-      ["picking 'Use profile default'", "", { default_base_branch: null, overrides: { default_tool: null } }],
-      ["leaving it untouched", undefined, { default_base_branch: null }],
+      ["picking another agent", "codex", { overrides: { default_tool: "codex" } }],
+      ["picking 'Use profile default'", "", { overrides: { default_tool: null } }],
     ])("patches only the stored agent when %s", async (_case, pick, expected) => {
       mockAgents.mockResolvedValue([claude, codex]);
       mockUpdate.mockResolvedValue({ ok: true });
       editProject("claude", { worktree_enabled: false, sandbox_enabled: true });
       await screen.findByRole("option", { name: "Codex" });
       expect(agentSelect().value).toBe("claude");
-      if (pick !== undefined) fireEvent.change(agentSelect(), { target: { value: pick } });
+      fireEvent.change(agentSelect(), { target: { value: pick } });
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() => expect(mockUpdate).toHaveBeenCalledOnce());
       expect(mockUpdate.mock.calls[0]![2]).toEqual(expected);
@@ -265,7 +258,7 @@ describe("ProjectFormModal", () => {
       fireEvent.change(screen.getByText(label).nextElementSibling!, { target: { value: "on" } });
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() => expect(mockUpdate).toHaveBeenCalledOnce());
-      expect(mockUpdate.mock.calls[0]![2]).toEqual({ default_base_branch: null, overrides: { [key]: true } });
+      expect(mockUpdate.mock.calls[0]![2]).toEqual({ overrides: { [key]: true } });
     });
 
     it("offers installed built-in and custom agents but not uninstalled built-ins", async () => {
@@ -383,7 +376,6 @@ describe("ProjectFormModal", () => {
         expect(target.searchParams.get("profile")).toBe(scope === "profile" ? "served" : null);
         expect(init).toMatchObject({ method: "PATCH", headers: { "Content-Type": "application/json" } });
         expect(JSON.parse(String(init.body))).toEqual({
-          default_base_branch: null,
           overrides: { plugin_settings: { "acme.kit": { label: "mine" } } },
         });
         await expect(mockUpdate.mock.results[0]!.value).resolves.toEqual({ ok: true, project: canonical });
@@ -423,7 +415,6 @@ describe("ProjectFormModal", () => {
       expect(target.searchParams.has("profile")).toBe(false);
       expect(init).toMatchObject({ method: "PATCH" });
       expect(JSON.parse(String(init.body))).toEqual({
-        default_base_branch: null,
         overrides: { plugin_settings: { "acme.kit": { label: null } } },
       });
       await expect(mockUpdate.mock.results[0]!.value).resolves.toEqual({ ok: true, project: canonical });

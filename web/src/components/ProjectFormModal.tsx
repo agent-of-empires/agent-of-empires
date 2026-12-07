@@ -65,8 +65,6 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
 
   const handleSubmit = async () => {
     if (isEdit) {
-      setSubmitting(true);
-      setError(null);
       const toPatchValue = (c: OverrideChoice): boolean | null => (c === "inherit" ? null : c === "on");
       const overrides = {
         ...(worktreeOverride !== initialWorktreeChoice ? { worktree_enabled: toPatchValue(worktreeOverride) } : {}),
@@ -77,10 +75,20 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         ...(defaultToolChanged ? { default_tool: defaultTool || null } : {}),
         ...(Object.keys(pluginDraft).length > 0 ? { plugin_settings: pluginDraft } : {}),
       };
-      const result = await updateProject(initial.path, projectTarget(initial.scope, profile), {
-        default_base_branch: baseBranch.trim() || null,
+      const trimmedBaseBranch = baseBranch.trim();
+      const patch = {
+        ...(trimmedBaseBranch !== (initial.default_base_branch ?? "")
+          ? { default_base_branch: trimmedBaseBranch || null }
+          : {}),
         ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
-      });
+      };
+      if (Object.keys(patch).length === 0) {
+        onClose();
+        return;
+      }
+      setSubmitting(true);
+      setError(null);
+      const result = await updateProject(initial.path, projectTarget(initial.scope, profile), patch);
       if (!result.ok) {
         setSubmitting(false);
         setError(result.error || "Update failed");
