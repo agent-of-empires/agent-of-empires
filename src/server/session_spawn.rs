@@ -27,27 +27,26 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
 
 /// The bundled agent's built-in model is an Anthropic id an Otari key cannot
 /// authenticate, so its first Structured launch saves the gateway model `aoe setup`
-/// would. `config` gets it too, so this launch runs on it.
+/// would. `config` gets it too, so this launch runs on it. The save goes to `profile`,
+/// whose credentials chose it, so another profile's launch detects its own. A host launch
+/// with a `before_session` hook saves nothing: the hook's env, which may carry the key,
+/// is not known yet.
 fn pin_bundled_gateway_model(
     agent: &str,
+    profile: &str,
     config: &mut crate::session::Config,
     sandbox: Option<&crate::session::SandboxInfo>,
 ) {
     let Some(model) = launch_gateway_model_for(agent, config, sandbox) else {
         return;
     };
-    let saved = crate::session::config::update_config(|global| {
-        let defaults = global
-            .acp
-            .acp_defaults
-            .entry(agent.to_string())
-            .or_default();
-        if !defaults.pin_model && defaults.model().is_none() {
-            defaults.model = Some(model.to_string());
+    let hook_env_unknown = !sandbox.is_some_and(|sandbox| sandbox.enabled)
+        && !config.host_hooks.before_session.is_empty();
+    if !hook_env_unknown {
+        let profile = crate::session::config::effective_profile(profile);
+        if let Err(error) = save_profile_agent_model(&profile, agent, model) {
+            tracing::warn!(target: "session.spawn", agent = %agent, profile = %profile, error = %error, "could not save the gateway model");
         }
-    });
-    if let Err(error) = saved {
-        tracing::warn!(target: "session.spawn", agent = %agent, error = %error, "could not save the gateway model");
     }
     config
         .acp
@@ -55,6 +54,30 @@ fn pin_bundled_gateway_model(
         .entry(agent.to_string())
         .or_default()
         .model = Some(model.to_string());
+}
+
+/// Sets `acp.acp_defaults.<agent>.model` in `profile`'s overrides, unless it has one.
+fn save_profile_agent_model(profile: &str, agent: &str, model: &str) -> anyhow::Result<()> {
+    use serde_json::{Map, Value};
+    fn table<'a>(
+        map: &'a mut Map<String, Value>,
+        key: &str,
+    ) -> anyhow::Result<&'a mut Map<String, Value>> {
+        map.entry(key)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .with_context(|| format!("`{key}` is not a table"))
+    }
+    crate::session::config::profile_config::update_profile_config(profile, |config| {
+        let defaults = table(
+            table(table(&mut config.overrides, "acp")?, "acp_defaults")?,
+            agent,
+        )?;
+        defaults
+            .entry("model")
+            .or_insert_with(|| Value::String(model.to_string()));
+        Ok(())
+    })
 }
 
 /// The env pairs a Structured launch hands the adapter, and whether the Daemon's own env
@@ -580,7 +603,12 @@ pub(crate) async fn spawn_structured_session(
                         ..sandbox.clone()
                     }
                 });
-                pin_bundled_gateway_model(&agent_key, &mut resolved_config, sandbox.as_ref());
+                pin_bundled_gateway_model(
+                    &agent_key,
+                    &instance.source_profile,
+                    &mut resolved_config,
+                    sandbox.as_ref(),
+                );
             }
             let acp_registry = crate::acp::AgentRegistry::with_defaults();
             let defaults = resolved_config.acp.acp_defaults_for(&agent_key);
@@ -1409,6 +1437,52 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_gateway_model_is_saved_for_the_profile_that_chose_it() {
+        use crate::acp::quickstart::{BUNDLED_AGENT, OTARI_MODEL_EXAMPLE};
+        use crate::session::config::profile_config::{load_profile_config, resolve_config};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&[
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+        ])
+        .and_set("OTARI_API_KEY", "k");
+        let saved = |profile: &str| {
+            load_profile_config(profile)
+                .unwrap()
+                .overrides
+                .get("acp")
+                .and_then(|acp| acp.pointer(&format!("/acp_defaults/{BUNDLED_AGENT}/model")))
+                .cloned()
+        };
+        let model = |config: &crate::session::Config| {
+            config
+                .acp
+                .acp_defaults_for(BUNDLED_AGENT)
+                .and_then(|defaults| defaults.model.clone())
+        };
+
+        let mut config = resolve_config("otari").unwrap();
+        pin_bundled_gateway_model(BUNDLED_AGENT, "otari", &mut config, None);
+        assert_eq!(model(&config).as_deref(), Some(OTARI_MODEL_EXAMPLE));
+        assert_eq!(saved("otari"), Some(OTARI_MODEL_EXAMPLE.into()));
+        assert_eq!(
+            model(&resolve_config("otari").unwrap()).as_deref(),
+            Some(OTARI_MODEL_EXAMPLE)
+        );
+        // Another profile detects its own credentials instead of inheriting the choice.
+        assert_eq!(model(&resolve_config("other").unwrap()), None);
+
+        // The hook may supply the key, so this launch's guess is not saved.
+        let mut hooked = resolve_config("hooked").unwrap();
+        hooked.host_hooks.before_session = vec!["print-keys".to_string()];
+        pin_bundled_gateway_model(BUNDLED_AGENT, "hooked", &mut hooked, None);
+        assert_eq!(model(&hooked).as_deref(), Some(OTARI_MODEL_EXAMPLE));
+        assert_eq!(saved("hooked"), None);
     }
 
     #[test]
