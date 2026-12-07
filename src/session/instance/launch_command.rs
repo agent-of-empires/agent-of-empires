@@ -4158,6 +4158,17 @@ sandbox = "unsupported"
             replaced.launch_extra_args(),
             "haiku 'Reply with exactly: ok'"
         );
+        // A restart that edits only the value of a flag is not a replacement: the new
+        // value reaches the relaunch and the turn the conversation already received does
+        // not.
+        let mut retuned = custom.clone();
+        retuned.extra_args = "sonnet 'Reply with exactly: ok'".into();
+        retuned.extra_args_replaced = crate::session::capture::replaces_startup_turn(
+            ("omp --model", "haiku 'Reply with exactly: ok'"),
+            ("omp --model", &retuned.extra_args),
+        );
+        assert!(!retuned.extra_args_replaced);
+        assert_eq!(retuned.launch_extra_args(), "sonnet");
         // An explicit target has not received this prompt yet, so its turn is new.
         for intent in [
             ResumeIntent::Fork { from: sid.into() },

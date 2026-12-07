@@ -19407,3 +19407,74 @@ async fn a_restart_whose_container_discard_fails_keeps_the_prompt_owed() -> anyh
     }
     Ok(())
 }
+
+/// A cross-profile restart records the replacement as it moves the row, before it takes the
+/// destination's lifecycle lock. A launch that stops there delivered no turn, so the
+/// destination row must keep the arguments its conversation last ran with.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_whose_destination_lock_fails_keeps_the_prompt_owed() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    // Before the second profile exists: creating one makes it the default profile.
+    let profile = crate::session::config::effective_profile("");
+    crate::session::create_profile("destination")?;
+    crate::server::test_support::seed_instances_on_disk_for_test("destination", Vec::new());
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("owed move", project.path().to_str().unwrap());
+    row.id = "owed-move".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.extra_args = "--model haiku".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    // A directory where the destination's lifecycle lock belongs makes opening it fail, so
+    // the restart stops after the move and before anything could deliver the turn.
+    let blocked = crate::session::get_profile_dir_path("destination")?
+        .join(".instance-lifecycle-owed-move.lock");
+    std::fs::create_dir(&blocked)?;
+
+    let body = crate::daemon::RestartSessionBody {
+        profile: Some("destination".into()),
+        extra_args: Some("--model haiku fix-the-parser".into()),
+        ..Default::default()
+    };
+    let response = restart_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        Ok(Some(Json(body))),
+    )
+    .await
+    .into_response();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the blocked destination lock fails the restart: {body}"
+    );
+    let stored = crate::session::Storage::open_unwatched("destination")?.load()?;
+    let stored = stored
+        .iter()
+        .find(|row| row.id == "owed-move")
+        .expect("the restart moved the row");
+    assert_eq!(
+        stored.extra_args, "--model haiku",
+        "the restart recorded a prompt no launch delivered"
+    );
+    Ok(())
+}

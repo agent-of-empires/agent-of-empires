@@ -198,6 +198,78 @@ pub(crate) fn strip_startup_prompt(command: &str, program: &str) -> Option<Strin
     Some(kept.join(" "))
 }
 
+/// The two halves that make up a launch's argv: the stored command and the arguments appended
+/// to it.
+pub(crate) type LaunchText<'a> = (&'a str, &'a str);
+
+/// Whether `candidate` supplies a startup turn `previous` did not, which only the new launch
+/// can deliver.
+///
+/// Each half is read against its launch's other half, so an option the command leaves pending
+/// still owns the first appended word. A restart that only edits how the launch runs
+/// (`--model haiku 'fix it'` to `--model sonnet 'fix it'`) keeps the same turn, so the
+/// relaunch still drops the one the conversation already received. An unreadable launch falls
+/// back to comparing the text, which keeps the turn.
+pub(crate) fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchText<'_>) -> bool {
+    match (
+        launch_startup_turns(previous.0, previous.1),
+        launch_startup_turns(candidate.0, candidate.1),
+    ) {
+        (Some(before), Some(after)) => before != after,
+        _ => previous != candidate,
+    }
+}
+
+/// The positional words a launch reads as turns: everything after the assignment prefix and
+/// the program word, with `extra_args` appended to the command.
+///
+/// `None` means the argv could not be read.
+fn launch_startup_turns(command: &str, extra_args: &str) -> Option<Vec<String>> {
+    let mut argv = split_argv(command)?;
+    let mut program = 0;
+    while argv.get(program).is_some_and(|word| is_assignment(word)) {
+        program += 1;
+    }
+    argv.get(program)?;
+    argv.extend(split_argv(extra_args)?);
+    Some(positional_turns(&argv, program + 1))
+}
+
+fn split_argv(text: &str) -> Option<Vec<String>> {
+    let words = inspect_shell_syntax(text).ok()?;
+    let argv = shell_words::split(text).ok()?;
+    (words.len() == argv.len()).then_some(argv)
+}
+
+/// The positional words of `argv` from `first`, read with the same grammar as
+/// `strip_startup_messages`. Everything after `--` is a message.
+fn positional_turns(argv: &[String], first: usize) -> Vec<String> {
+    let mut turns = Vec::new();
+    let mut pending: Option<&str> = None;
+    let mut index = first;
+    while index < argv.len() {
+        let word = argv[index].as_str();
+        if let Some(flag) = pending {
+            pending = None;
+            if omp_flag_takes_value(flag, Some(word)) {
+                index += 1;
+                continue;
+            }
+        }
+        if word == "--" {
+            turns.extend(argv[index + 1..].iter().cloned());
+            break;
+        }
+        if word.starts_with('-') && word != "-" {
+            pending = Some(word);
+        } else {
+            turns.push(word.to_owned());
+        }
+        index += 1;
+    }
+    turns
+}
+
 /// The executable name a command word or a declared command names, without its directory.
 fn program_name(word: &str) -> Option<&str> {
     let name = std::path::Path::new(word).file_name()?.to_str()?;
@@ -628,6 +700,76 @@ mod tests {
                 strip(&command, extra_args).as_deref(),
                 Some(expected),
                 "{command:?} + {extra_args}"
+            );
+        }
+    }
+
+    /// Only a new turn is owed to a conversation that already received one, so a restart that
+    /// edits how the launch runs keeps the turn it delivered while a restart that supplies or
+    /// edits a turn keeps its own.
+    #[test]
+    fn a_restart_replaces_a_turn_only_when_its_turns_change() {
+        for (command, previous, candidate, replaced) in [
+            (
+                "omp",
+                "--model haiku 'fix the parser'",
+                "--model sonnet 'fix the parser'",
+                false,
+            ),
+            ("omp", "--model haiku", "--model haiku --yolo", false),
+            (
+                "omp",
+                "--model haiku 'fix the parser'",
+                "--model haiku",
+                true,
+            ),
+            (
+                "omp",
+                "--model haiku",
+                "--model haiku 'fix the parser'",
+                true,
+            ),
+            (
+                "omp",
+                "--model haiku 'fix the parser'",
+                "--model haiku 'fix the lexer'",
+                true,
+            ),
+            ("omp", "--yolo", "--yolo 'review this patch'", true),
+            ("omp", "-- 'reply ok'", "-- 'reply ok'", false),
+            // A command that leaves an option pending owns the first appended word, so
+            // replacing that word replaces the flag's value, not a turn.
+            ("omp --model", "haiku 'fix it'", "sonnet 'fix it'", false),
+            ("omp --model", "haiku", "haiku 'fix it'", true),
+            // An unreadable value is compared as text, which keeps the turn.
+            ("omp", "--model $MODEL 'hi'", "--model $MODEL 'hi'", false),
+            ("omp", "--model $MODEL 'hi'", "--model $MODEL 'there'", true),
+        ] {
+            assert_eq!(
+                replaces_startup_turn((command, previous), (command, candidate)),
+                replaced,
+                "{command} + {previous} -> {candidate}"
+            );
+        }
+        for (extra_args, previous, candidate, replaced) in [
+            (
+                "--model haiku 'fix it'",
+                "omp --model haiku 'fix it'",
+                "omp --model sonnet 'fix it'",
+                false,
+            ),
+            ("", "omp --yolo", "omp 'fix it'", true),
+            (
+                "--model haiku 'fix it'",
+                "/opt/bin/omp --model haiku 'fix it'",
+                "omp --model haiku 'fix it'",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                replaces_startup_turn((previous, extra_args), (candidate, extra_args)),
+                replaced,
+                "{previous} -> {candidate} + {extra_args}"
             );
         }
     }

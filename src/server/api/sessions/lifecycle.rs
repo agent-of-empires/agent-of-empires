@@ -2608,6 +2608,20 @@ struct ReplacedArgument {
     previous: String,
 }
 
+/// Record that a launch substitutes a startup turn its row had not delivered, so
+/// `launch_extra_args` and `launch_base_command` keep it, and remember the superseded values
+/// for a launch that stops before it creates its pane.
+fn record_replaced_arguments(
+    started: &mut Instance,
+    replaced_extra_args: Option<String>,
+    replaced_command: Option<String>,
+) {
+    started.extra_args_replaced = replaced_extra_args.is_some();
+    started.replaced_extra_args = replaced_extra_args;
+    started.command_replaced = replaced_command.is_some();
+    started.replaced_command = replaced_command;
+}
+
 /// Put back the arguments a restart replaced when that restart's launch fails before it
 /// creates a pane, taking the admitted values from the row as the restart left it.
 fn restore_replaced_arguments(
@@ -3964,6 +3978,23 @@ async fn prepare_agent_session_inner(
                 outgoing.capture_before_restart_in(&native)?;
             }
         }
+        // A restart that substitutes a startup turn supplies one the conversation has not
+        // received, so this launch must still deliver it. An edit that keeps the same turn
+        // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
+        // supplies nothing new: the relaunch still drops the turn it already delivered.
+        let launch = (outgoing.command.as_str(), outgoing.extra_args.as_str());
+        let replaced_extra_args = worker_restart
+            .as_ref()
+            .and_then(|body| body.extra_args.as_ref())
+            .is_some_and(|args| {
+                crate::session::capture::replaces_startup_turn(launch, (launch.0, args))
+            });
+        let replaced_command = worker_restart
+            .as_ref()
+            .and_then(|body| body.command_override.as_ref())
+            .is_some_and(|command| {
+                crate::session::capture::replaces_startup_turn(launch, (command, launch.1))
+            });
         let mut started = if let (Some(body), Some(target_native)) =
             (&worker_restart, target_native)
         {
@@ -3987,9 +4018,28 @@ async fn prepare_agent_session_inner(
                     Ok(())
                 },
             )?;
-            lifecycle_lock = target_native
+            let destination_lock = target_native
                 .storage()
-                .acquire_instance_lifecycle_lock(&instance.id)?;
+                .acquire_instance_lifecycle_lock(&instance.id);
+            let destination_lock = match destination_lock {
+                Ok(lock) => lock,
+                Err(error) => {
+                    // The move recorded the replacement above and nothing launched yet, so
+                    // put the previous values back: this restart delivered no turn.
+                    if let Some(mut admitted) = moved.take() {
+                        record_replaced_arguments(
+                            &mut admitted,
+                            replaced_extra_args.then(|| outgoing.extra_args.clone()),
+                            replaced_command.then(|| outgoing.command.clone()),
+                        );
+                        let generation = admitted.lifecycle_generation;
+                        let store: &dyn crate::session::SessionStore = &target_native;
+                        restore_replaced_arguments(&mut admitted, generation, store);
+                    }
+                    return Err(error);
+                }
+            };
+            lifecycle_lock = destination_lock;
             native = target_native;
             moved
         } else {
@@ -4073,25 +4123,12 @@ async fn prepare_agent_session_inner(
         }
         started.source_profile = native.storage().profile().to_owned();
         started.file_watch = Some(worker_state.file_watch.clone());
-        // A restart that replaces the arguments or the command supplies a startup prompt the
-        // conversation has not received, so this launch must still deliver it. Only a launch
-        // that creates its pane settles that: one that fails before that puts the replaced
-        // arguments back.
-        let replaced_extra_args = worker_restart
-            .as_ref()
-            .and_then(|body| body.extra_args.as_ref())
-            .is_some_and(|args| *args != outgoing.extra_args);
-        let replaced_command = worker_restart
-            .as_ref()
-            .and_then(|body| body.command_override.as_ref())
-            .is_some_and(|command| *command != outgoing.command);
+        // Only a launch that creates its pane settles that it delivered the replacement: one
+        // that fails before that puts the replaced arguments back.
         let superseded_extra_args = replaced_extra_args.then(|| outgoing.extra_args.clone());
         let superseded_command = replaced_command.then(|| outgoing.command.clone());
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
-        started.extra_args_replaced = replaced_extra_args;
-        started.replaced_extra_args = superseded_extra_args;
-        started.command_replaced = replaced_command;
-        started.replaced_command = superseded_command;
+        record_replaced_arguments(&mut started, superseded_extra_args, superseded_command);
         let store: &dyn crate::session::SessionStore = &native;
         let reservation_generation = started.lifecycle_generation;
         // Everything from here to the pane runs after the row recorded the replaced arguments,
@@ -5798,4 +5835,57 @@ pub async fn update_session_unread(
     drop(_guard);
     drop(namespace);
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
+/// Hooks run without the lifecycle lock, so a launch whose reservation a newer restart took
+/// over reaches the restore after that restart wrote its own arguments. The stale launch must
+/// leave the newer owner's row alone; the owner still puts back what its own failed launch
+/// never delivered.
+#[cfg(test)]
+mod restore_replaced_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_superseded_launch_leaves_a_newer_restarts_arguments() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let profile = crate::session::config::effective_profile("");
+        let mut row = Instance::new("superseded", "/tmp/restore-superseded");
+        row.id = "restore-superseded".into();
+        row.source_profile = profile.clone();
+        row.tool = "omp".into();
+        row.command = "omp --model haiku".into();
+        row.extra_args = "--model haiku".into();
+        row.status = Status::Stopped;
+        crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+        let store = crate::session::Storage::new_unwatched(&profile)?;
+        let stale_generation = row.lifecycle_generation;
+
+        // The newer restart admitted a turn of its own and owns the row now.
+        store.update(|rows, _| {
+            rows[0].lifecycle_generation = stale_generation + 1;
+            rows[0].extra_args = "--model haiku 'newer turn'".into();
+            Ok(())
+        })?;
+
+        let mut stale = row.clone();
+        stale.extra_args = "--model haiku 'stale turn'".into();
+        stale.replaced_extra_args = Some("--model haiku".into());
+        restore_replaced_arguments(&mut stale, stale_generation, &store);
+        let stored = store.load()?;
+        assert_eq!(
+            stored[0].extra_args, "--model haiku 'newer turn'",
+            "a superseded launch wrote over the newer restart's arguments"
+        );
+
+        // The launch that still owns the row puts its own undelivered turn back.
+        let mut owner = row.clone();
+        owner.lifecycle_generation = stale_generation + 1;
+        owner.extra_args = "--model haiku 'newer turn'".into();
+        owner.replaced_extra_args = Some("--model haiku".into());
+        restore_replaced_arguments(&mut owner, stale_generation + 1, &store);
+        let stored = store.load()?;
+        assert_eq!(stored[0].extra_args, "--model haiku");
+        Ok(())
+    }
 }
