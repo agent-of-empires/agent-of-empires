@@ -117,15 +117,6 @@ impl ControlStateCache {
         guard.as_ref().map(|c| c.state.sidebar_status())
     }
 
-    /// The cached fold's last seq and sidebar status, without hydrating.
-    pub fn head(&self, session_id: &str) -> Option<(u64, Status)> {
-        let slot = self.slot(session_id);
-        let guard = lock(&slot);
-        guard
-            .as_ref()
-            .map(|c| (c.last_seq, c.state.sidebar_status()))
-    }
-
     /// Drop a session's fold.
     pub fn forget(&self, session_id: &str) {
         let mut map = lock(&self.sessions);
