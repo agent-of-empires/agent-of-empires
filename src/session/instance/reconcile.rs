@@ -43,9 +43,7 @@ impl Instance {
         // attempt this row never made.
         let preflight = self.terminal_destination_preflight;
         let prior = std::mem::replace(self, disk);
-        let handoff = Handoff::decide(&prior.capture_poller, prior.held(), self.held());
         self.inherit_runtime(prior, preserve_errors);
-        handoff.settle(&mut self.capture_poller);
         // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
         if preflight {

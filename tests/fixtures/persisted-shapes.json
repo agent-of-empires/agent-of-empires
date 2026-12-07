@@ -807,6 +807,30 @@
         "generation": "number",
         "id": "string",
         "launch": {
+          "birth_inventory": {
+            "panes": [
+              {
+                "birth": {
+                  "boot_id": "string",
+                  "start_id": "string"
+                },
+                "identity": {
+                  "pane_id": "string",
+                  "pane_pid": "number",
+                  "session_id": "string"
+                }
+              }
+            ],
+            "server": {
+              "birth": {
+                "boot_id": "string",
+                "start_id": "string"
+              },
+              "pid": "number",
+              "socket": "string"
+            },
+            "socket": "string"
+          },
           "capture_started_at": {
             "nanos_since_epoch": "number",
             "secs_since_epoch": "number"
@@ -1055,6 +1079,21 @@
             },
             "session_id": "string",
             "tool": "string"
+          },
+          "receipt": {
+            "identity": {
+              "pane_id": "string",
+              "pane_pid": "number",
+              "session_id": "string"
+            },
+            "server": {
+              "birth": {
+                "boot_id": "string",
+                "start_id": "string"
+              },
+              "pid": "number",
+              "socket": "string"
+            }
           }
         },
         "launch_required": "boolean",
