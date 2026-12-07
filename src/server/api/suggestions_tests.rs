@@ -1996,3 +1996,159 @@ async fn the_in_flight_limit_holds_one_project_and_not_another() {
     });
     assert_eq!(attributed, 1, "only the seeded Session is attributed");
 }
+
+/// A degraded reload reads part of the Session inventory at most. A sweep must
+/// not take a Session it could not read for a gone one, nor start what the store
+/// would refuse, which would spend the item's once-only attempt.
+#[tokio::test]
+#[serial_test::serial]
+async fn auto_start_keeps_attribution_while_the_session_inventory_is_degraded() {
+    use crate::plugin::suggestions as store;
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    // The Project path admission uses, which is what a start records.
+    let (_, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await;
+    let project = prepared["project"]["path"].as_str().unwrap().to_string();
+    f.host.with_suggestions_db(|conn, profile| {
+        let mut preset = store::default_preset(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile),
+        );
+        preset.agent = "no-such-agent".into();
+        store::set_preset(conn, profile, PROVIDER, "assigned", &preset).unwrap();
+        store::set_auto_start(
+            conn,
+            profile,
+            PROVIDER,
+            "assigned",
+            Some(store::AutoStart {
+                cap: 5,
+                in_flight: 1,
+            }),
+        )
+        .unwrap();
+        store::claim_link(
+            conn,
+            profile,
+            PROVIDER,
+            "started-before-the-reload",
+            store::Start {
+                session_id: "s-unreadable",
+                via: store::StartedVia::Start(None),
+                auto_start: Some(&store::AutoOrigin {
+                    criterion: "assigned".into(),
+                    project_path: project.clone(),
+                }),
+            },
+            &|_| false,
+        )
+        .unwrap();
+        store::settle_link(
+            conn,
+            profile,
+            PROVIDER,
+            "started-before-the-reload",
+            "s-unreadable",
+        )
+        .unwrap();
+    });
+    let count = |table: &str| -> i64 {
+        f.host.with_suggestions_db(|conn, _| {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        })
+    };
+
+    // The reload could not read the Session, so the inventory lacks it.
+    *f.state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+        code: crate::daemon::ReloadFailureCode::ProfileData,
+        profiles: vec!["default".to_string()],
+    };
+    super::suggestions::sweep_auto_start(&f.state).await;
+    assert_eq!(
+        count("suggestion_auto_sessions"),
+        1,
+        "a missing Session is not a gone one while the inventory is incomplete"
+    );
+    assert_eq!(
+        count("suggestion_auto_started"),
+        0,
+        "nothing is attempted while a create would be refused"
+    );
+
+    // The store reads again and the Session is back; the row never stopped
+    // holding the Project.
+    *f.state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+    let mut live = crate::session::Instance::new("running", "/tmp/aoe-worktree/running");
+    live.id = "s-unreadable".into();
+    live.status = crate::session::Status::Running;
+    f.state.instances.write().await.push(live);
+    super::suggestions::sweep_auto_start(&f.state).await;
+    assert_eq!(count("suggestion_auto_sessions"), 1, "the row is kept");
+    assert_eq!(
+        count("suggestion_auto_started"),
+        0,
+        "the Project is still at its limit, so nothing starts"
+    );
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let note = items_by_id(&snapshot)["a"]["auto_note"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        note.contains("limit of 1 in flight in that Project"),
+        "{note}"
+    );
+}
+
+/// The sweep admits an item for one Project and reads the item again to create
+/// it. A relink between the two must create nothing, and answer on a code of its
+/// own so the sweep frees the attempt it claimed rather than spending it.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_auto_start_refuses_a_suggestion_whose_project_moved() {
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    let body = serde_json::from_value(json!({
+        "provider_id": PROVIDER,
+        "id": "a",
+    }))
+    .unwrap();
+    let response = super::suggestions::start_suggestion_with(
+        &f.state,
+        Ok(axum::Json(body)),
+        Some(crate::plugin::suggestions::AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: "/somewhere/else".into(),
+        }),
+    )
+    .await;
+    let (status, answer) = super::suggestions::response_json(response).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"], "project_changed");
+    assert!(f.state.instances.read().await.is_empty(), "nothing started");
+    let linked: i64 = f.host.with_suggestions_db(|conn, _| {
+        conn.query_row("SELECT COUNT(*) FROM suggestion_links", [], |r| r.get(0))
+            .unwrap()
+    });
+    assert_eq!(linked, 0, "and nothing took the item's link");
+}

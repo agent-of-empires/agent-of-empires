@@ -147,6 +147,25 @@ fn in_flight_per_project(
     counts
 }
 
+/// The Sessions whose attribution is stale: the daemon no longer has them, or a
+/// claim a crash left behind. A claim this process is still provisioning keeps
+/// its row, however long its create runs.
+fn stale_attributions(
+    started: &[suggestions::AutoSession],
+    instances: &[crate::session::Instance],
+) -> Vec<String> {
+    started
+        .iter()
+        .filter(|start| {
+            if instances.iter().any(|i| i.id == start.session_id) {
+                return false;
+            }
+            !start.pending || !suggestions::is_starting(&start.session_id)
+        })
+        .map(|start| start.session_id.clone())
+        .collect()
+}
+
 /// The error code and message of a refused or failed start.
 async fn failure(response: axum::response::Response) -> (String, String) {
     let (status, body) = super::response_json(response).await;
@@ -263,6 +282,17 @@ async fn sweep_criterion(
     allowance: &mut Allowance,
     skips: &mut Vec<(String, String)>,
 ) {
+    // A degraded reload reads part of the Session inventory at most: taking a
+    // missing Session for a gone one would drop its attribution, and a create
+    // would be refused after the once-only ledger had spent the item.
+    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+        tracing::warn!(
+            target: "plugin.suggestions",
+            criterion,
+            "auto start skipped: the Session inventory is incomplete"
+        );
+        return;
+    }
     let suggestions::AutoStart {
         cap,
         in_flight: in_flight_limit,
@@ -299,24 +329,9 @@ async fn sweep_criterion(
             }
         }
     };
-    // A Session a degraded reload could not read is not a Session that is gone,
-    // and dropping its attribution would undercount the Project until it reads
-    // again.
-    let gone = if *state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy {
+    let gone = {
         let instances = state.instances.read().await;
-        started
-            .iter()
-            .filter(|start| {
-                if instances.iter().any(|i| i.id == start.session_id) {
-                    return false;
-                }
-                // A claim left by a crash: nothing is provisioning it any more.
-                !start.pending || !suggestions::is_starting(&start.session_id)
-            })
-            .map(|start| start.session_id.clone())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
+        stale_attributions(&started, &instances)
     };
     if !gone.is_empty() {
         run(host, move |conn, profile| {
@@ -433,6 +448,21 @@ async fn sweep_criterion(
         if matches!(code.as_str(), "already_started" | "stale_suggestion") {
             continue;
         }
+        // The Project was relinked between admission and the create, so nothing
+        // was made. Free the attempt instead of spending it on that race, and
+        // say why the item stayed a suggestion.
+        if code == "project_changed" {
+            skips.push((
+                item.id.clone(),
+                format!("{SKIPPED}its Project changed; the next refresh tries it again"),
+            ));
+            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            run(host, move |conn, profile| {
+                suggestions::release_auto(conn, profile, &provider_id, &id)
+            })
+            .await;
+            continue;
+        }
         tracing::debug!(
             target: "plugin.suggestions",
             provider = %provider.id, item = %item.id, %reason, "auto start failed"
@@ -491,6 +521,41 @@ mod tests {
             base_branch: None,
         });
         instance
+    }
+
+    /// A Session the inventory still has keeps its row, and so does a claim this
+    /// process is still provisioning. Only a Session the daemon no longer runs,
+    /// or a claim a crash left behind, loses its attribution.
+    #[test]
+    fn only_a_session_the_daemon_lacks_or_a_crashed_claim_is_forgotten() {
+        let starting = |id: &str, pending: bool| suggestions::AutoSession {
+            session_id: id.into(),
+            project_path: None,
+            pending,
+        };
+        let started = [
+            starting("present", false),
+            starting("present-pending", true),
+            starting("gone", false),
+            starting("crashed", true),
+            starting("creating", true),
+        ];
+        let instances = [
+            running_instance("present", None),
+            running_instance("present-pending", None),
+        ];
+        let creating = suggestions::mark_starting("creating");
+        assert_eq!(
+            stale_attributions(&started, &instances),
+            ["gone", "crashed"],
+            "a create in flight keeps its claim"
+        );
+        drop(creating);
+        assert_eq!(
+            stale_attributions(&started, &instances),
+            ["gone", "crashed", "creating"],
+            "with no create in flight the claim is a crash's"
+        );
     }
 
     /// A worktree Session is counted against the Project its start was admitted

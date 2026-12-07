@@ -1064,12 +1064,13 @@ pub(super) async fn start_suggestion_with(
     };
 
     // The sweep admitted this Session for another Project: one relinked between
-    // the two reads would be charged to a Project it does not run in.
+    // the two reads would be charged to a Project it does not run in. Its own
+    // code, not `stale_suggestion`, lets the sweep free the attempt it claimed.
     if auto.as_ref().is_some_and(|auto| auto.project_path != path) {
         return api_error(
             StatusCode::CONFLICT,
-            "stale_suggestion",
-            "The suggestion's Project changed; refresh and retry",
+            "project_changed",
+            "The suggestion's Project changed; the next refresh retries it",
         );
     }
 

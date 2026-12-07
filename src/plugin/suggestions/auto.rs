@@ -106,6 +106,22 @@ pub(crate) fn fail_auto(
     Ok(())
 }
 
+/// Frees the attempt of an item no Session was made for, so a later pass may
+/// admit it again.
+pub(crate) fn release_auto(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM suggestion_auto_started
+         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+        params![profile, provider_id, item_id],
+    )?;
+    Ok(())
+}
+
 /// Writes the provider's skip notes, `(item_id, note)`. A pass over every kind
 /// replaces what was there; a pass for one kind (`prune` false) leaves the
 /// notes the other kinds' last pass wrote.
@@ -357,6 +373,21 @@ mod tests {
             &[item("open", "assigned"), item("tried", "assigned")],
         );
         assert_eq!(candidates(&conn), ["open"]);
+    }
+
+    /// An attempt that made no Session is freed, so the item is a candidate
+    /// again. A failure keeps its row, which is what stops a retry loop.
+    #[test]
+    fn a_released_attempt_lets_the_item_be_admitted_again() {
+        let conn = store();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        claim_auto(&conn, "p", P, "a").unwrap();
+        assert!(candidates(&conn).is_empty(), "an attempt hides the item");
+        release_auto(&conn, "p", P, "a").unwrap();
+        assert_eq!(candidates(&conn), ["a"]);
+        claim_auto(&conn, "p", P, "a").unwrap();
+        fail_auto(&conn, "p", P, "a", "boom").unwrap();
+        assert!(candidates(&conn).is_empty(), "a failure is not retried");
     }
 
     /// What the sweep counts: the Sessions auto start created for the criterion.

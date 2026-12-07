@@ -4,6 +4,12 @@
 //! link whose item it shows as tried and not failed. An adopted row has no
 //! Project path, which was never stored, so its Session counts under its own
 //! path.
+//!
+//! A hand Start is recorded as `started_via = 'start'`, exactly as auto start
+//! records one, and it leaves a successful attempt of its own item behind when
+//! the user retries after a failure. The old schema cannot tell the two apart, so
+//! one adopted row may name a Session the user started; it holds a slot until
+//! that Session idles.
 
 use anyhow::Result;
 use rusqlite::Connection;
