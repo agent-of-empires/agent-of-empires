@@ -6,7 +6,8 @@ import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, setServerDown } from "../../lib/connectionState";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
-const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+const launched = () => ({ opener: {} }) as unknown as Window;
+const openSpy = vi.spyOn(window, "open").mockImplementation(launched);
 
 afterEach(() => {
   setServerDown(false);
@@ -58,8 +59,39 @@ describe("UrlElicitationCard", () => {
   it("opens the link from the click, then accepts with empty answers", async () => {
     const onResolve = renderCard();
     fireEvent.click(button("Open link"));
-    expect(openSpy).toHaveBeenCalledWith(URL_, "_blank", "noopener,noreferrer");
+    expect(openSpy).toHaveBeenCalledWith(URL_, "_blank");
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+  });
+
+  it("keeps the card pending and offers a manual link when the popup is blocked", () => {
+    openSpy.mockReturnValueOnce(null);
+    const onResolve = renderCard();
+    fireEvent.click(button("Open link"));
+    expect(onResolve).not.toHaveBeenCalled();
+    const link = screen.getByRole("link") as HTMLAnchorElement;
+    expect(link.href).toBe(URL_);
+    expect(link.rel).toBe("noopener noreferrer");
+    expect(screen.getByText("Your browser blocked the popup. Open the link above, then confirm.")).toBeTruthy();
+    expect(button("I opened the link")).toBeTruthy();
+    expect((button("Decline") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("confirms a blocked popup without launching another window", async () => {
+    openSpy.mockReturnValueOnce(null);
+    const onResolve = renderCard();
+    fireEvent.click(button("Open link"));
+    fireEvent.click(button("I opened the link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(1));
+    expect(onResolve).toHaveBeenCalledWith({ action: "open" });
+    expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("submits once after a normal launch", async () => {
+    const onResolve = renderCard();
+    fireEvent.click(button("Open link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(1));
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("link")).toBeNull();
   });
 
   it("keeps Open disabled and inert until the first session snapshot, but not Decline", () => {

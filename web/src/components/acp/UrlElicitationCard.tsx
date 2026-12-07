@@ -41,6 +41,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
   const cardRef = useRef<HTMLDivElement>(null);
   const opened = useRef(false);
+  const [blocked, setBlocked] = useState(false);
   const remote = !LOOPBACK_HOSTS.includes(window.location.hostname);
 
   const run = useCallback(
@@ -64,12 +65,26 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       // Synchronous from the click so popup blockers allow it. Only the first click launches;
       // a retry after a failed POST must not open another tab.
       if (!opened.current) {
-        window.open(url.href, "_blank", "noopener,noreferrer");
+        // No feature string: `noopener` makes window.open return null even on success.
+        const w = window.open(url.href, "_blank");
+        if (!w) {
+          setBlocked(true);
+          return;
+        }
+        w.opener = null;
         opened.current = true;
       }
       void run({ action: "open" }, e.currentTarget);
     },
     [url, stale, run],
+  );
+
+  const confirmOpened = useCallback(
+    (e: MouseEvent<HTMLButtonElement>) => {
+      opened.current = true;
+      void run({ action: "open" }, e.currentTarget);
+    },
+    [run],
   );
 
   const disabled = offline || phase === "submitting";
@@ -89,9 +104,20 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       <div className="flex flex-col gap-3 px-3 py-3">
         <p className="whitespace-pre-wrap break-words text-[13px] text-text-primary">{elicitation.message}</p>
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
-        <p className="select-text break-all font-mono text-[12px] text-text-secondary">
-          {url ? url.href : elicitation.url}
-        </p>
+        {blocked && url ? (
+          <a
+            href={url.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="select-text break-all font-mono text-[12px] text-text-secondary underline"
+          >
+            {url.href}
+          </a>
+        ) : (
+          <p className="select-text break-all font-mono text-[12px] text-text-secondary">
+            {url ? url.href : elicitation.url}
+          </p>
+        )}
         {url?.protocol === "http:" && <p className="text-xs text-status-warning">This link is not encrypted (http).</p>}
         {remote && (
           <p className="text-xs text-status-warning">
@@ -106,6 +132,11 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       {stale && (
         <p className="px-3 pb-1 text-xs text-text-secondary">Waiting for the session state before the link can open.</p>
       )}
+      {blocked && (
+        <p className="px-3 pb-1 text-xs text-text-secondary">
+          Your browser blocked the popup. Open the link above, then confirm.
+        </p>
+      )}
       {offline && <p className={`${PROMPT_ERROR} pb-1`}>{OFFLINE_TITLE}</p>}
 
       <div className="flex items-stretch gap-1.5 border-t border-surface-700/40 p-2">
@@ -113,9 +144,9 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           type="button"
           className={`${PROMPT_PRIMARY} flex-1 ${phase === "submitting" ? "opacity-70 cursor-wait" : disabled || !url || stale ? "opacity-60" : ""}`}
           disabled={disabled || !url || stale}
-          onClick={open}
+          onClick={blocked ? confirmOpened : open}
         >
-          {phase === "submitting" ? "Submitting…" : "Open link"}
+          {phase === "submitting" ? "Submitting…" : blocked ? "I opened the link" : "Open link"}
         </button>
         <button
           type="button"
