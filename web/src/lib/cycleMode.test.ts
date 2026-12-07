@@ -32,6 +32,8 @@ describe("cycleModeItem", () => {
     window.addEventListener(SEND_TERMINAL_KEYS_EVENT, listener);
     const item = cycleModeItem(session)!;
     expect(item.keepOpen).toBe(true);
+    // Its identity names the Session, so a tap's feedback can't carry over to another Session's item.
+    expect(item.id).toBe("cycle-mode:s1");
     item.onClick();
     window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, listener);
     expect(seen).toEqual([{ sessionId: "s1", data: "\x1b[Z" }]);

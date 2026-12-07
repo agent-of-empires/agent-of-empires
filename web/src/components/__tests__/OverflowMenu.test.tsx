@@ -60,4 +60,57 @@ describe("OverflowMenu", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     expect(live.textContent).toBe("");
   });
+
+  describe("a kept-open item's feedback", () => {
+    const cycle = (session: string, detail?: string, onClick: () => void | string = () => {}) => ({
+      label: "Cycle mode",
+      id: `cycle:${session}`,
+      detail,
+      keepOpen: true,
+      detailClearedText: "Cycle mode: current mode not shown",
+      onClick,
+    });
+    const openMenu = () => fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    const live = () => screen.getByTestId("overflow-menu-live-region").textContent;
+    const item = () => screen.getByRole("menuitem", { name: /Cycle mode/ });
+
+    it("announces the cleared text when the tapped item loses its detail", () => {
+      const { rerender } = render(<OverflowMenu items={[cycle("a", "Now: plan mode")]} />);
+      openMenu();
+      fireEvent.click(item());
+      rerender(<OverflowMenu items={[cycle("a")]} />);
+      expect(live()).toBe("Cycle mode: current mode not shown");
+    });
+
+    it("drops a pending tap when the Session changes, so the next Session's detail isn't its result", () => {
+      const { rerender } = render(<OverflowMenu items={[cycle("a", "Now: plan mode")]} />);
+      openMenu();
+      fireEvent.click(item());
+      rerender(<OverflowMenu items={[cycle("b", "Now: auto mode")]} />);
+      expect(live()).toBe("");
+      rerender(<OverflowMenu items={[cycle("b", "Now: accept edits")]} />);
+      expect(live()).toBe("");
+    });
+
+    it("shows and announces a returned note until a tap without one, or a Session change", () => {
+      let note: string | undefined = "Not sent: the terminal isn't connected";
+      const tap = () => note;
+      const { rerender } = render(<OverflowMenu items={[cycle("a", "Now: plan mode", tap)]} />);
+      openMenu();
+      fireEvent.click(item());
+      expect(item().textContent).toContain("Not sent: the terminal isn't connected");
+      expect(live()).toBe("Not sent: the terminal isn't connected");
+      note = undefined;
+      fireEvent.click(item());
+      expect(item().textContent).toContain("Now: plan mode");
+      expect(live()).toBe("");
+
+      note = "Not sent: another window has control";
+      fireEvent.click(item());
+      expect(item().textContent).toContain("Not sent: another window has control");
+      rerender(<OverflowMenu items={[cycle("b", "Now: auto mode", tap)]} />);
+      expect(item().textContent).toContain("Now: auto mode");
+      expect(live()).toBe("");
+    });
+  });
 });

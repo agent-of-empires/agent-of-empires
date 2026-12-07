@@ -6,7 +6,10 @@ import { StrokeIcon } from "./icons";
 
 export interface OverflowItem {
   label: string;
-  onClick: () => void;
+  /** For a `keepOpen` item, a returned note replaces its detail, and is announced, until the next tap without one. */
+  onClick: () => void | string;
+  /** Identity across renders, when the label alone could name another Session's item. Defaults to the label. */
+  id?: string;
   /** A second line under the label, such as the branch Copy branch copies. */
   detail?: string;
   icon?: LucideIcon;
@@ -16,6 +19,8 @@ export interface OverflowItem {
   checked?: boolean;
   /** The menu stays open after a tap, and a change to `detail` after one is announced. */
   keepOpen?: boolean;
+  /** Announced when a tap's item loses its detail, which would otherwise go silently. */
+  detailClearedText?: string;
 }
 
 /** Opens the menu whose `openOn` names it, as a phone's left swipe opens the header's ⋯. */
@@ -34,11 +39,17 @@ interface Props {
 
 export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, openOn }: Props) {
   const [open, setOpen] = useState(false);
-  // The kept-open item last tapped, and its detail then; a later detail is announced.
-  const [tapped, setTapped] = useState<{ label: string; detail?: string } | null>(null);
-  if (!open && tapped) setTapped(null);
-  const tappedDetail = tapped && items.find((i) => i.label === tapped.label)?.detail;
-  const announcement = tapped && tappedDetail !== tapped.detail ? (tappedDetail ?? "") : "";
+  // The kept-open item last tapped, its detail then, and the note its tap returned; a later detail is announced.
+  const [tapped, setTapped] = useState<{ id: string; detail?: string; note?: string } | null>(null);
+  const tappedItem = tapped ? items.find((i) => (i.id ?? i.label) === tapped.id) : undefined;
+  // Closed, or the item is gone, as when the Session changed: nothing later is this tap's result.
+  if (tapped && (!open || !tappedItem)) setTapped(null);
+  let announcement = "";
+  if (tapped && tappedItem) {
+    if (tapped.note) announcement = tapped.note;
+    else if (tappedItem.detail !== tapped.detail)
+      announcement = tappedItem.detail ?? tappedItem.detailClearedText ?? "";
+  }
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -104,18 +115,18 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
               : ""
           }`}
         >
-          {items.map(({ label, onClick, detail, icon: Icon, separated, checked, keepOpen }) => (
-            <Fragment key={label}>
+          {items.map(({ label, id = label, onClick, detail, icon: Icon, separated, checked, keepOpen }) => (
+            <Fragment key={id}>
               {separated && <MenuSeparator />}
               <MenuItem
                 role={checked === undefined ? "menuitem" : "menuitemradio"}
                 checked={checked}
                 icon={Icon && <Icon strokeWidth={1.6} />}
-                detail={detail}
+                detail={(tapped?.id === id && tapped.note) || detail}
                 onClick={() => {
-                  if (keepOpen) setTapped({ label, detail });
+                  const note = onClick();
+                  if (keepOpen) setTapped({ id, detail, note: note || undefined });
                   else setOpen(false);
-                  onClick();
                 }}
               >
                 {label}

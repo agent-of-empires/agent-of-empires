@@ -17,9 +17,12 @@ export function cycleModeItem(
   const mode = session.agent_mode?.replace(/\s+on$/, "");
   return {
     label: "Cycle mode",
+    id: `cycle-mode:${session.id}`,
     icon: Repeat,
     detail: mode ? `Now: ${mode} · same as Shift+Tab` : undefined,
     keepOpen: true,
+    // AoE can't read a mode the Agent draws no line for, which includes Claude Code's default mode.
+    detailClearedText: "Cycle mode: current mode not shown",
     onClick: () => dispatchTerminalKeys(session.id, SHIFT_TAB),
   };
 }
