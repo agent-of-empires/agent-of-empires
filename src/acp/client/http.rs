@@ -368,9 +368,7 @@ impl HttpClient {
         let (_, _, lost) = self
             .replay_pages(session_id, since, page_size, ReplayKind::Rows, |page, _| {
                 if let Some(page_rows) = page.rows {
-                    for row in page_rows {
-                        crate::acp::transcript::upsert_transcript_row(&mut rows, row);
-                    }
+                    crate::acp::transcript::merge_transcript_rows(&mut rows, page_rows);
                 }
             })
             .await?;

@@ -170,6 +170,8 @@ import {
   requestNavigate,
 } from "./lib/sessionRoute";
 import { dispatchFocusTerminal, requestSessionInputFocus, setPendingTerminalFocus } from "./lib/terminalFocus";
+import { cycleModeItem } from "./lib/cycleMode";
+import { useCycleModeTap } from "./hooks/useCycleModeTap";
 import {
   bindHiddenInput,
   clearMobileKeyboardProxyInput,
@@ -2337,11 +2339,21 @@ function AppContent({
       }}
     />
   );
+  const cycleTap = useCycleModeTap(refreshSessions, activeSession?.id, activeSession?.agent_mode);
   const phoneSessionItems = useMemo<OverflowItem[] | undefined>(() => {
     if (!singlePane || !activeSession) return undefined;
     const s = activeSession;
     const items: OverflowItem[] = [];
     if (caps.readOnly) return undefined;
+    // Its keys reach the agent through the terminal the agent view shows.
+    const cycle =
+      rightPanelView === "agent"
+        ? cycleModeItem(s, {
+            pending: cycleTap.pending,
+            onSent: () => cycleTap.onSent(s.id, s.agent_mode),
+          })
+        : undefined;
+    if (cycle) items.push(cycle);
     if (s.branch) {
       const branch = s.branch;
       items.push({
@@ -2369,8 +2381,10 @@ function AppContent({
     if (!s.trashed_at) {
       items.push({ label: "Move to Trash", icon: Trash2, onClick: () => void handleSessionStateAction(s.id, "trash") });
     }
+    // Cycle mode is the agent's, a group of its own above the Session's actions.
+    if (cycle && items[1]) items[1] = { ...items[1], separated: true };
     return items;
-  }, [singlePane, activeSession, caps.readOnly, handleSessionStateAction, handleStopSession]);
+  }, [singlePane, activeSession, caps.readOnly, rightPanelView, cycleTap, handleSessionStateAction, handleStopSession]);
 
   const commandActions = useCommandActions({
     sessions,
