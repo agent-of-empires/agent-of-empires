@@ -900,6 +900,8 @@ export function SessionWizard({
 
   // `overrides` and `runtimeUp` were dispatched in the same event, which `state` doesn't hold yet.
   // `skipOnCreate` stays out of the form, so a reopened or later Launch runs setup again.
+  // The ref holds the last send's choice for Allow and launch, which resends that request.
+  const sentSkipOnCreateRef = useRef(false);
   const handleSubmit = async (
     overrides: Partial<WizardData> = {},
     runtimeUp = false,
@@ -911,6 +913,7 @@ export function SessionWizard({
       await runCreate(unknownOutcome.body, unknownOutcome.tool, unknownOutcome);
       return;
     }
+    sentSkipOnCreateRef.current = skipOnCreate;
     const d = { ...state.data, ...overrides };
     // A seeded default can leave the sandbox on while it is unavailable; the server would reject it.
     const blocked = runtimeUp ? (isHostOnly ? hostOnlyReason : null) : sandboxBlocked;
@@ -1086,7 +1089,7 @@ export function SessionWizard({
         }
         // Launch may be blocked now, or an edit made this closure's form stale.
         if (!canResendRef.current || dataRef.current !== state.data) return;
-        await handleSubmit();
+        await handleSubmit({}, false, { skipOnCreate: sentSkipOnCreateRef.current });
         return;
       }
       case "create_without_setup":

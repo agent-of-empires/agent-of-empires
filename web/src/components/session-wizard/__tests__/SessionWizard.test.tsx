@@ -2312,6 +2312,22 @@ describe("SessionWizard create failures", () => {
     expect(payload(2).skip_on_create).toBeUndefined();
   });
 
+  it("Allow and launch after Create without setup still skips setup", async () => {
+    createSession
+      .mockResolvedValueOnce(failure("hook_failed", "running_hooks", "An on_create hook exited with code 1."))
+      .mockResolvedValueOnce(failure("agent_hooks_not_approved", "starting", "not approved"))
+      .mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+    approveAgentHooks.mockResolvedValueOnce(null);
+    renderWizard();
+    await launch();
+    await screen.findByTestId("create-failure");
+    fireEvent.click(screen.getByTestId("create-failure-create_without_setup"));
+    fireEvent.click(await screen.findByTestId("create-failure-allow_hooks"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(3));
+    expect(payload(1).skip_on_create).toBe(true);
+    expect(payload(2).skip_on_create).toBe(true);
+  });
+
   /** Backgrounds a create that then fails with `sent`, and returns what Reopen hands the next wizard.
    *  `whileSending` runs after Launch, before the progress view replaces the form. */
   const backgroundFailure = async (
