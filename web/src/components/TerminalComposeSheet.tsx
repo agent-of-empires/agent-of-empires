@@ -13,6 +13,8 @@ interface Props {
   bottomInset: number;
   /** Whether the pane will receive the text. */
   onSubmit: (text: string, submit: boolean) => boolean;
+  /** Shown in the sheet after a refused send, since the sheet covers the terminal's own notice. */
+  notSentReason: string;
   onClose: (refocusTerminal: boolean) => void;
 }
 
@@ -20,10 +22,12 @@ interface Props {
  * A native textarea for writing a prompt with autocorrect, dictation, and long-press paste, delivered as one paste.
  * It is uncontrolled so a React re-render never rewrites text iOS dictation is still inserting.
  */
-export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit, onClose }: Props) {
+export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit, notSentReason, onClose }: Props) {
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const [empty, setEmpty] = useState(() => !drafts.get(draftKey)?.trim());
+  // The reason as it was at the refusal; a later change of connection or control is not a new answer to that Send.
+  const [refused, setRefused] = useState<string | null>(null);
 
   const grow = useCallback(() => {
     const ta = textRef.current;
@@ -46,7 +50,11 @@ export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit
 
   const deliver = (submit: boolean, keepTyping = !submit) => {
     const text = textRef.current?.value ?? "";
-    if (readOnly || !text.trim() || !onSubmit(text, submit)) return;
+    if (readOnly || !text.trim()) return;
+    if (!onSubmit(text, submit)) {
+      setRefused(notSentReason);
+      return;
+    }
     drafts.delete(draftKey);
     // A tapped Send drops the keyboard; Insert and the hardware chord keep typing in the terminal.
     if (!keepTyping) textRef.current?.blur();
@@ -88,12 +96,18 @@ export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit
             const value = e.currentTarget.value;
             drafts.set(draftKey, value);
             setEmpty(!value.trim());
+            setRefused(null);
             grow();
           }}
           // 16px stops iOS from zooming the page on focus.
           style={{ fontSize: "16px" }}
           className={`${INPUT} max-h-[40vh] resize-none overflow-y-auto`}
         />
+        {refused !== null && (
+          <p role="alert" className="text-sm text-status-error">
+            {refused}
+          </p>
+        )}
         {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}
         <div className="flex items-center gap-2" onMouseDown={(e) => e.preventDefault()}>
           <button type="button" className={BUTTON_GHOST} onClick={() => onClose(false)}>
