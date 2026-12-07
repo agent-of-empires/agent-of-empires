@@ -871,7 +871,7 @@ mod tests {
         let mut dialog = ProjectsDialog::new("test");
         dialog.handle_key(key(KeyCode::Char('a')), None);
         dialog.add_input = Input::new(repo.to_string_lossy().to_string());
-        // BackTab from path(0) wraps to the last row, sandbox_override(6).
+        dialog.handle_key(key(KeyCode::BackTab), None);
         dialog.handle_key(key(KeyCode::BackTab), None);
         assert_eq!(dialog.add_focused, 6);
         dialog.handle_key(key(KeyCode::Left), None); // None -> Some(false)
