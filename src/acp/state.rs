@@ -712,7 +712,7 @@ pub struct BackgroundAgentRecord {
 
 /// What the main turn is doing for the sidebar. Kept apart from `turn_active`,
 /// which dispatch reads and which must not follow display-only signals.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SidebarPhase {
     #[default]
     Idle,
@@ -823,6 +823,94 @@ pub struct AcpState {
 
     pub last_seq: u64,
     pub updated_at: Timestamp,
+}
+
+/// Version of a persisted fold checkpoint. Bump it whenever `apply_event`
+/// semantics or `AcpState`'s fields change: a checkpoint from another version
+/// is discarded and the log replayed from the start.
+pub const FOLD_VERSION: u32 = 1;
+
+/// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
+#[derive(Serialize)]
+struct CheckpointRef<'a> {
+    state: &'a AcpState,
+    sidebar_phase: SidebarPhase,
+    armed_monitor_worked: bool,
+}
+
+#[derive(Deserialize)]
+struct Checkpoint {
+    state: AcpState,
+    sidebar_phase: SidebarPhase,
+    armed_monitor_worked: bool,
+}
+
+impl AcpState {
+    /// The whole fold as JSON, for [`Self::from_checkpoint`].
+    pub fn to_checkpoint(&self) -> serde_json::Result<String> {
+        // Exhaustive, so a new field fails to compile here: make sure it
+        // survives the round trip, then bump `FOLD_VERSION`.
+        let AcpState {
+            session_id: _,
+            agent: _,
+            model: _,
+            mode: _,
+            current_plan: _,
+            todos: _,
+            in_flight_tool: _,
+            pending_approvals: _,
+            pending_elicitations: _,
+            recent_diffs: _,
+            thinking: _,
+            rate_limit: _,
+            usage: _,
+            available_commands: _,
+            available_modes: _,
+            current_mode_id: _,
+            auth_status: _,
+            last_agent_switch: _,
+            startup_error: _,
+            integration_lost: _,
+            config_options: _,
+            config_option_switch_failed: _,
+            session_notices: _,
+            background_agents: _,
+            subagents: _,
+            background_tasks: _,
+            workflow_runs: _,
+            lifecycle_runs: _,
+            pending_wakeup: _,
+            armed_monitor,
+            turn_active: _,
+            sidebar_phase,
+            steering: _,
+            cancelling: _,
+            turn_seq: _,
+            turn_identity: _,
+            compacting: _,
+            compaction_tool_id: _,
+            last_seq: _,
+            updated_at: _,
+        } = self;
+        serde_json::to_string(&CheckpointRef {
+            state: self,
+            sidebar_phase: *sidebar_phase,
+            armed_monitor_worked: armed_monitor.as_ref().is_some_and(|m| m.worked),
+        })
+    }
+
+    pub fn from_checkpoint(json: &str) -> serde_json::Result<Self> {
+        let Checkpoint {
+            mut state,
+            sidebar_phase,
+            armed_monitor_worked,
+        } = serde_json::from_str(json)?;
+        state.sidebar_phase = sidebar_phase;
+        if let Some(monitor) = state.armed_monitor.as_mut() {
+            monitor.worked = armed_monitor_worked;
+        }
+        Ok(state)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -3962,5 +4050,81 @@ mod tests {
         state.apply_event(3, assigned).unwrap();
         assert!(state.integration_lost.is_none());
         assert_ne!(state.sidebar_phase, SidebarPhase::Error);
+    }
+
+    /// Restoring a checkpoint taken at any seq and folding the rest of the log
+    /// must give the fold the whole log gives.
+    #[test]
+    fn a_checkpoint_plus_its_tail_folds_like_the_whole_log() {
+        let start = |id: &str| Event::ToolCallStarted {
+            tool_call: tool_call(id),
+        };
+        let approval = || Event::ApprovalRequested {
+            approval: crate::acp::permissions::build_approval(tool_call("t-a"), Vec::new()),
+        };
+        let monitor = || Event::MonitorArmed {
+            description: Some("watch".into()),
+        };
+        let events = vec![
+            // Steering is only ever reported in the handshake.
+            caps(true),
+            prompt("go"),
+            turn_started(1),
+            start("t-1"),
+            approval(),
+            Event::ElicitationRequested {
+                elicitation: Elicitation {
+                    nonce: Nonce("e-1".into()),
+                    message: "Pick".into(),
+                    title: None,
+                    description: None,
+                    tool_call_id: None,
+                    questions: Vec::new(),
+                    requested_at: Timestamp::now(),
+                    resolved: None,
+                },
+            },
+            launched(),
+            Event::ConversationCompactionStarted,
+            cancel(),
+            stopped("cancelled"),
+            prompt("again"),
+            Event::ConversationCompacted,
+            subagent(SubagentState::Running, None),
+            stopped("end_turn"),
+            // Ends mid-turn, with a monitor that has seen work and a question open.
+            prompt("third"),
+            monitor(),
+            start("t-2"),
+            approval(),
+        ];
+        let fold = |state: &mut AcpState, events: &[Event], first: u64| {
+            for (i, event) in events.iter().enumerate() {
+                let _ = state.apply_event(first + i as u64, event.clone());
+            }
+        };
+        let comparable = |state: &AcpState| {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&state.to_checkpoint().unwrap()).unwrap();
+            value["state"]["updated_at"] = serde_json::Value::Null;
+            value
+        };
+        let mut full = fresh_state();
+        fold(&mut full, &events, 1);
+        assert_eq!(full.sidebar_status(), Status::Waiting);
+        for cut in 0..=events.len() {
+            let mut head = fresh_state();
+            fold(&mut head, &events[..cut], 1);
+            let mut resumed = AcpState::from_checkpoint(&head.to_checkpoint().unwrap()).unwrap();
+            fold(&mut resumed, &events[cut..], cut as u64 + 1);
+            assert_eq!(comparable(&resumed), comparable(&full), "cut at {cut}");
+            assert_eq!(resumed.sidebar_phase, full.sidebar_phase, "cut at {cut}");
+            assert_eq!(
+                resumed.armed_monitor.as_ref().map(|m| m.worked),
+                Some(true),
+                "cut at {cut}"
+            );
+            assert!(resumed.steering, "cut at {cut}");
+        }
     }
 }

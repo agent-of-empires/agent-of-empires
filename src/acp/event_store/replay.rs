@@ -299,6 +299,9 @@ impl EventStore {
         let rows = events::try_scan(&conn, &self.schema, session_id, bound, order, probe)?;
         let extra = extra(&conn)?;
         drop(snapshot);
+        #[cfg(test)]
+        self.rows_read
+            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
         let page = ReplayPage {
             events,

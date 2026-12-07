@@ -2602,9 +2602,9 @@ impl SessionService {
     /// whereas `Instance.status` is a mirror the broadcast listener applies
     /// afterwards, one serial task behind every session's event stream.
     ///
-    /// The fold is cached because rebuilding it per call measured 68ms at 20k
-    /// events and 342ms at 100k, holding the event store's connection mutex
-    /// for the whole scan, which stalls event recording daemon-wide.
+    /// The fold is cached because rebuilding it means reading and decoding the
+    /// session's log (68ms at 20k events, 342ms at 100k). A miss starts from the
+    /// persisted checkpoint and replays only the events after it.
     pub(crate) async fn fold_control_state(&self, id: &str) -> crate::acp::state::AcpState {
         use crate::acp::state::{AcpSessionId, AcpState, AgentName};
         let (agent, model) = {
@@ -2626,20 +2626,8 @@ impl SessionService {
         // The hydrate closure runs under the cache's per-session lock and does a locking
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
         tokio::task::spawn_blocking(move || {
-            cache.get_or_hydrate(&sid.clone(), || {
-                let mut reduced = AcpState::new(AcpSessionId(sid.clone()), agent, model);
-                let mut last_seq = 0;
-                for (seq, event) in store.replay_from(&sid, 0) {
-                    let _ = reduced.apply_event(seq, event);
-                    last_seq = seq;
-                }
-                tracing::debug!(
-                    target: "acp.control_fold",
-                    session = %sid,
-                    last_seq,
-                    "hydrated a cold control fold from the log"
-                );
-                (reduced, last_seq)
+            cache.get_or_hydrate(&sid, || {
+                crate::acp::control_cache::hydrate(&store, &sid, agent, model)
             })
         })
         .await

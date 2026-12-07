@@ -3,8 +3,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::state::{AcpState, Event};
+use super::event_store::EventStore;
+use super::state::{AcpSessionId, AcpState, AgentName, Event, FOLD_VERSION};
 use crate::session::Status;
+
+/// Folded events between periodic checkpoints, and the longest replay a
+/// hydrate does without writing one.
+pub const CHECKPOINT_INTERVAL: u64 = 1000;
 
 /// A session's folded control state and how far it has been folded.
 #[derive(Debug, Clone)]
@@ -12,6 +17,16 @@ struct Cached {
     state: AcpState,
     /// Highest seq folded in.
     last_seq: u64,
+    /// `last_seq` when a checkpoint was last taken or the fold hydrated.
+    checkpointed_seq: u64,
+    checkpoint_due: bool,
+}
+
+/// A checkpoint to persist, taken under the session's lock.
+pub struct DueCheckpoint {
+    pub last_seq: u64,
+    pub sidebar_status: Status,
+    pub state_json: String,
 }
 
 /// Per-session slot.
@@ -67,7 +82,30 @@ impl ControlStateCache {
             return None;
         }
         cached.last_seq = seq;
+        cached.checkpoint_due |= matches!(event, Event::Stopped { .. })
+            || seq - cached.checkpointed_seq >= CHECKPOINT_INTERVAL;
         Some(cached.state.sidebar_status())
+    }
+
+    /// The session's fold as a checkpoint, if a turn ended or enough events
+    /// folded since the last one.
+    pub fn take_due_checkpoint(&self, session_id: &str) -> Option<DueCheckpoint> {
+        let slot = self.slot(session_id);
+        let mut guard = lock(&slot);
+        let cached = guard.as_mut().filter(|c| c.checkpoint_due)?;
+        cached.checkpoint_due = false;
+        cached.checkpointed_seq = cached.last_seq;
+        match cached.state.to_checkpoint() {
+            Ok(state_json) => Some(DueCheckpoint {
+                last_seq: cached.last_seq,
+                sidebar_status: cached.state.sidebar_status(),
+                state_json,
+            }),
+            Err(e) => {
+                tracing::warn!(target: "acp.control_fold", session = %session_id, "serialize checkpoint: {e}");
+                None
+            }
+        }
     }
 
     /// The cached fold's sidebar status, or `None` if nothing is cached. Never
@@ -106,6 +144,8 @@ impl ControlStateCache {
         *guard = Some(Cached {
             state: state.clone(),
             last_seq,
+            checkpointed_seq: last_seq,
+            checkpoint_due: false,
         });
         state
     }
@@ -121,6 +161,73 @@ impl ControlStateCache {
     }
 }
 
+/// Fold a session from its checkpoint plus the events after it, or from the
+/// whole log when there is no usable checkpoint. Returns the fold and the last
+/// seq read. A long replay leaves a checkpoint behind.
+pub fn hydrate(
+    store: &EventStore,
+    session_id: &str,
+    agent: AgentName,
+    model: Option<String>,
+) -> (AcpState, u64) {
+    let restored = store.load_checkpoint(session_id).and_then(|stored| {
+        let state = (stored.fold_version == FOLD_VERSION)
+            .then(|| AcpState::from_checkpoint(&stored.state_json).ok())
+            .flatten()
+            // The seed comes from the Instance, not the log, so a changed one
+            // needs the full replay.
+            .filter(|state| state.agent.0 == agent.0 && state.model == model);
+        if state.is_none() {
+            tracing::debug!(target: "acp.control_fold", session = %session_id, version = stored.fold_version, "dropped an unusable control checkpoint");
+            store.delete_checkpoint(session_id);
+        }
+        state.map(|state| (state, stored.last_seq))
+    });
+    let fresh = || {
+        AcpState::new(
+            AcpSessionId(session_id.to_string()),
+            agent.clone(),
+            model.clone(),
+        )
+    };
+    let (mut state, mut since) = restored.unwrap_or_else(|| (fresh(), 0));
+    let mut page = store.replay_page(session_id, since, None);
+    if since > page.highest_seq {
+        tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head = page.highest_seq, "dropped a control checkpoint ahead of the log");
+        store.delete_checkpoint(session_id);
+        (state, since) = (fresh(), 0);
+        page = store.replay_page(session_id, 0, None);
+    }
+    let from_checkpoint = since > 0;
+    let replayed = page.events.len() as u64;
+    let mut last_seq = since;
+    // Like a live fold, an event that does not apply is skipped, and gaps left
+    // by retention or undecodable rows are expected.
+    for (seq, event) in page.events {
+        let _ = state.apply_event(seq, event);
+        last_seq = seq;
+    }
+    tracing::debug!(
+        target: "acp.control_fold",
+        session = %session_id,
+        from_checkpoint,
+        replayed,
+        last_seq,
+        "hydrated a cold control fold"
+    );
+    if replayed >= CHECKPOINT_INTERVAL {
+        match state.to_checkpoint() {
+            Ok(json) => {
+                store.write_checkpoint(session_id, last_seq, state.sidebar_status(), &json);
+            }
+            Err(e) => {
+                tracing::warn!(target: "acp.control_fold", session = %session_id, "serialize checkpoint: {e}")
+            }
+        }
+    }
+    (state, last_seq)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +236,107 @@ mod tests {
 
     fn seed() -> AcpState {
         AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None)
+    }
+
+    /// The fold without `updated_at`, which is the wall clock of the last apply.
+    fn comparable(state: &AcpState) -> serde_json::Value {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&state.to_checkpoint().unwrap()).unwrap();
+        value["state"]["updated_at"] = serde_json::Value::Null;
+        value
+    }
+
+    #[test]
+    fn a_checkpoint_falls_due_at_turn_end_or_after_an_interval_of_events() {
+        let cache = ControlStateCache::new();
+        cache.get_or_hydrate("s-1", || (seed(), 0));
+        cache.apply_if_cached("s-1", 1, &prompt("go"));
+        assert!(cache.take_due_checkpoint("s-1").is_none());
+        cache.apply_if_cached("s-1", 2, &stopped("end_turn"));
+        let due = cache.take_due_checkpoint("s-1").expect("turn ended");
+        assert_eq!((due.last_seq, due.sidebar_status), (2, Status::Idle));
+        assert!(cache.take_due_checkpoint("s-1").is_none(), "taken once");
+
+        for seq in 3..2 + CHECKPOINT_INTERVAL {
+            cache.apply_if_cached("s-1", seq, &prompt("go"));
+        }
+        assert!(cache.take_due_checkpoint("s-1").is_none());
+        cache.apply_if_cached("s-1", 2 + CHECKPOINT_INTERVAL, &prompt("go"));
+        let due = cache.take_due_checkpoint("s-1").expect("interval reached");
+        assert_eq!(due.last_seq, 2 + CHECKPOINT_INTERVAL);
+    }
+
+    #[test]
+    fn hydrate_resumes_from_a_checkpoint_and_replays_everything_without_a_usable_one() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let claude = || AgentName("claude".into());
+        let caps = Event::PromptCapabilities {
+            image: false,
+            audio: false,
+            embedded_context: false,
+            load_session: None,
+            steering: true,
+        };
+        store.record("s-1", 1, &caps).unwrap();
+        for seq in 2..=CHECKPOINT_INTERVAL + 1 {
+            store.record("s-1", seq, &prompt("go")).unwrap();
+        }
+        let counted = |model: Option<String>| {
+            let before = store.rows_read();
+            let (state, last_seq) = hydrate(&store, "s-1", claude(), model);
+            (state, last_seq, store.rows_read() - before)
+        };
+
+        let (_, last_seq, rows) = counted(None);
+        assert_eq!((last_seq, rows), (1001, 1001), "no checkpoint yet");
+        assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 1001);
+
+        store.record("s-1", 1002, &stopped("end_turn")).unwrap();
+        store.record("s-1", 1003, &prompt("again")).unwrap();
+        let (state, last_seq, rows) = counted(None);
+        assert_eq!((last_seq, rows), (1003, 2), "only the tail is read");
+        assert!(state.steering && state.turn_active);
+        let mut full = seed();
+        for (seq, event) in store.replay_from("s-1", 0) {
+            let _ = full.apply_event(seq, event);
+        }
+        assert_eq!(comparable(&state), comparable(&full));
+
+        let cases = [
+            (
+                "corrupt blob",
+                "UPDATE acp_control_checkpoint SET state_json = '{'",
+                None,
+            ),
+            (
+                "another fold version",
+                "UPDATE acp_control_checkpoint SET fold_version = fold_version + 1",
+                None,
+            ),
+            (
+                "ahead of the log",
+                "UPDATE acp_control_checkpoint SET last_seq = 5000",
+                None,
+            ),
+            ("another seed model", "", Some("opus".to_string())),
+        ];
+        for (name, sql, model) in cases {
+            store.hold_writer().execute_batch(sql).unwrap();
+            let (state, last_seq, rows) = counted(model.clone());
+            assert_eq!((last_seq, rows), (1003, 1003), "{name}: full replay");
+            assert_eq!(state.model, model, "{name}");
+            let rewritten = store.load_checkpoint("s-1").unwrap();
+            assert_eq!(
+                (rewritten.last_seq, rewritten.fold_version),
+                (1003, FOLD_VERSION),
+                "{name}: rewritten"
+            );
+            assert!(AcpState::from_checkpoint(&rewritten.state_json).is_ok());
+        }
+
+        // Deleting the log deletes its checkpoint.
+        store.delete_session("s-1");
+        assert!(store.load_checkpoint("s-1").is_none());
     }
 
     /// An un-hydrated session must not start folding mid-stream: the

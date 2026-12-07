@@ -2,6 +2,7 @@
 
 mod account_limits;
 mod attachments;
+mod checkpoint;
 #[cfg(test)]
 mod corpus;
 pub(crate) mod identity;
@@ -24,6 +25,7 @@ use crate::events;
 
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
+pub use checkpoint::{CheckpointHead, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
@@ -97,6 +99,9 @@ pub struct EventStore {
     max_events_per_session: usize,
     /// Bumped after every committed write a projection of the log can see.
     revision: AtomicU64,
+    /// Event rows the replay pages have read.
+    #[cfg(test)]
+    rows_read: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(test)]
@@ -154,6 +159,7 @@ impl EventStore {
         let mut conn = events::open(db_path, &schema)?;
         identity::install(&mut conn)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
+        checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
             [],
@@ -179,6 +185,8 @@ impl EventStore {
             max_events_per_session,
             revision: AtomicU64::new(0),
             #[cfg(test)]
+            rows_read: AtomicU64::new(0),
+            #[cfg(test)]
             retained_read_gate: Mutex::new(None),
             #[cfg(test)]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
@@ -201,6 +209,11 @@ impl EventStore {
     /// Changes whenever a write commits that a read of the log could observe.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rows_read(&self) -> u64 {
+        self.rows_read.load(Ordering::SeqCst)
     }
 
     pub(super) fn bump_revision(&self) {
@@ -449,6 +462,7 @@ impl EventStore {
             self.schema.attachments_table(),
             self.schema.pending_attachments_table(),
             self.schema.rate_limit_budgets_table(),
+            checkpoint::CHECKPOINT_TABLE,
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -481,7 +495,11 @@ impl EventStore {
     }
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
-        let deleted = events::delete_topic(&self.conn(), &self.schema, session_id);
+        let deleted = {
+            let conn = self.conn();
+            checkpoint::delete(&conn, session_id);
+            events::delete_topic(&conn, &self.schema, session_id)
+        };
         self.bump_revision();
         debug!(
             target: "acp.event_store",
