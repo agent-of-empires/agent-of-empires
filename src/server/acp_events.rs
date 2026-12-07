@@ -726,8 +726,8 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
 ///
 /// A session whose control checkpoint is at the head of its log seeds from the
 /// checkpoint without folding, and one a short tail behind folds only that
-/// tail. The rest fold in the returned task, off the boot path, and seed only a
-/// row whose status has not moved since boot.
+/// tail. The rest fold in the returned task, off the boot path; see
+/// [`seed_deferred_status`].
 pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
     use crate::acp::state::FOLD_VERSION;
@@ -771,8 +771,22 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
             apply_status_seed(inst, projected, &state.status_tx);
         }
     }
+    // No worker runs yet, so these heads are the logs this daemon did not see.
+    let store = Arc::clone(&state.acp_event_store);
+    let mut deferred = tokio::task::spawn_blocking(move || {
+        deferred
+            .into_iter()
+            .map(|(id, boot_status)| {
+                let boot_head = store.highest_seq(&id);
+                (id, boot_status, boot_head)
+            })
+            .filter(|(_, _, boot_head)| *boot_head > 0)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
     // Rows that were busy fold first: they are the likeliest to be wrong.
-    deferred.sort_by_key(|(_, status)| *status == Status::Idle);
+    deferred.sort_by_key(|(_, status, _)| *status == Status::Idle);
     crate::task_util::spawn_supervised(
         "acp.seed_statuses",
         crate::task_util::PanicPolicy::Log,
@@ -783,34 +797,62 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
 /// Concurrent folds of sessions with no usable checkpoint.
 const DEFERRED_SEED_WORKERS: usize = 3;
 
-async fn seed_deferred_statuses(state: Arc<AppState>, rows: Vec<(String, Status)>) {
+async fn seed_deferred_statuses(state: Arc<AppState>, rows: Vec<(String, Status, u64)>) {
     use futures_util::StreamExt;
     futures_util::stream::iter(rows)
-        .for_each_concurrent(DEFERRED_SEED_WORKERS, |(id, boot_status)| {
+        .for_each_concurrent(DEFERRED_SEED_WORKERS, |(id, boot_status, boot_head)| {
             let state = Arc::clone(&state);
             async move {
-                let Some(projected) = folded_sidebar_status(&state.session_service, &id).await
-                else {
-                    return;
-                };
-                let mut instances = state.instances.write().await;
-                let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
-                    return;
-                };
-                if inst.status == boot_status {
-                    apply_status_seed(inst, projected, &state.status_tx);
-                } else {
-                    tracing::debug!(
-                        target: "acp.control_fold",
-                        session = %id,
-                        boot = ?boot_status,
-                        now = ?inst.status,
-                        "skipped a deferred status seed: the row moved since boot"
-                    );
-                }
+                state.session_service.fold_control_state(&id).await;
+                seed_deferred_status(&state, &id, boot_status, boot_head).await;
             }
         })
         .await;
+}
+
+/// Seed a row from its warm fold after boot, while the listener already owns
+/// events past `boot_head`.
+///
+/// While the fold holds nothing past `boot_head`, it seeds as boot does: every
+/// later frame reaches the listener after this write. Once it does, it only
+/// lifts a row to a busy status, since a turn end the listener has not yet
+/// applied must stay its Running to Idle edge for the unread mark. A row that
+/// moved since boot, or that a Retry owns, is left alone.
+async fn seed_deferred_status(state: &AppState, id: &str, boot_status: Status, boot_head: u64) {
+    let changed = {
+        let mut instances = state.instances.write().await;
+        // Read under the lock: the sink folds each event before broadcasting it.
+        let Some((last_seq, projected)) = state.acp_control_cache.head(id) else {
+            return;
+        };
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        let busy = matches!(projected, Status::Running | Status::Waiting | Status::Error);
+        let retrying = state
+            .retry_starting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id);
+        if inst.status != boot_status || retrying || (last_seq != boot_head && !busy) {
+            tracing::debug!(
+                target: "acp.control_fold",
+                session = %id,
+                boot = ?boot_status,
+                now = ?inst.status,
+                boot_head,
+                last_seq,
+                "skipped a deferred status seed"
+            );
+            return;
+        }
+        apply_status_seed(inst, projected, &state.status_tx);
+        inst.status != boot_status
+    };
+    if changed {
+        state.note_row_mutation();
+        state.runtime.request_publish();
+    }
 }
 
 /// The folded sidebar status, or `None` for a session with no events yet.
@@ -4061,13 +4103,85 @@ mod tests {
             let id = inst.id.clone();
             let state = test_support::build_test_app_state(vec![inst]);
             state.acp_event_store.record(&id, 1, &prompt("go")).unwrap();
-            seed_deferred_statuses(state.clone(), vec![(id, boot_status)]).await;
+            seed_deferred_statuses(state.clone(), vec![(id, boot_status, 1)]).await;
             assert_eq!(
                 state.instances.read().await[0].status,
                 want,
                 "{boot_status:?}"
             );
         }
+    }
+
+    /// Record an event and fold it as the sink does, returning the frame it
+    /// would broadcast.
+    fn publish_live(state: &AppState, id: &str, seq: u64, event: Event) -> AcpBroadcastFrame {
+        state.acp_event_store.record(id, seq, &event).unwrap();
+        AcpBroadcastFrame {
+            session_id: id.to_string(),
+            seq,
+            sidebar_status: state.acp_control_cache.apply_if_cached(id, seq, &event),
+            event: Arc::new(event),
+            worker_generation: None,
+        }
+    }
+
+    /// A structured row with `status` at boot whose log holds one prompt.
+    fn deferred_seed_fixture(status: Status) -> (Arc<AppState>, String) {
+        let profile = "acp-deferred-seed";
+        let mut inst = stopped_structured_instance();
+        inst.source_profile = profile.to_string();
+        inst.status = status;
+        let id = inst.id.clone();
+        seed_profile_store(profile, vec![inst.clone()]);
+        let state = test_support::build_test_app_state(vec![inst]);
+        let go = crate::acp::state::test_support::prompt("go");
+        state.acp_event_store.record(&id, 1, &go).unwrap();
+        (state, id)
+    }
+
+    /// Events after boot belong to the listener, which alone marks a turn end
+    /// unread; a deferred seed must neither take that edge nor overwrite it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deferred_seed_leaves_live_events_to_the_listener() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::set_unread_enabled(true);
+
+        // The worker ends the turn after boot, before the deferred fold reads
+        // the log and before the listener sees the frame.
+        let (state, id) = deferred_seed_fixture(Status::Running);
+        let frame = publish_live(&state, &id, 2, stopped("end_turn"));
+        seed_deferred_statuses(state.clone(), vec![(id.clone(), Status::Running, 1)]).await;
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        await_subscribed(&state).await;
+        state.acp_events_tx.send(frame).unwrap();
+        let row = await_row(&state, &id, |i| i.unread, "the turn end marks unread").await;
+        listener.abort();
+        let _ = listener.await;
+        assert_eq!(row.status, Status::Idle);
+
+        // A stale Idle row whose log is mid-turn. A whole turn runs live
+        // between the fold and the seed's write, and the seed must not put
+        // back the boot fold's Running.
+        let (state, id) = deferred_seed_fixture(Status::Idle);
+        state.session_service.fold_control_state(&id).await;
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        await_subscribed(&state).await;
+        for (seq, event) in [
+            (2, stopped("end_turn")),
+            (3, prompt("again")),
+            (4, stopped("end_turn")),
+        ] {
+            let frame = publish_live(&state, &id, seq, event);
+            state.acp_events_tx.send(frame).unwrap();
+        }
+        await_row(&state, &id, |i| i.unread, "the live turn end marks unread").await;
+        listener.abort();
+        let _ = listener.await;
+        seed_deferred_status(&state, &id, Status::Idle, 1).await;
+        assert_eq!(state.instances.read().await[0].status, Status::Idle);
     }
 
     #[tokio::test]
