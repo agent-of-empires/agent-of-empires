@@ -45,7 +45,12 @@ test.describe("Live terminal mobile controls", () => {
 
   test("with the keyboard up, the bar's Compose moves typing into the sheet", async ({ page }) => {
     await openLiveTerminal(page, { mobile: true });
-    await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
+    await page
+      .getByRole("button", {
+        name: "Type in terminal. Opens the keyboard; keys go straight to pinch-test",
+        exact: true,
+      })
+      .tap();
     await expect(page.getByLabel("Live terminal input")).toBeFocused();
 
     await page.getByRole("button", { name: "Compose" }).tap();

@@ -1,5 +1,5 @@
 // Settings › Terminal › Key bar (#6435), the Daemon's web.mobile_key_bar: "Only with keyboard" hides the phone key
-// row until the keyboard opens, while the typing bar stays, keeping the row's gap above the bottom edge.
+// row until the keyboard opens, while the bottom row stays, keeping the row's gap above the bottom edge.
 
 import { devices, type Page } from "@playwright/test";
 import { test, expect, observeFor } from "./helpers/mockedTest";
@@ -16,7 +16,8 @@ test("Only with keyboard shows the key bar just while the keyboard is up", async
   await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
 
   const keys = page.locator("[data-terminal-toolbar]");
-  const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
+  // The row's first button: Type in terminal, or Hide keyboard once it steps aside; both are the row's height.
+  const bar = page.locator("[data-terminal-typing-bar]").getByRole("button").first();
   await expect(bar).toBeVisible();
   await expect(keys).toHaveCount(0);
   // The row's gap stays under the bar, so its bottom border isn't cut off at the screen edge.
@@ -39,7 +40,7 @@ test("Only with keyboard shows the key bar just while the keyboard is up", async
     await gapBelowBar((await keys.getByRole("button").first().boundingBox())!.y),
     "the same gap above the key row",
   ).toBeCloseTo(gapAlone, 0);
-  await page.getByRole("button", { name: "Close keyboard" }).tap();
+  await page.getByRole("button", { name: "Hide keyboard" }).tap();
   await expect(keys).toHaveCount(0);
   await expect(bar).toBeVisible();
 
@@ -102,14 +103,16 @@ test("showing and hiding the key bar never resizes tmux", async ({ page }) => {
   const baseline = resizeCount(handle);
   const tall = await paneHeight(page);
 
-  await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
+  await page
+    .getByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to pinch-test", exact: true })
+    .tap();
   await expect(keys).toBeVisible();
   await expect.poll(() => paneHeight(page)).toBeLessThan(tall);
   await observeFor(page, 800, async () => {
     expect(resizeCount(handle), "the key bar showing must not resize tmux").toBe(baseline);
   });
 
-  await page.getByRole("button", { name: "Close keyboard" }).tap();
+  await page.getByRole("button", { name: "Hide keyboard" }).tap();
   await expect(keys).toHaveCount(0);
   await expect.poll(() => paneHeight(page)).toBeGreaterThanOrEqual(tall - 1);
   await observeFor(page, 800, async () => {

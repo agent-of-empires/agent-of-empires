@@ -1,66 +1,43 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalTypingBar } from "../TerminalTypingBar";
-import { EMPTY_TYPED_LINE } from "../../lib/typedLine";
 
-afterEach(() => {
-  cleanup();
-  vi.unstubAllGlobals();
-});
+afterEach(cleanup);
+
+const props = {
+  title: "api",
+  waiting: false,
+  keyboardOpen: false,
+  disabled: false,
+  secretPrompt: false,
+  onOpen: () => {},
+  onClose: () => {},
+};
 
 describe("TerminalTypingBar", () => {
-  it("keeps the line's end in view when the bar narrows with the same line, as a phone rotation does", () => {
-    const observers: (() => void)[] = [];
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        constructor(callback: () => void) {
-          observers.push(callback);
-        }
-        observe() {}
-        disconnect() {}
-      },
-    );
-    let clientWidth = 300;
-    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(250);
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => clientWidth);
-    render(
-      <TerminalTypingBar
-        title="api"
-        waiting={false}
-        keyboardOpen
-        typed={{ ...EMPTY_TYPED_LINE, text: "a line that fits in landscape" }}
-        disabled={false}
-        onOpen={() => {}}
-        onClose={() => {}}
-      />,
-    );
-    const line = screen.getByTestId("terminal-typing-line");
-    expect(line.className, "fits").not.toContain("justify-end");
-    clientWidth = 200;
-    act(() => observers.forEach((notify) => notify()));
-    expect(line.className, "overflows after narrowing").toContain("justify-end");
-  });
-
   it.each([
-    { case: "keyboard closed", keyboardOpen: false, disabled: false, masked: false, given: true, shown: true },
-    { case: "keyboard open", keyboardOpen: true, disabled: false, masked: false, given: true, shown: true },
-    { case: "not connected", keyboardOpen: false, disabled: true, masked: false, given: true, shown: false },
-    { case: "password prompt", keyboardOpen: true, disabled: false, masked: true, given: true, shown: false },
-    { case: "key row has Compose", keyboardOpen: false, disabled: false, masked: false, given: false, shown: false },
-  ])("offers Compose: $case", ({ keyboardOpen, disabled, masked, given, shown }) => {
+    { case: "keyboard closed", keyboardOpen: false, disabled: false, secretPrompt: false, given: true, shown: true },
+    { case: "keyboard open", keyboardOpen: true, disabled: false, secretPrompt: false, given: true, shown: true },
+    { case: "not connected", keyboardOpen: false, disabled: true, secretPrompt: false, given: true, shown: false },
+    { case: "password prompt", keyboardOpen: true, disabled: false, secretPrompt: true, given: true, shown: false },
+    {
+      case: "key row has Compose",
+      keyboardOpen: false,
+      disabled: false,
+      secretPrompt: false,
+      given: false,
+      shown: false,
+    },
+  ])("offers Compose: $case", ({ keyboardOpen, disabled, secretPrompt, given, shown }) => {
     const onCompose = vi.fn();
     render(
       <TerminalTypingBar
-        title="api"
-        waiting={false}
+        {...props}
         keyboardOpen={keyboardOpen}
-        typed={{ ...EMPTY_TYPED_LINE, masked }}
         disabled={disabled}
-        onOpen={() => {}}
-        onClose={() => {}}
+        secretPrompt={secretPrompt}
         onCompose={given ? onCompose : undefined}
       />,
     );
@@ -68,5 +45,29 @@ describe("TerminalTypingBar", () => {
     if (!shown) return expect(compose).toBeNull();
     fireEvent.click(compose!);
     expect(onCompose).toHaveBeenCalledTimes(1);
+  });
+
+  it("puts the joystick last, after Compose, with the keyboard closed or open", () => {
+    for (const keyboardOpen of [false, true]) {
+      render(
+        <TerminalTypingBar
+          {...props}
+          keyboardOpen={keyboardOpen}
+          onCompose={() => {}}
+          joystick={<button type="button">Arrow keys</button>}
+        />,
+      );
+      const row = document.querySelector("[data-terminal-typing-bar]")!;
+      const names = [...row.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") ?? b.textContent);
+      expect(names.slice(-2), `keyboard ${keyboardOpen ? "open" : "closed"}`).toEqual(["Compose", "Arrow keys"]);
+      cleanup();
+    }
+  });
+
+  it("does nothing on a tap before the socket opens", () => {
+    const onOpen = vi.fn();
+    render(<TerminalTypingBar {...props} disabled onOpen={onOpen} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Type in terminal/ }));
+    expect(onOpen).not.toHaveBeenCalled();
   });
 });
