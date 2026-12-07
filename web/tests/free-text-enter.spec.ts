@@ -52,6 +52,23 @@ test("Enter on a waiting Agent's free-text option opens the keyboard, and on a f
   await expect(page.getByRole("button", { name: "Hide keyboard" })).toBeVisible();
 });
 
+test("Enter opens the keyboard on a free-text option the terminal wrapped mid-word, below scrollback", async ({
+  page,
+}) => {
+  const handle = await open(page, "Waiting");
+  // Two scrollback lines above a four-row screen; `wrapped` counts from the first line sent.
+  const lines = ["old output", "more output", "Which database?", "  1. Postgres", " ❯ 2. Type some", "thing."];
+  await handle.pushLiveFrame({
+    content: lines.join("\n") + "\n",
+    rows: 4,
+    history: 2,
+    cursor: { x: 0, y: 3 },
+    wrapped: [4],
+  });
+  await tapEnter(page, handle);
+  await expect(page.locator(INPUT)).toBeFocused();
+});
+
 test("Enter on the same option while the Agent isn't waiting leaves the keyboard closed", async ({ page }) => {
   const handle = await open(page, "Running");
   await handle.pushLiveFrame(optionFrame(3));

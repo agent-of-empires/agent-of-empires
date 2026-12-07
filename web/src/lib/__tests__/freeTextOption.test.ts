@@ -64,6 +64,30 @@ describe("highlightsFreeTextOption", () => {
     expect(highlightsFreeTextOption(rows, CLAUDE)).toBe(match);
   });
 
+  // `wrapped` lists the rows the terminal wrapped onto the next, as the live frame sends them.
+  it.each([
+    {
+      case: "a word split by the terminal's wrap",
+      rows: ["  1. Postgres", "❯ 2. Type some", "thing."],
+      wrapped: [1],
+      match: true,
+    },
+    {
+      case: "a terminal wrap that continues at column 0",
+      rows: ["  1. Yes", " ❯ 2. No, and tell Claude what to ", "do differently"],
+      wrapped: [1],
+      match: true,
+    },
+  ])("$case", ({ rows, wrapped, match }) => {
+    expect(highlightsFreeTextOption(rows, CLAUDE, wrapped)).toBe(match);
+  });
+
+  it("matches a marker that is the box border, keeping borders as drawn", () => {
+    const bar = { selected: "│", labels: ["Type something"] };
+    expect(highlightsFreeTextOption(["  1. Yes", "│ 2. Type something"], bar)).toBe(true);
+    expect(highlightsFreeTextOption(["  1. Yes", "  2. Type something"], bar)).toBe(false);
+  });
+
   it("matches nothing without options", () => {
     expect(highlightsFreeTextOption(["❯ 1. Type something"], null)).toBe(false);
     expect(highlightsFreeTextOption(["❯ 1. Type something"], { selected: "❯", labels: [] })).toBe(false);

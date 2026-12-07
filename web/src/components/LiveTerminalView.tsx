@@ -201,7 +201,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const enterOpensKeyboard = useCallback(() => {
     if (!freeText || !frame) return false;
     const rows = frame.lines ?? frameLines(frame.content);
-    return highlightsFreeTextOption(rows.slice(-frame.rows).map(stripAnsi), freeText);
+    const top = Math.max(0, rows.length - frame.rows);
+    const wrapped = frame.wrapped?.filter((row) => row >= top).map((row) => row - top);
+    return highlightsFreeTextOption(rows.slice(top).map(stripAnsi), freeText, wrapped);
   }, [freeText, frame]);
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });

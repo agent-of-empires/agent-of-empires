@@ -139,9 +139,10 @@ export function MobileTerminalToolbar({
     (data: string) => {
       haptic();
       invalidateRetainedImeContext(inputElRef.current);
-      sendData(data);
+      const sent = sendData(data);
       onCtrlClear();
       refocusTerminal();
+      return sent;
     },
     [sendData, inputElRef, onCtrlClear, refocusTerminal, haptic],
   );
@@ -239,8 +240,8 @@ export function MobileTerminalToolbar({
             disabled={disabled}
             onClick={() => {
               const openKeyboard = !keyboardOpen && (enterOpensKeyboard?.() ?? false);
-              send(spec.data!);
-              if (openKeyboard) inputElRef.current?.focus();
+              // Focus only once the Enter went out: a refused write leaves the keyboard closed.
+              if (send(spec.data!) && openKeyboard) inputElRef.current?.focus();
             }}
           >
             <KeyFace spec={spec} />

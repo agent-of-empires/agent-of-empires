@@ -7018,7 +7018,7 @@
         "web/src/components/LiveTerminalView.tsx",
         "web/src/lib/agentProfile.ts"
       ],
-      "notes": "On a phone, while an Agent waits and the keyboard is closed, the key row's Enter on the lowest highlighted option sends Enter and focuses the terminal input in the same tap, so the keyboard opens, when that option is one of the Agent profile's free_text_options by the rule in docs/plugin-api.md (wrapped rows joined, marker, number and trailing spaces dropped, starts with a label, case included). A fixed option, a Session that isn't waiting, or a profile without the field leaves Enter as before. #6437, #6561."
+      "notes": "On a phone, while an Agent waits and the keyboard is closed, the key row's Enter on the lowest highlighted option sends Enter and focuses the terminal input in the same tap, so the keyboard opens, when that option is one of the Agent profile's free_text_options by the rule in docs/plugin-api.md (wrapped rows joined, rows the terminal wrapped without a space, marker, number and trailing spaces dropped, starts with a label, case included). Focus moves only once the Enter was written, inside the tap's handler. A fixed option, a refused write, a Session that isn't waiting, or a profile without the field leaves Enter as before. #6437, #6561."
     },
     {
       "id": "terminal.key-bar-visibility",

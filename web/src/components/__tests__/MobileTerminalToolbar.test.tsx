@@ -396,20 +396,32 @@ describe("MobileTerminalToolbar before the socket opens", () => {
 
 describe("MobileTerminalToolbar Enter on a free-text choice", () => {
   it.each([
-    { case: "a free-text choice, keyboard closed", keyboardOpen: false, answer: true, focused: true, asked: true },
-    { case: "a fixed choice, keyboard closed", keyboardOpen: false, answer: false, focused: false, asked: true },
-    { case: "keyboard already open", keyboardOpen: true, answer: true, focused: true, asked: false },
-  ])("focuses the input inside the tap only on a match: $case", ({ keyboardOpen, answer, focused, asked }) => {
+    { case: "a free-text choice, keyboard closed", keyboardOpen: false, answer: true, sent: true, focused: true },
+    { case: "a fixed choice, keyboard closed", keyboardOpen: false, answer: false, sent: true, focused: false },
+    { case: "a free-text choice the write refuses", keyboardOpen: false, answer: true, sent: false, focused: false },
+    { case: "keyboard already open", keyboardOpen: true, answer: true, sent: true, focused: true },
+  ])("focuses the input inside the tap only on a match: $case", ({ keyboardOpen, answer, sent, focused }) => {
     const input = document.createElement("textarea");
     document.body.append(input);
     if (keyboardOpen) input.focus();
     const check = vi.fn(() => answer);
     const { sendData } = renderToolbar({ keys: ["enter"], inputEl: input, keyboardOpen, enterOpensKeyboard: check });
-    // fireEvent.click returns once the handler has run, so focus read here moved inside the tap.
-    fireEvent.click(screen.getByRole("button", { name: "Enter" }));
+    sendData.mockReturnValue(sent);
+    // iOS opens the keyboard only for focus moved while the tap's handler runs. A native dispatch runs React's
+    // handler before it returns; anything an effect does comes after, when act flushes.
+    let inTap = false;
+    let focusedInTap = false;
+    input.addEventListener("focus", () => (focusedInTap = inTap));
+    const enter = screen.getByRole("button", { name: "Enter" });
+    act(() => {
+      inTap = true;
+      enter.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      inTap = false;
+    });
     expect(sendData).toHaveBeenCalledWith("\r");
-    expect(document.activeElement === input, "focused in the tap").toBe(focused);
-    expect(check.mock.calls.length > 0, "asked").toBe(asked);
+    expect(document.activeElement === input, "focused").toBe(focused);
+    if (!keyboardOpen) expect(focusedInTap, "focus moved inside the tap").toBe(focused);
+    expect(check.mock.calls.length > 0, "asked").toBe(!keyboardOpen);
     input.remove();
   });
 });
