@@ -1832,6 +1832,13 @@ pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+pub fn canonical_agent_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    listed_agents()
+        .find(|agent| agent.name == lower || agent.aliases.contains(&lower.as_str()))
+        .map(|agent| agent.name)
+}
+
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     let lower = cmd.to_lowercase();
     if lower.is_empty() {

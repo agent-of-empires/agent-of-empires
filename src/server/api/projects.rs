@@ -40,7 +40,7 @@ pub struct ProjectQuery {
     /// Profile whose registry entries to resolve; defaults to the served profile.
     #[serde(default)]
     pub profile: Option<String>,
-    /// Client-anchored path for a remove, matched alongside the name.
+    /// Client-anchored path for an update or remove, matched after the name.
     #[serde(default)]
     pub path: Option<String>,
 }
@@ -257,6 +257,9 @@ async fn commit_project(
             return project_error(StatusCode::NOT_FOUND, "not_found", &message)
         }
         Err(RegistryError::Forbidden(_)) => return elevation_required(),
+        Err(RegistryError::Invalid(message)) => {
+            return project_error(StatusCode::BAD_REQUEST, "validation_failed", &message)
+        }
         Err(RegistryError::Other(error)) => {
             tracing::error!(target: "http.api.projects", %error, "project registry commit failed");
             *state.canonical_health.write().await = RuntimeHealth::Degraded {
@@ -374,6 +377,7 @@ pub async fn create_project(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
+    body.overrides.default_tool = projects::normalize_default_tool(body.overrides.default_tool);
     body.overrides.plugin_settings.retain(|_, settings| {
         settings.retain(|_, value| !value.is_null());
         !settings.is_empty()
@@ -446,12 +450,33 @@ pub async fn create_project(
     if let Err(message) = validate_plugin_settings(&plugin_settings) {
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
+    let default_profile = state
+        .canonical_metadata
+        .read()
+        .await
+        .default_profile
+        .clone();
     commit_project(
         state,
         scope,
         (!profile.is_empty()).then_some(profile),
         StatusCode::CREATED,
         move |profile, scope| {
+            let mut project = project;
+            if let Some(tool) = project.overrides.default_tool.take() {
+                let validation_profile = if profile.is_empty() {
+                    default_profile.as_str()
+                } else {
+                    profile
+                };
+                let resolved = resolve_project_tool(
+                    &tool,
+                    validation_profile,
+                    std::path::Path::new(&project.path),
+                )
+                .map_err(RegistryError::Invalid)?;
+                project.overrides.default_tool = Some(resolved);
+            }
             projects::add_guarded(profile, scope, project, allow_override, |effect| {
                 if elevated || effect.is_noop() {
                     Ok(())
@@ -695,6 +720,32 @@ fn parse_project_patch(
     })
 }
 
+fn resolve_project_tool(
+    tool: &str,
+    profile: &str,
+    project_path: &std::path::Path,
+) -> Result<String, String> {
+    if super::sessions::validate_session_tool_identity(tool, profile, project_path) {
+        return Ok(tool.to_string());
+    }
+    if let Some(name) = crate::agents::canonical_agent_name(tool) {
+        return Ok(name.to_string());
+    }
+    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+        profile,
+        project_path,
+    );
+    Err(super::sessions::unknown_agent_message(
+        &format!("Unknown tool: {tool}"),
+        config
+            .session
+            .custom_agents
+            .iter()
+            .filter(|(_, command)| !command.trim().is_empty())
+            .map(|(name, _)| name.as_str()),
+    ))
+}
+
 #[tracing::instrument(target = "http.api.projects", skip_all)]
 pub async fn update_project(
     State(state): State<Arc<AppState>>,
@@ -735,26 +786,49 @@ pub async fn update_project(
     if let Err(message) = validate_plugin_settings(&patch.plugin_settings) {
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
+    let default_profile = state
+        .canonical_metadata
+        .read()
+        .await
+        .default_profile
+        .clone();
+    let anchored_path = query.path;
     commit_project(
         state,
         scope,
         query.profile,
         StatusCode::OK,
         move |profile, scope| {
-            projects::update(profile, scope, &name, patch)
-                .map(|commit| commit.map_result(ProjectChange::Current))
+            let validation_profile = if profile.is_empty() {
+                default_profile.as_str()
+            } else {
+                profile
+            };
+            projects::update_guarded(
+                profile,
+                scope,
+                &name,
+                anchored_path.as_deref(),
+                patch,
+                |entry, patch| {
+                    if let Some(Some(tool)) = &patch.default_tool {
+                        if entry.overrides.default_tool.as_deref() != Some(tool.as_str()) {
+                            let resolved = resolve_project_tool(
+                                tool,
+                                validation_profile,
+                                std::path::Path::new(&entry.path),
+                            )
+                            .map_err(RegistryError::Invalid)?;
+                            patch.default_tool = Some(Some(resolved));
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map(|commit| commit.map_result(ProjectChange::Current))
         },
     )
     .await
-}
-
-#[cfg(test)]
-fn resolve_project_tool(
-    _tool: &str,
-    _profile: &str,
-    _project_path: &std::path::Path,
-) -> Result<String, String> {
-    todo!()
 }
 
 #[cfg(test)]

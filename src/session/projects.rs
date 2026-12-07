@@ -13,7 +13,7 @@ use thiserror::Error;
 use super::{get_app_dir_path, get_profile_dir_path};
 
 /// Distinct failure modes for registry mutations. The web layer maps these to
-/// HTTP status codes (Conflict → 409, NotFound → 404, Other → 500); CLI/TUI
+/// HTTP status codes (Conflict → 409, NotFound → 404, Invalid → 400, Other → 500); CLI/TUI
 /// callers convert via `Into<anyhow::Error>` and surface the message verbatim.
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -30,6 +30,10 @@ pub enum RegistryError {
     /// A guard refused the write under the registry locks.
     #[error("{0}")]
     Forbidden(String),
+
+    /// A guard refused a value in the write as invalid.
+    #[error("{0}")]
+    Invalid(String),
 
     /// Any other failure (I/O, JSON parse, missing app dir).
     #[error(transparent)]
@@ -552,7 +556,21 @@ pub fn update(
     name_or_path: &str,
     patch: ProjectPatch,
 ) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
-    let canonical_target = canonical_key(name_or_path);
+    update_guarded(profile, scope, name_or_path, None, patch, |_, _| Ok(()))
+}
+
+/// [`update`] matching the name first, then `anchored_path` (default `name_or_path`) like
+/// [`remove_guarded`]. `guard` sees the matched entry and the patch under the registry locks, before
+/// the patch is applied, and can veto or rewrite it.
+pub fn update_guarded(
+    profile: &str,
+    scope: ProjectScope,
+    name_or_path: &str,
+    anchored_path: Option<&str>,
+    mut patch: ProjectPatch,
+    guard: impl FnOnce(&Project, &mut ProjectPatch) -> std::result::Result<(), RegistryError>,
+) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
+    let canonical_target = canonical_key(anchored_path.unwrap_or(name_or_path));
     let changes_plugin_settings = !patch.plugin_settings.is_empty();
     locked_update_scope(
         profile,
@@ -561,9 +579,11 @@ pub fn update(
         |existing, other, shared| {
             let idx = existing
                 .iter()
-                .position(|project| {
-                    project.name.eq_ignore_ascii_case(name_or_path)
-                        || canonical_key(&project.path) == canonical_target
+                .position(|project| project.name.eq_ignore_ascii_case(name_or_path))
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .position(|project| canonical_key(&project.path) == canonical_target)
                 })
                 .ok_or_else(|| {
                     RegistryError::NotFound(format!(
@@ -572,6 +592,7 @@ pub fn update(
                         scope.as_str()
                     ))
                 })?;
+            guard(&existing[idx], &mut patch)?;
             let values = |target: &[Project], other: &[Project], path: &str| match scope {
                 ProjectScope::Global => effective_in(scope, shared, target, other, path),
                 ProjectScope::Profile => effective_in(scope, shared, other, target, path),
