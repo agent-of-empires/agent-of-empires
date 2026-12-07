@@ -15,6 +15,8 @@ interface Props {
   onSubmit: (text: string, submit: boolean) => boolean;
   /** Shown in the sheet after a refused send, since the sheet covers the terminal's own notice. */
   notSentReason: string;
+  /** Whether a Send would reach the pane now; once it would, a refusal shown earlier no longer holds. */
+  canSend: boolean;
   onClose: (refocusTerminal: boolean) => void;
 }
 
@@ -22,12 +24,21 @@ interface Props {
  * A native textarea for writing a prompt with autocorrect, dictation, and long-press paste, delivered as one paste.
  * It is uncontrolled so a React re-render never rewrites text iOS dictation is still inserting.
  */
-export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit, notSentReason, onClose }: Props) {
+export function TerminalComposeSheet({
+  draftKey,
+  bottomInset,
+  readOnly,
+  onSubmit,
+  notSentReason,
+  canSend,
+  onClose,
+}: Props) {
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const [empty, setEmpty] = useState(() => !drafts.get(draftKey)?.trim());
-  // The reason as it was at the refusal; a later change of connection or control is not a new answer to that Send.
+  // The reason as it was at the refusal, kept until Send would work again.
   const [refused, setRefused] = useState<string | null>(null);
+  if (canSend && refused !== null) setRefused(null);
 
   const grow = useCallback(() => {
     const ta = textRef.current;

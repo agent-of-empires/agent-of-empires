@@ -360,7 +360,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     window.addEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
     return () => window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
   }, [surface, readOnly, session.id, sendKeysNow, socketOpen, notOwner]);
-  // A queued paste is dropped if the Daemon then names another owner, so Compose never queues and keeps the draft.
+  // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string, submit: boolean) => {
       if (!submitPaste(text, submit)) {
@@ -735,6 +735,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           readOnly={readOnly}
           onSubmit={submitCompose}
           notSentReason={blockedReason}
+          canSend={!readOnly && live.state.connected && live.state.ownerKnown && live.state.isOwner}
           onClose={closeCompose}
         />
       )}
