@@ -90,6 +90,10 @@ conversation association on a subsequent launch without deleting the original tr
 
 Local diagnostics include the native refusal chain and any scope-retirement error; public recovery messages exclude both. If scope retirement remains unproven, inspect its diagnostic before retrying. A refused launch does not prove that every process in the outgoing scope has stopped.
 
+If AoE stops after dispatching a native launch but before saving its pane
+receipt, startup leaves that launch unverified. It cannot adopt a pane by
+name or prove that the original execution stopped from an empty socket.
+
 | Context | `set-session-id` | Fork | Remedy |
 |---------|------------------|------|--------|
 | Unsandboxed Codex on a macOS host | Refused | Refused | Default restarts resume a [verified rollout](#supported-managed-contexts); otherwise clear the ID, restart, and run `/resume <id>` in Codex. A managed container with a local OpenAI API key supports all three |

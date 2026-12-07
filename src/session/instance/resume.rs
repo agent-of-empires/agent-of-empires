@@ -616,13 +616,31 @@ impl Instance {
     }
 
     pub(crate) fn capture_revival_target(&self) -> Result<Option<RevivalTarget>> {
+        self.capture_revival_target_in(false)
+    }
+
+    pub(crate) fn capture_exclusive_revival_target(&self) -> Result<Option<RevivalTarget>> {
+        self.capture_revival_target_in(true)
+    }
+
+    fn capture_revival_target_in(&self, require_exclusive: bool) -> Result<Option<RevivalTarget>> {
         let Some(name) = crate::tmux::unique_agent_session_name(&self.id)? else {
             return Ok(None);
         };
-        let (pane, state, _) =
-            crate::tmux::utils::observe_pane(&name, &crate::tmux::TmuxCommandDeadline::new())
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let (pane, state, _) = crate::tmux::utils::observe_pane(&name, &deadline)
+            .map_err(|error| anyhow::Error::from(self.probe_failure_cause(error)))?
+            .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+        if require_exclusive {
+            let observed = crate::tmux::utils::probe_owned_pane(&name, &pane, &deadline)
                 .map_err(|error| anyhow::Error::from(self.probe_failure_cause(error)))?
+                .filter(|observed| observed.state == state)
                 .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+            anyhow::ensure!(
+                observed.exclusive,
+                LaunchIndeterminateCause::NonExclusivePane
+            );
+        }
         Ok(Some(RevivalTarget {
             pane: std::sync::Arc::new(pane),
             state,
@@ -4029,9 +4047,15 @@ exec sleep 60
         let root = tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
-        for (published, matches) in [(false, true), (true, true), (false, false)] {
+        for (published, matching_receipt) in [
+            (false, Some(true)),
+            (true, Some(true)),
+            (false, Some(false)),
+            (false, None),
+        ] {
+            let matches = matching_receipt == Some(true);
             let mut row = Instance::new(
-                &format!("recover-{published}-{matches}"),
+                &format!("recover-{published}-{matching_receipt:?}"),
                 root.path().to_str().unwrap(),
             );
             storage
@@ -4071,20 +4095,22 @@ exec sleep 60
                         stored.adopt_conversation_state(launched.clone());
                     }
                     stored.unproven_native_birth_generation = Some(generation);
-                    stored.native_birth_checkpoint = Some(Box::new(NativeBirthCheckpoint {
-                        generation,
-                        session_name: if matches {
-                            session.name().to_owned()
-                        } else {
-                            "different-session".into()
-                        },
-                        receipt: std::sync::Arc::new(receipt.clone()),
-                        prior: prior.clone(),
-                        launched: launched.clone(),
-                        capture_started_at: None,
-                        launch_executable: None,
-                        omp_capture_metadata: None,
-                    }));
+                    stored.native_birth_checkpoint = matching_receipt.map(|_| {
+                        Box::new(NativeBirthCheckpoint {
+                            generation,
+                            session_name: if matches {
+                                session.name().to_owned()
+                            } else {
+                                "different-session".into()
+                            },
+                            receipt: std::sync::Arc::new(receipt.clone()),
+                            prior: prior.clone(),
+                            launched: launched.clone(),
+                            capture_started_at: None,
+                            launch_executable: None,
+                            omp_capture_metadata: None,
+                        })
+                    });
                     Ok(())
                 })
                 .unwrap();
@@ -4100,7 +4126,10 @@ exec sleep 60
                 stored.unproven_native_birth_generation,
                 (!matches).then_some(generation)
             );
-            assert_eq!(stored.native_birth_checkpoint.is_none(), matches);
+            assert_eq!(
+                stored.native_birth_checkpoint.is_none(),
+                matches || matching_receipt.is_none()
+            );
             assert_eq!(
                 stored.agent_session_id,
                 if matches {

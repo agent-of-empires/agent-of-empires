@@ -3783,7 +3783,7 @@ async fn prepare_agent_session_inner(
             }
         }
         let mut revival = if worker_restart.is_some() && !outgoing.is_structured() {
-            outgoing.capture_revival_target()?
+            outgoing.capture_exclusive_revival_target()?
         } else {
             None
         };

@@ -2155,9 +2155,18 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         "profile_collision",
         "missing_profile",
         "empty_profile",
+        "non_exclusive_pane",
     ] {
         let _home = crate::session::test_support::isolate_app_dir();
-        let mut row = Instance::new("restart refusal", "/tmp/restart-refusal");
+        let project = tempfile::tempdir()?;
+        let mut row = Instance::new(
+            "restart refusal",
+            if refusal == "non_exclusive_pane" {
+                project.path().to_str().unwrap()
+            } else {
+                "/tmp/restart-refusal"
+            },
+        );
         row.source_profile = "receipt".into();
         row.tool = "claude".into();
         row.command = "original-wrapper".into();
@@ -2174,6 +2183,36 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         }
         let before = row.clone();
         let id = row.id.clone();
+        let _pane_guard = if refusal == "non_exclusive_pane" {
+            if !crate::tmux::is_tmux_available() {
+                crate::test_require::skip_or_fail("tmux not available");
+                continue;
+            }
+            let tmux = row.tmux_session()?;
+            tmux.create(
+                project.path().to_str().unwrap(),
+                Some("exec sleep 60"),
+                "receipt",
+            )?;
+            let mut split = crate::tmux::tmux_command();
+            let output = split
+                .args(["split-window", "-d", "-t", tmux.name(), "exec sleep 60"])
+                .output()?;
+            anyhow::ensure!(output.status.success(), "split failed: {:?}", output);
+            Some(crate::tmux::test_helpers::TmuxTestSession::from_name(
+                tmux.name(),
+            ))
+        } else {
+            None
+        };
+        let target = if refusal == "non_exclusive_pane" {
+            let tmux = row.tmux_session()?;
+            let pane = crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}");
+            assert!(!pane.is_empty());
+            Some(pane)
+        } else {
+            None
+        };
         let state = crate::server::test_support::build_test_app_state_configured(
             vec![row.clone()],
             |state| {
@@ -2229,6 +2268,20 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 *state.canonical_health.read().await,
                 crate::daemon::RuntimeHealth::Healthy
             ));
+        }
+        if let Some(pane) = target {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            assert!(std::str::from_utf8(&bytes)?.contains("non_exclusive_pane"));
+            let tmux = before.tmux_session()?;
+            assert_eq!(
+                crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}"),
+                pane
+            );
+            assert_eq!(
+                crate::tmux::test_helpers::pane_field(tmux.name(), "#{window_panes}"),
+                "2"
+            );
         }
         let stored = storage.load()?;
         let live = state.instances.read().await;
