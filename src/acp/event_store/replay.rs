@@ -60,6 +60,9 @@ impl EventStore {
             Order::Asc,
             None,
         );
+        #[cfg(test)]
+        self.rows_read
+            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
         decode_rows(session_id, rows, None).0
     }
 
@@ -85,6 +88,9 @@ impl EventStore {
         );
         #[cfg(test)]
         tests::BOUNDED_ROWS.with(|count| count.set(rows.len()));
+        #[cfg(test)]
+        self.rows_read
+            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
         decode_rows(session_id, rows, None).0
     }
 

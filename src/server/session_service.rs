@@ -2702,11 +2702,15 @@ impl SessionService {
         let behind = fold.last_seq > seq;
         tokio::task::spawn_blocking(move || {
             if behind {
-                let mut state =
-                    AcpState::new(AcpSessionId(sid.clone()), AgentName(String::new()), None);
+                let (mut state, since) =
+                    crate::acp::control_cache::checkpoint_through(&store, &sid, seq)
+                        .unwrap_or_else(|| {
+                            let fresh = AcpSessionId(sid.clone());
+                            (AcpState::new(fresh, AgentName(String::new()), None), 0)
+                        });
                 let mut folded = 0usize;
-                let mut found_event = false;
-                for (at, event) in store.replay_before(&sid, seq.saturating_add(1)) {
+                let mut found_event = since > 0;
+                for (at, event) in store.replay_through(&sid, since, seq) {
                     found_event = true;
                     if state.apply_event(at, event).is_ok() {
                         folded += 1;
@@ -2715,7 +2719,7 @@ impl SessionService {
                 tracing::debug!(
                     target: "acp.sidebar_projection",
                     session = %sid,
-                    since = 0,
+                    since,
                     seq,
                     folded,
                     "projected sidebar status from the event log"
@@ -10180,8 +10184,14 @@ blocked_markers = ["reached the concurrent session limit"]
             state.acp_control_cache.apply_if_cached(id, 4, &ended),
             Some(Status::Idle)
         );
-        let behind = service.sidebar_status_at(id, 3).await;
-        assert_eq!(behind, Some(Status::Running));
+        // The hydrate checkpointed seq 2, so a frame behind the fold reads only
+        // the events after it, and one behind the checkpoint reads from the start.
+        for (seq, want, rows) in [(3, Status::Running, 1), (1, Status::Running, 1)] {
+            let before = store.rows_read();
+            let behind = service.sidebar_status_at(id, seq).await;
+            assert_eq!(behind, Some(want), "seq {seq}");
+            assert_eq!(store.rows_read() - before, rows, "seq {seq}");
+        }
         let folded = service.sidebar_status_at(id, 4).await;
         assert_eq!(folded, Some(Status::Idle));
     }

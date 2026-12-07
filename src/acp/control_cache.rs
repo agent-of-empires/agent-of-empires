@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::event_store::EventStore;
+use super::event_store::{EventStore, StoredCheckpoint};
 use super::state::{AcpSessionId, AcpState, AgentName, Event, FOLD_VERSION};
 use crate::session::Status;
 
@@ -161,6 +161,25 @@ impl ControlStateCache {
     }
 }
 
+fn parse_checkpoint(stored: &StoredCheckpoint) -> Option<AcpState> {
+    (stored.fold_version == FOLD_VERSION)
+        .then(|| AcpState::from_checkpoint(&stored.state_json).ok())
+        .flatten()
+}
+
+/// The session's checkpoint and its last seq, if it is usable and folds no
+/// event after `through`.
+pub fn checkpoint_through(
+    store: &EventStore,
+    session_id: &str,
+    through: u64,
+) -> Option<(AcpState, u64)> {
+    let stored = store
+        .load_checkpoint(session_id)
+        .filter(|stored| stored.last_seq <= through)?;
+    parse_checkpoint(&stored).map(|state| (state, stored.last_seq))
+}
+
 /// Fold a session from its checkpoint plus the events after it, or from the
 /// whole log when there is no usable checkpoint. Returns the fold and the last
 /// seq read. A replay from the start or a long tail leaves a checkpoint behind.
@@ -171,9 +190,7 @@ pub fn hydrate(
     model: Option<String>,
 ) -> (AcpState, u64) {
     let restored = store.load_checkpoint(session_id).and_then(|stored| {
-        let state = (stored.fold_version == FOLD_VERSION)
-            .then(|| AcpState::from_checkpoint(&stored.state_json).ok())
-            .flatten()
+        let state = parse_checkpoint(&stored)
             // Agent switches are logged, so a differing agent means the
             // Instance and the log disagree: replay in full.
             .filter(|state| state.agent.0 == agent.0);
