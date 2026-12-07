@@ -1265,7 +1265,7 @@ Add a project to the registry
 
 * `--allow-override` — Allow the same canonical path in the global and selected profile scopes. The profile entry shadows the global entry in merged views
 * `--base-branch <BASE_BRANCH>` — Default base branch for new worktree branches created against this project, whether it is the launch repo or an extra repo in a multi-repo workspace. An explicit session base wins; when omitted, falls back to the global/profile `worktree.default_base_branch`, then the repo's detected default branch
-* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions at this project's exact path start with, in place of the profile's default tool
+* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions at this project's exact path start with when `aoe add` gets no `-t`, in place of the profile's default tool
 
 
 
@@ -1285,7 +1285,7 @@ Change a registered project's default tool
 
   Possible values: `global`, `profile`
 
-* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions at this project's exact path start with, in place of the profile's default tool
+* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions at this project's exact path start with when `aoe add` gets no `-t`, in place of the profile's default tool
 * `--clear-default-tool` — Remove the project's default tool, so the profile's default tool applies
 
 
