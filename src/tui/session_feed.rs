@@ -2307,7 +2307,7 @@ impl SessionFeed {
                             ..
                         } = terminal;
                         let mut recovery_generation = None;
-                        let alive = snapshot
+                        let target_matches = snapshot
                             .contents
                             .sessions
                             .iter()
@@ -2333,10 +2333,9 @@ impl SessionFeed {
                                             recovery_generation = recovering.then_some(receipt.outcome.lifecycle_generation);
                                             let status_ok = (recovering && row.status == "Error")
                                                 || status_allows_attachment(row.status.as_str());
-                                            let recovery_ok = !recovering
-                                                || (agent_origin.as_ref().is_some_and(|origin|
-                                                        origin.generation == receipt.outcome.lifecycle_generation)
-                                                    && receipt.outcome.agent_process_confirmed);
+                                            let origin_matches = !recovering
+                                                || agent_origin.as_ref().is_some_and(|origin|
+                                                    origin.generation == receipt.outcome.lifecycle_generation);
                                             let pane_ok = match row.agent_pane.state {
                                                 crate::session::PanePresence::Alive => {
                                                     row.agent_pane.tmux_session.as_deref()
@@ -2348,7 +2347,7 @@ impl SessionFeed {
                                                 }
                                                 crate::session::PanePresence::Dead => false,
                                             };
-                                            identity_matches && status_ok && pane_ok && recovery_ok
+                                            identity_matches && status_ok && pane_ok && origin_matches
                                         }
                                         _ => false,
                                     },
@@ -2368,7 +2367,7 @@ impl SessionFeed {
                                         }),
                                 }
                             });
-                        if !alive {
+                        if !target_matches {
                             let _ = terminal.send(Err(
                                 "Prepared target no longer matches the applied snapshot".into(),
                             ));
@@ -2378,17 +2377,22 @@ impl SessionFeed {
                                 Some(CommandReply::Restart(receipt)) => receipt.outcome.target,
                                 _ => None,
                             };
-                            let ready = outcome.and_then(|outcome| {
+                            let ready = outcome.ok_or("Prepared target unavailable").and_then(|outcome| {
                                 let recovery = match recovery_generation {
-                                    Some(generation) => Some(RecoveryPane {
-                                        generation,
-                                        pane_id: outcome.agent_pane_id?,
-                                    }),
+                                    Some(generation) => {
+                                        if !outcome.agent_process_confirmed {
+                                            return Err("Could not confirm the agent process is running. Restart the session and try again.");
+                                        }
+                                        Some(RecoveryPane {
+                                            generation,
+                                            pane_id: outcome.agent_pane_id.ok_or("Prepared target unavailable")?,
+                                        })
+                                    }
                                     None => None,
                                 };
-                                Some(PreparedTerminal { tmux_name: outcome.tmux_session, recovery })
+                                Ok(PreparedTerminal { tmux_name: outcome.tmux_session, recovery })
                             });
-                            let _ = terminal.send(ready.ok_or_else(|| "Prepared target unavailable".into()));
+                            let _ = terminal.send(ready.map_err(str::to_owned));
                         }
                     }
                     if let Some(reply) = pending.reply.take() {
@@ -5253,49 +5257,93 @@ mod tests {
         let starting = ("Error", "Starting");
         let confirmed = (true, Some("%4"));
         let unconfirmed = (false, None);
-        for (statuses, pane, tmux_session, generations, receipt, attach) in [
-            (unknown, Alive, same, (4, 4), (Existing, unconfirmed), true),
-            (idle, Alive, same, (4, 4), (Existing, unconfirmed), true),
-            (stopped, Alive, same, (4, 4), (Existing, confirmed), false),
-            (deleting, Alive, same, (4, 4), (Existing, confirmed), false),
+        let stale = Err("Prepared target no longer matches the applied snapshot");
+        let unconfirmed_process = Err(
+            "Could not confirm the agent process is running. Restart the session and try again.",
+        );
+        let unavailable = Err("Prepared target unavailable");
+        for (statuses, pane, tmux_session, generations, receipt, expected) in [
+            (
+                unknown,
+                Alive,
+                same,
+                (4, 4),
+                (Existing, unconfirmed),
+                Ok(()),
+            ),
+            (idle, Alive, same, (4, 4), (Existing, unconfirmed), Ok(())),
+            (stopped, Alive, same, (4, 4), (Existing, confirmed), stale),
+            (stopped, Alive, same, (4, 4), (Existing, unconfirmed), stale),
+            (deleting, Alive, same, (4, 4), (Existing, confirmed), stale),
             (
                 unknown,
                 Alive,
                 other,
                 (4, 4),
                 (Existing, unconfirmed),
-                false,
+                stale,
             ),
-            (unknown, Alive, same, (4, 5), (Existing, unconfirmed), false),
-            (unknown, Dead, same, (4, 4), (Existing, unconfirmed), false),
+            (unknown, Alive, same, (4, 5), (Existing, unconfirmed), stale),
+            (unknown, Dead, same, (4, 4), (Existing, unconfirmed), stale),
             (
                 unknown,
                 Absent,
                 same,
                 (4, 4),
                 (Existing, unconfirmed),
-                false,
+                stale,
             ),
-            (error, Alive, same, (4, 4), (Existing, confirmed), true),
-            (error, Alive, same, (4, 4), (Existing, unconfirmed), false),
-            (error, Alive, same, (4, 4), (Existing, (true, None)), false),
+            (error, Alive, same, (4, 4), (Existing, confirmed), Ok(())),
+            (
+                error,
+                Alive,
+                same,
+                (4, 4),
+                (Existing, (false, Some("%4"))),
+                unconfirmed_process,
+            ),
+            (
+                error,
+                Alive,
+                same,
+                (4, 4),
+                (Existing, (true, None)),
+                unavailable,
+            ),
             (
                 starting,
                 Absent,
                 None,
                 (5, 5),
                 (Restarted, unconfirmed),
-                true,
+                Ok(()),
             ),
-            (cleared, Alive, same, (5, 5), (Restarted, unconfirmed), true),
-            (error, Alive, same, (5, 5), (Restarted, confirmed), false),
-            (error, Dead, same, (4, 4), (Existing, confirmed), false),
-            (error, Alive, other, (4, 4), (Existing, confirmed), false),
-            (error, Alive, same, (4, 5), (Existing, confirmed), false),
-            (error, Alive, same, (5, 5), (Existing, confirmed), false),
-            (cleared, Alive, same, (4, 4), (Existing, confirmed), true),
-            (cleared, Alive, same, (4, 4), (Existing, unconfirmed), false),
-            (cleared, Alive, same, (5, 5), (Existing, confirmed), false),
+            (
+                cleared,
+                Alive,
+                same,
+                (5, 5),
+                (Restarted, unconfirmed),
+                Ok(()),
+            ),
+            (error, Alive, same, (5, 5), (Restarted, confirmed), stale),
+            (error, Dead, same, (4, 4), (Existing, confirmed), stale),
+            (error, Alive, other, (4, 4), (Existing, confirmed), stale),
+            (error, Alive, other, (4, 4), (Existing, unconfirmed), stale),
+            (error, Alive, same, (4, 5), (Existing, confirmed), stale),
+            (error, Alive, same, (4, 5), (Existing, unconfirmed), stale),
+            (error, Alive, same, (5, 5), (Existing, confirmed), stale),
+            (error, Alive, same, (5, 5), (Existing, unconfirmed), stale),
+            (cleared, Alive, same, (4, 4), (Existing, confirmed), Ok(())),
+            (
+                cleared,
+                Alive,
+                same,
+                (4, 4),
+                (Existing, unconfirmed),
+                unconfirmed_process,
+            ),
+            (cleared, Alive, same, (5, 5), (Existing, confirmed), stale),
         ] {
             let (selected_status, applied_status) = statuses;
             let (receipt_generation, generation) = generations;
@@ -5344,11 +5392,16 @@ mod tests {
             row.agent_pane.tmux_session = tmux_session.map(str::to_owned);
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
             assert!(feed.drain_command_errors().is_empty());
+            assert!(matches!(
+                prepared.result.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
             feed.mark_snapshot_applied(next);
             assert!(feed.drain_command_errors().is_empty());
+            let settled = prepared.result.try_recv().unwrap();
             assert_eq!(
-                prepared.result.try_recv().unwrap().is_ok(),
-                attach,
+                settled.as_ref().map(|_| ()).map_err(String::as_str),
+                expected,
                 "{statuses:?} {pane:?} {tmux_session:?} generations={generations:?}, confirmed={agent_process_confirmed}"
             );
         }
