@@ -173,7 +173,7 @@ async fn handle(
         seed.clone(),
     );
     drain.report_cursor = since != 0;
-    let Some(replay_count) =
+    let Some((replay_count, loss_reported)) =
         drain_replay_into_socket(&mut socket, drain, projection, &mut folds).await
     else {
         let _ = socket
@@ -323,7 +323,7 @@ async fn handle(
                         let mut drain = ReplayDrain::new(
                             Arc::clone(&state.acp_event_store),
                             &session_id,
-                            since,
+                            if loss_reported { 0 } else { since },
                             false,
                             seed.clone(),
                         );
@@ -580,12 +580,13 @@ async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64
 
 /// Replay the retained history page by page, fold it into both projections, and (unless the
 /// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
+/// Returns the frames sent and whether the cursor was reported lost.
 async fn drain_replay_into_socket(
     socket: &mut WebSocket,
     mut drain: ReplayDrain,
     projection: SnapshotProjection,
     folds: &mut ConnectionFolds<'_>,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let mut sent = 0usize;
     let session_id = drain.session_id.clone();
     let session_id = session_id.as_str();
@@ -617,7 +618,7 @@ async fn drain_replay_into_socket(
                 }
             };
             if socket.send(Message::Text(payload.into())).await.is_err() {
-                return Some(sent);
+                return Some((sent, loss_reported));
             }
             sent += 1;
             forwarded_since_report = true;
@@ -648,7 +649,7 @@ async fn drain_replay_into_socket(
     .await;
     // Transcript connect snapshot.
     let _ = send_transcript_snapshot(socket, session_id, snapshot_seq, folds.transcript).await;
-    Some(sent)
+    Some((sent, loss_reported))
 }
 
 /// State fields large enough, and static enough, to be worth suppressing when they have not
@@ -2399,6 +2400,57 @@ mod tests {
         );
         // The reset client gets the retained rows, not an empty transcript.
         assert_eq!(transcript["rows"].as_array().unwrap().len(), 4);
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn lag_repair_after_a_reported_loss_keeps_rows_below_the_rejected_cursor() {
+        use crate::acp::state::ToolCall;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let at = crate::time::Timestamp::now();
+        let tool_call = |id: &str| ToolCall {
+            prompt: None,
+            id: id.into(),
+            name: id.into(),
+            kind: "read".into(),
+            args_preview: String::new(),
+            started_at: at,
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+        for (seq, id) in [(5, "a"), (6, "b")] {
+            let event = Event::ToolCallStarted {
+                tool_call: tool_call(id),
+            };
+            state.acp_event_store.record("s-1", seq, &event).unwrap();
+        }
+        let (mut socket, server) = connect_test_socket_since(state.clone(), 20).await;
+        receive_kind(&mut socket, "cursor_outside_retained_history").await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+
+        for seq in 7..=22 {
+            let event = Event::ThinkingEnded;
+            state.acp_event_store.record("s-1", seq, &event).unwrap();
+            publish(
+                &state,
+                AcpBroadcastFrame {
+                    session_id: "s-1".into(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: None,
+                    sidebar_status: None,
+                },
+            );
+        }
+        receive_kind(&mut socket, "lagged").await;
+        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
+        assert_eq!(rebuilt["rows"].as_array().unwrap().len(), 2);
+        state.shutdown.cancel();
         drop(socket);
         server.abort();
         let _ = server.await;
