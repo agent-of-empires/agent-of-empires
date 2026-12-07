@@ -21,6 +21,8 @@ export interface OverflowItem {
   keepOpen?: boolean;
   /** Announced when a tap's item loses its detail, which would otherwise go silently. */
   detailClearedText?: string;
+  /** What a change of `detail` after a tap announces, when not the detail itself; null announces nothing. */
+  spoken?: string | null;
 }
 
 /** Opens the menu whose `openOn` names it, as a phone's left swipe opens the header's ⋯. */
@@ -46,7 +48,14 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
   // Closed, or the item is gone, as when the Session changed: nothing later is this tap's result.
   if (tapped && (!open || !tappedItem)) setTapped(null);
   else if (tapped && tappedItem && !tapped.note && tappedItem.detail !== tapped.detail)
-    setTapped({ ...tapped, detail: tappedItem.detail, said: tappedItem.detail ?? tappedItem.detailClearedText ?? "" });
+    setTapped({
+      ...tapped,
+      detail: tappedItem.detail,
+      said:
+        tappedItem.spoken === null
+          ? tapped.said
+          : (tappedItem.spoken ?? tappedItem.detail ?? tappedItem.detailClearedText ?? ""),
+    });
   const announcement = tapped?.note ?? tapped?.said ?? "";
   const ref = useRef<HTMLDivElement>(null);
 

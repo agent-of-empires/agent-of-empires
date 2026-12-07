@@ -7,10 +7,12 @@ const SHIFT_TAB = "\x1b[Z";
 
 /**
  * The ⋯ menu's Cycle mode: one Shift+Tab per tap to a terminal Session's live agent, kept open for the next tap.
- * The current mode shows only when the agent's mode line was read; Claude's default mode draws none.
+ * The current mode shows when the Daemon read the agent's mode line. A sent tap shows as pending until a newer mode
+ * arrives (`pending`), so a stale mode doesn't invite another tap.
  */
 export function cycleModeItem(
   session: Pick<SessionResponse, "id" | "view" | "status" | "agent_mode">,
+  { pending = false, onSent }: { pending?: boolean; onSent?: () => void } = {},
 ): OverflowItem | undefined {
   if (session.view === "structured") return undefined;
   if (session.status !== "Running" && session.status !== "Waiting" && session.status !== "Idle") return undefined;
@@ -19,10 +21,16 @@ export function cycleModeItem(
     label: "Cycle mode",
     id: `cycle-mode:${session.id}`,
     icon: Repeat,
-    detail: mode ? `Now: ${mode} · same as Shift+Tab` : undefined,
+    detail: pending ? "Now: switching…" : mode ? `Now: ${mode} · same as Shift+Tab` : undefined,
+    // The hint is for the eye; a pending line isn't news.
+    spoken: pending ? null : mode ? `Now: ${mode}` : undefined,
     keepOpen: true,
-    // AoE can't read a mode the Agent draws no line for, which includes Claude Code's default mode.
+    // Shown when no mode line is read: an agent without one, or a screen the Daemon isn't reading.
     detailClearedText: "Cycle mode: current mode not shown",
-    onClick: () => dispatchTerminalKeys(session.id, SHIFT_TAB),
+    onClick: () => {
+      const note = dispatchTerminalKeys(session.id, SHIFT_TAB);
+      if (!note) onSent?.();
+      return note;
+    },
   };
 }

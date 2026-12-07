@@ -92,6 +92,17 @@ describe("OverflowMenu", () => {
       expect(live()).toBe("Now: plan mode");
     });
 
+    it("announces an item's spoken text instead of its detail, and nothing for a null one", () => {
+      const spoken = (detail: string, said: string | null) => ({ ...cycle("a", detail), spoken: said });
+      const { rerender } = render(<OverflowMenu items={[spoken("Now: plan mode · hint", "Now: plan mode")]} />);
+      openMenu();
+      fireEvent.click(item());
+      rerender(<OverflowMenu items={[spoken("Now: switching…", null)]} />);
+      expect(live()).toBe("");
+      rerender(<OverflowMenu items={[spoken("Now: auto mode · hint", "Now: auto mode")]} />);
+      expect(live()).toBe("Now: auto mode");
+    });
+
     it("drops a pending tap when the Session changes, so the next Session's detail isn't its result", () => {
       const { rerender } = render(<OverflowMenu items={[cycle("a", "Now: plan mode")]} />);
       openMenu();
