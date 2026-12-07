@@ -18,12 +18,18 @@ vi.mock("../../lib/api", async (importOriginal) => ({
   resolvePluginOptions: vi.fn(),
 }));
 
-function Form({ saved = async () => {} }: { saved?: () => Promise<void> }) {
+function Form({
+  saved = async () => {},
+  baseBranch = "develop",
+}: {
+  saved?: () => Promise<void>;
+  baseBranch?: string;
+}) {
   const [open, setOpen] = useState(true);
   return open ? (
     <ProjectFormModal
       profile="alpha"
-      initial={{ name: "extra", path: "/repo/extra", scope: "profile", default_base_branch: "develop", pinned: true }}
+      initial={{ name: "extra", path: "/repo/extra", scope: "profile", default_base_branch: baseBranch, pinned: true }}
       onClose={() => setOpen(false)}
       onSaved={saved}
     />
@@ -170,11 +176,12 @@ describe("ProjectFormModal", () => {
   });
 
   it.each([
-    ["nothing changed", "develop", []],
-    ["the base branch is cleared", "", [{ default_base_branch: null }]],
-  ])("patches only an edited base branch when %s", async (_case, value, expected) => {
+    ["nothing changed", "develop", "develop", []],
+    ["nothing changed but the stored value is padded", " develop ", " develop ", []],
+    ["the base branch is cleared", "develop", "", [{ default_base_branch: null }]],
+  ])("patches only an edited base branch when %s", async (_case, stored, value, expected) => {
     mockUpdate.mockResolvedValue({ ok: true });
-    render(<Form />);
+    render(<Form baseBranch={stored} />);
     fireEvent.change(baseField(), { target: { value } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByText("Closed");

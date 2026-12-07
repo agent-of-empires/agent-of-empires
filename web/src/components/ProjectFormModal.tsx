@@ -77,7 +77,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
       };
       const trimmedBaseBranch = baseBranch.trim();
       const patch = {
-        ...(trimmedBaseBranch !== (initial.default_base_branch ?? "")
+        ...(trimmedBaseBranch !== (initial.default_base_branch ?? "").trim()
           ? { default_base_branch: trimmedBaseBranch || null }
           : {}),
         ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
