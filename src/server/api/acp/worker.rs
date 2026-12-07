@@ -474,7 +474,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 &id,
                 std::time::Duration::from_secs(5),
                 &restart,
-                crate::acp::runner_lifecycle::StopTerminal::Publish,
+                stop_request.terminal(),
             )
             .await
         {

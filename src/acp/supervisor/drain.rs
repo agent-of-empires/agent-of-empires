@@ -2352,8 +2352,17 @@ mod tests {
                 }));
             }
             let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
-            let _stop = sup.begin_restart_stop_request(id, &restart).await;
-            // The cancelled constructor has finished its teardown.
+            let stop = sup.begin_restart_stop_request(id, &restart).await;
+            // The restart's teardown reuses the terminal the first call chose,
+            // while the cancelled constructor may still be live.
+            sup.shutdown_and_wait_for_restart(
+                id,
+                Duration::from_secs(5),
+                &restart,
+                stop.terminal(),
+            )
+            .await
+            .unwrap();
             assert!(respawn.await.unwrap());
             assert_eq!(
                 restart.carried().texts_for_test(),

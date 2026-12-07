@@ -388,6 +388,7 @@ pub(crate) struct StopRequestGuard {
     is_stop: bool,
     cancelled_pending: usize,
     cancelled_launch: bool,
+    terminal: StopTerminal,
 }
 
 impl Drop for PendingSpawnGuard {
@@ -432,6 +433,11 @@ impl StopRequestGuard {
 
     pub(crate) fn cancelled_launch(&self) -> bool {
         self.cancelled_launch
+    }
+
+    /// The terminal this stop recorded; a follow-up stop on the same lease must reuse it.
+    pub(crate) fn terminal(&self) -> StopTerminal {
+        self.terminal
     }
 }
 
@@ -997,6 +1003,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             is_stop,
             cancelled_pending: 0,
             cancelled_launch: false,
+            terminal: StopTerminal::Publish,
         }
     }
 
@@ -1026,6 +1033,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             cancelled
         };
         let workers = self.workers.lock().await;
+        stop_request.terminal = terminal;
         let cancelled_launch = {
             let mut lifecycle = lock_recover(&self.lifecycle);
             let matches_target = expected_lease.is_some_and(|expected| {
@@ -1058,6 +1066,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     if moved.is_empty() {
                         // The worker drained the carrier first: nothing ends the turn.
                         lifecycle.request_stop(session_id, reason, original_terminal);
+                    } else {
+                        stop_request.terminal = StopTerminal::Handoff;
                     }
                     carry_to.extend(moved);
                 }
