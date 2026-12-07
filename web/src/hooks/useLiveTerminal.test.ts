@@ -383,6 +383,24 @@ describe("read-only policy", () => {
     expect(ws.json().filter(({ type }) => type === "paste")).toEqual([{ type: "paste", text: "owner", submit: false }]);
   });
 
+  it("sends never-queued keys only to a confirmed owner, and replays none tapped while the socket was down", () => {
+    const { result, ws } = mount();
+    act(() => expect(result.current.sendKeysNow("\x1b[Z")).toBe(false));
+    ws.deliver({ type: "size_owner", is_owner: true });
+    act(() => expect(result.current.sendKeysNow("\x1b[Z")).toBe(true));
+    expect(ws.bytes()).toEqual(["\x1b[Z"]);
+    ws.readyState = FakeWS.CLOSED;
+    act(() => {
+      expect(result.current.sendKeysNow("\x1b[Z")).toBe(false);
+      expect(result.current.sendKeysNow("\x1b[Z")).toBe(false);
+    });
+    act(() => window.dispatchEvent(new Event("online")));
+    const next = FakeWS.sockets[1]!;
+    next.open();
+    next.deliver({ type: "size_owner", is_owner: true });
+    expect(next.bytes()).toEqual([]);
+  });
+
   it("forgets the old socket's owner when a reconnect replaces it before its close", () => {
     const { result, ws } = mount();
     ws.deliver({ type: "size_owner", is_owner: false, owner: "tui" });

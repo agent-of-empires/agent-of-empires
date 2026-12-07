@@ -306,6 +306,20 @@
       ]
     },
     {
+      "id": "mobile.session-menu-cycle-mode",
+      "kind": "vitest",
+      "risk": "medium",
+      "notes": "Phone ⋯ Cycle mode: one Shift+Tab per tap to the open Session's agent terminal only, menu kept open, the mode line's mode as 'Now:' (the spoken text leaves out the Shift+Tab hint); after a sent tap at a shown mode 'Now: switching…', unannounced, until agent_mode changes (a return to the old mode stays completed; another Session shows its own mode) or 6 s pass, with list refetches at 1 s and 2.5 s; a repeated identical refusal blanks the live region and restores it 100 ms later, and a different note inside that gap wins; no line without agent_mode, also after a tap (no pending state), and 'current mode not shown' announced when it goes. A tap is never queued: while the socket is down, ownership is unknown or another window owns it, nothing is sent (also after reconnecting) and the item shows and announces why until a tap that sends or a Session change. Each detail is compared with the last one announced (A, B, A announces A); a tap's feedback never crosses to another Session's item.",
+      "specs": [
+        "src/lib/cycleMode.test.ts",
+        "src/components/__tests__/OverflowMenu.test.tsx",
+        "src/components/__tests__/LiveTerminalView.terminalKeys.test.tsx",
+        "src/hooks/useLiveTerminal.test.ts",
+        "src/hooks/useCycleModeTap.test.ts"
+      ],
+      "components": ["web/src/lib/cycleMode.ts", "web/src/lib/terminalKeys.ts", "web/src/hooks/useCycleModeTap.ts"]
+    },
+    {
       "id": "dashboard.summary-excludes-trash",
       "kind": "vitest",
       "risk": "medium",
