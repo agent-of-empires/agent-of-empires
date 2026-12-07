@@ -496,11 +496,10 @@ pub fn replay_floor(
     Ok(Some(if below == first - 1 { 1 } else { first as u64 }))
 }
 
+/// Walks the distinct topics with one index seek each, so the cost follows the
+/// number of topics rather than the number of events.
 pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> {
-    let sql = format!(
-        "SELECT session_id, MAX(seq) FROM {} GROUP BY session_id",
-        schema.events_table()
-    );
+    let sql = all_topic_seqs_sql(schema);
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
         Err(e) => {
@@ -520,6 +519,20 @@ pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> 
         }
     };
     rows.filter_map(|r| r.ok()).collect()
+}
+
+fn all_topic_seqs_sql(schema: &Schema) -> String {
+    format!(
+        "WITH RECURSIVE topics(id) AS (
+             SELECT MIN(session_id) FROM {events}
+             UNION ALL
+             SELECT (SELECT MIN(session_id) FROM {events} WHERE session_id > topics.id)
+             FROM topics WHERE topics.id IS NOT NULL
+         )
+         SELECT id, (SELECT MAX(seq) FROM {events} WHERE session_id = id)
+         FROM topics WHERE id IS NOT NULL",
+        events = schema.events_table()
+    )
 }
 
 /// Latest `created_at` per topic, ignoring the `excluded` discriminants. One indexed
@@ -944,6 +957,22 @@ mod tests {
         let mut seqs = all_topic_seqs(&conn, &schema);
         seqs.sort();
         assert_eq!(seqs, vec![("a".into(), 3), ("b".into(), 1)]);
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                all_topic_seqs_sql(&schema)
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN demo_events")),
+            "all_topic_seqs must seek per topic, not scan the log: {plan:?}"
+        );
 
         assert_eq!(delete_topic(&conn, &schema, "a"), 3);
         assert_eq!(highest_seq(&conn, &schema, "a"), 0);
