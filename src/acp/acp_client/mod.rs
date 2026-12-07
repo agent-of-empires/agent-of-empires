@@ -57,7 +57,7 @@ pub use resolve_command::{
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
-pub(crate) use spawn::host_environment_denyreason;
+pub(crate) use spawn::{host_environment_denyreason, provider_env_denyreason};
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
@@ -151,6 +151,7 @@ struct ReattachSpec {
     proxy: Option<ProxySpec>,
     /// A `neutral_boot` fallback ran the adapter raw; it keeps the neutral profile.
     degraded: bool,
+    adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     state: Arc<SessionState>,
 }
 
@@ -297,6 +298,8 @@ struct Launch {
     install_binary: String,
     /// Set when the runner launches a proxy; the hello is held to it.
     proxy: Option<ProxySpec>,
+    /// Holds the adapter to its plugin's declared compat in place of `ExpectedAgent`.
+    adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     source_profile: Option<String>,
     default_effort: Option<String>,
     default_model_config: std::collections::BTreeMap<String, String>,
@@ -360,6 +363,7 @@ impl Launch {
             profile: self.profile,
             expected_agent: ExpectedAgent::from_command(&self.install_binary),
             proxy: self.proxy,
+            adapter_compat: self.adapter_compat,
             source_profile: self.source_profile,
             default_effort: self.default_effort,
             default_model_config: self.default_model_config,
@@ -692,6 +696,7 @@ impl AcpClient {
             profile: launch_profile(&config.agent_key, config.degraded.is_some()),
             install_binary: config.spec.command.clone(),
             proxy: config.proxy.clone(),
+            adapter_compat: config.adapter_compat.clone(),
             source_profile: config.source_profile.clone(),
             default_effort: config.default_effort.clone(),
             default_model_config: config.default_model_config.clone(),
@@ -731,6 +736,7 @@ impl AcpClient {
                 claude_home: launch.claude_home.clone(),
                 proxy: launch.proxy.clone(),
                 degraded: config.degraded.is_some(),
+                adapter_compat: launch.adapter_compat.clone(),
                 state: launch.state.clone(),
             };
             let mut client =
@@ -867,6 +873,7 @@ impl AcpClient {
         claude_home: Option<PathBuf>,
         proxy: Option<ProxySpec>,
         degraded: bool,
+        adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     ) -> Result<Self, AcpError> {
         let spec = ReattachSpec {
             socket_path,
@@ -878,6 +885,7 @@ impl AcpClient {
             claude_home,
             proxy,
             degraded,
+            adapter_compat,
             state: Arc::default(),
         };
         let mode = ConnectMode::Resume {
@@ -900,9 +908,10 @@ impl AcpClient {
         if let Some(lease) = &launch_lease {
             spec.state.turns.set_generation(lease.epoch());
         }
-        let install_binary = crate::acp::AgentRegistry::with_defaults()
-            .get(&spec.agent_key)
-            .map(|agent| agent.command.clone())
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let agent = registry.resolved(&spec.agent_key);
+        let install_binary = agent
+            .map(|agent| agent.spec.command.clone())
             .unwrap_or_default();
         spec.state.pin_fs_roots(&spec.cwd, &spec.additional_dirs);
         spec.state.verify_fs_root(
@@ -919,6 +928,7 @@ impl AcpClient {
             sandbox: spec.sandbox.clone(),
             profile: launch_profile(&spec.agent_key, spec.degraded),
             install_binary,
+            adapter_compat: spec.adapter_compat.clone(),
             proxy: spec.proxy.clone(),
             source_profile: spec.source_profile.clone(),
             // Resume sends no session/new or load, so defaults and MCP servers
@@ -1551,6 +1561,7 @@ mod runner_exit_tests {
             sandbox: None,
             profile: launch_profile("claude-code", false),
             install_binary: String::new(),
+            adapter_compat: None,
             proxy: None,
             source_profile: None,
             default_effort: None,
