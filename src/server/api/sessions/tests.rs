@@ -2394,6 +2394,12 @@ async fn terminal_stop_routes_share_teardown_but_keep_their_receipts() -> anyhow
     })?;
 
     for fenced in [false, true] {
+        if fenced {
+            storage.update(|rows, _| {
+                rows[0].status = Status::Error;
+                Ok(())
+            })?;
+        }
         let request = if fenced {
             fenced_request(Some(epoch), "default")
         } else {
@@ -2430,6 +2436,113 @@ async fn terminal_stop_routes_share_teardown_but_keep_their_receipts() -> anyhow
             assert!(session.get("outcome").is_none());
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_stop_only_reuses_verified_sandbox_quiescence() -> anyhow::Result<()> {
+    use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
+    use crate::session::{LifecycleOperation, SandboxPin};
+    use std::os::unix::fs::PermissionsExt;
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let cwd = home.path().to_str().unwrap();
+    let program = home.path().join("sandbox-runtime");
+    let mut row = Instance::new("sandbox stop retry", cwd);
+    row.status = Status::Stopped;
+    row.terminal_scopes = Some(Vec::new());
+    row.source_profile = "default".into();
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "container_id": "owned-id",
+        "image": "fixture",
+        "container_name": "sandbox",
+    }))?);
+    row.sandbox_pin = Some(SandboxPin {
+        runtime: crate::containers::RuntimeExecutionSnapshot {
+            kind: crate::session::ContainerRuntimeName::Docker,
+            program: program.clone(),
+            cwd: home.path().into(),
+            endpoint: "fixture".into(),
+            local_mounts: true,
+            routing: Vec::new(),
+            global_arguments: Vec::new(),
+        },
+        container_id: "owned-id".into(),
+    });
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("default", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let snapshot = state.runtime.publish(&state).await?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(RUNTIME_EPOCH_HEADER, snapshot.value.cursor.epoch.parse()?);
+    let stop = || {
+        stop_terminal_session(
+            State(state.clone()),
+            Path(id.clone()),
+            headers.clone(),
+            Json(crate::daemon::StopTerminalBody {
+                expected_profile: "default".into(),
+            }),
+        )
+    };
+
+    let response = stop().await;
+    assert_eq!(response.headers()[ERROR_CODE_HEADER], "stop_failed");
+    assert_eq!(storage.load()?[0].status, Status::Stopped);
+
+    std::fs::write(
+        &program,
+        "#!/bin/sh\ncase \"$*\" in\n\
+        'container inspect -f {{.Id}} owned-id') printf 'owned-id\\n' ;;\n\
+        'container inspect -f {{.State.Running}} owned-id') printf 'false\\n' ;;\n\
+        *) exit 2 ;;\nesac\n",
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(stop().await.status(), StatusCode::OK);
+    let first = &storage.load()?[0];
+    assert_eq!(
+        first.sandbox_stop_generation,
+        Some(first.lifecycle_generation)
+    );
+
+    std::fs::remove_file(program)?;
+    let response = stop().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    assert_eq!(
+        serde_json::from_slice::<crate::daemon::StopTerminalOutcome>(&body)?,
+        crate::daemon::StopTerminalOutcome::AlreadyStopped
+    );
+
+    storage.update(|rows, _| {
+        let row = &mut rows[0];
+        let generation = row.try_acquire_lifecycle_reservation(
+            LifecycleOperation::Launch,
+            Instance::LIFECYCLE_RESERVATION_TTL,
+            crate::time::Timestamp::now(),
+        )?;
+        assert!(row.finish_lifecycle_status(
+            LifecycleOperation::Launch,
+            generation,
+            Status::Stopped
+        ));
+        Ok(())
+    })?;
+    let response = stop().await;
+    assert_eq!(response.headers()[ERROR_CODE_HEADER], "stop_failed");
+    assert!(storage.load()?[0].sandbox_stop_generation.is_none());
     Ok(())
 }
 

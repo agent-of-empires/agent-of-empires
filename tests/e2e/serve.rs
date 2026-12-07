@@ -2635,6 +2635,12 @@ fn daemon_stop_reports_docker_failure_without_blocking_publication() {
 id='{container_id}'
 missing='{}'
 case "$*" in
+  "container inspect -f {{{{.Id}}}} $id")
+    if [ -e "$missing" ]; then
+      echo "Error: No such container: $id" >&2
+      exit 1
+    fi
+    printf '%s\n' "$id" ;;
   "container inspect -f {{{{.State.Running}}}} $id")
     if [ -e "$missing" ]; then
       echo "Error: No such container: $id" >&2

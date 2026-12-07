@@ -1,6 +1,21 @@
 //! Tearing a session down.
 
 use super::*;
+use crate::containers::RuntimeExecutionSnapshot;
+use std::borrow::Cow;
+
+struct SandboxStopTarget<'a> {
+    runtime: Cow<'a, RuntimeExecutionSnapshot>,
+    id: Cow<'a, str>,
+}
+
+enum SandboxStop<'a> {
+    Bound {
+        target: SandboxStopTarget<'a>,
+        running: bool,
+    },
+    Unavailable(anyhow::Error),
+}
 
 fn combine_teardown_results(pane: Result<()>, native: Result<()>) -> Result<()> {
     match (pane, native) {
@@ -465,10 +480,29 @@ impl Instance {
 
         let pane = crate::tmux::AgentStop::prepare(&self.id, &self.title, shared_tmux_suffix)?;
         // An unresolved container does not prevent teardown of the verified host resources.
-        let container = self.running_stop_container();
+        let container = self.probe_stop_sandbox();
+        let unavailable = matches!(&container, Ok(Some(SandboxStop::Unavailable(_))));
+        let previously_quiescent = self.status == Status::Stopped
+            && self.lifecycle_reservation_is_owned(
+                LifecycleOperation::Stop,
+                self.lifecycle_generation,
+            )
+            && self
+                .lifecycle_generation
+                .checked_sub(1)
+                .is_some_and(|prior| self.sandbox_stop_generation == Some(prior));
         self.capture_poller.stop();
         let prime = self.prime_runtime();
-        let retired_prime = prime.map_or(Ok(false), |runtime| runtime.route_disposed())?;
+        let retired_prime = prime.map_or(Ok(false), |runtime| {
+            if unavailable
+                && previously_quiescent
+                && runtime.container.is_some()
+                && runtime.verify_stopped().is_ok()
+            {
+                return Ok(true);
+            }
+            runtime.route_disposed()
+        })?;
         let guest_absent = match prime
             .filter(|_| !retired_prime)
             .and_then(|runtime| runtime.container.as_ref())
@@ -487,18 +521,12 @@ impl Instance {
             native.map_or(Ok(()), |runtime| runtime.cleanup()),
         )?;
         let retired_scope = self.release_scope_with_effect()?;
-        let outcome = if let Some((runtime, id)) = container? {
-            runtime.stop_container(id)?;
-            anyhow::ensure!(
-                !runtime.container_running(id)?,
-                "Sandbox container is still running"
-            );
+        let retired_host = retired_pane || native.is_some() || retired_scope;
+        let stopped_container =
+            self.finish_sandbox_stop(storage, container?, previously_quiescent && !retired_host)?;
+        let outcome = if stopped_container {
             StopTerminalOutcome::StoppedWithContainer
-        } else if retired_pane
-            || native.is_some()
-            || retired_scope
-            || self.status != Status::Stopped
-        {
+        } else if retired_host {
             StopTerminalOutcome::Stopped
         } else {
             StopTerminalOutcome::AlreadyStopped
@@ -516,54 +544,150 @@ impl Instance {
         Ok(outcome)
     }
 
-    fn running_stop_container(
-        &self,
-    ) -> Result<
-        Option<(
-            std::borrow::Cow<'_, crate::containers::RuntimeExecutionSnapshot>,
-            &str,
-        )>,
-    > {
-        use std::borrow::Cow;
+    fn captured_sandbox_stop_target(&self) -> Result<Option<SandboxStopTarget<'_>>> {
+        let recorded = self
+            .sandbox_info
+            .as_ref()
+            .and_then(|info| info.container_id.as_deref());
+        let active = self
+            .active_execution
+            .as_ref()
+            .and_then(|active| active.container.as_ref());
+        let launch = self.sandbox_launch.as_ref().map(|launch| &launch.container);
+        let guest = self
+            .prime_runtime()
+            .and_then(|runtime| runtime.container.as_ref());
+        let mut routes = [
+            self.sandbox_pin
+                .as_ref()
+                .map(|pin| (&pin.runtime, pin.container_id.as_str())),
+            active.map(|container| (&container.runtime, container.id.as_str())),
+            launch.map(|container| (&container.runtime, container.id.as_str())),
+            guest.map(|container| (&container.transport, container.id.as_str())),
+        ]
+        .into_iter()
+        .flatten();
+        let Some((runtime, id)) = routes.next() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !id.is_empty() && recorded.is_none_or(|recorded| recorded == id),
+            "Sandbox container identity is unresolved"
+        );
+        anyhow::ensure!(
+            routes.all(|(other, other_id)| {
+                other_id == id && other.kind == runtime.kind && other.endpoint == runtime.endpoint
+            }),
+            "Sandbox launch and pinned container disagree"
+        );
+        Ok(Some(SandboxStopTarget {
+            runtime: Cow::Borrowed(runtime),
+            id: Cow::Borrowed(id),
+        }))
+    }
+
+    pub(super) fn preserve_sandbox_stop_pin(&mut self) {
+        if self.sandbox_pin.is_none() && self.is_sandboxed() {
+            if let Ok(Some(target)) = self.captured_sandbox_stop_target() {
+                self.sandbox_pin = Some(SandboxPin {
+                    runtime: target.runtime.into_owned(),
+                    container_id: target.id.into_owned(),
+                });
+            }
+        }
+    }
+
+    fn probe_stop_sandbox(&self) -> Result<Option<SandboxStop<'_>>> {
         let Some(info) = self.sandbox_info.as_ref().filter(|info| info.enabled) else {
             return Ok(None);
         };
-        let recorded = info.container_id.as_deref();
-        let launch = match &self.active_execution {
-            Some(active) => active.container.as_ref(),
-            None => self.sandbox_launch.as_ref().map(|launch| &launch.container),
-        };
-        let (runtime, id) = match (&self.sandbox_pin, launch, recorded) {
-            (Some(pin), _, Some(id)) if pin.container_id == id => (Cow::Borrowed(&pin.runtime), id),
-            (None, Some(launch), recorded) if recorded.is_none_or(|id| id == launch.id) => {
-                (Cow::Borrowed(&launch.runtime), launch.id.as_str())
-            }
-            (None, None, Some(id)) => {
-                let container = crate::containers::DockerContainer::from_session_id(&self.id);
-                let runtime =
-                    crate::containers::RuntimeExecutionSnapshot::capture(container.runtime())?;
-                runtime.verify_immutable_container_id(id)?;
-                (Cow::Owned(runtime), id)
-            }
-            (None, None, None) => {
-                let container = crate::containers::DockerContainer::from_session_id(&self.id);
-                anyhow::ensure!(
-                    !container.exists()?,
-                    "Sandbox container ownership is unresolved"
-                );
-                return Ok(None);
-            }
-            _ => anyhow::bail!("Sandbox container identity is unresolved"),
-        };
-        if let Some(launch) = launch {
-            anyhow::ensure!(
-                launch.id == id
-                    && launch.runtime.kind == runtime.kind
-                    && launch.runtime.endpoint == runtime.endpoint,
-                "Sandbox launch and pinned container disagree"
-            );
+        if let Some(target) = self.captured_sandbox_stop_target()? {
+            return match target.runtime.container_running(&target.id) {
+                Ok(running) => Ok(Some(SandboxStop::Bound { running, target })),
+                Err(error) if RuntimeExecutionSnapshot::is_unavailable(&error) => {
+                    Ok(Some(SandboxStop::Unavailable(error)))
+                }
+                Err(error) => Err(error),
+            };
         }
-        Ok(runtime.container_running(id)?.then_some((runtime, id)))
+
+        let container = crate::containers::get_container_runtime();
+        let runtime = RuntimeExecutionSnapshot::capture(&container)?;
+        let id = match info.container_id.as_deref() {
+            Some(id) => {
+                runtime.verify_stop_container_id(id, false)?;
+                Cow::Borrowed(id)
+            }
+            None => Cow::Owned(runtime.sandbox_id_from_hook_mount(&info.container_name, &self.id)?),
+        };
+        let running = runtime.container_running(&id)?;
+        Ok(Some(SandboxStop::Bound {
+            target: SandboxStopTarget {
+                runtime: Cow::Owned(runtime),
+                id,
+            },
+            running,
+        }))
+    }
+
+    fn finish_sandbox_stop(
+        &self,
+        storage: &dyn crate::session::SessionStore,
+        container: Option<SandboxStop<'_>>,
+        allow_unavailable: bool,
+    ) -> Result<bool> {
+        let Some(container) = container else {
+            return Ok(false);
+        };
+        let (target, running) = match container {
+            SandboxStop::Bound { target, running } => (target, running),
+            SandboxStop::Unavailable(_) if allow_unavailable => return Ok(false),
+            SandboxStop::Unavailable(error) => return Err(error),
+        };
+        let running = running && target.runtime.verify_stop_container_id(&target.id, true)?;
+        if self.sandbox_pin.is_none() {
+            let expected_id = self
+                .sandbox_info
+                .as_ref()
+                .and_then(|info| info.container_id.as_deref());
+            storage.update(|rows, _| {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| row.id == self.id)
+                    .context("Session disappeared before recording its sandbox route")?;
+                anyhow::ensure!(
+                    row.lifecycle_reservation_is_owned(
+                        LifecycleOperation::Stop,
+                        self.lifecycle_generation
+                    ) && row.sandbox_pin.is_none(),
+                    "Session changed before recording its sandbox route"
+                );
+                let info = row
+                    .sandbox_info
+                    .as_mut()
+                    .filter(|info| info.enabled)
+                    .context("Sandbox disabled before recording its route")?;
+                anyhow::ensure!(
+                    info.container_id.as_deref() == expected_id,
+                    "Sandbox container changed before recording its route"
+                );
+                info.container_id = Some(target.id.to_string());
+                row.sandbox_pin = Some(SandboxPin {
+                    runtime: target.runtime.as_ref().clone(),
+                    container_id: target.id.to_string(),
+                });
+                Ok(())
+            })?;
+        }
+        if !running {
+            return Ok(false);
+        }
+        target.runtime.stop_container(&target.id)?;
+        anyhow::ensure!(
+            !target.runtime.container_running(&target.id)?,
+            "Sandbox container is still running"
+        );
+        Ok(true)
     }
 
     fn flush_before_stop(&self, storage: &dyn crate::session::SessionStore) -> Result<bool> {
@@ -779,6 +903,8 @@ esac
             container_id: "pinned-id".into(),
         });
         let state = home.path().join("state");
+        let observed_id = home.path().join("observed-id");
+        std::fs::write(&observed_id, "pinned-id").unwrap();
         let calls = home.path().join("calls");
         std::fs::write(&state, "invalid").unwrap();
         assert!(row.stop_resources_locked(&storage, false).is_err());
@@ -882,7 +1008,6 @@ esac
         let original = row.sandbox_pin.take().unwrap();
         row.sandbox_info.as_mut().unwrap().container_id = Some("pinned-id".into());
         std::fs::remove_file(home.path().join("keep-running")).unwrap();
-        let observed_id = home.path().join("observed-id");
         std::fs::write(&observed_id, "replacement-id").unwrap();
         assert!(row.stop_resources_locked(&storage, false).is_err());
         assert_eq!(
@@ -890,6 +1015,18 @@ esac
             "stop pinned-id\nstop pinned-id\n"
         );
         std::fs::write(observed_id, "pinned-id").unwrap();
+        row.try_acquire_lifecycle_reservation(
+            LifecycleOperation::Stop,
+            Instance::LIFECYCLE_RESERVATION_TTL,
+            crate::time::Timestamp::now(),
+        )
+        .unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(
             row.stop_resources_locked(&storage, false).unwrap(),
             StopTerminalOutcome::StoppedWithContainer
@@ -897,6 +1034,14 @@ esac
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
             "stop pinned-id\nstop pinned-id\nstop pinned-id\n"
+        );
+        assert_eq!(
+            storage.load().unwrap()[0]
+                .sandbox_pin
+                .as_ref()
+                .unwrap()
+                .container_id,
+            "pinned-id"
         );
 
         let _wrong_endpoint = crate::session::test_support::EnvGuard::set(&[(
@@ -928,10 +1073,7 @@ esac
 
         row.sandbox_info.as_mut().unwrap().container_id = None;
         let error = row.stop_resources_locked(&storage, false).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Sandbox container ownership is unresolved"
-        );
+        assert!(format!("{error:#}").contains("Sandbox container ownership"));
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
             "stop pinned-id\nstop pinned-id\nstop pinned-id\n"
@@ -1545,6 +1687,7 @@ esac
             format!(
                 r#"#!/bin/sh
 case "$*" in
+    'container inspect -f {{{{.Id}}}} pinned-id') echo pinned-id ;;
     'container inspect -f {{{{.State.Running}}}} pinned-id')
         if [ -f stopped ]; then echo false; else echo true; fi ;;
     'stop pinned-id')

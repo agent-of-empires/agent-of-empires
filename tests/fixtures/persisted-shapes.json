@@ -766,6 +766,7 @@
           ]
         }
       },
+      "sandbox_stop_generation": "number",
       "sandbox_store_generation": "number",
       "sandbox_store_transition_paths": [
         {

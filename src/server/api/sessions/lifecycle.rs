@@ -2154,6 +2154,7 @@ async fn stop_terminal_with_commit(
             .any(|row| row.id != id && crate::cli::truncate_id(&row.id, 8) == prefix);
         (instance, shared)
     };
+    let was_stopped = instance.status == Status::Stopped;
 
     let effect_state = Arc::clone(state);
     let effect_profile = profile.clone();
@@ -2179,6 +2180,16 @@ async fn stop_terminal_with_commit(
         terminal_stop_unconfirmed()
     })?;
     let stopped = effect.is_ok();
+    let status = if stopped
+        || was_stopped
+            && effect
+                .as_ref()
+                .is_err_and(crate::containers::RuntimeExecutionSnapshot::is_unavailable)
+    {
+        Status::Stopped
+    } else {
+        Status::Error
+    };
     let reload = state.session_service.disk_reload_guard().await;
     let (storage, lifecycle, panes, reload, transition) = tokio::task::spawn_blocking(move || {
         let transition = storage.acquire_write_transition()?;
@@ -2196,17 +2207,10 @@ async fn stop_terminal_with_commit(
                 .iter_mut()
                 .find(|row| row.id == commit_id)
                 .ok_or(LifecycleTargetError::Missing)?;
-            if !row.finish_lifecycle_status(
-                LifecycleOperation::Stop,
-                generation,
-                if stopped {
-                    Status::Stopped
-                } else {
-                    Status::Error
-                },
-            ) {
+            if !row.finish_lifecycle_status(LifecycleOperation::Stop, generation, status) {
                 return Err(LifecycleTargetError::Busy.into());
             }
+            row.sandbox_stop_generation = (stopped && row.is_sandboxed()).then_some(generation);
             if stopped {
                 row.last_error.clear();
             } else {

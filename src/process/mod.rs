@@ -1556,6 +1556,57 @@ mod captured_process_tests {
         child.0.wait().unwrap();
         assert!(process.exited().unwrap());
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reaped_session_leader_with_a_live_member_has_no_capturable_process() {
+        use std::os::unix::process::CommandExt as _;
+
+        let ready = tempfile::tempdir().unwrap();
+        let member_pid_file = ready.path().join("member");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "exec 3<&0; read -r line <&3 & printf '%s\\n' \"$!\" > \"$1\"; wait",
+                "sh",
+            ])
+            .arg(&member_pid_file)
+            .stdin(Stdio::piped());
+        // SAFETY: setsid() is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(drop)
+                    .map_err(std::io::Error::other)
+            });
+        }
+        let mut child = ChildGuard(command.spawn().unwrap());
+        let member_input = child.0.stdin.take().unwrap();
+        let sid = child.0.id();
+        let start_id = platform::process_start_id(sid).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let member = loop {
+            if let Some(pid) = std::fs::read_to_string(&member_pid_file)
+                .ok()
+                .and_then(|line| line.strip_suffix('\n')?.parse().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "session member did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+
+        assert_eq!(process_session_id(member).unwrap(), Some(sid));
+        assert!(process_executing(member).unwrap());
+        let leader = PrimeProcessIdentity { pid: sid, start_id };
+        assert!(platform::ProcessHandle::capture_group(&leader)
+            .unwrap()
+            .is_none());
+        drop(member_input);
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

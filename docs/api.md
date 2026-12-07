@@ -1446,6 +1446,17 @@ If the Daemon cannot verify a sandbox container's identity, it does not stop
 that container by name. It can stop the agent pane without confirming that the
 container stopped.
 
+If the sandbox runtime is unavailable, restore the original endpoint and retry
+stop. An already stopped session can return `already_stopped` without that
+connection only if its preceding stop verified the container and no intervening
+lifecycle operation or live resource contradicts that result.
+
+An unconfirmed Terminal retirement blocks both stop and removal. This can
+happen when a process started during shutdown outlives the original pane and
+the Daemon cannot establish its ownership. Finish shutting down the original
+agent on the Daemon host, then retry. Do not remove the retirement record or
+signal a process based only on its session ID.
+
 If stop may have taken effect but the final state cannot be confirmed, the
 Daemon returns `503 outcome_unconfirmed`. Check canonical state before retrying.
 

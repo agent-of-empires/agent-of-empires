@@ -2764,7 +2764,11 @@ impl ProcessHandle {
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if raw < 0 {
             let error = std::io::Error::last_os_error();
-            if process_disappeared(&error) {
+            // A reaped leader's ID can still name a session or group.
+            if process_disappeared(&error)
+                || (error.raw_os_error() == Some(libc::EINVAL)
+                    && process_start_id(identity.pid)?.as_deref() != Some(&identity.start_id))
+            {
                 return Ok(None);
             }
             return Err(error).context("opening owned process handle");
