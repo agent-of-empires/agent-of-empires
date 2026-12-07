@@ -34,8 +34,10 @@ export function useCycleModeTap(refresh: () => void, sessionId: string | undefin
 
   const onSent = useCallback((sentId: string, sentMode: string | undefined) => {
     clearTimers();
-    setTap({ sessionId: sentId, mode: sentMode });
     for (const ms of CYCLE_REFETCH_AFTER_MS) timers.current.push(setTimeout(() => refreshRef.current(), ms));
+    // With no mode read there is no newer one to wait for, so the item keeps showing no current mode.
+    if (sentMode === undefined) return setTap(null);
+    setTap({ sessionId: sentId, mode: sentMode });
     timers.current.push(setTimeout(() => setTap(null), CYCLE_PENDING_MAX_MS));
   }, []);
 

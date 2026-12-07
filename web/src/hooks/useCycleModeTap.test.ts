@@ -43,6 +43,16 @@ describe("useCycleModeTap", () => {
     expect(result.current.pending).toBe(false);
   });
 
+  it("starts no pending tap when no mode was read at tap time, but still refetches the list", () => {
+    vi.useFakeTimers();
+    const refresh = vi.fn();
+    const { result } = renderHook(() => useCycleModeTap(refresh, "s1", undefined));
+    act(() => result.current.onSent("s1", undefined));
+    expect(result.current.pending).toBe(false);
+    act(() => vi.advanceTimersByTime(2500));
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
   it("stops showing a tap pending after the cap when no newer mode arrives", () => {
     vi.useFakeTimers();
     const { result } = render();

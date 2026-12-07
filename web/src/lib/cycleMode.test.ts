@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { useCycleModeTap } from "../hooks/useCycleModeTap";
 import { cycleModeItem } from "./cycleMode";
 import { SEND_TERMINAL_KEYS_EVENT } from "./terminalKeys";
 
@@ -12,7 +14,7 @@ describe("cycleModeItem", () => {
   it.each([
     ["Claude's mode line", "plan mode on", "Now: plan mode · same as Shift+Tab"],
     ["another mode", "accept edits on", "Now: accept edits · same as Shift+Tab"],
-    // Claude's default mode draws no mode line, and other agents have none: no line, not a stale one.
+    // An agent without a mode line has no agent_mode: no line, not a stale one.
     ["no mode line", undefined, undefined],
   ])("%s: detail %s", (_, agent_mode, detail) => {
     expect(cycleModeItem({ ...session, agent_mode })?.detail).toBe(detail);
@@ -58,5 +60,21 @@ describe("cycleModeItem", () => {
       window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, take);
     }
     expect(onSent).toHaveBeenCalledOnce();
+  });
+
+  it("shows no current mode after a sent tap when no mode line is read, rather than switching", () => {
+    const take = (e: Event) => void ((e as CustomEvent).detail.result = true);
+    window.addEventListener(SEND_TERMINAL_KEYS_EVENT, take);
+    try {
+      const modeless = { ...session, agent_mode: undefined };
+      const { result } = renderHook(() => {
+        const tap = useCycleModeTap(() => {}, modeless.id, modeless.agent_mode);
+        return cycleModeItem(modeless, { pending: tap.pending, onSent: () => tap.onSent(modeless.id, undefined) })!;
+      });
+      act(() => void result.current.onClick());
+      expect(result.current.detail).toBeUndefined();
+    } finally {
+      window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, take);
+    }
   });
 });
