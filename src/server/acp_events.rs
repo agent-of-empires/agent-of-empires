@@ -723,17 +723,47 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
 /// Acts via the same `apply_status_intent` path as the live listener
 /// so push subscribers and the broadcast channel see the seeded
 /// transitions as ordinary StatusChange events. See #1103 (B).
-pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) {
-    let acp_ids: Vec<String> = state
+///
+/// A session whose control checkpoint is at the head of its log seeds from the
+/// checkpoint without folding, and one a short tail behind folds only that
+/// tail. The rest fold in the returned task, off the boot path, and seed only a
+/// row whose status has not moved since boot.
+pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+    use crate::acp::state::FOLD_VERSION;
+    let rows: Vec<(String, Status)> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|i| i.is_structured())
-        .map(|i| i.id.clone())
+        .map(|i| (i.id.clone(), i.status))
         .collect();
-    for id in acp_ids {
-        let Some(projected) = folded_sidebar_status(&state.session_service, &id).await else {
+    let store = Arc::clone(&state.acp_event_store);
+    let heads = tokio::task::spawn_blocking(move || store.checkpoint_heads())
+        .await
+        .unwrap_or_default();
+    let mut deferred = Vec::new();
+    for (id, boot_status) in rows {
+        let usable = heads
+            .get(&id)
+            .filter(|h| h.fold_version == FOLD_VERSION && h.last_seq <= h.head_seq);
+        let projected = match usable {
+            Some(head) if head.last_seq == head.head_seq && head.sidebar_status.is_some() => {
+                head.sidebar_status
+            }
+            Some(head)
+                if head.last_seq < head.head_seq
+                    && head.head_seq - head.last_seq <= CHECKPOINT_INTERVAL =>
+            {
+                folded_sidebar_status(&state.session_service, &id).await
+            }
+            _ => {
+                deferred.push((id, boot_status));
+                continue;
+            }
+        };
+        let Some(projected) = projected else {
             continue;
         };
         let mut instances = state.instances.write().await;
@@ -741,6 +771,46 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) {
             apply_status_seed(inst, projected, &state.status_tx);
         }
     }
+    // Rows that were busy fold first: they are the likeliest to be wrong.
+    deferred.sort_by_key(|(_, status)| *status == Status::Idle);
+    crate::task_util::spawn_supervised(
+        "acp.seed_statuses",
+        crate::task_util::PanicPolicy::Log,
+        seed_deferred_statuses(state, deferred),
+    )
+}
+
+/// Concurrent folds of sessions with no usable checkpoint.
+const DEFERRED_SEED_WORKERS: usize = 3;
+
+async fn seed_deferred_statuses(state: Arc<AppState>, rows: Vec<(String, Status)>) {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(rows)
+        .for_each_concurrent(DEFERRED_SEED_WORKERS, |(id, boot_status)| {
+            let state = Arc::clone(&state);
+            async move {
+                let Some(projected) = folded_sidebar_status(&state.session_service, &id).await
+                else {
+                    return;
+                };
+                let mut instances = state.instances.write().await;
+                let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+                    return;
+                };
+                if inst.status == boot_status {
+                    apply_status_seed(inst, projected, &state.status_tx);
+                } else {
+                    tracing::debug!(
+                        target: "acp.control_fold",
+                        session = %id,
+                        boot = ?boot_status,
+                        now = ?inst.status,
+                        "skipped a deferred status seed: the row moved since boot"
+                    );
+                }
+            }
+        })
+        .await;
 }
 
 /// The folded sidebar status, or `None` for a session with no events yet.
@@ -3914,7 +3984,7 @@ mod tests {
                 .acp_event_store
                 .record(&id, 1, &event)
                 .expect("record");
-            seed_acp_statuses(state.clone()).await;
+            seed_acp_statuses(state.clone()).await.await.unwrap();
             assert_eq!(state.instances.read().await[0].status, want, "{event:?}");
         }
 
@@ -3922,8 +3992,59 @@ mod tests {
         let mut fresh = stopped_structured_instance();
         fresh.status = Status::Starting;
         let state = test_support::build_test_app_state(vec![fresh]);
-        seed_acp_statuses(state.clone()).await;
+        seed_acp_statuses(state.clone()).await.await.unwrap();
         assert_eq!(state.instances.read().await[0].status, Status::Starting);
+    }
+
+    /// Boot reads no event rows for sessions whose checkpoint is current, however
+    /// long their logs, and leaves their folds cold.
+    #[tokio::test]
+    async fn boot_seeds_from_current_checkpoints_without_reading_the_log() {
+        use crate::acp::state::test_support::prompt;
+        let mut rows_read = Vec::new();
+        for events_per_session in [10u64, 100] {
+            let instances = (0..3).map(|_| stopped_structured_instance()).collect();
+            let state = test_support::build_test_app_state(instances);
+            let store = &state.acp_event_store;
+            for inst in state.instances.read().await.iter() {
+                let mut fold = crate::acp::state::AcpState::default();
+                for seq in 1..=events_per_session {
+                    store.record(&inst.id, seq, &prompt("go")).unwrap();
+                    let _ = fold.apply_event(seq, prompt("go"));
+                }
+                let json = fold.to_checkpoint().unwrap();
+                let status = fold.sidebar_status();
+                assert!(store.write_checkpoint(&inst.id, events_per_session, status, &json));
+            }
+            let before = store.rows_read();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            rows_read.push(store.rows_read() - before);
+            for inst in state.instances.read().await.iter() {
+                assert_eq!(inst.status, Status::Running, "a stale Stopped is lifted");
+                assert!(!state.acp_control_cache.is_hydrated(&inst.id));
+            }
+        }
+        assert_eq!(rows_read, [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn a_deferred_seed_leaves_a_row_that_moved_since_boot() {
+        use crate::acp::state::test_support::prompt;
+        for (boot_status, want) in [
+            (Status::Stopped, Status::Running),
+            (Status::Idle, Status::Stopped),
+        ] {
+            let inst = stopped_structured_instance();
+            let id = inst.id.clone();
+            let state = test_support::build_test_app_state(vec![inst]);
+            state.acp_event_store.record(&id, 1, &prompt("go")).unwrap();
+            seed_deferred_statuses(state.clone(), vec![(id, boot_status)]).await;
+            assert_eq!(
+                state.instances.read().await[0].status,
+                want,
+                "{boot_status:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3962,7 +4083,7 @@ mod tests {
                     .record(&id, index as u64 + 1, event)
                     .unwrap();
             }
-            seed_acp_statuses(state.clone()).await;
+            seed_acp_statuses(state.clone()).await.await.unwrap();
             assert_eq!(state.instances.read().await[0].status, Status::Running);
             // The store write bypasses the cache; a reboot starts cold.
             state.acp_control_cache.forget(&id);
@@ -3979,7 +4100,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-            seed_acp_statuses(state.clone()).await;
+            seed_acp_statuses(state.clone()).await.await.unwrap();
             assert_eq!(
                 state.instances.read().await[0].status,
                 if main_running {
