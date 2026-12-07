@@ -277,7 +277,9 @@ session when login is enabled. They are unavailable in CityHall mode. Adoption
 rejects symlinks, special files, packages over 64 MiB, individual files over
 32 MiB, more than 1,024 files, and directory nesting deeper than 16 levels.
 
-Native clients classify errors from the status and one `AoE-Error-Code` response header, never from the body. A missing, repeated, unknown or status-inconsistent value means "generic status". Plain HTTP from a non-loopback peer gets `426 tls_required` before authentication unless the bind sets `--dangerously-allow-plaintext-remote`. Any client opening `/sessions/{id}/acp/ws` without `protocol=<runtime protocol version>` (or with another value) gets `426 protocol_mismatch` before the upgrade, including the web dashboard. A dashboard tab whose socket fails to open checks `GET /api/runtime` and reloads once when the protocol differs from its bundle. The daemon opens every socket, web included, with a `{"kind":"protocol","version":N}` frame, which the client must check before reading any other frame. The first data frame must be a valid hello with the matching version, otherwise the client closes (the dashboard also triggers the same `/api/runtime` check).
+Native clients classify errors from the status and one `AoE-Error-Code` response header, never from the body. A missing, repeated, unknown or status-inconsistent value means "generic status". Plain HTTP from a non-loopback peer gets `426 tls_required` before authentication unless the bind sets `--dangerously-allow-plaintext-remote`.
+
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. A mismatched dashboard stays connecting until the update banner offers a reload.
 
 ## Plugin lifecycle
 
