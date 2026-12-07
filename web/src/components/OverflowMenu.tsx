@@ -14,6 +14,8 @@ export interface OverflowItem {
   separated?: boolean;
   /** Makes the item one of a set of choices; true marks the current one. */
   checked?: boolean;
+  /** The menu stays open after a tap, and a change to `detail` after one is announced. */
+  keepOpen?: boolean;
 }
 
 /** Opens the menu whose `openOn` names it, as a phone's left swipe opens the header's ⋯. */
@@ -32,6 +34,11 @@ interface Props {
 
 export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, openOn }: Props) {
   const [open, setOpen] = useState(false);
+  // The kept-open item last tapped, and its detail then; a later detail is announced.
+  const [tapped, setTapped] = useState<{ label: string; detail?: string } | null>(null);
+  if (!open && tapped) setTapped(null);
+  const tappedDetail = tapped && items.find((i) => i.label === tapped.label)?.detail;
+  const announcement = tapped && tappedDetail !== tapped.detail ? (tappedDetail ?? "") : "";
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -97,7 +104,7 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
               : ""
           }`}
         >
-          {items.map(({ label, onClick, detail, icon: Icon, separated, checked }) => (
+          {items.map(({ label, onClick, detail, icon: Icon, separated, checked, keepOpen }) => (
             <Fragment key={label}>
               {separated && <MenuSeparator />}
               <MenuItem
@@ -106,7 +113,8 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
                 icon={Icon && <Icon strokeWidth={1.6} />}
                 detail={detail}
                 onClick={() => {
-                  setOpen(false);
+                  if (keepOpen) setTapped({ label, detail });
+                  else setOpen(false);
                   onClick();
                 }}
               >
@@ -116,6 +124,9 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
           ))}
         </DropdownMenu>
       )}
+      <span className="sr-only" aria-live="polite" aria-atomic="true" data-testid="overflow-menu-live-region">
+        {announcement}
+      </span>
     </div>
   );
 }

@@ -37,6 +37,7 @@ import {
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
 import { isSessionActive } from "../lib/session";
 import { publishLivePane } from "../lib/liveControl";
+import { SEND_TERMINAL_KEYS_EVENT, type SendTerminalKeysDetail } from "../lib/terminalKeys";
 import { LiveControlStrip } from "./LiveControlStrip";
 import { PromptBlockedNote } from "./PromptBlockedNote";
 
@@ -356,6 +357,16 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [sendDataOrReport],
   );
+  // Keys a menu sends to this Session's agent, such as Cycle mode's Shift+Tab.
+  useEffect(() => {
+    if (surface !== "agent" || readOnly) return;
+    const onKeys = (e: Event) => {
+      const { sessionId, data } = (e as CustomEvent<SendTerminalKeysDetail>).detail;
+      if (sessionId === session.id) sendDataOrReport(data);
+    };
+    window.addEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
+    return () => window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
+  }, [surface, readOnly, session.id, sendDataOrReport]);
   const submitCompose = useCallback(
     (text: string, submit: boolean) => {
       invalidateRetainedImeContext(inputRef.current);

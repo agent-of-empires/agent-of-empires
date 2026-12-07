@@ -306,6 +306,18 @@
       ]
     },
     {
+      "id": "mobile.session-menu-cycle-mode",
+      "kind": "vitest",
+      "risk": "medium",
+      "notes": "Phone ⋯ Cycle mode: one Shift+Tab per tap to the open Session's agent terminal only, menu kept open, the mode line's mode as 'Now:' and announced after a tap; no line without agent_mode.",
+      "specs": [
+        "src/lib/cycleMode.test.ts",
+        "src/components/__tests__/OverflowMenu.test.tsx",
+        "src/components/__tests__/LiveTerminalView.terminalKeys.test.tsx"
+      ],
+      "components": ["web/src/lib/cycleMode.ts", "web/src/lib/terminalKeys.ts"]
+    },
+    {
       "id": "dashboard.summary-excludes-trash",
       "kind": "vitest",
       "risk": "medium",

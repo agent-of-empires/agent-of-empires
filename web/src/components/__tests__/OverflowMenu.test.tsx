@@ -37,4 +37,27 @@ describe("OverflowMenu", () => {
     act(() => void window.dispatchEvent(new Event("test:open")));
     expect(screen.getByRole("menu")).toBeTruthy();
   });
+
+  it("keeps the menu open for a kept-open item and announces its detail once it changes", () => {
+    const onClick = vi.fn();
+    const items = (detail?: string) => [
+      { label: "Cycle mode", detail, keepOpen: true, onClick },
+      { label: "Pin", onClick: () => {} },
+    ];
+    const { rerender } = render(<OverflowMenu items={items("Now: auto mode")} />);
+    const live = screen.getByTestId("overflow-menu-live-region");
+    fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    // A change before any tap isn't the tap's result, so it stays quiet.
+    rerender(<OverflowMenu items={items("Now: plan mode")} />);
+    expect(live.textContent).toBe("");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Cycle mode" }));
+    expect(onClick).toHaveBeenCalledOnce();
+    expect(screen.getByRole("menu")).toBeTruthy();
+    expect(live.textContent).toBe("");
+    rerender(<OverflowMenu items={items("Now: accept edits")} />);
+    expect(live.textContent).toBe("Now: accept edits");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pin" }));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(live.textContent).toBe("");
+  });
 });
