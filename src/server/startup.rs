@@ -1279,8 +1279,8 @@ pub(crate) async fn start_server(
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
-    // Seed acp sessions' status from the on-disk event log before any background task runs.
-    // Sessions without a usable checkpoint finish in the background.
+    // Seed structured sessions' status before workers start; sessions without a
+    // usable checkpoint finish in the background.
     drop(seed_acp_statuses(state.clone()).await);
     let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
     let mut failed_repairs = std::collections::HashSet::new();

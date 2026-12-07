@@ -715,19 +715,16 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
     crate::telemetry::consent::bump(counter);
 }
 
-/// Seed each acp-enabled session's `Instance.status` from the most
-/// recent lifecycle event in the on-disk event log. Runs once at
-/// daemon startup, before the status poll loop and the acp event
-/// listener start, so a session that was mid-turn when the previous
-/// daemon died doesn't render Idle until the next live event arrives.
-/// Acts via the same `apply_status_intent` path as the live listener
-/// so push subscribers and the broadcast channel see the seeded
-/// transitions as ordinary StatusChange events. See #1103 (B).
+/// Seed each structured session's `Instance.status` from its event log at
+/// daemon startup, before workers and the acp event listener start, so a
+/// session that was mid-turn when the previous daemon died doesn't render Idle
+/// until its next live event. Seeds go through `apply_status_intent`, so
+/// subscribers see ordinary StatusChange events (#1103).
 ///
-/// A session whose control checkpoint is at the head of its log seeds from the
-/// checkpoint without folding, and one a short tail behind folds only that
-/// tail. The rest fold in the returned task, off the boot path; see
-/// [`seed_deferred_status`].
+/// A session whose control checkpoint is at its log head seeds from it without
+/// folding. One a short tail behind folds before this returns, from the whole
+/// log if the checkpoint proves unusable. The rest fold in the returned task,
+/// which runs beside the listener; see [`seed_deferred_status`].
 pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
     use crate::acp::state::FOLD_VERSION;
