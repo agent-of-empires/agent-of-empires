@@ -35,6 +35,7 @@ pub struct ProjectsDialog {
     add_worktree_override: Option<bool>,
     add_smart_rename_override: Option<bool>,
     add_sandbox_override: Option<bool>,
+    add_default_tool: Option<String>,
     /// 0=path, 1=base-branch, 2=scope, 3=allow-override, 4=worktree-override,
     /// 5=smart-rename-override, 6=sandbox-override.
     add_focused: usize,
@@ -68,6 +69,7 @@ impl ProjectsDialog {
             add_worktree_override: None,
             add_smart_rename_override: None,
             add_sandbox_override: None,
+            add_default_tool: None,
             add_focused: 0,
             error: None,
             info: None,
@@ -97,9 +99,14 @@ impl ProjectsDialog {
         self.add_worktree_override = None;
         self.add_smart_rename_override = None;
         self.add_sandbox_override = None;
+        self.add_default_tool = None;
         self.add_focused = 0;
         self.error = None;
         self.close_on_add_cancel = close_on_cancel;
+    }
+
+    pub fn with_tools(self, _tools: &crate::tmux::AvailableTools) -> Self {
+        self
     }
 
     fn reload(&mut self) {
@@ -899,6 +906,115 @@ mod tests {
         assert_eq!(dialog.add_focused, 4);
         dialog.handle_key(key(KeyCode::Left), None);
         assert_eq!(dialog.add_worktree_override, Some(false));
+    }
+
+    fn tab_to_default_agent(dialog: &mut ProjectsDialog) {
+        for _ in 0..7 {
+            dialog.handle_key(key(KeyCode::Tab), None);
+        }
+        assert_eq!(dialog.add_focused, 7);
+    }
+
+    fn drawn(dialog: &mut ProjectsDialog) -> String {
+        use crate::tui::dialogs::test_render::{draw, text};
+        text(&draw(100, 40, |f, theme| dialog.render(f, f.area(), theme)))
+    }
+
+    #[test]
+    #[serial]
+    fn add_form_default_agent_steps_through_profile_default_then_tools_and_wraps() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let tools = crate::tmux::AvailableTools::with_tools(&["claude", "codex"]);
+
+        let mut dialog = ProjectsDialog::new("test").with_tools(&tools);
+        dialog.handle_key(key(KeyCode::Char('a')), None);
+        tab_to_default_agent(&mut dialog);
+        assert!(drawn(&mut dialog).contains("Default agent: < (use profile default) >"));
+
+        let steps = [
+            (KeyCode::Right, Some("claude")),
+            (KeyCode::Right, Some("codex")),
+            (KeyCode::Right, None),
+            (KeyCode::Char(' '), Some("claude")),
+            (KeyCode::Left, None),
+            (KeyCode::Left, Some("codex")),
+            (KeyCode::Left, Some("claude")),
+        ];
+        for (code, expected) in steps {
+            dialog.handle_key(key(code), None);
+            assert_eq!(
+                dialog.add_default_tool.as_deref(),
+                expected,
+                "after {code:?}"
+            );
+        }
+        assert!(drawn(&mut dialog).contains("Default agent: < claude >"));
+    }
+
+    #[test]
+    #[serial]
+    fn add_form_saves_picked_default_agent_and_omits_it_on_profile_default() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let tools = crate::tmux::AvailableTools::with_tools(&["claude", "codex"]);
+
+        let cases = [("with-agent", 2, Some("codex")), ("without-agent", 0, None)];
+        for (name, rights, expected) in cases {
+            let repo = temp.path().join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+
+            let mut dialog = ProjectsDialog::new("test").with_tools(&tools);
+            dialog.handle_key(key(KeyCode::Char('a')), None);
+            dialog.add_input = Input::new(repo.to_string_lossy().to_string());
+            tab_to_default_agent(&mut dialog);
+            for _ in 0..rights {
+                dialog.handle_key(key(KeyCode::Right), None);
+            }
+            dialog.handle_key(key(KeyCode::Enter), None);
+
+            let saved = crate::session::projects::load_merged("test").expect("load projects");
+            let project = saved
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("{name} should be saved"));
+            assert_eq!(
+                project.overrides.default_tool.as_deref(),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn add_form_default_agent_with_no_tools_stays_on_profile_default_and_still_saves() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let repo = temp.path().join("no-tools");
+        std::fs::create_dir_all(&repo).unwrap();
+        let tools = crate::tmux::AvailableTools::with_tools(&[]);
+
+        let mut dialog = ProjectsDialog::new("test").with_tools(&tools);
+        dialog.handle_key(key(KeyCode::Char('a')), None);
+        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
+        tab_to_default_agent(&mut dialog);
+        let row = "Default agent: < (use profile default) >";
+        assert!(drawn(&mut dialog).contains(row));
+
+        for code in [KeyCode::Char(' '), KeyCode::Left, KeyCode::Right] {
+            dialog.handle_key(key(code), None);
+            assert_eq!(dialog.add_default_tool, None, "after {code:?}");
+            assert!(drawn(&mut dialog).contains(row), "after {code:?}");
+        }
+
+        dialog.handle_key(key(KeyCode::Enter), None);
+        let saved = crate::session::projects::load_merged("test").expect("load projects");
+        let project = saved
+            .iter()
+            .find(|p| p.name == "no-tools")
+            .expect("project should be saved");
+        assert_eq!(project.overrides.default_tool, None);
     }
 
     #[test]
