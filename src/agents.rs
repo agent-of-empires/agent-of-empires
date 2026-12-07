@@ -2819,6 +2819,7 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             provider: None,
+            workspace_root_identity: None,
         });
         assert_eq!(sandboxed.get_tool_command(), "agent");
 
