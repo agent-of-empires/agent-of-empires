@@ -4,6 +4,7 @@ import type { WebSocketRoute } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
+import { RUNTIME_PROTOCOL_VERSION } from "../src/lib/generated/runtimeProtocol";
 
 test("reconnect dials the socket even when the replay request hangs", async ({ page }) => {
   const mock = await mockAcpSession(page, { title: "story-hung-replay" });
@@ -11,6 +12,7 @@ test("reconnect dials the socket even when the replay request hangs", async ({ p
   // Registered after the mock's handler, so it wins and lets the test drop the socket.
   await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
     routes.push(route);
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
   });
 
   await openStructuredSession(page, mock);
