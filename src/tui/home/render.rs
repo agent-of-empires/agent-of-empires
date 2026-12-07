@@ -4689,7 +4689,19 @@ impl HomeView {
             let fixed_width = kept_width
                 + unicode_width::UnicodeWidthStr::width(leader_hint.as_str())
                 + unicode_width::UnicodeWidthStr::width(scroll.as_str());
-            let title_budget = (area.width as usize).saturating_sub(fixed_width);
+            // A recovered LIVE session stays pinned even after the row leaves Error.
+            // The pinned capture path doesn't observe the agent's clipboard writes.
+            let mut title_budget = (area.width as usize).saturating_sub(fixed_width);
+            let pin_notice = if self.live_pinned_pane().is_some() {
+                [" · Pinned: no agent clipboard", " · Pinned"]
+                    .into_iter()
+                    .find(|notice| unicode_width::UnicodeWidthStr::width(*notice) <= title_budget)
+            } else {
+                None
+            };
+            if let Some(notice) = pin_notice {
+                title_budget -= unicode_width::UnicodeWidthStr::width(notice);
+            }
             let title = truncate_to_width(&raw_title, title_budget);
             let mut spans: Vec<Span<'static>> = vec![
                 Span::styled(chip, chip_style),
@@ -4719,6 +4731,9 @@ impl HomeView {
                     leader_hint,
                     Style::default().fg(theme.dimmed).italic(),
                 ));
+            }
+            if let Some(notice) = pin_notice {
+                spans.push(Span::styled(notice, Style::default().fg(theme.dimmed)));
             }
             if let Some(badge) = badge {
                 spans.push(Span::raw("  "));

@@ -43,6 +43,51 @@ fn install_live_for_first_session(env: &mut TestEnv) -> String {
     id
 }
 
+#[test]
+#[serial]
+fn live_footer_explains_pinned_agent_clipboard_after_recovery() {
+    use crate::tui::home::live_send::{parse_chord, LiveSendWorker, DEFAULT_LEADER};
+    use crate::tui::session_feed::NativeLease;
+
+    let mut env = create_test_env_with_sessions(1);
+    let id = install_live_for_first_session(&mut env);
+    env.view.show_shortcut_bar = true;
+    env.view.select_session_by_id(&id);
+    env.view.view_mode = ViewMode::Structured;
+    let state = env.view.live_send.as_mut().unwrap();
+    state.leader = parse_chord(DEFAULT_LEADER);
+    let tmux_name = state.tmux_name.clone();
+
+    let ordinary = render_home_to_string(&mut env.view, 80, 24);
+    let footer = ordinary.lines().last().unwrap();
+    assert!(footer.contains("LIVE →  session0"), "{footer}");
+    assert!(footer.contains("Ctrl+Q to exit"), "{footer}");
+    assert!(footer.contains("Ctrl+B menu"), "{footer}");
+    assert!(!footer.contains("Pinned"), "{footer}");
+
+    // Keep the worker's immutable pane pin without dispatching tmux commands.
+    let lease = NativeLease::valid_for_test();
+    lease.cancel_continuation();
+    env.view.live_send_worker = Some(LiveSendWorker::spawn(
+        tmux_name,
+        None,
+        lease,
+        Some("%42".into()),
+    ));
+    env.view.mutate_instance(&id, |inst| {
+        inst.status = crate::session::Status::Running;
+    });
+
+    for (width, notice) in [(80, "Pinned: no agent clipboard"), (54, "Pinned")] {
+        let screen = render_home_to_string(&mut env.view, width, 24);
+        let footer = screen.lines().last().unwrap();
+        assert!(footer.contains("LIVE"), "{footer}");
+        assert!(footer.contains("Ctrl+Q to exit"), "{footer}");
+        assert!(footer.contains("Ctrl+B menu"), "{footer}");
+        assert!(footer.trim_end().ends_with(notice), "{footer}");
+    }
+}
+
 /// Install live-send state pointing at a session id the env does
 /// NOT contain; used to verify the drift check fires (auto-exit
 /// + info dialog) when the underlying instance has vanished.
