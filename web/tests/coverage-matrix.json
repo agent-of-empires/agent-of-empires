@@ -585,7 +585,7 @@
       "risk": "medium",
       "specs": ["tests/live-terminal-compose.spec.ts"],
       "components": ["web/src/components/ArrowJoystick.tsx", "web/src/components/TerminalTypingBar.tsx"],
-      "notes": "On a touch phone viewport the 48px pad sits at the end of the bottom row, after Compose, on the row's centre line and inside the viewport. A touch drag that starts on it and goes 80px up, well past its edge, sends Arrow up. The arrow buttons take no space until one has keyboard focus, then show as a cluster above the pad, and Enter on Up sends one Arrow up."
+      "notes": "On a touch phone viewport the 48px pad sits at the end of the bottom row, after Compose, on the row's centre line and inside the viewport. A touch drag that starts on it sends Arrow up while still on the pad, then Arrow left once it moves 90px left, off the pad. The arrow buttons take no space until Tab from Compose focuses Up; then they show as a cluster above the pad, each a 44px target and the topmost element at its centre even with Back to live showing in that corner, and Enter on Up sends one Arrow up."
     },
     {
       "id": "terminal.mobile-ctrl-consumption",

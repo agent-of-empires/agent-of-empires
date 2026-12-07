@@ -147,7 +147,7 @@ test.describe("Live terminal mobile controls", () => {
     expect(await layout()).toMatchObject({ barGap: 0, left: 8, height: 40 });
   });
 
-  test("the joystick ends the bottom row after Compose, a drag that leaves it keeps steering, and Tab shows its arrow buttons", async ({
+  test("the joystick ends the bottom row after Compose, a drag that leaves it keeps steering, and Tab from Compose shows its arrow buttons above Back to live", async ({
     page,
   }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
@@ -167,7 +167,8 @@ test.describe("Live terminal mobile controls", () => {
     });
     expect(layout).toEqual({ last: true, afterCompose: true, size: [48, 48], inside: true, sameRow: true });
 
-    // Up and well past the pad's top edge: pointer capture keeps the drag on the pad.
+    // 20px up is still on the pad (its half is 24px) and sends Up. The drag then goes 90px left, off the pad: only a
+    // move seen there can turn it to Left.
     const box = (await pad.boundingBox())!;
     const cx = box.x + box.width / 2;
     const cy = box.y + box.height / 2;
@@ -177,21 +178,51 @@ test.describe("Live terminal mobile controls", () => {
         type,
         touchPoints: type === "touchEnd" ? [] : [{ x, y }],
       } as never);
+    const sent = (from: number) => handle.liveInput.slice(from).map((b) => b.toString());
     const typedBefore = handle.liveInput.length;
     await touch("touchStart", cx, cy);
-    for (const step of [6, 20, 40, 80]) await touch("touchMove", cx, cy - step);
-    await expect.poll(() => handle.liveInput.slice(typedBefore).map((b) => b.toString())).toContain("\x1b[A");
-    await touch("touchEnd", cx, cy - 80);
+    for (const step of [6, 20]) await touch("touchMove", cx, cy - step);
+    await expect.poll(() => sent(typedBefore)).toContain("\x1b[A");
+    const offPad = { x: cx - 90, y: cy - 20 };
+    expect(offPad.x < box.x || offPad.x > box.x + box.width || offPad.y < box.y || offPad.y > box.y + box.height).toBe(
+      true,
+    );
+    const leftBefore = handle.liveInput.length;
+    for (const dx of [40, 90]) await touch("touchMove", cx - dx, offPad.y);
+    await expect.poll(() => sent(leftBefore)).toContain("\x1b[D");
+    await touch("touchEnd", offPad.x, offPad.y);
+
+    // Scrolled up, so Back to live shows in the terminal's bottom right corner, under where the cluster opens.
+    await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>("[data-live-terminal] > div")!;
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await expect(page.getByRole("button", { name: "Back to live" })).toBeVisible();
 
     const keys = page.getByRole("group", { name: "Arrow keys" });
     expect((await keys.boundingBox())!.width).toBeLessThanOrEqual(1);
-    await page.getByRole("button", { name: "Up", exact: true }).focus();
+    await page.getByRole("button", { name: "Compose", exact: true }).focus();
+    await page.keyboard.press("Tab");
+    const up = page.getByRole("button", { name: "Up", exact: true });
+    await expect(up).toBeFocused();
     await expect.poll(async () => (await keys.boundingBox())?.width ?? 0).toBeGreaterThan(100);
     const shown = (await keys.boundingBox())!;
     expect(shown.y + shown.height).toBeLessThanOrEqual(box.y);
+    // Every button is a 44px target and is the topmost element at its centre, Right included.
+    for (const name of ["Up", "Down", "Left", "Right"]) {
+      const b = page.getByRole("button", { name, exact: true });
+      const r = (await b.boundingBox())!;
+      expect([Math.round(r.width), Math.round(r.height)], name).toEqual([44, 44]);
+      const top = await page.evaluate(
+        ({ x, y }) => document.elementFromPoint(x, y)?.closest("button")?.getAttribute("aria-label") ?? null,
+        { x: r.x + r.width / 2, y: r.y + r.height / 2 },
+      );
+      expect(top, name).toBe(name);
+    }
     const before = handle.liveInput.length;
     await page.keyboard.press("Enter");
-    await expect.poll(() => handle.liveInput.slice(before).map((b) => b.toString())).toEqual(["\x1b[A"]);
+    await expect.poll(() => sent(before)).toEqual(["\x1b[A"]);
   });
 
   test("dragging the joystick sends arrows and never opens the sidebar", async ({ page }) => {

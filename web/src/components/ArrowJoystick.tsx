@@ -181,8 +181,9 @@ export function ArrowJoystick({
           style={thumb ? { transform: `translate(${thumb.x}px, ${thumb.y}px)` } : undefined}
         />
       </div>
-      {/* Above the pad, so a shown cluster covers the terminal rather than shifting the row. */}
-      <div className="absolute right-0 bottom-full mb-2">
+      {/* Above the pad, so a shown cluster covers the terminal rather than shifting the row, and above the terminal's
+          z-10 Back to live button in that corner. */}
+      <div className="absolute right-0 bottom-full mb-2 z-20">
         <div
           role="group"
           aria-label="Arrow keys"
@@ -196,7 +197,7 @@ export function ArrowJoystick({
               aria-label={label}
               aria-disabled={disabled || undefined}
               onClick={disabled ? undefined : () => onArrowRef.current(JOYSTICK_ARROWS[direction])}
-              className="size-10 rounded-lg flex items-center justify-center text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+              className="size-11 rounded-lg flex items-center justify-center text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
             >
               <StrokeIcon size={18} strokeWidth="1.75" hidden className={turn}>
                 <polyline points="6 15 12 9 18 15" />
