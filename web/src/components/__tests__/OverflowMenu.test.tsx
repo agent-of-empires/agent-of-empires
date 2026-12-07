@@ -82,6 +82,16 @@ describe("OverflowMenu", () => {
       expect(live()).toBe("Cycle mode: current mode not shown");
     });
 
+    it("compares each detail with the last one announced, so A, B, then A again announces A", () => {
+      const { rerender } = render(<OverflowMenu items={[cycle("a", "Now: plan mode")]} />);
+      openMenu();
+      fireEvent.click(item());
+      rerender(<OverflowMenu items={[cycle("a", "Now: auto mode")]} />);
+      expect(live()).toBe("Now: auto mode");
+      rerender(<OverflowMenu items={[cycle("a", "Now: plan mode")]} />);
+      expect(live()).toBe("Now: plan mode");
+    });
+
     it("drops a pending tap when the Session changes, so the next Session's detail isn't its result", () => {
       const { rerender } = render(<OverflowMenu items={[cycle("a", "Now: plan mode")]} />);
       openMenu();

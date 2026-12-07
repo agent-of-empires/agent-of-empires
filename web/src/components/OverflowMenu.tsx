@@ -39,17 +39,15 @@ interface Props {
 
 export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, openOn }: Props) {
   const [open, setOpen] = useState(false);
-  // The kept-open item last tapped, its detail then, and the note its tap returned; a later detail is announced.
-  const [tapped, setTapped] = useState<{ id: string; detail?: string; note?: string } | null>(null);
+  // The kept-open item last tapped: the detail last announced (at first, the one tapped), what was said, and the note
+  // its tap returned. Each later detail is compared with the last one said, so A, B, then A again announces A.
+  const [tapped, setTapped] = useState<{ id: string; detail?: string; said: string; note?: string } | null>(null);
   const tappedItem = tapped ? items.find((i) => (i.id ?? i.label) === tapped.id) : undefined;
   // Closed, or the item is gone, as when the Session changed: nothing later is this tap's result.
   if (tapped && (!open || !tappedItem)) setTapped(null);
-  let announcement = "";
-  if (tapped && tappedItem) {
-    if (tapped.note) announcement = tapped.note;
-    else if (tappedItem.detail !== tapped.detail)
-      announcement = tappedItem.detail ?? tappedItem.detailClearedText ?? "";
-  }
+  else if (tapped && tappedItem && !tapped.note && tappedItem.detail !== tapped.detail)
+    setTapped({ ...tapped, detail: tappedItem.detail, said: tappedItem.detail ?? tappedItem.detailClearedText ?? "" });
+  const announcement = tapped?.note ?? tapped?.said ?? "";
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -125,7 +123,7 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
                 detail={(tapped?.id === id && tapped.note) || detail}
                 onClick={() => {
                   const note = onClick();
-                  if (keepOpen) setTapped({ id, detail, note: note || undefined });
+                  if (keepOpen) setTapped({ id, detail, said: "", note: note || undefined });
                   else setOpen(false);
                 }}
               >
