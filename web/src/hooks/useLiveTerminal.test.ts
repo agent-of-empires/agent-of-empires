@@ -371,6 +371,18 @@ describe("read-only policy", () => {
     expect(ws.bytes()).toEqual(["fresh"]);
   });
 
+  it("sends a Compose paste only to a confirmed owner, never queueing it while ownership is pending", () => {
+    const { result, ws } = mount();
+    expect(result.current.state.connected).toBe(true);
+    act(() => expect(result.current.submitPaste("pending", true)).toBe(false));
+    ws.deliver({ type: "size_owner", is_owner: false });
+    act(() => expect(result.current.submitPaste("observer", true)).toBe(false));
+    expect(ws.json().filter(({ type }) => type === "paste")).toEqual([]);
+    ws.deliver({ type: "size_owner", is_owner: true });
+    act(() => expect(result.current.submitPaste("owner", false)).toBe(true));
+    expect(ws.json().filter(({ type }) => type === "paste")).toEqual([{ type: "paste", text: "owner", submit: false }]);
+  });
+
   it("does not replay a writable grid or unsent input when reconnecting as an observer", () => {
     const { result, rerender } = renderHook(({ readOnly }) => useLiveTerminal("s1", readOnly, "live-ws"), {
       initialProps: { readOnly: false },

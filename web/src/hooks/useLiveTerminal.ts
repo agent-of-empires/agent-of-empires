@@ -425,6 +425,18 @@ export function useLiveTerminal(
     [sendInput],
   );
 
+  /** Like `sendPaste`, but sends only to a confirmed owner over an open socket and never queues. */
+  const submitPaste = useCallback(
+    (text: string, submit: boolean): boolean => {
+      const ws = wsRef.current;
+      if (readOnlyRef.current || !ownerKnownRef.current || !read().isOwner || ws?.readyState !== WebSocket.OPEN)
+        return false;
+      ws.send(encodeControl({ type: "paste", text, submit }));
+      return true;
+    },
+    [read],
+  );
+
   // The Daemon resizes the pane to this socket's last reported grid when it grants a claim.
   const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Set while a claim waits for that report; sendResize runs it.
@@ -552,6 +564,7 @@ export function useLiveTerminal(
     state,
     sendData,
     sendPaste,
+    submitPaste,
     forwardWheel,
     forwardButton,
     sendResize,

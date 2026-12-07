@@ -267,7 +267,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     ? "Not sent: this Daemon is read-only."
     : notOwner
       ? "Not sent. Take control to type."
-      : "Not sent: terminal not connected.";
+      : live.state.connected && !live.state.ownerKnown
+        ? "Not sent: still connecting."
+        : "Not sent: terminal not connected.";
   const noteBlocked = useCallback(() => {
     setBlockedHold(blockedReason);
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
@@ -279,7 +281,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
     blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
-  const { sendData, sendPaste, manualReconnect, reconnectAndClaim } = live;
+  const { sendData, sendPaste, submitPaste, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
     clearPipeNoticeDismissal();
@@ -355,21 +357,18 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [sendDataOrReport],
   );
-  const socketOpen = live.state.connected;
+  // A queued paste is dropped if the Daemon then names another owner, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string, submit: boolean) => {
-      // Before the socket opens a send would queue, and a tab that turns out not to own the pane drops the queue;
-      // the sheet keeps the draft instead.
-      if (!socketOpen) {
+      if (!submitPaste(text, submit)) {
         noteBlocked();
         return false;
       }
       invalidateRetainedImeContext(inputRef.current);
-      const ok = sendPasteOrReport(text, submit);
-      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
-      return ok;
+      onTyped(submit ? { type: "clear" } : { type: "paste", text });
+      return true;
     },
-    [socketOpen, noteBlocked, sendPasteOrReport],
+    [submitPaste, noteBlocked],
   );
   const sendToolbarKeys = useCallback(
     (data: string) => {
