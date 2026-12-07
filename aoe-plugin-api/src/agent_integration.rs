@@ -54,7 +54,7 @@ pub const ACP_PROXY_PROTOCOL_VERSION: u32 = 1;
 
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";
-pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 2;
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 3;
 
 /// How a plugin supplies an agent's ACP adapter and proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,6 +206,8 @@ pub const AGENT_DISPLAY_NAME_MAX: usize = 40;
 pub const AGENT_PROFILE_LIST_MAX: usize = 32;
 pub const AGENT_PROFILE_STRING_MAX: usize = 128;
 pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
+pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
+pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
 
 /// Structured-view behavior of an agent; field names mirror the host's agent profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -225,6 +227,17 @@ pub struct AgentProfileDeclaration {
     /// Matched in the browser, so it must also avoid nested quantifiers.
     pub memory_path_regex: Option<String>,
     pub mobile_monitor_only: bool,
+    pub free_text_options: Option<AgentFreeTextOptionsDeclaration>,
+}
+
+/// Options that ask for typed text, sent to Clients so they can recognise one on screen.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentFreeTextOptionsDeclaration {
+    /// The marker drawn before the highlighted option, such as `❯`.
+    pub selected: String,
+    /// The options' labels, taken literally.
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

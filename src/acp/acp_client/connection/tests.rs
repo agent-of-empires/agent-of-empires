@@ -1684,10 +1684,10 @@ async fn child_approval_wait_does_not_stall_other_sessions() {
     let _ = tokio::join!(agent, connection);
 }
 
-const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":2}}}"#;
-const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":2}}}"#;
+const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
+const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":3}}}"#;
 
-const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":2}}}"#;
+const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
 
 fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
     ProxySpec {
@@ -1706,7 +1706,7 @@ fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
 /// proxy a hello is accepted as announced.
 #[tokio::test]
 async fn launched_proxy_hello_is_held_to_its_spec() {
-    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":2}}}"#;
+    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":3}}}"#;
     let compat = |names: &[&str], req: Option<&str>| ProxyCompat {
         agent_names: names.iter().map(|n| n.to_string()).collect(),
         min_version: req.map(|r| r.parse().unwrap()),
@@ -1804,12 +1804,12 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
     let frames = [
         tool_call_frame("t1", ""),
         // Tailer-emitted: waits for adapter frame 3.
-        tool_call_frame("t2", r#"{"v":2,"key":"k2","after_adapter_sequence":3}"#),
-        tool_call_frame("t3", r#"{"v":2,"key":"k3","ephemeral":true}"#),
-        tool_call_frame("t4", r#"{"v":2,"key":"k4"}"#),
-        tool_call_frame("t4-again", r#"{"v":2,"key":"k4"}"#),
+        tool_call_frame("t2", r#"{"v":3,"key":"k2","after_adapter_sequence":3}"#),
+        tool_call_frame("t3", r#"{"v":3,"key":"k3","ephemeral":true}"#),
+        tool_call_frame("t4", r#"{"v":3,"key":"k4"}"#),
+        tool_call_frame("t4-again", r#"{"v":3,"key":"k4"}"#),
         tool_call_frame("t5", ""),
-        tool_call_frame("t6", r#"{"v":2}"#),
+        tool_call_frame("t6", r#"{"v":3}"#),
     ];
     for frame in &frames {
         write_line(&fake.agent_write, frame).await;
@@ -1845,8 +1845,8 @@ async fn shed_adapter_frames_credit_in_stream_order() {
     ready.expect("valid hello accepted");
     let shed = r#"{"jsonrpc":"2.0","method":"_aoe/adapter_frames_shed","params":{"count":1}}"#;
     let frames = [
-        tool_call_frame("h3", r#"{"v":2,"key":"k3","after_adapter_sequence":3}"#),
-        tool_call_frame("h2", r#"{"v":2,"key":"k2","after_adapter_sequence":2}"#),
+        tool_call_frame("h3", r#"{"v":3,"key":"k3","after_adapter_sequence":3}"#),
+        tool_call_frame("h2", r#"{"v":3,"key":"k2","after_adapter_sequence":2}"#),
         tool_call_frame("a1", ""),
         tool_call_frame("a2", ""),
         shed.to_string(),
@@ -1968,6 +1968,54 @@ async fn closing_the_transport_after_a_hello_loses_the_integration() {
     }
 }
 
+/// A proxy's `ended` outcome reaches the folded task record unchanged.
+#[tokio::test]
+async fn a_failed_task_outcome_flows_through_the_primitive_into_state() {
+    use crate::acp::state::{AcpState, BackgroundTaskStatus};
+    let (ready, mut fake) =
+        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
+    ready.expect("valid hello accepted");
+    let frames = [
+        tool_call_frame(
+            "t1",
+            r#"{"v":3,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":60000}}"#,
+        ),
+        tool_call_frame(
+            "t2",
+            r#"{"v":3,"key":"k2","background_task":{"id":"b1","state":"ended","status":"failed","exit_code":2}}"#,
+        ),
+    ];
+    for frame in &frames {
+        write_line(&fake.agent_write, frame).await;
+    }
+    let mut state = AcpState::default();
+    let mut seq = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = fake.event_rx.recv().await.expect("connection remains open");
+            let finished = matches!(event, Event::BackgroundTaskFinished { .. });
+            seq += 1;
+            state.apply_event(seq, event).unwrap();
+            if finished {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the task finishes");
+    let task = state
+        .background_tasks
+        .iter()
+        .find(|t| t.task_id == "b1")
+        .expect("task recorded");
+    assert_eq!(
+        (task.status, task.exit_code),
+        (BackgroundTaskStatus::Failed, Some(2))
+    );
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
 /// A task that never reports `ended` finishes when its lease lapses, from the
 /// idle tick alone with no further frames. The lease clock is wall time, so
 /// the ttl is real and the wait is a deadline-bounded event wait.
@@ -1976,7 +2024,7 @@ async fn an_idle_tick_finishes_a_lapsed_background_task() {
     let (ready, mut fake) =
         spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
     ready.expect("valid hello accepted");
-    let aoe = r#"{"v":2,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":50}}"#;
+    let aoe = r#"{"v":3,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":50}}"#;
     write_line(&fake.agent_write, &tool_call_frame("t1", aoe)).await;
 
     let mut order = Vec::new();

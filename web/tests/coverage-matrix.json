@@ -3943,7 +3943,7 @@
       "id": "acp.background-agents",
       "kind": "vitest",
       "risk": "medium",
-      "notes": "The Background pane: shells and sub-agents filtered by kind and grouped Running and Recent, a child's detail built from the same rows as its thread card, and Claude Workflow runs grouped by run and phase. A Workflow call stays a workflow card when a permission start retitles it, and reads \"Preparing workflow script\" until the call returns. A `_meta.aoe` workflow run lists as a progress row (label, count, bar) above shells and agents.",
+      "notes": "The Background pane: shells and sub-agents filtered by kind and grouped Running and Recent by task status (a workflow's task is not listed as a shell), a child's detail built from the same rows as its thread card, and Claude Workflow runs grouped by run and phase. A Workflow call stays a workflow card when a permission start retitles it, and reads \"Preparing workflow script\" until the call returns. A `_meta.aoe` workflow run lists as a progress row (label, count, bar) above shells and agents.",
       "specs": [
         "src/components/acp/__tests__/BackgroundAgentsPanel.test.tsx",
         "src/lib/acpTypes.reducer.test.ts",
@@ -4448,7 +4448,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts"
       ],
-      "notes": "Web negotiates projection=web on initial and reconnect sockets, omitting only the duplicate reduced_state.background_agents field without an unchanged marker. Default and explicit full snapshots preserve native busy state. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. The hook reconnects from the last lifecycle seq with an empty raw replay and an agent-free Web snapshot, preserving the existing agent details. Rust query, projection and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
+      "notes": "Web sends protocol=<runtime version> and projection=web on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. The projection omits only the duplicate reduced_state.background_agents field without an unchanged marker. Default and explicit full snapshots preserve native busy state. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. The hook reconnects from the last lifecycle seq with an empty raw replay and an agent-free Web snapshot, preserving the existing agent details. Rust query, projection and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
     },
     {
       "id": "acp.drafts",
@@ -6893,18 +6893,14 @@
         "tests/mobile-keyboard.spec.ts",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
         "src/components/__tests__/TerminalTypingBar.test.tsx",
-        "src/components/live-terminal/useTerminalInput.test.ts",
-        "src/lib/__tests__/typedLine.test.ts",
         "src/lib/__tests__/secretPrompt.test.ts"
       ],
       "components": [
         "web/src/components/TerminalTypingBar.tsx",
         "web/src/components/LiveTerminalView.tsx",
-        "web/src/components/live-terminal/useTerminalInput.ts",
-        "web/src/lib/typedLine.ts",
         "web/src/lib/secretPrompt.ts"
       ],
-      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It and the key row are there, disabled, before the socket opens, so tmux's first size leaves room for both. While the keyboard is up the bar shows the line typed so far, which Enter, a special key, closing the keyboard or another window taking control clears. At a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, it shows that typing is hidden, keeps nothing typed, and the hidden inputs drop it when the prompt ends; a typed line that itself ends in 'password:' isn't taken for a prompt. With no key row below it (an empty key list), the bar keeps the row's gap above the screen edge plus the home-indicator inset. A Compose button beside it opens the compose sheet (see terminal.compose-and-keys). #6433, #6470, #6446."
+      "notes": "On a phone, the bottom row's 48px Type in terminal button (Reply in terminal while the Agent waits, with no highlight) opens the keyboard inside the tap, and keys go straight into the agent's own prompt; nothing in the row mirrors them. While the keyboard is up the button steps aside for 'Typing in terminal' and a Hide keyboard button. It never opens the keyboard by itself. It and the key row are there, disabled, before the socket opens, so tmux's first size leaves room for both. A Compose button beside it opens the compose sheet (see terminal.compose-and-keys); it isn't offered at a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, judged from the frame alone, so a command echoed at the cursor that ends like a prompt ('echo password:') hides it too until the line changes. The hidden inputs drop what was typed when a prompt starts or ends. An arrow joystick, when given, goes last in the row. With no key row below it (an empty key list), the row keeps the key row's gap above the screen edge plus the home-indicator inset. #6433, #6470, #6446, #6561."
     },
     {
       "id": "terminal.key-bar-visibility",

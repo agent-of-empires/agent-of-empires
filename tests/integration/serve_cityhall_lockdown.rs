@@ -520,7 +520,10 @@ async fn acp_ws_still_upgrades_for_an_owned_structured_session() {
     let state = build_test_app_state_cityhall(vec![structured_session("own")]);
     let app = build_router_for_test(state);
     let resp = app
-        .oneshot(ws_upgrade_request("/sessions/own/acp/ws"))
+        .oneshot(ws_upgrade_request(&format!(
+            "/sessions/own/acp/ws?projection=web&protocol={}",
+            agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION
+        )))
         .await
         .unwrap();
     assert_eq!(

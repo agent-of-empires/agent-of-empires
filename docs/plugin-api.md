@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `37`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `38`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 37
+api_version = 38
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,7 +30,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `37`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `38`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -38,7 +38,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, and the `acp` table requires API 37 and `acp.agent.provide`, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, and `profile`'s `free_text_options` requires API 38, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -150,6 +150,8 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 - Tool cards: `card_aliases` with `execute`, `read`, `edit`, `delete`, `search`, `fetch`, `think`; `special_titles` with `skill_names`, `schedule_names`, `harness_names`, `workflow_names`.
 - `memory_path_regex`: a path regex that marks memory file operations. It must be printable ASCII (match a non-ASCII path segment with `[^/]*`; a browser reads `.` as one UTF-16 unit, so it misses emoji), compile with the Rust `regex` crate and, because browsers run it, must not repeat a group (with `*`, `+`, `?` or `{n,m}`) that contains a quantifier or an alternation, and must not use any `(?` group other than `(?:` (so no inline flags and no named groups in any spelling), or the `\A`, `\z` and `\Z` anchors, or the Rust-only escapes `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{...}`, `\u{...}` and `\b{...}`, or the Unicode-aware `\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\b` and `\B` (a browser matches ASCII only or a narrower set; write `[0-9]`, `[ \t]` or `[A-Za-z0-9_]`), or inside a bracket class a nested `[` (POSIX classes), the set operators `&&`, `--` and `~~`, or a `]` right after the opening `[` or `[^` (write `\]`), which a browser reads as something else. It may hold at most two quantifiers (`*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`; a lazy `?` and `(?:` do not count), because sequential overlapping ones backtrack polynomially in a browser. Do not stack a second quantifier on one atom (`a+*`, `a{2}+`); a lazy `?` suffix is fine.
 
+- `free_text_options` (API 38): `{ selected, labels }`, the options that ask for typed text, sent to Clients on the agent profile so they can recognise one on screen. `selected` is the marker drawn before the highlighted option (1 to 4 printable characters, no whitespace); `labels` holds 1 to 8 unique, nonempty, printable strings of at most 128 bytes, with no leading or trailing whitespace, taken literally rather than as patterns. A Client matches an option by its text as drawn: it joins a wrapped option's rows, drops the `selected` marker or the indent, a leading `<digits>.` number with the spaces after it, and trailing spaces, and the option is a free-text one when that text starts with a label, compared exactly, case included. A label never matches later in an option, so `Type something` doesn't match `Skip, or Type something later`, and the number is never part of a label, since it shifts with the option count. A start match is what lets a label match an option the agent draws with a suffix, such as `No, and tell Claude what to do differently (esc)`.
+
 The dashboard runs `memory_path_regex` only over a path of at most 1024 characters; a longer path is not matched. A built-in agent's regex has no such limit.
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
@@ -178,7 +180,7 @@ failure_policy = "neutral_boot"
 [agent_integrations.acp.proxy]
 command = "bin/example-proxy"
 protocol_version = 1
-primitive_schema_version = 2
+primitive_schema_version = 3
 
 [agent_integrations.acp.adapter]
 upstream_package = "@example/example-acp"
@@ -205,7 +207,7 @@ approval_class = "unattended"
 ```
 
 - `id` is 1 to 64 lowercase letters, digits, `-` or `_`. `aliases` hold at most 64 further ids, unique and distinct from `id`. `display_name` is 1 to 40 printable characters without surrounding whitespace. The agent is spawned for structured sessions of the entry's `tool`.
-- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `1` and `primitive_schema_version` must be `2`, what the host speaks.
+- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `1` and `primitive_schema_version` must be `3`, what the host speaks.
 - `adapter` is optional. `upstream_package` is a package name (`name` or `@scope/name`). The host acts only on that name today: it launches the package's unscoped binary name behind the proxy. `upstream_pin` (an exact semver version, not a range) and `package_dir` (a plugin-relative path for the lockfile and install inputs) are validated metadata the host does not act on yet; installation lands in #5320. Without `adapter`, a plugin that takes over a bundled agent keeps that agent's adapter; any other plugin launches a command named like the tool.
 - `adapter.binary` is accepted metadata the host does not act on yet (installation lands in #5320). `assets` is a nonempty map from a Rust target triple, such as `aarch64-apple-darwin`, to a release asset name; neither contains whitespace, `/` or `\`. `digests` is `sha256_asset` (a `<asset>.sha256` file in the same release) or `release_api` (the digest the release API reports).
 - `env.allowlist` holds at most 64 exact variable names the host forwards to the adapter. `env.host_only` must be a subset of the allowlist and names variables kept out of sandboxed containers. `env.defaults` (at most 64) sets a value that applies to every launch of the adapter unless a higher layer sets the same variable. On the host, the layers over a default are the host variables core inherits (a graphical login's desktop and session variables, every variable its policy permits when `session.inherit_host_environment` is on, and `XDG_CONFIG_HOME` and `SSH_AUTH_SOCK`), then the host value of a variable in `allowlist`, then the session's provider environment. Any other host variable is not forwarded and does not displace the default. In a sandboxed container the order is the session's provider environment, then the allowlisted host value, then the default. The manifest refuses a name the host denies: `AOE_*`, `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `TERM`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PYTHONPATH`, `PYTHONSTARTUP`, `GIT_SSH_COMMAND`, `SHELL` and `TMPDIR`. The host also drops names its provider-environment policy denies at resolution. A reserved-namespace takeover that omits `env` keeps the bundled adapter's allowlist; your approval covers that inherited env, and AoE asks for approval again when it changes.

@@ -483,7 +483,15 @@ export type AcpEvent =
         started_at?: string | null;
       };
     }
-  | { BackgroundTaskFinished: { task_id: string; ended_at?: string | null } }
+  | {
+      BackgroundTaskFinished: {
+        task_id: string;
+        /** Absent in older logs, read as completed. */
+        status?: BackgroundTaskStatus | null;
+        exit_code?: number | null;
+        ended_at?: string | null;
+      };
+    }
   | { WorkflowRunStarted: { run_id: string; started_at?: string | null } }
   | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
   | { WorkflowRunFinished: { run_id: string } }
@@ -578,15 +586,15 @@ export interface ReducedState {
   compacting: boolean;
   /** Absent on a daemon that predates session notices. */
   session_notices?: SessionNotice[];
-  /** Open background task ids; the daemon omits the field when none are open. */
-  background_tasks?: string[];
-  /** Background shells, running and recently finished; omitted when there are none. */
-  background_shells?: {
+  /** Background tasks, running and recently finished; omitted when there are none. */
+  background_tasks?: {
     task_id: string;
     command: string;
+    status: BackgroundTaskStatus;
+    exit_code?: number | null;
     started_at?: string | null;
     ended_at?: string | null;
-    finished?: boolean;
+    workflow?: boolean;
   }[];
   /** Open `_meta.aoe` workflow runs; omitted when there are none. */
   lifecycle_runs?: { run_id: string; progress?: WorkflowProgress | null }[];
@@ -742,10 +750,8 @@ export interface AcpState {
   backgroundAgents: BackgroundAgent[];
   /** Subagent roster from the ACP subagents RFD, one record per child session. */
   subagents: SubagentRecord[];
-  /** Ids of running background tasks that are not sub-agents (backgrounded commands, workflow runs). */
-  backgroundTasks: string[];
-  /** Backgrounded shell commands, running and recently finished, oldest first. */
-  backgroundShells: BackgroundShell[];
+  /** Background tasks that are not sub-agents (backgrounded commands, workflow runs), running and recently finished, oldest first. */
+  backgroundTasks: BackgroundTask[];
   /** Workflow runs by the `Workflow` tool call that launched them. */
   workflowRuns: Record<string, WorkflowRun>;
   /** Open workflow runs reported through `_meta.aoe`, oldest first. */
@@ -830,21 +836,37 @@ export interface WorkflowRef {
   phase: string;
 }
 
-/** Mirrors the daemon's cap on finished shells kept per session. */
-export const MAX_FINISHED_BACKGROUND_SHELLS = 20;
+/** Mirrors the daemon's cap on finished background tasks kept per session. */
+export const MAX_FINISHED_BACKGROUND_TASKS = 20;
 
-export interface BackgroundShell {
+export const BACKGROUND_TASK_STATUSES = ["running", "completed", "failed", "stopped", "killed"] as const;
+export type BackgroundTaskStatus = (typeof BACKGROUND_TASK_STATUSES)[number];
+
+export interface BackgroundTask {
   taskId: string;
+  /** The Bash command, or the workflow's name. */
   command: string;
+  status: BackgroundTaskStatus;
+  exitCode: number | null;
   startedAt: string | null;
   endedAt: string | null;
-  finished: boolean;
+  /** A workflow run's task, not a shell command. */
+  workflow?: boolean;
 }
 
-/** Drops the oldest finished shells beyond the cap. */
-function capFinishedShells(shells: BackgroundShell[]): BackgroundShell[] {
-  let drop = shells.filter((s) => s.finished).length - MAX_FINISHED_BACKGROUND_SHELLS;
-  return drop > 0 ? shells.filter((s) => !(s.finished && drop-- > 0)) : shells;
+/** Drops the oldest finished tasks beyond the cap, shells and workflows counted apart. */
+function capFinishedTasks(tasks: BackgroundTask[]): BackgroundTask[] {
+  const trim = (list: BackgroundTask[], workflow: boolean) => {
+    const finished = (t: BackgroundTask) => !!t.workflow === workflow && t.status !== "running";
+    let drop = list.filter(finished).length - MAX_FINISHED_BACKGROUND_TASKS;
+    return drop > 0 ? list.filter((t) => !(finished(t) && drop-- > 0)) : list;
+  };
+  return trim(trim(tasks, false), true);
+}
+
+/** The shell commands among the tasks. */
+export function shellTasks(tasks: BackgroundTask[]): BackgroundTask[] {
+  return tasks.filter((t) => !t.workflow);
 }
 
 export interface WorkflowRun {
@@ -1147,7 +1169,6 @@ export function emptyAcpState(): AcpState {
     backgroundAgents: [],
     subagents: [],
     backgroundTasks: [],
-    backgroundShells: [],
     workflowRuns: {},
     lifecycleRuns: [],
     modeSwitchFailed: null,
@@ -1635,14 +1656,18 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   }
   if ("BackgroundTaskStarted" in event) {
     const { task_id: id, tool_call_id: toolCallId, workflow, description, started_at } = event.BackgroundTaskStarted;
-    if (!next.backgroundTasks.includes(id)) next.backgroundTasks = [...next.backgroundTasks, id];
-    next.backgroundShells = next.backgroundShells.filter((s) => s.taskId !== id);
-    if (!workflow) {
-      next.backgroundShells = [
-        ...next.backgroundShells,
-        { taskId: id, command: description ?? "", startedAt: started_at ?? null, endedAt: null, finished: false },
-      ];
-    }
+    next.backgroundTasks = [
+      ...next.backgroundTasks.filter((t) => t.taskId !== id),
+      {
+        taskId: id,
+        command: workflow?.name ?? description ?? "",
+        status: "running",
+        exitCode: null,
+        startedAt: started_at ?? null,
+        endedAt: null,
+        ...(workflow && { workflow: true }),
+      },
+    ];
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, null);
     if (workflow && toolCallId) {
       next.workflowRuns = {
@@ -1657,10 +1682,14 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("BackgroundTaskFinished" in event) {
-    const { task_id: id, ended_at: endedAt } = event.BackgroundTaskFinished;
-    next.backgroundTasks = next.backgroundTasks.filter((t) => t !== id);
-    next.backgroundShells = capFinishedShells(
-      next.backgroundShells.map((s) => (s.taskId === id ? { ...s, finished: true, endedAt: endedAt ?? null } : s)),
+    const { task_id: id, status, exit_code: exitCode, ended_at: endedAt } = event.BackgroundTaskFinished;
+    const terminal = status && status !== "running" ? status : "completed";
+    next.backgroundTasks = capFinishedTasks(
+      next.backgroundTasks.map((t) =>
+        t.taskId === id && t.status === "running"
+          ? { ...t, status: terminal, exitCode: exitCode ?? null, endedAt: endedAt ?? null }
+          : t,
+      ),
     );
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, endedAt ?? null);
     return next;
@@ -1795,8 +1824,11 @@ export function applyReducedState(
     sessionNotices: reduced.session_notices ?? [],
     // Likewise authoritative: a task that started before the replay window
     // has no start event here, yet the session is still busy.
-    backgroundTasks: reduced.background_tasks ?? [],
-    backgroundShells: restoreBackgroundShells(state.backgroundShells, reduced.background_shells ?? []),
+    backgroundTasks: restoreBackgroundTasks(
+      state.backgroundTasks,
+      reduced.background_tasks ?? [],
+      seq !== undefined && seq < state.lastSeq,
+    ),
     workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
     lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
     subagents: mergeSubagents(state.subagents, reduced.subagents ?? [], seq === undefined || seq >= state.lastSeq),
@@ -1805,22 +1837,30 @@ export function applyReducedState(
   };
 }
 
-/** A snapshot older than a finish already applied must not reopen the shell.
- *  A reused task id has a different start time, so it still replaces the run. */
-function restoreBackgroundShells(
-  local: BackgroundShell[],
-  records: NonNullable<ReducedState["background_shells"]>,
-): BackgroundShell[] {
+/** A snapshot older than a finish already applied must not reopen the task.
+ *  A reused task id has a different start time, so it still replaces the run.
+ *  Two absent start times match only when the snapshot is `stale`. */
+function restoreBackgroundTasks(
+  local: BackgroundTask[],
+  records: NonNullable<ReducedState["background_tasks"]>,
+  stale: boolean,
+): BackgroundTask[] {
   return records.map((r) => {
     const startedAt = r.started_at ?? null;
-    const done = local.find((s) => s.taskId === r.task_id && s.finished && s.startedAt === startedAt);
-    if (done && !r.finished) return done;
+    const status = r.status;
+    const done = local.find(
+      (t) =>
+        t.taskId === r.task_id && t.status !== "running" && t.startedAt === startedAt && (startedAt !== null || stale),
+    );
+    if (done && status === "running") return done;
     return {
       taskId: r.task_id,
       command: r.command,
+      status,
+      exitCode: r.exit_code ?? null,
       startedAt,
       endedAt: r.ended_at ?? null,
-      finished: r.finished ?? false,
+      ...(r.workflow && { workflow: true }),
     };
   });
 }
@@ -1934,7 +1974,7 @@ export function hasActiveBackgroundAgent(
   state: Pick<AcpState, "backgroundAgents" | "backgroundTasks" | "lifecycleRuns" | "subagents">,
 ): boolean {
   return (
-    state.backgroundTasks.length > 0 ||
+    state.backgroundTasks.some((t) => t.status === "running") ||
     state.lifecycleRuns.length > 0 ||
     state.backgroundAgents.some((a) => a.endedAt === null) ||
     state.subagents.some((s) => s.state === "running" || s.state === "requires_action")

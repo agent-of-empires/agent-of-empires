@@ -279,6 +279,8 @@ rejects symlinks, special files, packages over 64 MiB, individual files over
 
 Native clients classify errors from the status and one `AoE-Error-Code` response header, never from the body. A missing, repeated, unknown or status-inconsistent value means "generic status". Plain HTTP from a non-loopback peer gets `426 tls_required` before authentication unless the bind sets `--dangerously-allow-plaintext-remote`.
 
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. A mismatched dashboard stays connecting until the update banner offers a reload.
+
 ## Plugin lifecycle
 
 Install uses `POST /api/plugins/install/preview` with `source` and optional

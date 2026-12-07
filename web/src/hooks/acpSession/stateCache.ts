@@ -3,12 +3,13 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
 import {
+  BACKGROUND_TASK_STATUSES,
   emptyAcpState,
   normaliseTurnState,
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
-  type BackgroundShell,
+  type BackgroundTask,
   type QueuedPrompt,
   type SubagentRecord,
   type LifecycleRun,
@@ -239,6 +240,12 @@ function reopenState(state: AcpState): AcpState {
   return state;
 }
 
+function isTaskRecord(t: unknown): boolean {
+  if (typeof t !== "object" || t === null) return false;
+  const { taskId, status } = t as Partial<BackgroundTask>;
+  return typeof taskId === "string" && BACKGROUND_TASK_STATUSES.some((s) => s === status);
+}
+
 export function loadPersistedState(sessionId: string): AcpState | undefined {
   if (typeof window === "undefined") return undefined;
   try {
@@ -256,6 +263,9 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
       } else {
         // Merge over defaults so entries from an older bundle gain newly added fields.
         base = { ...emptyAcpState(), ...(state as AcpState) };
+        // An older bundle stored task ids rather than records; the daemon's snapshot refills them.
+        if (!Array.isArray(base.backgroundTasks) || !base.backgroundTasks.every(isTaskRecord))
+          base.backgroundTasks = [];
       }
     }
     // Unconfirmed rows outlive a missing or evicted transcript.
@@ -389,9 +399,8 @@ function subscribeAcpState(sessionId: string, cb: () => void): () => void {
 
 const EMPTY_ACTIVITY: ActivityRow[] = [];
 const EMPTY_BACKGROUND_AGENTS: BackgroundAgent[] = [];
-const EMPTY_BACKGROUND_TASKS: string[] = [];
+const EMPTY_BACKGROUND_TASKS: BackgroundTask[] = [];
 const EMPTY_SUBAGENTS: SubagentRecord[] = [];
-const EMPTY_BACKGROUND_SHELLS: BackgroundShell[] = [];
 const EMPTY_WORKFLOW_RUNS: Record<string, WorkflowRun> = {};
 const EMPTY_LIFECYCLE_RUNS: LifecycleRun[] = [];
 
@@ -412,7 +421,6 @@ const pickActivity = (s: AcpState) => s.activity;
 const pickBackgroundAgents = (s: AcpState) => s.backgroundAgents;
 const pickSubagents = (s: AcpState) => s.subagents;
 const pickBackgroundTasks = (s: AcpState) => s.backgroundTasks;
-const pickBackgroundShells = (s: AcpState) => s.backgroundShells;
 const pickWorkflowRuns = (s: AcpState) => s.workflowRuns;
 const pickLifecycleRuns = (s: AcpState) => s.lifecycleRuns;
 
@@ -428,12 +436,8 @@ export function useSubagents(sessionId: string | null): SubagentRecord[] {
   return useCachedField(sessionId, pickSubagents, EMPTY_SUBAGENTS);
 }
 
-export function useBackgroundTasks(sessionId: string | null): string[] {
+export function useBackgroundTasks(sessionId: string | null): BackgroundTask[] {
   return useCachedField(sessionId, pickBackgroundTasks, EMPTY_BACKGROUND_TASKS);
-}
-
-export function useBackgroundShells(sessionId: string | null): BackgroundShell[] {
-  return useCachedField(sessionId, pickBackgroundShells, EMPTY_BACKGROUND_SHELLS);
 }
 
 export function useWorkflowRuns(sessionId: string | null): Record<string, WorkflowRun> {

@@ -20,6 +20,7 @@ const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 use super::{AcpBroadcastFrame, AppState};
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
+use crate::daemon::RUNTIME_PROTOCOL_VERSION;
 
 /// Cadence at which the server emits an application-level Ping.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -30,6 +31,11 @@ const PONG_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// The app-level keepalive frame emitted on every ping tick.
 fn heartbeat_frame() -> String {
     r#"{"kind":"heartbeat"}"#.to_string()
+}
+
+/// First frame on every socket: the peer's acknowledgement of the protocol it speaks.
+fn protocol_frame() -> String {
+    serde_json::json!({ "kind": "protocol", "version": RUNTIME_PROTOCOL_VERSION }).to_string()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -53,6 +59,9 @@ pub struct AcpWsQuery {
     /// Web derives background-agent details from raw events, not control snapshots.
     #[serde(default)]
     pub projection: SnapshotProjection,
+    /// The runtime protocol version the client speaks; required from every client.
+    #[serde(default)]
+    pub protocol: Option<u16>,
 }
 
 /// Public route handler for the structured view WebSocket.
@@ -71,6 +80,14 @@ pub async fn acp_ws(
         crate::server::api::sessions::cityhall_block_non_structured(&state, &id).await
     {
         return resp;
+    }
+    if q.protocol != Some(RUNTIME_PROTOCOL_VERSION) {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ProtocolMismatch,
+            format!(
+                "Daemon speaks runtime protocol {RUNTIME_PROTOCOL_VERSION}; match aoe versions"
+            ),
+        );
     }
     // Logged at DEBUG so we can prove the route was reached even when the upgrade fails.
     let since = q.since.unwrap_or(0);
@@ -112,6 +129,14 @@ async fn handle(
     // SIGINT/SIGTERM/SIGHUP, instead of holding axum's graceful drain open until the
     // browser tab decides to disconnect.
     let shutdown = state.shutdown.clone();
+
+    if socket
+        .send(Message::Text(protocol_frame().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
 
     // Subscribe BEFORE the replay snapshot so events published in the window between
     // snapshot and live-loop entry land in `rx`.
@@ -1342,9 +1367,11 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/s-1?{query}"))
-            .await
-            .unwrap();
+        let (socket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/s-1?{query}&protocol={RUNTIME_PROTOCOL_VERSION}"
+        ))
+        .await
+        .unwrap();
         (socket, server)
     }
 
@@ -1377,6 +1404,20 @@ mod tests {
         })
         .await
         .expect("expected websocket frame")
+    }
+
+    #[tokio::test]
+    async fn every_socket_opens_with_the_protocol_hello() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        for projection in ["", "&projection=web"] {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let (mut socket, server) =
+                connect_test_socket_query(state, &format!("since=0{projection}")).await;
+            let first = next_text_frame(&mut socket).await;
+            assert_eq!(first["kind"], "protocol", "{projection}: {first}");
+            assert_eq!(first["version"], RUNTIME_PROTOCOL_VERSION);
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -1952,5 +1993,57 @@ mod tests {
             "bench_acp_stream frames={frames} bytes={bytes} micros={}",
             started.elapsed().as_micros()
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_requires_the_daemon_protocol_from_every_client() {
+        use tower::ServiceExt;
+        let current = RUNTIME_PROTOCOL_VERSION;
+        let cases = [
+            ("since=0&frames=0", false),
+            (&format!("since=0&protocol={}", current - 1), false),
+            (&format!("since=0&protocol={}", current + 1), false),
+            (&format!("since=0&protocol={current}"), true),
+            ("since=0&projection=web", false),
+            (
+                &format!("since=0&projection=web&protocol={}", current - 1),
+                false,
+            ),
+            (&format!("since=0&projection=web&protocol={current}"), true),
+        ];
+        for (query, upgrades) in cases {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let app = crate::server::test_support::build_router_for_test(state);
+            let mut req = axum::http::Request::builder()
+                .uri(format!("/sessions/s1/acp/ws?{query}"))
+                .header("host", "127.0.0.1")
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let on_upgrade = hyper::upgrade::on(&mut req);
+            req.extensions_mut().insert(on_upgrade);
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:5555".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let resp = app.oneshot(req).await.unwrap();
+            if upgrades {
+                assert_eq!(resp.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+            } else {
+                assert_eq!(
+                    resp.status(),
+                    axum::http::StatusCode::UPGRADE_REQUIRED,
+                    "{query}"
+                );
+                assert_eq!(
+                    resp.headers()
+                        .get(crate::daemon::ERROR_CODE_HEADER)
+                        .unwrap(),
+                    "protocol_mismatch"
+                );
+            }
+        }
     }
 }

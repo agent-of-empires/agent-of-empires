@@ -110,7 +110,9 @@ while True:
     const latched = await ctrl.getAttribute("aria-pressed");
     await expect(input).not.toBeFocused();
     expect(await page.evaluate(() => document.activeElement instanceof HTMLTextAreaElement)).toBe(false);
-    await page.getByRole("button", { name: "Message story-mobile-keys", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to story-mobile-keys" })
+      .click();
     await expect(input).toBeFocused();
     await page.keyboard.type("c");
     expect(await received()).toEqual(Buffer.from("\rc"));

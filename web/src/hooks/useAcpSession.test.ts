@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyAcpState } from "../lib/acpTypes";
 import { STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
 import { listServerQueue, reportAcpInteraction, type ServerQueuedPrompt } from "../lib/api";
+import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet } from "./acpSession/stateCache";
 import { ACP_DIAL_TIMEOUT_MS, ACP_MAX_RETRIES, ACP_WS_STALE_MS, acpRetryDelayMs } from "./acpSession/useAcpConnection";
@@ -105,6 +106,74 @@ describe("reconnect (#1130)", () => {
     await flushAsync();
     expect(sockets).toHaveLength(before + 1);
     expect(result.current.retryCount).toBe(0);
+  });
+
+  it("dials with the protocol version", async () => {
+    render("sess-protocol");
+    await flushAsync();
+    expect(new URL(lastSocket().url).searchParams.get("protocol")).toBe(String(RUNTIME_PROTOCOL_VERSION));
+  });
+
+  it.each([
+    ["an older hello", { kind: "protocol", version: RUNTIME_PROTOCOL_VERSION - 1 }],
+    ["a legacy snapshot first", { kind: "reduced_state", state: { background_tasks: ["legacy"] } }],
+  ])("refuses a peer that opens with %s", async (_name, first) => {
+    FakeWebSocket.closeFiresOnClose = true;
+    const { result } = render("sess-peer-mismatch");
+    await flushAsync();
+    lastSocket().openRaw();
+    lastSocket().message(first);
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+    expect(result.current.state.backgroundTasks ?? []).toEqual([]);
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+  });
+
+  it("refuses a peer whose first frame is not parseable", async () => {
+    FakeWebSocket.closeFiresOnClose = true;
+    const { result } = render("sess-peer-malformed");
+    await flushAsync();
+    lastSocket().openRaw();
+    act(() => {
+      lastSocket().onmessage?.({ data: "not json" } as MessageEvent);
+    });
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+    expect(result.current.state.backgroundTasks ?? []).toEqual([]);
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+  });
+
+  it.each([
+    ["123", 123],
+    ["a string", "x"],
+    ["null", null],
+    ["true", true],
+  ])("refuses a peer whose first frame is the JSON primitive %s", async (_name, first) => {
+    const { result } = render("sess-peer-primitive");
+    await flushAsync();
+    lastSocket().openRaw();
+    expect(() => lastSocket().message(first)).not.toThrow();
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+    lastSocket().message({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION });
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+  });
+
+  it("applies frames only after a matching hello", async () => {
+    const { result } = render("sess-peer-match");
+    await flushAsync();
+    lastSocket().openRaw();
+    expect(result.current.status).not.toBe("open");
+    lastSocket().message({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION });
+    expect(result.current.status).toBe("open");
+    lastSocket().message({
+      kind: "transcript_snapshot",
+      rows: [{ id: "r1", kind: "user_prompt", at: "t", text: "hi" }],
+    });
+    expect(result.current.state.activity).toMatchObject([{ id: "r1", text: "hi" }]);
   });
 
   it("dials anyway when the replay fetch hangs", async () => {
@@ -1086,6 +1155,8 @@ describe("server queue", () => {
     await flushAsync();
     expect(getLiveQueueCount(id)).toBeUndefined();
 
+    act(() => hook.result.current.manualReconnect());
+    await flushAsync();
     lastSocket().open();
     await flushAsync();
     expect(getLiveQueueCount(id)).toBe(2);

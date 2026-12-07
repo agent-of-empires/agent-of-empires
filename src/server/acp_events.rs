@@ -3682,6 +3682,8 @@ mod tests {
             (
                 Event::BackgroundTaskFinished {
                     task_id: "t".into(),
+                    status: None,
+                    exit_code: None,
                     ended_at: None,
                 },
                 Some(Background),
@@ -3971,6 +3973,8 @@ mod tests {
                     events.len() as u64 + 1,
                     &crate::acp::Event::BackgroundTaskFinished {
                         task_id: "task-1".into(),
+                        status: None,
+                        exit_code: None,
                         ended_at: None,
                     },
                 )
