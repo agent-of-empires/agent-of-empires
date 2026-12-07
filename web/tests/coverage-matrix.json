@@ -3392,12 +3392,20 @@
       "notes": "A resumed background sub-agent shows running or waiting with Stop, and a second finish shows its stop reason with the first report under earlier output. Foreground and never-resumed cards are unchanged."
     },
     {
-      "id": "acp.tool-group-chunking",
+      "id": "acp.tool-group-folding",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/acp/activityMessages.test.ts", "src/components/acp/ThreadMessages.test.tsx"],
       "components": ["web/src/components/acp/activityMessages.ts", "web/src/components/acp/ThreadMessages.tsx"],
-      "notes": "Long tool-call runs fold into groups of at most 10 whose ids anchor on each chunk's first child (#3477, #2802); a group card re-render does not re-parse an unchanged payload."
+      "notes": "Consecutive tool calls and thinking fold into one uncapped group whose id anchors on its first call (#3477, #2802); thinking keeps its position before, between and after the calls, and a todo-only stretch splits at each thought; a group card re-render does not re-parse an unchanged payload."
+    },
+    {
+      "id": "acp.tool-group-thinking",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/acp-tool-group-thinking.spec.ts", "tests/acp-structured-view.spec.ts"],
+      "components": ["web/src/components/acp/GroupToolCards.tsx"],
+      "notes": "A long stretch of calls with leading, middle and trailing thoughts renders one actions card holding every Thinking block in order, and an opened card keeps its place when a long run folds."
     },
     {
       "id": "session.stop-dialog-keyboard",
