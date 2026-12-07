@@ -33,11 +33,15 @@ function parseWebUrl(raw: string): URL | null {
   }
 }
 
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]", "::1"];
+
 export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const offline = useServerDown();
   const [phase, setPhase] = useState<"pending" | "submitting" | "rolled-back">("pending");
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
   const cardRef = useRef<HTMLDivElement>(null);
+  const opened = useRef(false);
+  const remote = !LOOPBACK_HOSTS.includes(window.location.hostname);
 
   const run = useCallback(
     async (resolution: ElicitationResolution, trigger: HTMLElement) => {
@@ -57,8 +61,12 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const open = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
       if (!url || stale) return;
-      // Synchronous from the click so popup blockers allow it.
-      window.open(url.href, "_blank", "noopener,noreferrer");
+      // Synchronous from the click so popup blockers allow it. Only the first click launches;
+      // a retry after a failed POST must not open another tab.
+      if (!opened.current) {
+        window.open(url.href, "_blank", "noopener,noreferrer");
+        opened.current = true;
+      }
       void run({ action: "open" }, e.currentTarget);
     },
     [url, stale, run],
@@ -85,6 +93,12 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           {url ? url.href : elicitation.url}
         </p>
         {url?.protocol === "http:" && <p className="text-xs text-status-warning">This link is not encrypted (http).</p>}
+        {remote && (
+          <p className="text-xs text-status-warning">
+            This opens in your browser here. If the agent runs on another machine, sign-in that returns to localhost may
+            not complete.
+          </p>
+        )}
         {!url && <p className="text-xs text-status-error-text">This link is not a valid http or https URL.</p>}
       </div>
 

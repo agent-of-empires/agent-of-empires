@@ -10,6 +10,7 @@ const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
 
 afterEach(() => {
   setServerDown(false);
+  vi.unstubAllGlobals();
   openSpy.mockClear();
   cleanup();
 });
@@ -123,6 +124,32 @@ describe("UrlElicitationCard", () => {
     await screen.findByText("Could not reach the server. Try again.");
     fireEvent.click(button("Open link"));
     await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
+  });
+
+  it("launches the link only once when Open is retried after a failed submit", async () => {
+    const onResolve = vi
+      .fn<(r: ElicitationResolution) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("down"))
+      .mockResolvedValue();
+    renderCard(URL_, onResolve);
+    fireEvent.click(button("Open link"));
+    await screen.findByText("Could not reach the server. Try again.");
+    fireEvent.click(button("Open link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
+    expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["dash.example.com", true],
+    ["192.168.1.20", true],
+    ["localhost", false],
+    ["127.0.0.1", false],
+    ["[::1]", false],
+    ["::1", false],
+  ])("remote-dashboard hint for hostname %s: %s", (hostname, shown) => {
+    vi.stubGlobal("location", { hostname });
+    renderCard();
+    expect(screen.queryByText(/If the agent runs on another machine/) !== null).toBe(shown);
   });
 
   describe("focus after a failed submit", () => {
