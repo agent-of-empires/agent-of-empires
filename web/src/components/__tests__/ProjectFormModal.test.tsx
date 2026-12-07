@@ -6,12 +6,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { ProjectFormModal } from "../ProjectFormModal";
 import type * as Api from "../../lib/api";
 import type { ProjectInfo } from "../../lib/types";
+import { agent } from "../session-wizard/__tests__/fixtures";
 
 vi.mock("../../lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof Api>()),
   createProject: vi.fn(),
   updateProject: vi.fn(),
   getSettingsSchema: vi.fn(),
+  fetchAgents: vi.fn(),
   fetchMachineSettings: vi.fn(),
   resolvePluginOptions: vi.fn(),
 }));
@@ -31,6 +33,7 @@ function Form({ saved = async () => {} }: { saved?: () => Promise<void> }) {
 }
 import {
   createProject,
+  fetchAgents,
   fetchMachineSettings,
   getSettingsSchema,
   resolvePluginOptions,
@@ -44,11 +47,17 @@ const mockUpdate = updateProject as ReturnType<typeof vi.fn>;
 const mockSchema = getSettingsSchema as ReturnType<typeof vi.fn>;
 const mockSettings = fetchMachineSettings as ReturnType<typeof vi.fn>;
 const mockResolve = resolvePluginOptions as ReturnType<typeof vi.fn>;
+const mockAgents = fetchAgents as ReturnType<typeof vi.fn>;
+
+const claude = agent("claude", { display_name: "Claude Code" });
+const codex = agent("codex", { display_name: "Codex" });
+const agentSelect = () => screen.getByRole("combobox", { name: "Default agent" }) as HTMLSelectElement;
 
 beforeEach(() => {
   mockSchema.mockResolvedValue([]);
   mockSettings.mockResolvedValue(null);
   mockResolve.mockResolvedValue([]);
+  mockAgents.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -196,6 +205,89 @@ describe("ProjectFormModal", () => {
 
     const smartRenameSelect = screen.getByText("Smart session rename").nextElementSibling as HTMLSelectElement;
     expect(smartRenameSelect.value).toBe("off");
+  });
+
+  describe("default agent", () => {
+    const editProject = (default_tool?: string) =>
+      render(
+        <ProjectFormModal
+          profile="served"
+          initial={{
+            name: "extra",
+            path: "/repo/extra",
+            scope: "global",
+            pinned: false,
+            overrides: default_tool ? { default_tool } : undefined,
+          }}
+          onClose={() => {}}
+          onSaved={() => {}}
+        />,
+      );
+
+    it.each([
+      ["an agent is picked", "codex", "codex"],
+      ["'Use profile default' is kept", "", undefined],
+    ])("creates with the right default_tool when %s", async (_case, pick, expected) => {
+      mockAgents.mockResolvedValue([claude, codex]);
+      mockCreate.mockResolvedValue({ ok: true });
+      render(<ProjectFormModal profile="served" onClose={() => {}} onSaved={() => {}} />);
+      await screen.findByRole("option", { name: "Codex" });
+      fireEvent.change(screen.getByPlaceholderText("/path/to/repo"), { target: { value: "/repo/extra" } });
+      fireEvent.change(agentSelect(), { target: { value: pick } });
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+      await waitFor(() => expect(mockCreate).toHaveBeenCalledOnce());
+      const overrides = mockCreate.mock.calls[0]![0].overrides;
+      expect(overrides.default_tool).toBe(expected);
+    });
+
+    it.each([
+      ["picking another agent", "codex", { overrides: expect.objectContaining({ default_tool: "codex" }) }],
+      ["picking 'Use profile default'", "", { overrides: expect.objectContaining({ default_tool: null }) }],
+      ["leaving it untouched", undefined, { default_base_branch: null }],
+    ])("patches the stored agent when %s", async (_case, pick, expected) => {
+      mockAgents.mockResolvedValue([claude, codex]);
+      mockUpdate.mockResolvedValue({ ok: true });
+      editProject("claude");
+      await screen.findByRole("option", { name: "Codex" });
+      expect(agentSelect().value).toBe("claude");
+      if (pick !== undefined) fireEvent.change(agentSelect(), { target: { value: pick } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(mockUpdate).toHaveBeenCalledOnce());
+      const body = mockUpdate.mock.calls[0]![2];
+      expect(body).toEqual(expect.objectContaining(expected));
+      if (pick === undefined) expect(body).not.toHaveProperty("overrides");
+    });
+
+    it("offers installed built-in and custom agents but not uninstalled built-ins", async () => {
+      mockAgents.mockResolvedValue([
+        claude,
+        agent("aider", { display_name: "Aider", installed: false }),
+        agent("mine", { display_name: "Mine", kind: "custom", installed: false }),
+      ]);
+      editProject();
+      await screen.findByRole("option", { name: "Mine" });
+      expect(screen.getAllByRole("option", { name: /Claude Code|Aider|Mine/ }).map((o) => o.textContent)).toEqual([
+        "Claude Code",
+        "Mine",
+      ]);
+      expect(screen.getByRole("option", { name: "Use profile default" })).toBeTruthy();
+    });
+
+    it.each([
+      ["the profile does not offer it", [claude], "legacy"],
+      ["the agent list fails to load", null, "claude"],
+    ])("keeps a stored agent as '(not available)' and saves other fields when %s", async (_case, agents, stored) => {
+      mockAgents.mockResolvedValue(agents);
+      mockUpdate.mockResolvedValue({ ok: true });
+      editProject(stored);
+      await screen.findByRole("option", { name: `${stored} (not available)` });
+      expect(agentSelect().value).toBe(stored);
+      fireEvent.change(baseField(), { target: { value: "release" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(mockUpdate).toHaveBeenCalledOnce());
+      const body = mockUpdate.mock.calls[0]![2];
+      expect(body).toEqual({ default_base_branch: "release" });
+    });
   });
 
   describe("per-project plugin settings", () => {
