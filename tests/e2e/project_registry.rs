@@ -74,6 +74,82 @@ fn test_project_registry_add_list_override_and_remove() {
     assert!(!h.run_cli_ok(&["project", "list"]).contains("plain-dir"));
 }
 
+#[test]
+#[parallel]
+fn project_default_tool_is_set_edited_refused_and_cleared_through_the_cli() {
+    let mut h = TuiTestHarness::new_in_tmp("project_default_tool");
+    h.stop_daemon_on_drop();
+    let parent = h.home_path().join("work");
+    init_git_repo(&parent.join("repo"));
+    init_git_repo(&parent.join("other"));
+    let repo = parent.join("repo");
+    let other = parent.join("other");
+    let default_tool_of = |name: &str| -> Option<String> {
+        let json: serde_json::Value =
+            serde_json::from_str(&h.run_cli_ok(&["project", "list", "--json"]))
+                .expect("JSON output");
+        json.as_array()
+            .expect("expected JSON array")
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("{name} not listed: {json}"))["default_tool"]
+            .as_str()
+            .map(str::to_string)
+    };
+
+    let added = h.run_cli_ok(&[
+        "project",
+        "add",
+        repo.to_str().unwrap(),
+        "--default-tool",
+        "claude",
+    ]);
+    assert!(added.contains("Default tool: claude"), "{added}");
+    let listed = h.run_cli_ok(&["project", "list"]);
+    assert!(listed.contains("default tool: claude"), "{listed}");
+    assert_eq!(default_tool_of("repo").as_deref(), Some("claude"));
+
+    let edited = h
+        .cli_command(&["project", "edit", "./repo", "--default-tool", "codex"])
+        .current_dir(&parent)
+        .output()
+        .expect("run aoe");
+    assert!(edited.status.success(), "{edited:?}");
+    let json: serde_json::Value =
+        serde_json::from_str(&h.run_cli_ok(&["project", "list", "--json"])).expect("JSON output");
+    let entry = &json.as_array().expect("expected JSON array")[0];
+    assert_eq!(entry["default_tool"], "codex");
+    assert_eq!(entry["name"], "repo");
+    assert_eq!(entry["scope"], "global");
+    assert!(h
+        .run_cli_ok(&["project", "list"])
+        .contains("default tool: codex"));
+
+    let stderr = h.run_cli_err(&["project", "edit", "repo", "--default-tool", "nope-agent"]);
+    assert!(
+        stderr.contains("Unknown tool: nope-agent") && stderr.contains("claude"),
+        "{stderr}"
+    );
+    assert_eq!(default_tool_of("repo").as_deref(), Some("codex"));
+
+    let stderr = h.run_cli_err(&[
+        "project",
+        "add",
+        other.to_str().unwrap(),
+        "--default-tool",
+        "nope-agent",
+    ]);
+    assert!(
+        stderr.contains("Unknown tool: nope-agent") && stderr.contains("claude"),
+        "{stderr}"
+    );
+    assert!(!h.run_cli_ok(&["project", "list"]).contains("other"));
+
+    h.run_cli_ok(&["project", "edit", "repo", "--clear-default-tool"]);
+    assert_eq!(default_tool_of("repo"), None);
+    assert!(!h.run_cli_ok(&["project", "list"]).contains("default tool"));
+}
+
 /// `aoe add --project` needs a worktree and a registered project name.
 #[test]
 #[parallel]
