@@ -47,6 +47,12 @@ function syncHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, label: stri
  */
 export function bindHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, label: string): () => void {
   if (!baselines.has(ta)) resetHiddenInput(ta);
+  // A rebind keeps the element's composition state. One that ended while unbound (a blur ends it) is over, so its
+  // reset runs now.
+  if (composing.has(ta) && document.activeElement !== ta) {
+    composing.delete(ta);
+    if (resetAfterComposition.delete(ta)) resetHiddenInput(ta);
+  }
   const sync = () => syncHiddenInput(ta, deliver, label);
   const onBeforeInput = (ev: InputEvent) => {
     switch (ev.inputType) {
@@ -93,8 +99,6 @@ export function bindHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, labe
   for (const [type, fn] of listeners) ta.addEventListener(type, fn);
   return () => {
     for (const [type, fn] of listeners) ta.removeEventListener(type, fn);
-    composing.delete(ta);
-    resetAfterComposition.delete(ta);
   };
 }
 
