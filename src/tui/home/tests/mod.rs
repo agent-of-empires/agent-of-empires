@@ -1,7 +1,7 @@
 //! Tests for HomeView
 
 use super::watchers::ConfigWatchKey;
-use super::{ConfigRefreshOrigin, HomeView, IntroAcpSave, PreviewSelection, ViewMode};
+use super::{ConfigRefreshOrigin, HomeView, PreviewSelection, ViewMode};
 use crate::session::test_support::{isolate_app_dir_at, AppDirGuard};
 use crate::session::{
     Group, GroupTree, Instance, Item, LifecycleOperation, LifecycleReservation, Status, Storage,
@@ -126,6 +126,14 @@ pub(super) async fn apply_published(view: &mut HomeView, state: &Arc<AppState>) 
     assert!(view.session_feed.receipt_applied(&snapshot.cursor));
 }
 
+/// Pins Enter to tmux attach, for tests of that path now that live mode is the default.
+pub(super) fn pin_tmux_attach() {
+    crate::session::config::update_config(|config| {
+        config.session.default_attach_mode = crate::session::AttachMode::Tmux;
+    })
+    .unwrap();
+}
+
 pub(super) fn payload_bytes(profile: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     fn bytes(path: &std::path::Path) -> Option<Vec<u8>> {
         match std::fs::read(path) {
@@ -236,6 +244,7 @@ mod stacked_divider_drag;
 mod stacked_single_seam;
 mod status_rows_menu;
 mod suggested_group;
+mod welcome_result;
 
 fn setup_test_home(temp: &TempDir) -> AppDirGuard {
     isolate_app_dir_at(temp.path())
@@ -898,69 +907,6 @@ fn setup_creation_test_env() -> CreationTestEnv {
         _guard,
         _temp: temp,
     }
-}
-
-/// A native agent chosen in the wizard reaches the new-session dialog too. Only
-/// the bundled agent used to survive, so a wizard choice of `claude` was dropped
-/// and the dialog opened on whatever the config defaulted to.
-#[test]
-#[serial]
-fn the_wizard_keeps_a_native_agent_for_the_new_session_dialog() {
-    let CreationTestEnv { mut view, .. } = setup_creation_test_env();
-    let outcome = |agent: &str| crate::tui::dialogs::IntroOutcome {
-        final_theme: None,
-        final_attach_mode: None,
-        telemetry_opt_in: None,
-        acp_default_agent: Some(agent.to_string()),
-        acp_gateway_credential: None,
-    };
-
-    let chosen = outcome("claude");
-    view.remember_first_session_agent(chosen.acp_default_agent.as_deref());
-    assert_eq!(view.first_session_agent.as_deref(), Some("claude"));
-
-    // A wizard skipped before the Structured page seeds nothing.
-    view.remember_first_session_agent(None);
-    assert_eq!(view.first_session_agent, None);
-}
-
-/// The first session waits for the wizard's ACP save. Admitted while that write
-/// is pending, it would submit no model override and resolve the defaults the
-/// write replaces, launching the bundled adapter on its direct provider.
-#[test]
-#[serial]
-fn the_first_session_waits_for_the_wizard_acp_save() {
-    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
-    let mut env = create_test_env_with_sessions(1);
-    let outcome = Arc::new(std::sync::Mutex::new(None));
-    env.view.intro_acp_save = Some(IntroAcpSave {
-        agent: bundle.to_string(),
-        outcome: Arc::clone(&outcome),
-    });
-
-    for open in [KeyCode::Char('n'), KeyCode::Char('N')] {
-        env.view.info_dialog = None;
-        env.view.handle_key(key(open), None);
-        assert!(env.view.new_dialog.is_none(), "{open:?} waits for the save");
-        assert!(env.view.info_dialog.is_some(), "{open:?} says why");
-        assert!(
-            env.view.first_session_agent.is_none(),
-            "nothing seeds before the save lands"
-        );
-    }
-
-    // The Daemon's answer seeds the agent, and the dialog then opens on it.
-    *outcome.lock().unwrap() = Some(Ok(()));
-    assert!(env.view.take_intro_acp_save());
-    env.view.info_dialog = None;
-    let tools = env.view.dialog_tools_with_bundle(true);
-    env.view.open_new_session_dialog_with(tools);
-    let dialog = env
-        .view
-        .new_dialog
-        .as_ref()
-        .expect("the dialog opens once the save settled");
-    assert_eq!(dialog.selected_tool(), bundle);
 }
 
 /// Base new-session data targeting the shared repo. Callers tweak the

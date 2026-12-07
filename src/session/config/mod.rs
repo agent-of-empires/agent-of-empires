@@ -849,7 +849,7 @@ pub struct AppStateConfig {
     /// first-run interactive tour. Stored server-side (rather than in
     /// per-browser localStorage) so a new browser or device does not
     /// re-show the tour. Distinct from `has_seen_welcome`, which gates
-    /// the native TUI intro.
+    /// the native TUI welcome.
     #[serde(default)]
     pub has_seen_web_tour: bool,
 
@@ -898,10 +898,8 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_split_terminal: Option<bool>,
 
-    /// True once the user has answered the telemetry opt-in prompt (in any
-    /// surface, either by enabling or declining). Gates the one-time
-    /// standalone consent popup shown to users who completed the walkthrough
-    /// before telemetry existed, so it appears once and never again.
+    /// True once the user has answered the telemetry opt-in on any surface, either
+    /// way. Gates the usage-counts line on Home.
     #[serde(default)]
     pub has_responded_to_telemetry: bool,
 
@@ -1802,10 +1800,9 @@ pub struct SessionConfig {
     pub live_send_leader: String,
 
     /// How the TUI activates an existing terminal-mode session when you press
-    /// Enter or double-click its row. `Tmux` (default) opens the tmux attach
-    /// view. `LiveSend` enters live-send mode, so the home list stays visible
-    /// and keystrokes go to the agent. Terminal/Tool views and acp sessions
-    /// ignore this setting.
+    /// Enter or double-click its row; Tab does the other. `LiveSend` (default)
+    /// keeps the home list visible and sends keystrokes to the agent. `Tmux`
+    /// opens the tmux attach view. Acp sessions ignore this setting.
     #[serde(default)]
     #[setting(
         label = "Open a Session with",
@@ -2226,14 +2223,11 @@ impl NoticePolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachMode {
-    /// Attach to the session's tmux pane (the historical behavior; the
-    /// user lands inside tmux with the agent running).
-    #[default]
+    /// Attach to the session's tmux pane; the user lands inside tmux.
     Tmux,
-    /// Enter live-send mode against the session's pane: the agent runs
-    /// in the background, the TUI stays on the home view, and
-    /// keystrokes pipe straight to the agent. Users who never want to
-    /// see a raw tmux session pick this.
+    /// Enter live-send mode against the session's pane: the TUI stays on the
+    /// home view and keystrokes pipe straight to the agent.
+    #[default]
     LiveSend,
 }
 

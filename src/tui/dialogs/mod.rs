@@ -21,7 +21,6 @@ mod delete_options;
 mod group_delete_options;
 mod hooks_install;
 mod info;
-mod intro;
 mod new_group;
 mod new_session;
 mod no_agents;
@@ -39,10 +38,10 @@ mod send_message;
 mod serve;
 mod skills_manager;
 mod snooze_duration;
-mod telemetry_consent;
 mod tips;
 mod tool_picker;
 mod update_confirm;
+mod welcome;
 mod worktree_name;
 
 pub use agent_question::AgentQuestionDialog;
@@ -60,7 +59,6 @@ pub use delete_options::{DeleteDialogConfig, DeleteOptions, UnifiedDeleteDialog}
 pub use group_delete_options::{GroupDeleteAction, GroupDeleteOptions, GroupDeleteOptionsDialog};
 pub use hooks_install::HooksInstallDialog;
 pub use info::InfoDialog;
-pub use intro::{IntroDialog, IntroOutcome};
 pub use new_group::{NewGroupData, NewGroupDialog};
 pub(crate) use new_session::project_picker_label;
 pub use new_session::{NewSessionData, NewSessionDialog, PromptOrigin};
@@ -82,10 +80,10 @@ pub use serve::{
 pub(crate) use serve::{DashboardStop, ServeJobs, ServeLaunchFailure};
 pub use skills_manager::SkillsManagerDialog;
 pub use snooze_duration::SnoozeDurationDialog;
-pub use telemetry_consent::TelemetryConsentDialog;
 pub use tips::{TipsDialog, TipsOutcome};
 pub use tool_picker::ToolPickerDialog;
 pub use update_confirm::UpdateConfirmDialog;
+pub use welcome::{Surface, WelcomeDialog};
 pub use worktree_name::{WorktreeNameData, WorktreeNameDialog};
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
