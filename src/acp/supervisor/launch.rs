@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
 
 use super::agents::{
-    apply_agent_command_override, log_wrapper_substitution, wrapper_substitution_for,
+    apply_agent_command_override, launch_keys, log_wrapper_substitution, wrapper_substitution_for,
 };
 use super::publish::collect_resumable_background_agent_launches;
 use super::{
@@ -18,6 +18,7 @@ use super::{
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ProxyFailurePolicy, SpawnConfig};
 use crate::acp::agent_policy::AgentPolicy;
+use crate::acp::agent_registry::SpawnSpec;
 use crate::acp::mcp_config::PluginCredentials;
 use crate::acp::runner_lifecycle::{
     AdmitError, InstallError, Lease, LifecycleTable, ProcessControl, RunnerIdentity,
@@ -498,14 +499,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         .map_err(|e| {
             SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}"))
         })?;
-        let (mut spec, spec_from_registry) = self
-            .resolve_agent_spec(&req.agent, &resolved_cfg.session, &policy)
-            .await?;
+        let registry = self.registry_snapshot().await;
+        let SpawnSpec {
+            mut spec,
+            from_registry: spec_from_registry,
+            proxy: registry_proxy,
+        } = self.resolve_agent_spec(&registry, &req.agent, &resolved_cfg.session, &policy)?;
         if let Some(ovr) = &req.agent_command_override {
             apply_agent_command_override(&req.agent, spec_from_registry, ovr, &mut spec)?;
         }
+        let proxy = req.proxy.clone().or(registry_proxy);
         let wrapper_substitution = wrapper_substitution_for(
-            &*self.registry.lock().await,
+            &registry,
             &req.tool,
             &req.agent,
             spec_from_registry,
@@ -545,10 +550,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let claude_store_pin = req.claude_store_pin.clone().filter(|_| {
             req.sandbox_info.is_none() && matches!(req.agent.as_str(), "claude" | "claude-code")
         });
-        let (target, native) = wrapper_substitution.as_ref().map_or(
-            (req.agent.as_str(), req.agent.as_str()),
-            |(wrapper, base)| (wrapper.as_str(), base.as_str()),
-        );
+        let (target, native) = launch_keys(&req.agent, &wrapper_substitution);
         let claude_config_dir =
             apply_claude_store_pin(&mut host_environment, claude_store_pin.as_ref()).or_else(
                 || {
@@ -577,7 +579,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             servers: mcp_servers,
             credentials: mcp_credentials,
         } = resolve_mcp_servers(
-            discovery_key(req.sandbox_info.is_some(), &req.agent, native),
+            McpAgent {
+                key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
+                adapter: native,
+            },
             &req.session_id,
             req.source_profile.clone(),
             McpPaths {
@@ -683,7 +688,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 seed_history_replay,
                 prior_conversation: req.prior_conversation,
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
-                proxy: req.proxy.clone(),
+                adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
+                proxy,
                 degraded: None,
                 wrapper_substitution,
                 generation,
@@ -1074,6 +1080,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 claude_home,
                 record.proxy.clone(),
                 record.degraded.is_some(),
+                record.adapter_compat.clone(),
             ),
         )
         .await;
@@ -1644,8 +1651,20 @@ impl ResolvedMcp {
     }
 }
 
+pub(super) struct McpAgent<'a> {
+    pub key: &'a str,
+    pub adapter: &'a str,
+}
+
+#[cfg(test)]
+impl<'a> McpAgent<'a> {
+    fn own(key: &'a str) -> Self {
+        Self { key, adapter: key }
+    }
+}
+
 pub(super) async fn resolve_mcp_servers(
-    agent_key: &str,
+    agent: McpAgent<'_>,
     session_id: &str,
     profile: Option<String>,
     paths: McpPaths,
@@ -1653,6 +1672,10 @@ pub(super) async fn resolve_mcp_servers(
     scope: McpSandboxScope<'_>,
     failure: &'static str,
 ) -> ResolvedMcp {
+    let McpAgent {
+        key: agent_key,
+        adapter,
+    } = agent;
     let McpHostEnv {
         session_env,
         native_config_override,
@@ -1738,7 +1761,7 @@ pub(super) async fn resolve_mcp_servers(
         crate::plugin::mcp_serve::session_plugin_entries(&ctx).await;
     // An agent that cannot expand credential references gets no plugin-served entries. They are
     // not injected at all, so none replaces a server the user configured under its key.
-    let expands_refs = crate::acp::agent_profiles::resolve(agent_key).expands_mcp_env_refs;
+    let expands_refs = crate::acp::agent_profiles::resolve(adapter).expands_mcp_env_refs;
     // The daemon's own server goes to the same agents, unless a server already holds its key.
     let key_taken = resolved
         .iter()
@@ -2552,6 +2575,66 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_registry_plugin_agent_launches_its_adapter_behind_its_proxy() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, _temp) = isolate_home();
+        crate::session::test_support::install_zeta_acp_plugin("");
+        let supervisor = Supervisor::new(VecSink::new());
+
+        let mut request = spawn_request("plugin-proxy");
+        request.agent = "zeta".into();
+        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(config.spec.command, "zeta");
+        let proxy = config.proxy.expect("the registry proxy is launched");
+        assert!(proxy.command.ends_with("aoe.zeta/bin/proxy"));
+        assert_eq!(proxy.failure_policy, ProxyFailurePolicy::NeutralBoot);
+
+        // A request's own proxy wins, and a built-in agent has none.
+        request.proxy = Some(proxy_spec(ProxyFailurePolicy::Refuse));
+        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(
+            config.proxy.unwrap().failure_policy,
+            ProxyFailurePolicy::Refuse
+        );
+        let (config, _) = supervisor
+            .spawn_config(&spawn_request("builtin"), 1)
+            .await
+            .unwrap();
+        assert!(config.proxy.is_none());
+    }
+
+    /// A supervisor built before a plugin changes still launches against the plugin as it is
+    /// now: an install is picked up and a revoked grant stops the agent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_supervisor_resolves_plugin_agents_as_of_each_launch() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, _temp) = isolate_home();
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("plugin-fresh");
+        request.agent = "zeta".into();
+        assert!(matches!(
+            supervisor.spawn_config(&request, 1).await,
+            Err(SupervisorError::UnknownAgent(_))
+        ));
+
+        crate::session::test_support::install_zeta_acp_plugin("");
+        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(config.proxy.is_some());
+
+        crate::session::update_config(|config| {
+            config.plugins.remove("aoe.zeta");
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        assert!(matches!(
+            supervisor.spawn_config(&request, 1).await,
+            Err(SupervisorError::UnknownAgent(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn first_launch_forwards_a_workspace_launch_repo_project_mcp_servers() {
         let (_home, temp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -3340,7 +3423,7 @@ time.sleep(60)
         let rewriter = RecordingRewriter::returning(vec![kept, readded]);
         let _slot = SlotGuard::install(rewriter.clone());
         let servers = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "daemon-test",
             None,
             McpPaths {
@@ -3410,7 +3493,7 @@ time.sleep(60)
         };
         let resolve = || {
             resolve_mcp_servers(
-                "claude",
+                McpAgent::own("claude"),
                 "no-hook",
                 None,
                 McpPaths {
@@ -3457,7 +3540,7 @@ time.sleep(60)
         .unwrap();
         let resolve = |sandbox_info, sandboxed: bool| {
             resolve_mcp_servers(
-                "claude",
+                McpAgent::own("claude"),
                 "hook-test",
                 None,
                 McpPaths {
@@ -3582,7 +3665,7 @@ time.sleep(60)
         let var = crate::plugin::mcp_serve::credential_var_name(&scoped);
         let resolve = |agent: &'static str| {
             resolve_mcp_servers(
-                agent,
+                McpAgent::own(agent),
                 "sess-a",
                 None,
                 test_paths(tmp.path()),
@@ -3649,7 +3732,7 @@ time.sleep(60)
         let _endpoint = EndpointGuard::install(endpoint);
 
         let out = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-p",
             None,
             test_paths(tmp.path()),
@@ -3763,7 +3846,7 @@ time.sleep(60)
             let _slot = SlotGuard::install(rewriter.clone());
             let out = {
                 resolve_mcp_servers(
-                    agent,
+                    McpAgent::own(agent),
                     "sess-c",
                     None,
                     test_paths(tmp.path()),
@@ -3833,6 +3916,42 @@ time.sleep(60)
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_custom_agent_takes_its_base_adapters_credential_reference_support() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
+        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+
+        let (_home, tmp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let (_secret, mut endpoint) = test_endpoint(tmp.path());
+        endpoint.mcp = true;
+        let _endpoint = EndpointGuard::install(endpoint);
+
+        for (base, expands) in [("claude", true), ("codex", false), ("claude-1", false)] {
+            let rewriter = ServingRewriter::new(vec![("acme.a", names(&["docs"]))], false);
+            let _slot = SlotGuard::install(rewriter.clone());
+            let out = resolve_mcp_servers(
+                McpAgent {
+                    key: "claude-1",
+                    adapter: base,
+                },
+                "sess-d",
+                None,
+                test_paths(tmp.path()),
+                McpHostEnv::default(),
+                McpSandboxScope::default(),
+                "failed",
+            )
+            .await;
+            let message = serde_json::to_string(&out.servers).unwrap();
+            assert_eq!(message.contains("acme_a__docs"), expands, "{base:?}");
+            assert_eq!(message.contains("\"aoe\""), expands, "{base:?}");
+            assert_eq!(rewriter.skipped().is_empty(), expands, "{base:?}");
+        }
+    }
+
     /// A plugin entry replacing configured servers wins and tells the user once per plugin,
     /// naming only the keys.
     #[tokio::test]
@@ -3868,7 +3987,7 @@ time.sleep(60)
         let _endpoint = EndpointGuard::install(endpoint);
 
         resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-n",
             None,
             test_paths(tmp.path()),
@@ -3915,7 +4034,7 @@ time.sleep(60)
         let sandbox = sandbox_info_for("url");
 
         let out = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-u",
             None,
             McpPaths {
@@ -4004,7 +4123,7 @@ time.sleep(60)
         let sandbox = sandbox_info_for("repoint");
 
         let out = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-d",
             None,
             McpPaths {
@@ -4046,7 +4165,7 @@ time.sleep(60)
         let sandbox = sandbox_info_for("reach");
         let resolve = |sandboxed: bool| {
             resolve_mcp_servers(
-                "claude",
+                McpAgent::own("claude"),
                 "sess-r",
                 None,
                 McpPaths {
@@ -4256,7 +4375,7 @@ time.sleep(60)
         let _slot = SlotGuard::install(rewriter);
 
         let out = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-prov",
             None,
             test_paths(tmp.path()),
@@ -4357,7 +4476,7 @@ time.sleep(60)
 
         for (agent, expands) in [("claude", true), ("opencode", false)] {
             let out = resolve_mcp_servers(
-                agent,
+                McpAgent::own(agent),
                 "sess-hs",
                 None,
                 test_paths(tmp.path()),
@@ -4459,7 +4578,7 @@ time.sleep(60)
             );
             let _slot = SlotGuard::install(rewriter);
             let out = resolve_mcp_servers(
-                agent,
+                McpAgent::own(agent),
                 "sess-t",
                 None,
                 test_paths(tmp.path()),
@@ -4550,7 +4669,7 @@ time.sleep(60)
         let _slot = SlotGuard::install(rewriter);
         for (agent, expands) in [("claude", true), ("opencode", false)] {
             let out = resolve_mcp_servers(
-                agent,
+                McpAgent::own(agent),
                 "sess-f",
                 None,
                 test_paths(tmp.path()),
@@ -4628,7 +4747,7 @@ time.sleep(60)
         let _slot = SlotGuard::install(rewriter);
 
         let servers = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "provenance-test",
             Some("work".into()),
             McpPaths {
@@ -5621,6 +5740,7 @@ time.sleep(60)
             failure_policy: policy,
             display_name: "Fake".into(),
             compat: Default::default(),
+            adapter: Default::default(),
         }
     }
 

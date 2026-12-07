@@ -45,11 +45,11 @@ use super::passphrase_session::{self, Credential, PassphraseSessionCache};
 use crate::acp::protocol::AcpBroadcastFrame;
 use crate::acp::state::AcpState;
 use crate::acp::transcript::{TranscriptDelta, TranscriptRow};
-use crate::daemon::DaemonEndpoint;
 use crate::daemon::{
     websocket::{self, NativeSocket},
     WsError,
 };
+use crate::daemon::{ApiErrorCode, DaemonEndpoint, RUNTIME_PROTOCOL_VERSION};
 
 /// One message off the structured view WebSocket.
 #[derive(Debug, Clone)]
@@ -75,6 +75,10 @@ pub enum WsMessage {
     /// Consumer should drop local reducer state and call
     /// `HttpClient::replay(since=last_seq)` to rehydrate.
     Lagged,
+    /// The reconnect cursor lies outside the retained history. The snapshots
+    /// that follow rebuild the view from the retained rows, so the consumer
+    /// must reset its cursor and rows before applying them.
+    CursorOutsideRetainedHistory,
     /// Connect (and reconnect) snapshot of the server-folded transcript
     /// rows. The consumer reconciles these into its row buffer by id, so an
     /// overlap with an initial `?view=rows` replay is idempotent.
@@ -175,27 +179,90 @@ pub async fn connect_with(
 ) -> Result<WsHandle, WsError> {
     let session_id = crate::daemon::transport::path_segment(session_id)?;
     let path = format!("/sessions/{session_id}/acp/ws");
-    let query = format!("since={since}&frames={}", u8::from(forward_frames));
-    match connect_session(endpoint, &path, &query).await? {
-        NativeSocket::Unix(stream) => Ok(start_reader(*stream)),
-        NativeSocket::Tcp(stream) => Ok(start_reader(*stream)),
+    let query = format!(
+        "since={since}&frames={}&protocol={RUNTIME_PROTOCOL_VERSION}",
+        u8::from(forward_frames)
+    );
+    match connect_session(endpoint, &path, &query).await {
+        Ok(NativeSocket::Unix(stream)) => start_reader(*stream).await,
+        Ok(NativeSocket::Tcp(stream)) => start_reader(*stream).await,
+        Err(WsError::Rejected {
+            code: Some(ApiErrorCode::ProtocolMismatch),
+            ..
+        }) => Err(WsError::ProtocolSkew {
+            expected: RUNTIME_PROTOCOL_VERSION,
+            actual: None,
+        }),
+        Err(error) => Err(error),
     }
 }
 
-fn start_reader<S>(stream: WebSocketStream<S>) -> WsHandle
+/// How long the upgraded peer has to send its protocol hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Read the peer's first data frame and require it to be the protocol hello for
+/// this build, so a mixed-version peer is refused before any state frame is parsed.
+async fn expect_protocol_hello<S>(stream: &mut WebSocketStream<S>) -> Result<(), WsError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    #[derive(serde::Deserialize)]
+    struct Hello {
+        kind: String,
+        version: u16,
+    }
+    let first = tokio::time::timeout(HELLO_TIMEOUT, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Text(text))) => return Ok(text),
+                Some(Ok(Message::Ping(payload))) => {
+                    let _ = stream.send(Message::Pong(payload)).await;
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return Err(WsError::UnexpectedClose(frame.map(|f| f.code)))
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    return Err(WsError::ProtocolSkew {
+                        expected: RUNTIME_PROTOCOL_VERSION,
+                        actual: None,
+                    })
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(WsError::from(error)),
+                None => return Err(WsError::UnexpectedClose(None)),
+            }
+        }
+    })
+    .await
+    .map_err(|_| WsError::UnexpectedClose(None))??;
+    let actual = serde_json::from_str::<Hello>(&first)
+        .ok()
+        .filter(|hello| hello.kind == "protocol")
+        .map(|hello| hello.version);
+    if actual == Some(RUNTIME_PROTOCOL_VERSION) {
+        return Ok(());
+    }
+    Err(WsError::ProtocolSkew {
+        expected: RUNTIME_PROTOCOL_VERSION,
+        actual,
+    })
+}
+
+async fn start_reader<S>(mut stream: WebSocketStream<S>) -> Result<WsHandle, WsError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    expect_protocol_hello(&mut stream).await?;
     let (frame_tx, frame_rx) = mpsc::channel(64);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _drop_guard = shutdown.clone().drop_guard();
     let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone()));
-    WsHandle {
+    Ok(WsHandle {
         rx: frame_rx,
         task,
         shutdown,
         _drop_guard,
-    }
+    })
 }
 
 /// Open the session stream, retrying once after a fresh passphrase login if a
@@ -358,6 +425,9 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
         let kind = kind.unwrap_or(serde_json::Value::Null);
         match kind.as_str() {
             Some("lagged") => return Ok(Some(WsMessage::Lagged)),
+            Some("cursor_outside_retained_history") => {
+                return Ok(Some(WsMessage::CursorOutsideRetainedHistory))
+            }
             // App-level keepalive (#2287).
             Some("heartbeat") => return Ok(None),
             // Server-folded transcript rows (Tier 4). The connect snapshot
@@ -413,38 +483,87 @@ mod tests {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
     }
 
-    #[tokio::test]
-    async fn websocket_auth_never_uses_url_credentials() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_hdr_async(
-                tcp,
-                |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-                    assert_eq!(
-                        request.uri().path_and_query().unwrap().as_str(),
-                        "/sessions/s%2F1%3Fx%23%25/acp/ws?since=42&frames=0"
-                    );
-                    assert_eq!(
-                        request.headers().get("authorization").unwrap(),
-                        format!("Bearer {}", "b".repeat(64)).as_str()
-                    );
-                    Ok(response)
-                },
-            )
-            .await
-            .unwrap();
-            let _ = ws.next().await;
-        });
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{address}"),
-            Some("b".repeat(64)),
-            Source::Env,
+    /// Serves the session upgrade route and sends `first_frame` right after
+    /// the upgrade; the counter records upgrades the client attempted. It
+    /// serves no other route, so a refusal can only come from that socket.
+    async fn mock_daemon(
+        first_frame: axum::extract::ws::Message,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::http::{HeaderMap, Uri};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upgrades = Arc::new(AtomicUsize::new(0));
+        let counter = upgrades.clone();
+        let router = axum::Router::new().route(
+            "/sessions/{id}/acp/ws",
+            axum::routing::get(move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
+                assert_eq!(
+                    uri.query(),
+                    Some(format!("since=42&frames=0&protocol={RUNTIME_PROTOCOL_VERSION}").as_str())
+                );
+                assert_eq!(
+                    headers.get("authorization").unwrap(),
+                    format!("Bearer {}", "b".repeat(64)).as_str()
+                );
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let _ = socket.send(first_frame).await;
+                        let _ = socket.recv().await;
+                    })
+                }
+            }),
         );
-        let handle = connect_with(&endpoint, "s/1?x#%", 42, false).await.unwrap();
-        handle.shutdown().await;
-        server.await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base, upgrades, server)
+    }
+
+    #[tokio::test]
+    async fn connect_requires_the_protocol_hello_on_the_upgraded_socket() {
+        use axum::extract::ws::Message as ServerMessage;
+        use std::sync::atomic::Ordering;
+
+        let hello = |version: u16| format!(r#"{{"kind":"protocol","version":{version}}}"#);
+        let text = |frame: String| ServerMessage::Text(frame.into());
+        let v4_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
+        for (first_frame, refused) in [
+            (text(hello(RUNTIME_PROTOCOL_VERSION)), None),
+            (
+                text(hello(RUNTIME_PROTOCOL_VERSION + 1)),
+                Some(Some(RUNTIME_PROTOCOL_VERSION + 1)),
+            ),
+            (
+                text(hello(RUNTIME_PROTOCOL_VERSION - 1)),
+                Some(Some(RUNTIME_PROTOCOL_VERSION - 1)),
+            ),
+            (text(v4_first_frame), Some(None)),
+            (
+                ServerMessage::Binary(hello(RUNTIME_PROTOCOL_VERSION).into_bytes().into()),
+                Some(None),
+            ),
+        ] {
+            let (base, upgrades, server) = mock_daemon(first_frame).await;
+            let endpoint = endpoint(&base, Some(&"b".repeat(64)));
+            let result = connect_with(&endpoint, "s/1?x#%", 42, false).await;
+            match refused {
+                None => result.unwrap().shutdown().await,
+                Some(actual) => assert!(matches!(
+                    result,
+                    Err(WsError::ProtocolSkew { expected, actual: got })
+                        if expected == RUNTIME_PROTOCOL_VERSION && got == actual
+                )),
+            }
+            assert_eq!(upgrades.load(Ordering::SeqCst), 1);
+            server.abort();
+        }
     }
 
     /// How each `{"kind":...}` frame the daemon can send must classify, and
@@ -466,6 +585,7 @@ mod tests {
     #[derive(Debug)]
     enum Expect {
         Lagged,
+        CursorLost,
         Ignored,
         ParseError,
     }
@@ -475,6 +595,15 @@ mod tests {
         let cases = [
             // Ring buffer evicted events; consumer must rehydrate.
             (r#"{"kind":"lagged"}"#, Expect::Lagged),
+            // Reconnect cursor outside the retained history; both shapes.
+            (
+                r#"{"kind":"cursor_outside_retained_history","since":20,"lowest_seq":5,"highest_seq":8}"#,
+                Expect::CursorLost,
+            ),
+            (
+                r#"{"kind":"cursor_outside_retained_history","since":20,"lowest_seq":null,"highest_seq":8}"#,
+                Expect::CursorLost,
+            ),
             // Keepalive: no consumer-visible state, must not wake the
             // consumer and must not read as a dropped socket.
             (r#"{"kind":"heartbeat"}"#, Expect::Ignored),
@@ -499,6 +628,10 @@ mod tests {
                 Expect::Lagged => assert!(
                     matches!(got, Ok(Some(WsMessage::Lagged))),
                     "{raw}: expected Lagged, got {got:?}"
+                ),
+                Expect::CursorLost => assert!(
+                    matches!(got, Ok(Some(WsMessage::CursorOutsideRetainedHistory))),
+                    "{raw}: expected CursorOutsideRetainedHistory, got {got:?}"
                 ),
                 Expect::Ignored => assert!(
                     matches!(got, Ok(None)),
@@ -560,6 +693,52 @@ mod tests {
             }
             other => panic!("expected transcript delta, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_text_reads_background_task_records_and_rejects_legacy_strings() {
+        let frame = |tasks: serde_json::Value| {
+            serde_json::json!({
+                "kind": "reduced_state",
+                "session_id": "s-1",
+                "seq": 7,
+                "state": {
+                    "session_id": "s-1",
+                    "agent": "claude",
+                    "model": null,
+                    "mode": "Default",
+                    "current_plan": null,
+                    "todos": [],
+                    "in_flight_tool": null,
+                    "pending_approvals": [],
+                    "thinking": null,
+                    "rate_limit": null,
+                    "turn_active": true,
+                    "last_seq": 7,
+                    "updated_at": "2026-08-16T00:00:00Z",
+                    "background_tasks": tasks,
+                },
+            })
+            .to_string()
+        };
+
+        let record = serde_json::json!([
+            {"task_id": "t-1", "command": "sleep 9", "status": "failed", "exit_code": 2},
+        ]);
+        match parse_text(&frame(record)) {
+            Ok(Some(WsMessage::ReducedState { state, .. })) => {
+                let task = &state.background_tasks[0];
+                assert_eq!(task.command, "sleep 9");
+                assert_eq!(task.status, crate::acp::state::BackgroundTaskStatus::Failed);
+                assert_eq!(task.exit_code, Some(2));
+            }
+            other => panic!("expected reduced state, got {other:?}"),
+        }
+
+        // A pre-record daemon sends task ids; the hello version check
+        // keeps such a daemon from reaching this parser.
+        let legacy = frame(serde_json::json!(["t-1"]));
+        assert!(matches!(parse_text(&legacy), Err(WsError::Parse)));
     }
 
     #[tokio::test]

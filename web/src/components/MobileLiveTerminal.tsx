@@ -12,7 +12,6 @@ import {
 } from "../lib/liveTermLines";
 import { cursorLineIndex, pointerPaneCell, unwrapPointer } from "../lib/liveMouse";
 import type { LiveFrame, LiveStats } from "../hooks/useLiveTerminal";
-import type { TypedLineEvent } from "../lib/typedLine";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useTerminalGestureBoundary } from "../hooks/useTerminalGestureBoundary";
@@ -105,11 +104,9 @@ export interface MobileLiveTerminalProps {
   /** Height a key row that comes and goes with the keyboard takes from the pane while shown; the grid adds it back,
    *  so showing or hiding the row never changes what tmux gets. */
   transientRowHeight?: number;
-  /** What the pane received from the keyboard, for the typing bar. */
-  onTyped?: (event: TypedLineEvent) => void;
   /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
   onProxyFocusChange?: (focused: boolean) => void;
-  /** Names where typing goes, since the typing bar shows the typed text instead while the keyboard is open. */
+  /** Names where typing goes, for a screen reader on the focused hidden input. */
   inputDescription?: string;
 }
 
@@ -164,7 +161,6 @@ export function MobileLiveTerminal({
   chatStyle,
   keyboardOpen,
   transientRowHeight = 0,
-  onTyped,
   onProxyFocusChange,
   inputDescription,
 }: MobileLiveTerminalProps) {
@@ -758,7 +754,6 @@ export function MobileLiveTerminal({
     onTabEscape,
     // A hardware keyboard never occludes, so it keeps focus for the next line.
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
-    onTyped,
     onProxyFocusChange,
   });
 
@@ -848,7 +843,8 @@ export function MobileLiveTerminal({
 
       {showScrollbar && (
         <ForwardScrollbar
-          disabled={selectionHeld}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={selectionHeld || !active}
           pageNotches={pageNotches}
           scrollNotches={forward.scrollNotches}
           cancelScroll={cancelTouchWheelQueue}
@@ -917,7 +913,6 @@ export function MobileLiveTerminal({
         onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
         onPaste={(e) => input.onPaste(e.nativeEvent)}
         onCompositionStart={() => input.onCompositionStart()}
-        onCompositionUpdate={(e) => input.onCompositionUpdate(e.nativeEvent)}
         onCompositionEnd={() => input.onCompositionEnd()}
       />
       {inputDescription && (

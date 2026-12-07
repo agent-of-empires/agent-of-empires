@@ -306,6 +306,20 @@
       ]
     },
     {
+      "id": "mobile.session-menu-cycle-mode",
+      "kind": "vitest",
+      "risk": "medium",
+      "notes": "Phone ⋯ Cycle mode: one Shift+Tab per tap to the open Session's agent terminal only, menu kept open, the mode line's mode as 'Now:' (the spoken text leaves out the Shift+Tab hint); after a sent tap at a shown mode 'Now: switching…', unannounced, until agent_mode changes (a return to the old mode stays completed; another Session shows its own mode) or 6 s pass, with list refetches at 1 s and 2.5 s; a repeated identical refusal blanks the live region and restores it 100 ms later, and a different note inside that gap wins; no line without agent_mode, also after a tap (no pending state), and 'current mode not shown' announced when it goes. A tap is never queued: while the socket is down, ownership is unknown or another window owns it, nothing is sent (also after reconnecting) and the item shows and announces why until a tap that sends or a Session change. Each detail is compared with the last one announced (A, B, A announces A); a tap's feedback never crosses to another Session's item.",
+      "specs": [
+        "src/lib/cycleMode.test.ts",
+        "src/components/__tests__/OverflowMenu.test.tsx",
+        "src/components/__tests__/LiveTerminalView.terminalKeys.test.tsx",
+        "src/hooks/useLiveTerminal.test.ts",
+        "src/hooks/useCycleModeTap.test.ts"
+      ],
+      "components": ["web/src/lib/cycleMode.ts", "web/src/lib/terminalKeys.ts", "web/src/hooks/useCycleModeTap.ts"]
+    },
+    {
       "id": "dashboard.summary-excludes-trash",
       "kind": "vitest",
       "risk": "medium",
@@ -527,6 +541,8 @@
         "tests/live-terminal-compose.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
         "src/components/__tests__/LiveTerminalView.compose.test.tsx",
+        "src/components/__tests__/LiveTerminalView.composeReconnect.test.tsx",
+        "src/hooks/useLiveTerminal.test.ts",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
         "src/components/__tests__/MobileTerminalToolbar.test.tsx",
         "src/components/__tests__/TerminalTypingBar.test.tsx",
@@ -547,11 +563,12 @@
         "web/src/components/settings/MobileKeysSettings.tsx",
         "web/src/components/TerminalSettings.tsx",
         "web/src/hooks/useHoldRepeat.ts",
+        "web/src/hooks/useLiveTerminal.ts",
         "web/src/lib/terminalToolbarKeys.ts",
         "web/src/lib/arrowJoystick.ts",
         "web/src/components/TerminalTypingBar.tsx"
       ],
-      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; the default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. A row stored before the default changed that still equals the old default follows the new one, once."
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; the default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold ends when its terminal is deselected and doesn't resume, and a right or middle button never holds. A row stored before the default changed that still equals the old default follows the new one, once."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -559,23 +576,30 @@
       "risk": "high",
       "specs": ["src/components/__tests__/ArrowJoystick.test.tsx"],
       "components": ["web/src/components/ArrowJoystick.tsx"],
-      "notes": "A held repeat stops on pad release, an off-pad pointerup or pointercancel, window blur, pagehide, a hidden page, and unmount. A fresh primary press of the same pointer type ends a gesture whose release was lost, including one reusing the lost pointer's ID, and the new drag moves from its own origin. A second finger, its release, or a primary pointer of another type leaves the held gesture repeating."
+      "notes": "A held repeat stops on pad release, an off-pad pointerup or pointercancel, window blur, pagehide, a hidden page, unmount, and the pad turning disabled, which LiveTerminalView does when the socket closes or the terminal is deselected; a disabled pad starts nothing. The pad captures the pointer, and a 10px move sends nothing where a 13px one sends the arrow. A fresh primary press of the same pointer type ends a gesture whose release was lost, including one reusing the lost pointer's ID, and the new drag moves from its own origin. A second finger, its release, or a primary pointer of another type leaves the held gesture repeating."
     },
     {
-      "id": "terminal.arrow-joystick-placement",
+      "id": "terminal.arrow-joystick-row",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/ArrowJoystick.test.tsx"],
-      "components": ["web/src/components/ArrowJoystick.tsx", "web/src/lib/arrowJoystick.ts"],
-      "notes": "A long-press inside the dead zone picks the pad up and sends no arrows while it moves; a drag past the dead zone first stays an arrow drag. Release, or a move cut short, snaps to the nearer side at the dropped height, held inside the terminal area and above the right corner's button, and stores that spot per device. A stored spot is read back, a broken one gives the default, and a shrinking terminal area re-places the pad without rewriting the spot."
+      "specs": [
+        "src/components/__tests__/ArrowJoystick.test.tsx",
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx"
+      ],
+      "components": [
+        "web/src/components/ArrowJoystick.tsx",
+        "web/src/components/TerminalTypingBar.tsx",
+        "web/src/components/LiveTerminalView.tsx"
+      ],
+      "notes": "The joystick is the bottom row's last control with the keyboard closed and open, and nothing floats over the terminal. Before the socket opens it keeps its slot with its arrow buttons disabled. The setting off removes the pad and the buttons together. The pad is hidden from assistive tech; a group of four buttons, Up, Down, Left and Right, each sends its arrow once, and sends nothing while disabled. A drag held on a terminal that goes inactive stops repeating."
     },
     {
-      "id": "terminal.arrow-joystick-placement-browser",
+      "id": "terminal.arrow-joystick-row-browser",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/live-terminal-compose.spec.ts"],
-      "components": ["web/src/components/ArrowJoystick.tsx"],
-      "notes": "On a touch phone viewport, a long-press and drag to the lower left lands the pad on the left edge, inside the terminal area and clear of the key bar and control strip, and a fresh load puts it back there."
+      "components": ["web/src/components/ArrowJoystick.tsx", "web/src/components/TerminalTypingBar.tsx"],
+      "notes": "On a touch phone viewport the 48px pad sits at the end of the bottom row, after Compose, on the row's centre line and inside the viewport. A touch drag that starts on it sends Arrow up while still on the pad, then Arrow left once it moves 90px left, off the pad. The arrow buttons take no space until Tab from Compose focuses Up; then they show as a cluster above the pad, each a 44px target and the topmost element at its centre even with Back to live showing in that corner, and Enter on Up sends one Arrow up."
     },
     {
       "id": "terminal.mobile-ctrl-consumption",
@@ -3389,12 +3413,20 @@
       "notes": "A resumed background sub-agent shows running or waiting with Stop, and a second finish shows its stop reason with the first report under earlier output. Foreground and never-resumed cards are unchanged."
     },
     {
-      "id": "acp.tool-group-chunking",
+      "id": "acp.tool-group-folding",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/acp/activityMessages.test.ts", "src/components/acp/ThreadMessages.test.tsx"],
       "components": ["web/src/components/acp/activityMessages.ts", "web/src/components/acp/ThreadMessages.tsx"],
-      "notes": "Long tool-call runs fold into groups of at most 10 whose ids anchor on each chunk's first child (#3477, #2802); a group card re-render does not re-parse an unchanged payload."
+      "notes": "Consecutive tool calls and thinking fold into one uncapped group whose id anchors on its first call (#3477, #2802); thinking keeps its position before, between and after the calls, and a todo-only stretch splits at each thought; a group card re-render does not re-parse an unchanged payload."
+    },
+    {
+      "id": "acp.tool-group-thinking",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/acp-tool-group-thinking.spec.ts", "tests/acp-structured-view.spec.ts"],
+      "components": ["web/src/components/acp/GroupToolCards.tsx"],
+      "notes": "A long stretch of calls with leading, middle and trailing thoughts renders one actions card holding every Thinking block in order, and an opened card keeps its place when a long run folds."
     },
     {
       "id": "session.stop-dialog-keyboard",
@@ -3605,6 +3637,14 @@
         "web/src/components/acp/AcpRuntime.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ]
+    },
+    {
+      "id": "acp.cursor-recovery",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/hooks/acpSession/replay.test.ts", "src/hooks/useAcpSession.test.ts"],
+      "components": ["web/src/hooks/acpSession/replay.ts", "web/src/hooks/acpSession/useAcpConnection.ts"],
+      "notes": "A replay cursor outside the daemon's retained history, reported by REST lost or the cursor_outside_retained_history socket frame, resets state, reloads the tail once and adopts the daemon head. An overlap start below the window retries from the real cursor first."
     },
     {
       "id": "acp.clear-fold-remount",
@@ -3926,7 +3966,7 @@
       "id": "acp.background-agents",
       "kind": "vitest",
       "risk": "medium",
-      "notes": "The Background pane: shells and sub-agents filtered by kind and grouped Running and Recent, a child's detail built from the same rows as its thread card, and Claude Workflow runs grouped by run and phase. A Workflow call stays a workflow card when a permission start retitles it, and reads \"Preparing workflow script\" until the call returns. A `_meta.aoe` workflow run lists as a progress row (label, count, bar) above shells and agents.",
+      "notes": "The Background pane: shells and sub-agents filtered by kind and grouped Running and Recent by task status (a workflow's task is not listed as a shell), a child's detail built from the same rows as its thread card, and Claude Workflow runs grouped by run and phase. A Workflow call stays a workflow card when a permission start retitles it, and reads \"Preparing workflow script\" until the call returns. A `_meta.aoe` workflow run lists as a progress row (label, count, bar) above shells and agents.",
       "specs": [
         "src/components/acp/__tests__/BackgroundAgentsPanel.test.tsx",
         "src/lib/acpTypes.reducer.test.ts",
@@ -4431,7 +4471,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts"
       ],
-      "notes": "Web negotiates projection=web on initial and reconnect sockets, omitting only the duplicate reduced_state.background_agents field without an unchanged marker. Default and explicit full snapshots preserve native busy state. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. The hook reconnects from the last lifecycle seq with an empty raw replay and an agent-free Web snapshot, preserving the existing agent details. Rust query, projection and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
+      "notes": "Web sends protocol=<runtime version> and projection=web on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. The projection omits only the duplicate reduced_state.background_agents field without an unchanged marker. Default and explicit full snapshots preserve native busy state. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. The hook reconnects from the last lifecycle seq with an empty raw replay and an agent-free Web snapshot, preserving the existing agent details. Rust query, projection and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
     },
     {
       "id": "acp.drafts",
@@ -6478,6 +6518,7 @@
         "web/src/components/setup/ui.tsx",
         "web/src/components/setup/steps/ThemeTelemetryStep.tsx",
         "web/src/components/setup/steps/AgentsStep.tsx",
+        "web/src/components/setup/steps/FirstSessionStep.tsx",
         "web/src/hooks/useSetupStatus.ts",
         "web/src/hooks/useThemeMutation.ts",
         "web/src/lib/setup.ts",
@@ -6875,18 +6916,14 @@
         "tests/mobile-keyboard.spec.ts",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
         "src/components/__tests__/TerminalTypingBar.test.tsx",
-        "src/components/live-terminal/useTerminalInput.test.ts",
-        "src/lib/__tests__/typedLine.test.ts",
         "src/lib/__tests__/secretPrompt.test.ts"
       ],
       "components": [
         "web/src/components/TerminalTypingBar.tsx",
         "web/src/components/LiveTerminalView.tsx",
-        "web/src/components/live-terminal/useTerminalInput.ts",
-        "web/src/lib/typedLine.ts",
         "web/src/lib/secretPrompt.ts"
       ],
-      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It and the key row are there, disabled, before the socket opens, so tmux's first size leaves room for both. While the keyboard is up the bar shows the line typed so far, which Enter, a special key, closing the keyboard or another window taking control clears. At a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, it shows that typing is hidden, keeps nothing typed, and the hidden inputs drop it when the prompt ends; a typed line that itself ends in 'password:' isn't taken for a prompt. With no key row below it (an empty key list), the bar keeps the row's gap above the screen edge plus the home-indicator inset. A Compose button beside it opens the compose sheet (see terminal.compose-and-keys). #6433, #6470, #6446."
+      "notes": "On a phone, the bottom row's 48px Type in terminal button (Reply in terminal while the Agent waits, with no highlight) opens the keyboard inside the tap, and keys go straight into the agent's own prompt; nothing in the row mirrors them. While the keyboard is up the button steps aside for 'Typing in terminal' and a Hide keyboard button. It never opens the keyboard by itself. It and the key row are there, disabled, before the socket opens, so tmux's first size leaves room for both. A Compose button beside it opens the compose sheet (see terminal.compose-and-keys); it isn't offered at a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, judged from the frame alone, so a command echoed at the cursor that ends like a prompt ('echo password:') hides it too until the line changes. The hidden inputs drop what was typed when a prompt starts or ends. An arrow joystick, when given, goes last in the row. With no key row below it (an empty key list), the row keeps the key row's gap above the screen edge plus the home-indicator inset. #6433, #6470, #6446, #6561."
     },
     {
       "id": "terminal.key-bar-visibility",

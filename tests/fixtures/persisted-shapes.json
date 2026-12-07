@@ -1,5 +1,5 @@
 {
-  "current_version": 75,
+  "current_version": 76,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -32,6 +32,7 @@
       ],
       "setup_deferred": "boolean",
       "setup_finished": "boolean",
+      "setup_project_path": "string",
       "setup_skipped_steps": [
         "string"
       ],
@@ -1404,6 +1405,11 @@
       "yolo_mode": "boolean"
     },
     "WorkerRecord": {
+      "adapter_compat": {
+        "expected_agent_name": "string",
+        "min_version": "string",
+        "steering_min_version": "string"
+      },
       "additional_dirs": [
         "string"
       ],
@@ -1446,6 +1452,11 @@
         "string"
       ],
       "proxy": {
+        "adapter": {
+          "expected_agent_name": "string",
+          "min_version": "string",
+          "steering_min_version": "string"
+        },
         "args": [
           "string"
         ],
@@ -1454,7 +1465,7 @@
           "agent_names": [
             "string"
           ],
-          "version_req": "string"
+          "min_version": "string"
         },
         "display_name": "string",
         "failure_policy": "string",

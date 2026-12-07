@@ -42,7 +42,7 @@ it("a successful probe with nothing installed says so", async () => {
   expect(await screen.findByText(/No container runtime found/)).toBeTruthy();
 });
 
-it("shows the sandbox settings without their config keys", async () => {
+it("shows the sandbox settings as a label and control, keeping the passphrase lock", async () => {
   server.use(
     http.get("*/api/setup/runtimes", () =>
       HttpResponse.json([{ kind: "docker", installed: true, running: true, start_command: "x" }]),
@@ -59,7 +59,7 @@ it("shows the sandbox settings without their config keys", async () => {
   ];
   render(<SandboxStep schema={schema} values={{}} onSaveField={async () => true} />);
   expect(await screen.findByRole("switch", { name: "Run new Sessions in a sandbox" })).toBeTruthy();
-  expect(screen.getByText("Each Session's Agent runs inside its own container.")).toBeTruthy();
+  expect(screen.queryByText("Each Session's Agent runs inside its own container.")).toBeNull();
   expect(screen.getByRole("img", { name: "Asks for the passphrase" })).toBeTruthy();
   expect(screen.queryByText("sandbox.enabled_by_default")).toBeNull();
   expect(screen.queryByRole("button", { name: "Copy config key" })).toBeNull();

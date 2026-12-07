@@ -117,6 +117,19 @@ only still-open tools once. Turn endings discard orphaned output; metadata
 alone does not reopen completed or elicited tools. After broadcast lag, both
 projections rebuild from retained history before processing queued frames.
 
+A non-zero `since` outside the retained window makes the daemon send one
+`cursor_outside_retained_history` frame (`since`, `lowest_seq`,
+`highest_seq`) before `reduced_state`; the snapshot is rebuilt from retained
+rows.
+When a replay ends incomplete, the frame has `lowest_seq: null` and
+`highest_seq` is the last forwarded seq, which can be below the session
+head. Clients treat both shapes the same: reset and resync.
+The native client resets its cursor and transcript, then applies the rebuilt
+snapshot. The web client ignores `highest_seq`: it drops its cursor, reloads
+the tail once over HTTP and resumes from the head that reload returns. It holds
+the rebuilt snapshot as a fallback used only if the tail reload fails, and
+queues live updates until the tail commits.
+
 Trash inspection orders unfinished snapshots by their first content event rather
 than tool start order. Replacement snapshots keep that order. Turn endings move
 orphan snapshots into read-only history without inventing stopped rows or feeding
@@ -237,7 +250,7 @@ Claude-family provider changes restart the worker, preserve conversation and rea
 
 ## Agent profiles
 
-A profile holds capability gates, the card-classifier alias map, MCP prefixes, special-title patterns and the memory path regex. `resolve_for` in `src/acp/agent_profiles.rs` takes it from the `[agent_integrations.profile]` declaration of the plugin that wins the tool (see Agent profile in `docs/plugin-api.md`; only a reserved-namespace plugin such as `aoe.claude` can supply the profile of a replaceable bundled fallback key (`claude`, `omp`), and no plugin can for other built-in keys; a user custom agent with the same name shadows the plugin tool and its profile), else from the core table in that file. Each session row sends it to clients as the versioned `agent_profile` object (`AgentProfileWire`, `v`); the web client reads it from the row and keeps no per-agent table. A plugin profile sets the presentation fields; one it omits takes a neutral default, not the core entry's value. The host-owned fields always come from the core profile for the agent id (what the daemon executes; neutral for an id with no core entry), under the session's configured reset alias: clear and compact aliases, driven reset, the YOLO mode id, the legacy mode fallback and the fullscreen probe. The one-shot banner patterns, `native_config_agent` and `expands_mcp_env_refs` stay daemon-only and come only from the core table. It changes only the payload clients receive. Prompt execution (reset aliases, queue batching), reviewed status and approval-mode classification (`classify_mode`) read the core profile for the agent id, until the resolved ACP implementation (#5319) supplies provenance. Changing its shape needs a `WIRE_VERSION` bump.
+A profile holds capability gates, the card-classifier alias map, MCP prefixes, special-title patterns, the memory path regex and the free-text options (`free_text_options`). `resolve_for` in `src/acp/agent_profiles.rs` takes it from the `[agent_integrations.profile]` declaration of the plugin that wins the tool (see Agent profile in `docs/plugin-api.md`; only a reserved-namespace plugin such as `aoe.claude` can supply the profile of a replaceable bundled fallback key (`claude`, `omp`), and no plugin can for other built-in keys; a user custom agent with the same name shadows the plugin tool and its profile), else from the core table in that file. Each session row sends it to clients as the versioned `agent_profile` object (`AgentProfileWire`, `v`); the web client reads it from the row and keeps no per-agent table. A plugin profile sets the presentation fields; one it omits takes a neutral default, not the core entry's value. The host-owned fields always come from the core profile for the agent id (what the daemon executes; neutral for an id with no core entry), under the session's configured reset alias: clear and compact aliases, driven reset, the YOLO mode id, the legacy mode fallback and the fullscreen probe. The one-shot banner patterns, `native_config_agent` and `expands_mcp_env_refs` stay daemon-only and come only from the core table. It changes only the payload clients receive. Prompt execution (reset aliases, queue batching), reviewed status and approval-mode classification (`classify_mode`) read the core profile for the agent id, until the resolved ACP implementation (#5319) supplies provenance. Changing its shape needs a `WIRE_VERSION` bump. An added field doesn't, since the wire reads a missing field as its default.
 
 Profiles are conservative: an unverified tool surface is omitted rather than guessed, so the generic tool card is the fallback. Mode-picker sources resolve in order: a `category:"mode"` config option, then the ACP `SessionModeState` channel, then, for claude-family agents only, the built-in taxonomy. Subagent indentation needs the adapter to emit `_meta.<namespace>.parentToolUseId` on child tool calls; for a profile that supports subagents the link comes from the delegation `session_message` instead (see Subagent sessions). An off-protocol subagent that streams no children (opencode's `task`) is classified by `ToolCall.raw_name` through the profile's `subagent_tool_names`, not by the mutable title an update overwrites. To diagnose a tool rendering as a generic card, compare the tool-start frame's `tool.kind` / `tool.name` against the profile; the alias map only fires when `kind` is `"other"`.
 

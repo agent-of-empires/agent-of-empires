@@ -510,6 +510,9 @@ async fn apply_ws_message(
             // One incremental row change folded from a live event.
             state.transcript.apply_transcript_delta(seq, *delta);
         }
+        Ok(WsMessage::CursorOutsideRetainedHistory) => {
+            state.transcript.reset_for_resync();
+        }
         Ok(WsMessage::Lagged) => {
             // The daemon evicted events we never saw. It repairs its control
             // fold at the source, but the row buffer still needs rebuilding and

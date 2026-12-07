@@ -379,7 +379,7 @@ impl TipsDialog {
             return;
         }
         // Slide a window so the cursor stays visible when the list is taller
-        // than the area (mirrors the intro theme picker).
+        // than the area.
         let visible = area.height as usize;
         let total = rows.len();
         let start = if total <= visible || self.cursor < visible / 2 {

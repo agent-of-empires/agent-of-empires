@@ -10,7 +10,7 @@ import {
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
-  type BackgroundShell,
+  type BackgroundTask,
 } from "../../lib/acpTypes";
 import { PENDING_DONE_KEY_PREFIX, PENDING_KEY_PREFIX, STORAGE_KEY_PREFIX } from "../../lib/acpStateStorage";
 import {
@@ -22,7 +22,7 @@ import {
   loadPersistedState,
   persistState,
   useBackgroundAgents,
-  useBackgroundShells,
+  useBackgroundTasks,
 } from "./stateCache";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
@@ -46,6 +46,31 @@ describe("loadPersistedState", () => {
     expect(loadPersistedState("legacy")).toMatchObject({
       [field]: (emptyAcpState() as unknown as Record<string, unknown>)[field],
     });
+  });
+
+  it("drops background task ids an older bundle stored", () => {
+    writeEntry("ids", { ...emptyAcpState(), backgroundTasks: ["t-1"] });
+    expect(loadPersistedState("ids")?.backgroundTasks).toEqual([]);
+  });
+
+  it("resets background tasks that are not valid records and keeps valid ones", () => {
+    const valid = {
+      taskId: "t-1",
+      command: "sleep",
+      status: "running",
+      exitCode: null,
+      startedAt: null,
+      endedAt: null,
+    };
+    for (const [id, tasks, expected] of [
+      ["null", [null], []],
+      ["status", [{ ...valid, status: "bogus" }], []],
+      ["taskId", [{ ...valid, taskId: 1 }], []],
+      ["valid", [valid], [valid]],
+    ] as const) {
+      writeEntry(`bt-${id}`, { ...emptyAcpState(), backgroundTasks: tasks });
+      expect(loadPersistedState(`bt-${id}`)?.backgroundTasks).toEqual(expected);
+    }
   });
 
   it("preserves stored values", () => {
@@ -535,15 +560,15 @@ describe("useBackgroundAgents", () => {
   });
 });
 
-describe("useBackgroundShells", () => {
+describe("useBackgroundTasks", () => {
   it("follows cache writes for its session without a socket", () => {
-    const { result, unmount } = renderHook(() => useBackgroundShells("sess-sh"));
+    const { result, unmount } = renderHook(() => useBackgroundTasks("sess-sh"));
     expect(result.current).toEqual([]);
-    const shells: BackgroundShell[] = [
-      { taskId: "t1", command: "sleep 9", startedAt: null, endedAt: null, finished: false },
+    const tasks: BackgroundTask[] = [
+      { taskId: "t1", command: "sleep 9", status: "running", exitCode: null, startedAt: null, endedAt: null },
     ];
-    act(() => cacheSet("sess-sh", { ...emptyAcpState(), backgroundShells: shells }));
-    expect(result.current).toBe(shells);
+    act(() => cacheSet("sess-sh", { ...emptyAcpState(), backgroundTasks: tasks }));
+    expect(result.current).toBe(tasks);
     unmount();
     clearAcpCache("sess-sh");
   });

@@ -169,11 +169,9 @@ impl HomeView {
             pending_hooks_install_data: None,
             volume_ignores_glob_dialog: None,
             pending_volume_ignores_glob_data: None,
-            intro_dialog: None,
-            pending_intro_theme: None,
+            welcome_dialog: None,
+            browser_handoff: None,
             no_agents_dialog: None,
-            first_session_agent: None,
-            intro_acp_save: None,
             changelog_dialog: None,
             info_dialog: None,
             pending_indeterminate_resolution: None,
@@ -202,7 +200,8 @@ impl HomeView {
             dashboard_launch: None,
             dashboard_stop: None,
             update_confirm_dialog: None,
-            telemetry_consent_dialog: None,
+            telemetry_ask: false,
+            telemetry_ask_targets: Vec::new(),
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
@@ -495,6 +494,7 @@ impl HomeView {
     /// Refresh read-only presentation metadata, retaining the last acknowledged canonical projection.
     pub fn reload(&mut self) {
         self.refresh_shortcut_bar_tip();
+        self.drop_telemetry_ask_if_answered();
         self.reload_storage_only();
     }
 

@@ -17,6 +17,15 @@ pub struct SpecialTitlesWire {
     pub workflow_names: Vec<String>,
 }
 
+/// Choices that ask for typed text, matched on the client's frame: picking one with Enter opens a
+/// phone's keyboard.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FreeTextOptionsWire {
+    /// The marker drawn before the highlighted option.
+    pub selected: String,
+    pub labels: Vec<String>,
+}
+
 /// The client-facing agent profile, sent on each session as `agent_profile`.
 /// The fullscreen probe declaration, lifecycle and one-shot banner patterns are not part of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -46,6 +55,7 @@ pub struct AgentProfileWire {
     /// The regex comes from a plugin, so clients bound the path they run it over.
     pub memory_path_bounded: bool,
     pub mobile_monitor_only: bool,
+    pub free_text_options: Option<FreeTextOptionsWire>,
     /// Result of the profile's fullscreen probe, evaluated by the daemon.
     pub fullscreen: bool,
 }
@@ -74,6 +84,7 @@ impl Default for AgentProfileWire {
             memory_path_regex: Default::default(),
             memory_path_bounded: Default::default(),
             mobile_monitor_only: Default::default(),
+            free_text_options: Default::default(),
             fullscreen: Default::default(),
         }
     }
@@ -1570,7 +1581,8 @@ pub struct SessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,
     /// Machine-readable `initial_prompt_error` cause when one applies:
-    /// `agent_folder_not_trusted`, `agent_bypass_not_accepted` or `input_line_busy`.
+    /// `agent_folder_not_trusted`, `agent_bypass_not_accepted`, `input_line_busy`
+    /// or `agent_blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error_code: Option<String>,
     pub branch: Option<String>,

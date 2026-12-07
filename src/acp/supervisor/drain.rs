@@ -9,12 +9,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use super::agents::log_wrapper_substitution;
+use super::agents::{launch_keys, log_wrapper_substitution};
 use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
     await_resume_to_completion, before_session_env, discovery_key, neutral_boot_fallback,
     overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
-    resolve_mcp_servers, McpHostEnv, McpPaths, McpSandboxScope,
+    resolve_mcp_servers, McpAgent, McpHostEnv, McpPaths, McpSandboxScope,
 };
 use super::teardown::{settle_sweeping_if_owed, tear_down_runner, wait_for_exit};
 use super::{
@@ -1108,10 +1108,7 @@ impl<S: BroadcastSink> Drain<S> {
             ),
         }
 
-        let (target, native) = config.wrapper_substitution.as_ref().map_or(
-            (config.agent_key.as_str(), config.agent_key.as_str()),
-            |(wrapper, base)| (wrapper.as_str(), base.as_str()),
-        );
+        let (target, native) = launch_keys(&config.agent_key, &config.wrapper_substitution);
         let mut claude_config_dir = None;
         if config.sandbox_info.is_none() {
             let mut host_environment = config.base_host_environment.clone();
@@ -1159,7 +1156,10 @@ impl<S: BroadcastSink> Drain<S> {
         }
 
         let resolved_mcp = resolve_mcp_servers(
-            discovery_key(config.sandbox_info.is_some(), &config.agent_key, native),
+            McpAgent {
+                key: discovery_key(config.sandbox_info.is_some(), &config.agent_key, native),
+                adapter: native,
+            },
             session_id,
             config.source_profile.clone(),
             McpPaths {
@@ -3625,6 +3625,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -3923,6 +3924,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -4226,6 +4228,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -4475,6 +4478,7 @@ mod tests {
             failure_policy: policy,
             display_name: "Fake".into(),
             compat: Default::default(),
+            adapter: Default::default(),
         });
         save_attested_test_record(id, 4343, 0);
         let lease = sup

@@ -84,8 +84,9 @@ mod v070_favorite_to_pin;
 mod v071_mcp_section;
 mod v072_default_instructions_sent;
 mod v073_suggestion_dismissal_trigger;
-mod v074_auto_start_in_flight;
-mod v075_auto_start_attribution;
+mod v074_live_attach_default;
+mod v075_auto_start_in_flight;
+mod v076_auto_start_attribution;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -126,7 +127,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 75;
+const CURRENT_VERSION: u32 = 76;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -370,11 +371,12 @@ const MIGRATIONS: &[Migration] = &[
         "suggestion_dismissal_trigger",
         v073_suggestion_dismissal_trigger::run,
     ),
-    (74, "auto_start_in_flight", v074_auto_start_in_flight::run),
+    (74, "live_attach_default", v074_live_attach_default::run),
+    (75, "auto_start_in_flight", v075_auto_start_in_flight::run),
     (
-        75,
+        76,
         "auto_start_attribution",
-        v075_auto_start_attribution::run,
+        v076_auto_start_attribution::run,
     ),
 ];
 

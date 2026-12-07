@@ -115,6 +115,18 @@ describe("MobileTerminalToolbar keys", () => {
     expect(new Set(sendData.mock.calls.map(([d]) => d))).toEqual(new Set(["\x7f"]));
   });
 
+  it("a right or middle button hold repeats nothing", () => {
+    vi.useFakeTimers();
+    const { sendData } = renderToolbar({ keys: ["backspace"] });
+    const back = screen.getByLabelText("Backspace");
+    for (const button of [1, 2]) {
+      fireEvent.pointerDown(back, { button });
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + 2 * HOLD_REPEAT_INTERVAL_MS));
+      fireEvent.pointerUp(back, { button });
+    }
+    expect(sendData).not.toHaveBeenCalled();
+  });
+
   it("sends nothing when the browser cancels the touch", () => {
     vi.useFakeTimers();
     const { sendData } = renderToolbar({ keys: ["page-up"] });

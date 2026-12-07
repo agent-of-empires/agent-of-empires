@@ -404,6 +404,28 @@ impl Instance {
         })
     }
 
+    /// Lowercased screen text that says the agent is blocking input on its own
+    /// dialog, whatever its input box shows.
+    ///
+    /// Scoped like [`Self::ready_markers`]: only the program a declaration
+    /// actually owns takes its markers, so a custom wrapper, command override,
+    /// stored command or ambiguous claim declares nothing and the host's own
+    /// blocker rules decide. A built-in agent declares none here either; its
+    /// dialogs stay in the host's own blocker rules.
+    pub(crate) fn blocked_markers(&self) -> Vec<String> {
+        self.declared_agent()
+            .and_then(|agent| {
+                agent.contribution().launch.as_ref().map(|launch| {
+                    launch
+                        .blocked_markers
+                        .iter()
+                        .map(|marker| marker.to_lowercase())
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
     /// Whether the row launches the agent's own program: nothing stored, the
     /// built-in binary, or the command its declaration names. A wrapper or an
     /// override is something else, so automatic input cannot expect the agent's
@@ -1299,6 +1321,7 @@ replies = true
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

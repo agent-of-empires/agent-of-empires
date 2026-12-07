@@ -164,6 +164,12 @@ export function useLiveTerminal(
       if (disposed) return;
       disposeInflater();
       ownerKnownRef.current = false;
+      // A replaced socket's onclose returns early, so its ownership must not outlive it here.
+      setState((prev) =>
+        prev.ownerKnown || prev.isOwner || prev.ownerKind !== null
+          ? { ...prev, isOwner: false, ownerKnown: false, ownerKind: null }
+          : prev,
+      );
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const url = wsPath.startsWith("/")
         ? `${proto}//${location.host}${wsPath}`
@@ -425,6 +431,27 @@ export function useLiveTerminal(
     [sendInput],
   );
 
+  /** Sends only to a confirmed owner over an open socket and never queues, for input that mustn't replay later. */
+  const sendNow = useCallback(
+    (message: Uint8Array<ArrayBuffer> | string): boolean => {
+      const ws = wsRef.current;
+      if (readOnlyRef.current || !ownerKnownRef.current || !read().isOwner || ws?.readyState !== WebSocket.OPEN)
+        return false;
+      ws.send(message);
+      return true;
+    },
+    [read],
+  );
+
+  /** Like `sendPaste`, but never queued (`sendNow`). */
+  const submitPaste = useCallback(
+    (text: string, submit: boolean) => sendNow(encodeControl({ type: "paste", text, submit })),
+    [sendNow],
+  );
+
+  /** Like `sendData`, but never queued (`sendNow`): a key whose effect stacks, such as a mode-cycling Shift+Tab. */
+  const sendKeysNow = useCallback((data: string) => sendNow(new TextEncoder().encode(data)), [sendNow]);
+
   // The Daemon resizes the pane to this socket's last reported grid when it grants a claim.
   const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Set while a claim waits for that report; sendResize runs it.
@@ -552,6 +579,8 @@ export function useLiveTerminal(
     state,
     sendData,
     sendPaste,
+    submitPaste,
+    sendKeysNow,
     forwardWheel,
     forwardButton,
     sendResize,

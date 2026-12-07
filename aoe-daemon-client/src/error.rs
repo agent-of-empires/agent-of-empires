@@ -31,6 +31,8 @@ pub enum ApiErrorCode {
     ProfileMismatch,
     PendingTargetGone,
     TlsRequired,
+    /// A native client did not name the Daemon's runtime protocol version.
+    ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
     ManagedResumeRefused(ManagedResumeCause),
@@ -67,6 +69,8 @@ pub enum ApiErrorCode {
     WorktreeEditConflict,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// The terminal agent is showing a dialog of its own instead of accepting input.
+    AgentBlocked,
     SessionArchived,
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
@@ -123,6 +127,7 @@ impl ApiErrorCode {
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
             Self::PurgeFailed => "purge_failed",
             Self::TlsRequired => "tls_required",
+            Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
@@ -151,6 +156,7 @@ impl ApiErrorCode {
             Self::WorktreeNameUnchanged => "worktree_name_unchanged",
             Self::WorktreeEditConflict => "worktree_edit_failed",
             Self::InputLineBusy => "input_line_busy",
+            Self::AgentBlocked => "agent_blocked",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
@@ -211,6 +217,7 @@ impl ApiErrorCode {
             | Self::WorktreeTied
             | Self::WorktreeEditConflict
             | Self::InputLineBusy
+            | Self::AgentBlocked
             | Self::SessionArchived
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
@@ -229,7 +236,7 @@ impl ApiErrorCode {
             Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
-            Self::TlsRequired => StatusCode::UPGRADE_REQUIRED,
+            Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
@@ -304,6 +311,7 @@ impl ApiErrorCode {
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"tls_required" => Self::TlsRequired,
+            b"protocol_mismatch" => Self::ProtocolMismatch,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
             b"create_outcome_unknown" => Self::CreateOutcomeUnknown,
             b"pin_selection_refused" => Self::PinSelectionRefused,
@@ -336,6 +344,7 @@ impl ApiErrorCode {
             b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
             b"worktree_edit_failed" => Self::WorktreeEditConflict,
             b"input_line_busy" => Self::InputLineBusy,
+            b"agent_blocked" => Self::AgentBlocked,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
@@ -964,6 +973,7 @@ mod tests {
             SandboxMigrationFailed,
             PurgeFailed,
             TlsRequired,
+            ProtocolMismatch,
             RuntimeEpochMismatch,
             ResumeFailed,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
@@ -986,6 +996,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            AgentBlocked,
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
