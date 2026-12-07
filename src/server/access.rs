@@ -452,6 +452,9 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/push/subscribe"),
     ("POST", "/api/push/unsubscribe"),
     ("POST", "/api/push/test"),
+    // Approval / question buttons from a notification; the signed token is scoped
+    // to one structured request.
+    ("POST", "/api/push/action"),
     ("POST", "/api/login"),
     ("POST", "/api/login/elevate"),
     ("POST", "/api/login/passkey/start"),

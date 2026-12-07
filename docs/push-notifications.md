@@ -8,6 +8,8 @@ Three status events, each independently toggleable in Settings and overridable p
 
 Two more, **approval** and **question** ([AskUserQuestion](structured-view/controls.md#questions-askuserquestion)), fire immediately and bypass the suppression rules below: with the dashboard or TUI foregrounded you still get an in-app toast, plus the browser chime described in [Sound effects](sounds.md).
 
+On browsers that support notification actions, an approval also offers **Allow** and **Deny** buttons, and a one-question single-select form offers up to two answers. Pressing one resolves the request on the daemon without opening the dashboard. Destructive approvals and approvals whose options are answers only open the session, so a lock-screen tap cannot bypass the long-press guard or pick an answer implicitly.
+
 Status notifications are suppressed while you are already looking at aoe: a focused dashboard tab shows an in-app toast instead of an OS notification (on that device; Safari and iPhone always get the OS notification, because WebKit revokes a subscription whose pushes show nothing). A tab [showing one session](guides/web/dashboard.md#showing-one-session) only does this for its own session: notifications about other sessions still reach the OS, and tapping one never takes that tab away from its session. Keyboard, paste, or mouse input in a TUI suppresses pushes for 30 seconds across every device. An unattended TUI does not silence your phone, and background polling does not count as foregrounded. An approval or question answered on another device stays in Notification Center on an iPhone or in Safari, since retracting it would be a push that shows nothing; other browsers retract it.
 
 ## A stable HTTPS origin first
@@ -34,6 +36,7 @@ Operators can disable push server-wide with `web.notifications_enabled = false` 
 
 - **"Enable notifications" does nothing on iPhone**: open the app from the Home Screen, not Safari.
 - **Test says delivered but nothing appears**: check Focus modes, Do Not Disturb, and the app's notification allowances in iOS Settings.
+- **No Allow/Deny buttons on a notification**: the browser does not support notification actions (iOS ignores them), the approval is destructive, or its options are answers rather than allow/deny. Tap to open the session instead.
 - **"Notifications stopped on this device" banner**: the device asked for notifications but the browser dropped its subscription, it is bound to an old server key (for example after `push.vapid.json` was deleted), or the push service refused the last send. Tap **Re-enable**. If notifications are blocked, the banner says where to allow them instead.
 - **"Disabled by the server"**: ask the operator about `web.notifications_enabled`.
 - **Notifications stop after a while**: token rotation drops stale subscriptions. Opening the dashboard with the current token re-registers the device automatically; with `--remote` the token rotates every four hours.

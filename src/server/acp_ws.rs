@@ -650,10 +650,11 @@ pub fn publish(state: &AppState, frame: AcpBroadcastFrame) {
 pub async fn trigger_approval_push(
     state: &AppState,
     session_id: &str,
-    approval_title: &str,
-    destructive: bool,
+    approval: &crate::acp::approvals::Approval,
     seq: u64,
 ) {
+    let approval_title = &approval.tool_call.name;
+    let destructive = approval.destructive;
     let badge = if destructive {
         "DESTRUCTIVE"
     } else {
@@ -666,6 +667,7 @@ pub async fn trigger_approval_push(
         approval_title.to_string()
     };
     let tag = approval_tag(session_id);
+    let actions = approval_actions(state, session_id, approval);
     send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
         kind: "notify",
         title: title.clone(),
@@ -674,8 +676,87 @@ pub async fn trigger_approval_push(
         tag: tag.clone(),
         session_id: session_id.to_string(),
         seq,
+        actions: actions.clone(),
     })
     .await;
+}
+
+/// Inline Allow/Deny buttons for an approval. Destructive approvals and answer
+/// lists keep only tap-to-open: a lock-screen tap must not bypass the long-press
+/// guard or pick one of the agent's answers implicitly.
+fn approval_actions(
+    state: &AppState,
+    session_id: &str,
+    approval: &crate::acp::approvals::Approval,
+) -> Vec<super::push::PushAction> {
+    use super::push::{ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use crate::acp::approvals::ApprovalOptionKind;
+    use crate::acp::protocol::ApprovalDecisionWire;
+    if approval.destructive || approval.choice {
+        return Vec::new();
+    }
+    let Some(push) = state.push.as_ref() else {
+        return Vec::new();
+    };
+    let exp = crate::time::Timestamp::now().as_unix_secs() + ACTION_TOKEN_TTL_SECS;
+    let token = |decision, option_id| {
+        push.sign_action(&ActionPayload::Approval {
+            session: session_id.to_string(),
+            nonce: approval.nonce.0.clone(),
+            decision,
+            option_id,
+            exp,
+        })
+    };
+    let mut actions = Vec::new();
+    let mut push_action = |action: &str, title: String, decision, option_id| {
+        if let Some(token) = token(decision, option_id) {
+            actions.push(PushAction {
+                action: action.to_string(),
+                title,
+                token,
+            });
+        }
+    };
+    if approval.options.is_empty() {
+        push_action(
+            "allow",
+            "Allow".to_string(),
+            ApprovalDecisionWire::Allow,
+            None,
+        );
+        push_action("deny", "Deny".to_string(), ApprovalDecisionWire::Deny, None);
+        return actions;
+    }
+    if let Some(option) = approval.options.iter().find(|o| {
+        matches!(
+            o.kind,
+            ApprovalOptionKind::AllowOnce | ApprovalOptionKind::AllowAlways
+        )
+    }) {
+        let title = option.name.clone();
+        push_action(
+            "allow",
+            title,
+            ApprovalDecisionWire::Allow,
+            Some(option.option_id.clone()),
+        );
+    }
+    if let Some(option) = approval.options.iter().find(|o| {
+        matches!(
+            o.kind,
+            ApprovalOptionKind::RejectOnce | ApprovalOptionKind::RejectAlways
+        )
+    }) {
+        let title = option.name.clone();
+        push_action(
+            "deny",
+            title,
+            ApprovalDecisionWire::Deny,
+            Some(option.option_id.clone()),
+        );
+    }
+    actions
 }
 
 /// Retract a previously shown approval notification on every device once the approval is
@@ -707,10 +788,16 @@ fn question_tag(session_id: &str) -> String {
 /// Push-notification trigger for "agent asked you a question." Called by the worker
 /// supervisor when it observes an `ElicitationRequested` (`AskUserQuestion`) structured
 /// view event.
-pub async fn trigger_question_push(state: &AppState, session_id: &str, question: &str, seq: u64) {
+pub async fn trigger_question_push(
+    state: &AppState,
+    session_id: &str,
+    elicitation: &crate::acp::elicitations::Elicitation,
+    seq: u64,
+) {
     let title = format!("{} has a question", session_id);
-    let body = push_body_snippet(question);
+    let body = push_body_snippet(&elicitation.message);
     let tag = question_tag(session_id);
+    let actions = question_actions(state, session_id, elicitation);
     send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
         kind: "notify",
         title: title.clone(),
@@ -719,8 +806,63 @@ pub async fn trigger_question_push(state: &AppState, session_id: &str, question:
         tag: tag.clone(),
         session_id: session_id.to_string(),
         seq,
+        actions: actions.clone(),
     })
     .await;
+}
+
+/// Inline answer buttons for a one-question, single-select form. A form with several
+/// fields, free text, or more than two options opens the dashboard instead.
+fn question_actions(
+    state: &AppState,
+    session_id: &str,
+    elicitation: &crate::acp::elicitations::Elicitation,
+) -> Vec<super::push::PushAction> {
+    use super::push::{ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use crate::acp::elicitations::ElicitationFieldKind;
+    let Some(question) = elicitation.questions.first() else {
+        return Vec::new();
+    };
+    if elicitation.questions.len() != 1
+        || question.kind != ElicitationFieldKind::SingleSelect
+        || question.options.is_empty()
+        || question.options.len() > 2
+    {
+        return Vec::new();
+    }
+    let Some(push) = state.push.as_ref() else {
+        return Vec::new();
+    };
+    let exp = crate::time::Timestamp::now().as_unix_secs() + ACTION_TOKEN_TTL_SECS;
+    question
+        .options
+        .iter()
+        .enumerate()
+        .filter_map(|(index, option)| {
+            let token = push.sign_action(&ActionPayload::Answer {
+                session: session_id.to_string(),
+                nonce: elicitation.nonce.0.clone(),
+                field: question.field_key.clone(),
+                value: option.value.clone(),
+                exp,
+            })?;
+            Some(PushAction {
+                action: format!("answer-{index}"),
+                title: action_title(&option.label),
+                token,
+            })
+        })
+        .collect()
+}
+
+/// Notification action labels are one short line on a lock screen.
+fn action_title(label: &str) -> String {
+    const MAX: usize = 32;
+    if label.chars().count() > MAX {
+        format!("{}…", label.chars().take(MAX).collect::<String>())
+    } else {
+        label.to_string()
+    }
 }
 
 /// Retract a previously shown question notification once the question is answered.
@@ -748,6 +890,8 @@ struct AcpNotifyPayload {
     tag: String,
     session_id: String,
     seq: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<super::push::PushAction>,
 }
 
 /// Payload telling the service worker to retract a shown ACP attention notification once
@@ -1839,6 +1983,7 @@ mod tests {
             tag: question_tag("s1"),
             session_id: "s1".into(),
             seq: 3,
+            actions: Vec::new(),
         })
         .unwrap();
         assert_eq!(notify["kind"], "notify");

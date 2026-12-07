@@ -11,6 +11,7 @@
 //! ownership, rotate-invalidation) are documented in
 //! `docs/plans/web-push-notifications.md`.
 
+use crate::acp::protocol::ApprovalDecisionWire;
 use crate::session::Status;
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -489,7 +490,79 @@ pub struct PushState {
 /// public URL so providers that do care have somewhere real to reach.
 pub const VAPID_SUBJECT: &str = "https://github.com/agent-of-empires/agent-of-empires";
 
+/// A response button a notification offers, so it can be handled without opening the
+/// dashboard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushAction {
+    /// Stable identifier the service worker reports back (`allow`, `deny`, `answer`).
+    pub action: String,
+    pub title: String,
+    /// Signed capability for this one approval or answer.
+    pub token: String,
+}
+
+/// Long enough to outlive the push's 24h TTL, short enough to bound a leaked token.
+pub const ACTION_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// What a notification action resolves. Signed into the token so the service worker
+/// cannot pick a different session, nonce, decision or answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionPayload {
+    Approval {
+        session: String,
+        nonce: String,
+        decision: ApprovalDecisionWire,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+        exp: i64,
+    },
+    Answer {
+        session: String,
+        nonce: String,
+        field: String,
+        value: String,
+        exp: i64,
+    },
+}
+
+impl ActionPayload {
+    pub fn session(&self) -> &str {
+        match self {
+            Self::Approval { session, .. } | Self::Answer { session, .. } => session,
+        }
+    }
+}
+
 impl PushState {
+    /// Mint a token for one inline response. The VAPID private key signs it with a
+    /// domain tag, so a token is useless outside this endpoint.
+    pub fn sign_action(&self, payload: &ActionPayload) -> Option<String> {
+        let bytes = serde_json::to_vec(payload).ok()?;
+        let encoded = base64_url_encode(&bytes);
+        Some(format!(
+            "{encoded}.{}",
+            action_signature(&self.vapid.private_pem, &encoded)
+        ))
+    }
+
+    /// The payload of a token this daemon minted, if it is unexpired and untampered.
+    pub fn verify_action(&self, token: &str) -> Option<ActionPayload> {
+        let (encoded, signature) = token.split_once('.')?;
+        if !crate::server::auth::constant_time_eq(
+            &action_signature(&self.vapid.private_pem, encoded),
+            signature,
+        ) {
+            return None;
+        }
+        let payload: ActionPayload =
+            serde_json::from_slice(&base64_url_decode(encoded).ok()?).ok()?;
+        let exp = match &payload {
+            ActionPayload::Approval { exp, .. } | ActionPayload::Answer { exp, .. } => *exp,
+        };
+        (exp >= Timestamp::now().as_unix_secs()).then_some(payload)
+    }
+
     pub fn init(app_dir: &Path) -> anyhow::Result<Self> {
         let vapid = VapidKeypair::load_or_generate(&app_dir.join("push.vapid.json"))?;
         let store = SubscriptionStore::load_or_empty(app_dir.join("push.subscriptions.json"));
@@ -503,6 +576,20 @@ impl PushState {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+fn action_signature(private_pem: &str, encoded: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(private_pem.as_bytes())
+        .expect("HMAC-SHA256 accepts any key length");
+    mac.update(b"aoe-push-action-v1.");
+    mac.update(encoded.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 pub fn base64_url_encode(bytes: &[u8]) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -1253,6 +1340,13 @@ pub struct EndpointBody {
     pub endpoint: String,
 }
 
+/// Body accepted by POST /api/push/action: the signed capability carried by one
+/// notification button.
+#[derive(Deserialize)]
+pub struct ActionBody {
+    pub token: String,
+}
+
 #[derive(Serialize)]
 pub struct TestResult {
     pub delivered: u32,
@@ -1542,6 +1636,84 @@ pub async fn test(
     }))
 }
 
+/// POST /api/push/action
+/// Resolves one approval or question answer from a notification button. The token is
+/// the credential: it is signed by this daemon and names exactly one pending nonce.
+pub async fn action(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<ActionBody>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Ok(Json(body)) = body else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(push) = state.push.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if state.read_only {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(payload) = push.verify_action(&body.token) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let session = payload.session().to_string();
+    let outcome = match payload {
+        ActionPayload::Approval {
+            nonce,
+            decision,
+            option_id,
+            ..
+        } => {
+            state
+                .acp_supervisor
+                .resolve_permission(
+                    &session,
+                    crate::acp::approvals::Nonce(nonce),
+                    decision.into(),
+                    option_id,
+                )
+                .await
+        }
+        ActionPayload::Answer {
+            nonce,
+            field,
+            value,
+            ..
+        } => {
+            let answers = std::collections::BTreeMap::from([(
+                field,
+                crate::acp::elicitations::AnswerValue::Text(value),
+            )]);
+            state
+                .acp_supervisor
+                .resolve_elicitation(
+                    &session,
+                    crate::acp::approvals::Nonce(nonce),
+                    crate::acp::elicitations::ElicitationResolution::Accept { answers },
+                )
+                .await
+        }
+    };
+    match outcome {
+        Ok(()) => {
+            tracing::info!(target: "push.action", session = %session, "notification action resolved");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(crate::acp::supervisor::SupervisorError::Acp(
+            crate::acp::acp_client::AcpError::UnknownNonce,
+        )) => (
+            StatusCode::NOT_FOUND,
+            crate::daemon::ApiErrorCode::PendingTargetGone.header(),
+            "request is no longer pending",
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(target: "push.action", session = %session, error = %error, "notification action failed");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
+}
+
 /// Test-only: how many "errored" pushes `changes` send when the consumer ticks after each one,
 /// every tick past both the dwell and the cooldown.
 #[cfg(test)]
@@ -1580,6 +1752,45 @@ fn agent_display_name(instance: &crate::session::Instance) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    fn push_state() -> (tempfile::TempDir, PushState) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PushState::init(dir.path()).unwrap();
+        (dir, state)
+    }
+
+    #[test]
+    fn action_tokens_round_trip_and_reject_tampering_or_expiry() {
+        let (_dir, state) = push_state();
+        let exp = Timestamp::now().as_unix_secs() + 60;
+        let approval = ActionPayload::Approval {
+            session: "s-1".into(),
+            nonce: "n-1".into(),
+            decision: ApprovalDecisionWire::Allow,
+            option_id: Some("opt".into()),
+            exp,
+        };
+        let token = state.sign_action(&approval).unwrap();
+        assert_eq!(state.verify_action(&token), Some(approval));
+
+        let mut tampered = token.clone();
+        tampered.replace_range(
+            token.len() - 1..,
+            if token.ends_with('a') { "b" } else { "a" },
+        );
+        assert_eq!(state.verify_action(&tampered), None);
+
+        let expired = state
+            .sign_action(&ActionPayload::Answer {
+                session: "s-1".into(),
+                nonce: "n-2".into(),
+                field: "question_0".into(),
+                value: "Yes".into(),
+                exp: Timestamp::now().as_unix_secs() - 1,
+            })
+            .unwrap();
+        assert_eq!(state.verify_action(&expired), None);
+    }
+
     #[test]
     fn waiting_push_title_names_the_session_agent() {
         for tool in ["claude", "codex", "opencode"] {

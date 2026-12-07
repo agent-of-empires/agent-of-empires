@@ -1406,7 +1406,8 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/__tests__/sw.test.ts"],
-      "components": ["web/public/sw.js"]
+      "components": ["web/public/sw.js"],
+      "notes": "Also covers inline response actions: a notify's allow/deny or answer buttons keep their signed tokens in notification data, a button click POSTs the token to `/api/push/action` without opening a window, and a refused action (500/401) falls back to opening the session."
     },
     {
       "id": "notifications.push-subscription",

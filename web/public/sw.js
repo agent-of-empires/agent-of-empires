@@ -230,16 +230,26 @@ self.addEventListener("push", (event) => {
   recordSeq(tag, payload.seq);
 
   const title = payload.title || "Agent of Empires";
+  // Inline response buttons (approval allow/deny, a two-option question). The token
+  // stays in data so a click can resolve it without opening the dashboard.
+  const actions = Array.isArray(payload.actions) ? payload.actions : [];
+  const actionTokens = {};
+  for (const action of actions) {
+    if (action && action.action && action.token) actionTokens[action.action] = action.token;
+  }
   const options = {
     body: payload.body || "",
     tag,
     renotify: true,
     // Store tag + seq so a later "clear" push can match this notification
     // and the seq guard can avoid closing it if a newer one supersedes it.
-    data: { url: payload.url || "/", tag: payload.tag, seq: payload.seq },
+    data: { url: payload.url || "/", tag: payload.tag, seq: payload.seq, actions: actionTokens },
     icon: "/icon-192.png",
     badge: "/icon-192.png",
   };
+  if (actions.length) {
+    options.actions = actions.map((action) => ({ action: action.action, title: action.title }));
+  }
 
   event.waitUntil(
     (async () => {
@@ -268,30 +278,58 @@ self.addEventListener("push", (event) => {
 // (and navigate if needed) rather than opening a second instance. A focus-mode
 // window already showing the session is focused as is; other focus windows
 // are never navigated away from their session.
-self.addEventListener("notificationclick", (event) => {
-  event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || "/";
+function openTarget(target) {
   const targetSession = sessionOfUrl(target);
-  event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clientList) => {
-      const windows = clientList.filter((c) => "focus" in c);
-      const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
-      if (focusWindow) return focusWindow.focus();
-      for (const client of windows) {
-        if (!focusSessionOf(client)) {
-          if (client.url !== target && "navigate" in client) {
-            try {
-              await client.navigate(target);
-            } catch {
-              /* SW may not be able to navigate across origins etc; ignore */
-            }
+  return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clientList) => {
+    const windows = clientList.filter((c) => "focus" in c);
+    const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
+    if (focusWindow) return focusWindow.focus();
+    for (const client of windows) {
+      if (!focusSessionOf(client)) {
+        if (client.url !== target && "navigate" in client) {
+          try {
+            await client.navigate(target);
+          } catch {
+            /* SW may not be able to navigate across origins etc; ignore */
           }
-          return client.focus();
         }
+        return client.focus();
       }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(target);
-      }
-    }),
-  );
+    }
+    if (self.clients.openWindow) {
+      return self.clients.openWindow(target);
+    }
+  });
+}
+
+// A button press resolves the approval or answer through the daemon, using the
+// signed token the notification carried. Only a refusal opens the session, so a
+// tap that already answered the agent does not steal focus.
+async function resolveAction(token, target) {
+  let resolved = false;
+  try {
+    const response = await fetch("/api/push/action", {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    // 404 means another device already handled it; nothing left to open.
+    resolved = response.ok || response.status === 404;
+  } catch {
+    resolved = false;
+  }
+  if (!resolved) await openTarget(target);
+}
+
+self.addEventListener("notificationclick", (event) => {
+  const data = event.notification.data || {};
+  event.notification.close();
+  const target = data.url || "/";
+  const token = event.action && data.actions && data.actions[event.action];
+  if (token) {
+    event.waitUntil(resolveAction(token, target));
+    return;
+  }
+  event.waitUntil(openTarget(target));
 });

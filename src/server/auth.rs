@@ -156,6 +156,9 @@ fn is_login_session_exempt(path: &str) -> bool {
         || path.starts_with("/plugins/")
         || path == "/api/login"
         || path == "/api/login/status"
+        // The signed token in the body is the credential; a service worker action
+        // carries no device binding.
+        || path == "/api/push/action"
         || path == "/api/login/passkey/start"
         || path == "/api/login/passkey/finish"
         || path == "/api/logout"
@@ -1428,6 +1431,8 @@ mod tests {
             "/api/login/passkey/start",
             "/api/login/passkey/finish",
             "/api/logout",
+            // A service worker action carries its signed capability, not a binding.
+            "/api/push/action",
             // Static assets: pre-load the SPA shell before any auth.
             "/theme-bootstrap.js",
             "/assets/index.css",
