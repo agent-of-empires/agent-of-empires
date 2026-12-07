@@ -282,7 +282,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
     blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
-  const { sendData, sendPaste, submitPaste, manualReconnect, reconnectAndClaim } = live;
+  const { sendData, sendPaste, submitPaste, sendKeysNow, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
     clearPipeNoticeDismissal();
@@ -358,16 +358,22 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [sendDataOrReport],
   );
-  // Keys a menu sends to this Session's agent, such as Cycle mode's Shift+Tab.
+  // Keys a menu sends to this Session's agent, such as Cycle mode's Shift+Tab. Never queued: taps during a reconnect
+  // would replay together and step the mode several times unseen.
+  const socketOpen = live.state.connected;
   useEffect(() => {
     if (surface !== "agent" || readOnly) return;
     const onKeys = (e: Event) => {
-      const { sessionId, data } = (e as CustomEvent<SendTerminalKeysDetail>).detail;
-      if (sessionId === session.id) sendDataOrReport(data);
+      const detail = (e as CustomEvent<SendTerminalKeysDetail>).detail;
+      if (detail.sessionId !== session.id) return;
+      if (sendKeysNow(detail.data)) detail.result = true;
+      else if (!socketOpen) detail.result = "Not sent: the terminal isn't connected";
+      else if (notOwner) detail.result = "Not sent: another window has control";
+      else detail.result = "Not sent: the terminal is still connecting";
     };
     window.addEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
     return () => window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
-  }, [surface, readOnly, session.id, sendDataOrReport]);
+  }, [surface, readOnly, session.id, sendKeysNow, socketOpen, notOwner]);
   // A queued paste is dropped if the Daemon then names another owner, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string, submit: boolean) => {
