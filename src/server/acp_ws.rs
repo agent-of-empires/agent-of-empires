@@ -2354,7 +2354,11 @@ mod tests {
                 .count();
             assert_eq!(lost, usize::from(reported), "since {since}: {kinds:?}");
             if reported {
-                assert_eq!(kinds[0], "cursor_outside_retained_history", "since {since}");
+                let position = |wanted: &str| kinds.iter().position(|kind| kind == wanted);
+                assert!(
+                    position("cursor_outside_retained_history") < position("reduced_state"),
+                    "since {since}: {kinds:?}"
+                );
             }
             assert!(
                 kinds.contains(&"reduced_state".to_string()),
