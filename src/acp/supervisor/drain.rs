@@ -19,8 +19,8 @@ use super::launch::{
 use super::teardown::{settle_sweeping_if_owed, tear_down_runner, wait_for_exit};
 use super::{
     lock_recover, publish_next_persisted, publish_with_next_seq, BroadcastSink, Launcher,
-    PendingContextReset, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind, Workers,
-    MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
+    PendingContextReset, Persisted, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind,
+    Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
 use crate::acp::runner_lifecycle::{
@@ -149,7 +149,7 @@ impl<S: BroadcastSink> Drain<S> {
 
     async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
         loop {
-            let end = self.pump(&mut inbound, lease.epoch()).await;
+            let (end, rate_limit_write) = self.pump(&mut inbound, lease.epoch()).await;
             warn!(
                 target: "acp.supervisor",
                 session = %self.session_id,
@@ -169,10 +169,32 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "rate-limited; dropping worker handle without respawn"
                 );
-                // The drained rate_limited stop already closes their turns; another
-                // Stopped would supersede the park.
+                // The drained rate_limited stop closes their turns once stored; another
+                // reason would supersede the park, so only that reason is retried.
                 if let Some(carried) = lease.carried_prompts() {
-                    carried.clear();
+                    let mut stored = rate_limit_write.is_none_or(Persisted::wait);
+                    if !stored && !carried.is_empty() {
+                        stored = publish_next_persisted(
+                            self.sink.as_ref(),
+                            &self.next_seqs,
+                            &self.session_id,
+                            &Event::Stopped {
+                                reason: "rate_limited".into(),
+                            },
+                        )
+                        .1;
+                    } else {
+                        stored = true;
+                    }
+                    if stored {
+                        carried.clear();
+                    } else {
+                        warn!(
+                            target: "acp.supervisor",
+                            session = %self.session_id,
+                            "rate_limited stop was not stored; keeping the carried prompts"
+                        );
+                    }
                 }
                 self.drop_handle(&lease, None).await;
                 self.rate_limit_wake.notify_one();
@@ -221,8 +243,14 @@ impl<S: BroadcastSink> Drain<S> {
 
     /// Publish all events until the worker's channel closes. Resume confirmation
     /// is timed inside the client, before it starts committing the replay.
-    async fn pump(&mut self, inbound: &mut mpsc::Receiver<Event>, generation: u64) -> StreamEnd {
+    /// Also returns the queued store of a `rate_limited` stop, for the drain's end to await.
+    async fn pump(
+        &mut self,
+        inbound: &mut mpsc::Receiver<Event>,
+        generation: u64,
+    ) -> (StreamEnd, Option<Persisted>) {
         let mut end = StreamEnd::default();
+        let mut rate_limit_write = None;
         let mut established = false;
         while let Some(event) = inbound.recv().await {
             // A runner stopped on purpose closes its connection with an error that is no
@@ -298,7 +326,7 @@ impl<S: BroadcastSink> Drain<S> {
                             if let Some(client) = client {
                                 let _ = client.shutdown().await;
                             }
-                            return end;
+                            return (end, rate_limit_write);
                         }
                     }
                     if self.clear_pending_context_reset() {
@@ -346,10 +374,21 @@ impl<S: BroadcastSink> Drain<S> {
                 _ => {}
             }
             // Tagged so a frame queued by a replaced worker cannot mutate runtime state.
-            publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
-                self.sink
-                    .publish_from_worker(&self.session_id, seq, &event, generation)
-            });
+            if matches!(&event, Event::Stopped { reason } if reason == "rate_limited") {
+                rate_limit_write = Some(publish_with_next_seq(
+                    &self.next_seqs,
+                    &self.session_id,
+                    |seq| {
+                        self.sink
+                            .queue_from_worker(&self.session_id, seq, &event, generation)
+                    },
+                ));
+            } else {
+                publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
+                    self.sink
+                        .publish_from_worker(&self.session_id, seq, &event, generation)
+                });
+            }
             // A new connection retires the degraded notice, so a degraded worker re-asserts it.
             if matches!(event, Event::AcpSessionAssigned { .. }) {
                 let degraded = worker_registry::load(&self.session_id)
@@ -369,7 +408,7 @@ impl<S: BroadcastSink> Drain<S> {
             }
         }
         end.established = established;
-        end
+        (end, rate_limit_write)
     }
 
     /// Whether a restart is pending for the runner on record. A marker naming another
@@ -1503,6 +1542,7 @@ async fn kill_wedged_runner(
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
+    use super::super::ChannelSink;
     use super::*;
     use crate::daemon::AcpWorkerState;
 
@@ -2792,6 +2832,113 @@ mod tests {
         assert!(lock_recover(&sup.orphan_stops).is_empty());
         assert!(store.rate_limit_park(id).is_some());
         assert!(!store.has_in_flight_turn(id));
+    }
+
+    /// Fails the stores of `rate_limited` stops: the drain's own write, the
+    /// retry's write, or both. A failed store writes nothing.
+    struct RateLimitWrites {
+        inner: Arc<ChannelSink>,
+        fail_drain_write: bool,
+        fail_retry_write: bool,
+    }
+
+    fn is_rate_limited_stop(event: &Event) -> bool {
+        matches!(event, Event::Stopped { reason } if reason == "rate_limited")
+    }
+
+    fn failed_write() -> Persisted {
+        let (done, wait) = std::sync::mpsc::channel();
+        done.send(false).unwrap();
+        Persisted::pending(wait)
+    }
+
+    impl BroadcastSink for RateLimitWrites {
+        fn publish(&self, id: &str, seq: u64, event: &Event) {
+            self.inner.publish(id, seq, event);
+        }
+
+        fn queue_persisted(&self, id: &str, seq: u64, event: &Event) -> Persisted {
+            if self.fail_retry_write && is_rate_limited_stop(event) {
+                return failed_write();
+            }
+            self.inner.queue_persisted(id, seq, event)
+        }
+
+        fn queue_from_worker(
+            &self,
+            id: &str,
+            seq: u64,
+            event: &Event,
+            generation: u64,
+        ) -> Persisted {
+            if self.fail_drain_write && is_rate_limited_stop(event) {
+                return failed_write();
+            }
+            self.inner.queue_from_worker(id, seq, event, generation)
+        }
+
+        fn publish_from_worker(&self, id: &str, seq: u64, event: &Event, generation: u64) {
+            self.inner.publish_from_worker(id, seq, event, generation);
+        }
+    }
+
+    /// A failed store of the `rate_limited` stop keeps the carried prompts until a
+    /// retry stores it, and never falls back to a reason that would end the park.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_rate_limit_store_keeps_the_carried_prompts_until_a_retry_stores_it() {
+        // (session, retry write fails, stored stops, carrier left)
+        let cases = [
+            ("s-rl-retry", false, 1, true),
+            ("s-rl-lost", true, 0, false),
+        ];
+        for (id, fail_retry_write, stored_stops, carrier_empty) in cases {
+            let (_home, _tmp) = isolate_home();
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            inner.publish(id, 1, &crate::acp::state::test_support::prompt("a"));
+            inner.publish(
+                id,
+                2,
+                &Event::RateLimit {
+                    info: crate::acp::state::RateLimitInfo::undated(),
+                },
+            );
+            let sink = Arc::new(RateLimitWrites {
+                inner,
+                fail_drain_write: true,
+                fail_retry_write,
+            });
+            let sup = Supervisor::new(sink);
+            sup.hydrate_seqs(store.all_session_seqs());
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            let lease = sup.test_install_stdio(id).await;
+            lease.set_carried_prompts(carried.clone());
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            inbound_tx
+                .send(Event::Stopped {
+                    reason: "rate_limited".into(),
+                })
+                .await
+                .unwrap();
+            drop(inbound_tx);
+            tokio::time::timeout(Duration::from_secs(2), drain)
+                .await
+                .expect("drain task should exit within 2s of inbound close")
+                .unwrap();
+            let reasons: Vec<String> = store
+                .replay_from(id, 1)
+                .into_iter()
+                .filter_map(|(_, ev)| match ev {
+                    Event::Stopped { reason } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reasons.len(), stored_stops, "{id}: {reasons:?}");
+            assert!(reasons.iter().all(|r| r == "rate_limited"), "{id}");
+            assert_eq!(carried.is_empty(), carrier_empty, "{id}");
+            assert!(store.rate_limit_park(id).is_some(), "{id}");
+        }
     }
 
     /// A runner drops its control channel when a frame write takes over 2 s,
