@@ -21,6 +21,8 @@ const SOUND_EVENTS: readonly string[] = ["waiting", "idle", "error"];
 
 // A resume fires visibilitychange, pageshow and online together; only the first may redial.
 const RESUME_DIAL_GRACE_MS = 2000;
+// A shorter hide leaves the stream intact, so redialing it would cost a needless resync.
+const RESUME_HIDDEN_MIN_MS = 5000;
 
 /** Null while the stream is open. */
 export interface StreamOutage {
@@ -131,12 +133,26 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       if (Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
       redial();
     };
-    const stopResume = listen(resume, [document, "visibilitychange"], [window, "pageshow"], [window, "online"]);
+    let hiddenAt = 0;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState !== "visible") return;
+      // Only a hide long enough to suspend the page can have left the stream dead.
+      const suspended = hiddenAt !== 0 && Date.now() - hiddenAt >= RESUME_HIDDEN_MIN_MS;
+      hiddenAt = 0;
+      if (suspended) resume();
+    };
+    const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopNetwork = listen(resume, [window, "pageshow"], [window, "online"]);
 
     connect();
     return () => {
       stopped = true;
-      stopResume();
+      stopVisibility();
+      stopNetwork();
       clearTimeout(timer);
       ws?.close();
     };

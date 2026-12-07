@@ -208,6 +208,21 @@ describe("socket protocols", () => {
 });
 
 describe("reconnect", () => {
+  const hide = () => {
+    setVisibility("hidden");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+  };
+  const show = () => {
+    setVisibility("visible");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+  };
+  /** A hide long enough that the page may have been suspended, then the return. */
+  const suspendAndReturn = () => {
+    hide();
+    act(() => vi.advanceTimersByTime(5_000));
+    show();
+  };
+
   const closeAbnormally = (ws: FakeWS) => {
     ws.readyState = FakeWS.CLOSED;
     act(() => ws.onclose?.(new CloseEvent("close", { code: 1006 })));
@@ -260,12 +275,12 @@ describe("reconnect", () => {
     }
   });
 
-  it("redials a socket the browser still reports OPEN after a resume, once its old claim is released", () => {
+  it("closes and redials an OPEN socket after a suspend, and its replacement claims the pane", () => {
     vi.useFakeTimers();
     try {
       const { result, ws } = mount();
       ws.deliver({ type: "size_owner", is_owner: true });
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      suspendAndReturn();
       expect(ws.readyState).toBe(FakeWS.CLOSED);
       // The redial waits for this socket's close so the server releases its size claim first.
       expect(FakeWS.sockets).toHaveLength(1);
@@ -273,9 +288,41 @@ describe("reconnect", () => {
       act(() => ws.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(2);
       FakeWS.sockets[1]!.open();
+      // It held the pane before the suspend, so it does not wait for a vacant claim.
+      expect(FakeWS.sockets[1]!.json()).toContainEqual(expect.objectContaining({ type: "claim" }));
       FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
       expect(result.current.state).toMatchObject({ connected: true, isOwner: true });
     } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves the first socket alone when a pageshow follows it", () => {
+    vi.useFakeTimers();
+    try {
+      mount();
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(FakeWS.sockets).toHaveLength(1);
+      expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.OPEN);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves an OPEN socket alone when the page returns from a short hide", () => {
+    vi.useFakeTimers();
+    try {
+      mount();
+      hide();
+      act(() => vi.advanceTimersByTime(1_000));
+      show();
+      expect(FakeWS.sockets).toHaveLength(1);
+      expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.OPEN);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -317,7 +364,7 @@ describe("reconnect", () => {
     vi.useFakeTimers();
     try {
       mount();
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      suspendAndReturn();
       // The browser reports the close as sent but never delivers onclose.
       expect(FakeWS.sockets).toHaveLength(1);
 
@@ -340,16 +387,15 @@ describe("reconnect", () => {
     vi.useFakeTimers();
     try {
       mount();
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      setVisibility("hidden");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      suspendAndReturn();
+      hide();
       act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(2);
       FakeWS.sockets[1]!.open();
 
       // The hidden dial belongs to a resume the hide ended, so the show redials it.
-      setVisibility("visible");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => vi.advanceTimersByTime(5_000));
+      show();
       expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
       act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(3);
@@ -379,7 +425,7 @@ describe("reconnect", () => {
     }
   });
 
-  it("keeps no resume grace for a manual reconnect's replacement", () => {
+  it("redials a manual reconnect's replacement on a later resume, not in its quiet period", () => {
     vi.useFakeTimers();
     try {
       const { result } = mount();
@@ -388,6 +434,9 @@ describe("reconnect", () => {
       expect(FakeWS.sockets).toHaveLength(2);
       FakeWS.sockets[1]!.open();
 
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(FakeWS.sockets).toHaveLength(2);
+      act(() => vi.advanceTimersByTime(2_001));
       act(() => window.dispatchEvent(new Event("pageshow")));
       expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
     } finally {
@@ -405,10 +454,7 @@ describe("reconnect", () => {
       FakeWS.sockets[1]!.open();
 
       act(() => vi.advanceTimersByTime(500));
-      setVisibility("hidden");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      setVisibility("visible");
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      suspendAndReturn();
 
       // The second show redials the socket the first resume left open, after its claim is released.
       expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
