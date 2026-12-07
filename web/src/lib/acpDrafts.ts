@@ -134,6 +134,78 @@ export function clearDraft(sessionId: string): void {
   setDraft(sessionId, "");
 }
 
+const deferredDrafts = new Map<string, { text: string; files: readonly PromptAttachmentInput[] }>();
+interface DraftSentListener {
+  sent: (text: string, attachments: boolean) => void;
+  flushText?: () => void;
+}
+const draftSentListeners = new Map<DraftSentListener, string>();
+
+export function subscribeDeferredDraftSent(sessionId: string, listener: DraftSentListener): () => void {
+  draftSentListeners.set(listener, sessionId);
+  return () => draftSentListeners.delete(listener);
+}
+
+export function useDeferredDraft(
+  sessionId: string,
+  text: string,
+  files: readonly PromptAttachmentInput[],
+  clearPending: boolean,
+): boolean {
+  const subscribe = useMemo(() => {
+    const filter = new Set([sessionId]);
+    return (onChange: Listener) => subscribeDrafts(onChange, filter);
+  }, [sessionId]);
+  return useSyncExternalStore(
+    subscribe,
+    () => {
+      const draft = deferredDrafts.get(sessionId);
+      if (!draft) return false;
+      if (clearPending) return true;
+      if (draft.text.trim() !== text.trim() || draft.files.length !== files.length) return false;
+      return draft.files.every((file, i) => {
+        const current = files[i];
+        return (
+          current === file ||
+          (current?.kind === file.kind &&
+            current.mimeType === file.mimeType &&
+            current.name === file.name &&
+            current.dataB64 === file.dataB64)
+        );
+      });
+    },
+    () => false,
+  );
+}
+
+/** Keep one submission in the ordinary draft until the Daemon accepts it. */
+export function retainDraftForSubmission(
+  sessionId: string,
+  text: string,
+  files: readonly PromptAttachmentInput[],
+  clearAttachmentsOnAcceptance: boolean,
+): ((accepted: boolean) => void) | undefined {
+  if (deferredDrafts.has(sessionId)) return undefined;
+  const attachmentMarker = safeGetItem(attachmentKey(sessionId));
+  deferredDrafts.set(sessionId, { text, files });
+  setDraft(sessionId, text);
+  return (accepted) => {
+    const listeners = [...draftSentListeners].filter(([, id]) => id === sessionId).map(([listener]) => listener);
+    // Capture edits that have not made it through the typing debounce yet.
+    if (accepted && getDraft(sessionId) === text) {
+      for (const listener of listeners) listener.flushText?.();
+    }
+    const sameAttachments = attachmentMarker === safeGetItem(attachmentKey(sessionId));
+    if (accepted && getDraft(sessionId) === text && sameAttachments) {
+      clearDraft(sessionId);
+      if (clearAttachmentsOnAcceptance) void setDraftAttachments(sessionId, []);
+      for (const listener of listeners) listener.sent(text, clearAttachmentsOnAcceptance);
+    }
+    deferredDrafts.delete(sessionId);
+    notify(sessionId);
+  };
+}
+
 function isPromptAttachmentKind(kind: unknown): kind is PromptAttachmentInput["kind"] {
   return kind === "image" || kind === "audio" || kind === "resource";
 }

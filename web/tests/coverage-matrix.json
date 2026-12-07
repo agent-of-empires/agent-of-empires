@@ -5834,6 +5834,14 @@
       "notes": "A follow-up submitted while Clear all is pending stays in the Daemon queue and appears when the session is reopened. Hook tests cover both prompt admission paths and the ordering of older writes. #6602."
     },
     {
+      "id": "acp.story.queue-clear-draft",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/acp-queue-clear.spec.ts"],
+      "components": ["web/src/components/acp/Composer.tsx", "web/src/lib/acpDrafts.ts"],
+      "notes": "Enter and Send retain a draft during Clear all. Reload restores the text and exact attachment bytes, a later acknowledgment preserves newer edits, and a held receipt permits a different prompt."
+    },
+    {
       "id": "acp.story.queue-recall-arrow",
       "kind": "vitest",
       "risk": "medium",

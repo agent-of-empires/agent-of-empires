@@ -1,0 +1,121 @@
+import type { Page } from "@playwright/test";
+import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { expect, test } from "./helpers/mockedTest";
+
+async function openQueue(page: Page) {
+  const mock = await mockAcpSession(page, {
+    title: "story-clear-queue",
+    initialEvents: [
+      { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+      { PromptCapabilities: { image: false, audio: false, embedded_context: true, steering: false } },
+    ],
+  });
+  let rows = ["first follow-up", "second follow-up"].map((text, seq) => ({
+    id: `old-${seq}`,
+    seq,
+    text,
+    created_at: new Date().toISOString(),
+  }));
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const cleared = Promise.withResolvers<void>();
+  await page.route("**/api/sessions/*/queue", async (route) => {
+    const method = route.request().method();
+    if (method === "GET") return route.fulfill({ json: rows });
+    if (method !== "DELETE") return route.fallback();
+    started.resolve();
+    await release.promise;
+    rows = [];
+    cleared.resolve();
+    await route.fulfill({ status: 204 });
+  });
+  await openStructuredSession(page, mock);
+  const composer = page.locator("[data-session-composer] textarea");
+  await expect(page.getByRole("button", { name: "Clear all" })).toBeVisible();
+  return { mock, composer, started, release, cleared };
+}
+
+test("restores the draft and attachment bytes when the page reloads before Clear answers", async ({ page }) => {
+  const { mock, composer, started, release, cleared } = await openQueue(page);
+  const bytes = Buffer.from("recover this exact file");
+  await page.locator('[data-session-composer] input[type="file"]').setInputFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: bytes,
+  });
+  try {
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await started.promise;
+    await composer.fill("recover me");
+    await composer.press("Enter");
+    await expect(page.getByText("Waiting for Clear all…")).toBeVisible();
+    await page.reload();
+    await expect(composer).toHaveValue("recover me");
+    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+    expect(mock.promptBodies).toEqual([]);
+  } finally {
+    release.resolve();
+  }
+  await cleared.promise;
+  await composer.press("Enter");
+  await expect
+    .poll(() => mock.promptBodies)
+    .toMatchObject([{ text: "recover me", attachments: [{ name: "notes.txt", data: bytes.toString("base64") }] }]);
+});
+
+test("a different prompt can send while the first post-Clear receipt is held", async ({ page }) => {
+  const { mock, composer, started, release } = await openQueue(page);
+  const firstPost = Promise.withResolvers<void>();
+  const receipt = Promise.withResolvers<void>();
+  const posts: string[] = [];
+  await page.route("**/api/sessions/*/acp/prompt", async (route) => {
+    const { text, prompt_id: id } = route.request().postDataJSON() as { text: string; prompt_id: string };
+    posts.push(text);
+    if (text !== "first draft") return route.fallback();
+    firstPost.resolve();
+    await receipt.promise;
+    await route.fulfill({ status: 202, json: { disposition: "queued", queued_id: id } });
+  });
+  try {
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await started.promise;
+    await composer.fill("first draft");
+    await composer.press("Enter");
+    await expect(page.getByText("Waiting for Clear all…")).toBeVisible();
+    release.resolve();
+    await firstPost.promise;
+    await expect(page.getByText("Sending saved draft…")).toBeVisible();
+    await composer.press("Enter");
+    await composer.fill("different draft");
+    await composer.press("Enter");
+    await expect.poll(() => mock.promptBodies).toMatchObject([{ text: "different draft" }]);
+    await composer.fill("first draft");
+    await expect(page.getByText("Sending saved draft…")).toBeVisible();
+    await composer.press("Enter");
+    expect(posts).toEqual(["first draft", "different draft"]);
+  } finally {
+    release.resolve();
+    receipt.resolve();
+  }
+});
+
+test("a deferred Send is submitted once and leaves an edit made while waiting in the composer", async ({ page }) => {
+  const { mock, composer, started, release } = await openQueue(page);
+  try {
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await started.promise;
+    await composer.fill("submitted draft");
+    await page.getByRole("button", { name: "Send message", exact: true }).click();
+    await expect(page.getByText("Waiting for Clear all…")).toBeVisible();
+    await composer.fill("next draft");
+    await composer.press("Enter");
+    expect(mock.promptBodies).toEqual([]);
+  } finally {
+    release.resolve();
+  }
+  await expect(page.getByText("Sending saved draft…")).toBeHidden();
+  await expect.poll(() => mock.promptBodies).toMatchObject([{ text: "submitted draft" }]);
+  await expect(composer).toHaveValue("next draft");
+  await page.reload();
+  await expect(composer).toHaveValue("next draft");
+});

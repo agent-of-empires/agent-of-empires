@@ -4,7 +4,7 @@ import { useAui } from "@assistant-ui/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
+import { getDraftAttachments, retainDraftForSubmission, setDraftAttachments } from "../../../lib/acpDrafts";
 import { toastBus } from "../../../lib/toastBus";
 import { emptyAcpState, type ActivityRow, type PromptAttachmentInput } from "../../../lib/acpTypes";
 
@@ -24,6 +24,7 @@ const sendPrompt = vi.hoisted(() =>
 // Gates and counts the restore read/save so ordering is controlled, never slept on.
 const store = vi.hoisted(() => ({
   gate: null as Promise<void> | null,
+  holdSnapshot: null as ((files: unknown) => Promise<void>) | null,
   fail: false,
   reads: 0,
   saves: 0,
@@ -38,7 +39,9 @@ vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
       const read = (async () => {
         await store.gate;
         if (store.fail) throw new Error("read failed");
-        return real.loadAttachments(id);
+        const files = await real.loadAttachments(id);
+        await store.holdSnapshot?.(files);
+        return files;
       })();
       store.lastRead = read.catch(() => {});
       return read;
@@ -70,6 +73,7 @@ const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow =
 
 afterEach(async () => {
   store.gate = null;
+  store.holdSnapshot = null;
   store.fail = false;
   store.reads = 0;
   store.saves = 0;
@@ -182,6 +186,40 @@ describe("AcpRuntime", () => {
     expect(sendPrompt.mock.calls[1]?.[1]).toEqual([stored]);
     await act(async () => session.releaseSend?.());
   });
+
+  it.each([
+    { sentFiles: false, unmountDuringRestore: false },
+    { sentFiles: true, unmountDuringRestore: false },
+    { sentFiles: true, unmountDuringRestore: true },
+  ])(
+    "preserves unsent files during a held restore (sent files: $sentFiles, unmounted: $unmountDuringRestore)",
+    async ({ sentFiles, unmountDuringRestore }) => {
+      session.activity = [];
+      const id = `sess-deferred-restore-${sentFiles}-${unmountDuringRestore}`;
+      await setDraftAttachments(id, [stored]);
+      // Simulate the earlier mount's pending send when it included the stored file.
+      const finish = retainDraftForSubmission(id, "message", sentFiles ? [stored] : [], sentFiles)!;
+      const snapshot = Promise.withResolvers<unknown>();
+      const release = Promise.withResolvers<void>();
+      store.holdSnapshot = (files) => {
+        snapshot.resolve(files);
+        return release.promise;
+      };
+      const view = mount(id);
+      try {
+        expect(await snapshot.promise).toEqual([stored]);
+        if (sentFiles) await click(view, "stage");
+        if (unmountDuringRestore) view.unmount();
+        act(() => finish(true));
+      } finally {
+        store.holdSnapshot = null;
+        release.resolve();
+      }
+      const remaining = sentFiles ? staged : stored;
+      if (!unmountDuringRestore) await vi.waitFor(() => expect(names(view)).toBe(remaining.name));
+      await vi.waitFor(async () => expect(await getDraftAttachments(id)).toEqual([remaining]));
+    },
+  );
 
   it("restores stored attachments ahead of ones staged while the read was in flight", async () => {
     session.activity = [];

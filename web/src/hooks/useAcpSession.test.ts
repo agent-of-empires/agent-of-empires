@@ -998,6 +998,7 @@ describe("server queue", () => {
   let otherQueues: Map<string, Map<string, ServerQueuedPrompt>>;
   let serverBusy: boolean;
   let workerDown: boolean;
+  let promptRefused: boolean;
   let promptPostHeld: Promise<void> | null;
   // Set to hold the queue list's response until it resolves.
   let queueListHeld: Promise<void> | null;
@@ -1028,6 +1029,7 @@ describe("server queue", () => {
     otherQueues = new Map();
     serverBusy = false;
     workerDown = false;
+    promptRefused = false;
     promptPostHeld = null;
     queueListHeld = null;
     queueListStarted = null;
@@ -1096,6 +1098,7 @@ describe("server queue", () => {
         const notReady = () => new Response("worker_not_ready", { status: 503 });
         return promptPostHeld ? promptPostHeld.then(notReady) : notReady();
       }
+      if (url.includes("/acp/prompt") && promptRefused) return new Response("invalid prompt", { status: 422 });
       if (url.includes("/acp/prompt") && body && JSON.parse(body).queued_prompt_id) {
         // The daemon consumes the named row, or reports it already delivered.
         const consumed = queue.delete(JSON.parse(body).queued_prompt_id);
@@ -1118,6 +1121,26 @@ describe("server queue", () => {
   const clearRequests = (sessionId: string) =>
     calls.filter((call) => call.method === "DELETE" && call.url === `/api/sessions/${sessionId}/queue`);
 
+  it("reports a refused draft submission in the reopened session", async () => {
+    const id = "sess-clear-refused-draft";
+    const original = await openSession(id);
+    const clear = Promise.withResolvers<void>();
+    queueDeleteHeld = clear.promise;
+    promptRefused = true;
+    act(() => original.result.current.clearQueue());
+    await waitFor(() => expect(clearRequests(id)).toHaveLength(1));
+    const sent = original.result.current.sendPrompt("retry from the draft", undefined, true);
+    original.unmount();
+    const reopened = await openSession(id);
+    await act(async () => {
+      clear.resolve();
+      expect(await sent).toBe(false);
+    });
+    expect(reopened.result.current.state.lastError).toContain("Could not send prompt (422). invalid prompt");
+    expect(reopened.result.current.state.rejectedPrompts).toEqual([]);
+    expect(posts("/queue")).toHaveLength(0);
+  });
+
   it.each([
     { via: "/acp/prompt", fallback: false, clearFails: false, expected: ["after clear"] },
     { via: "/queue fallback", fallback: true, clearFails: false, expected: ["after clear"] },
@@ -1136,7 +1159,7 @@ describe("server queue", () => {
     queueDeleteHeld = clear.promise;
     const afterClear = () => posts("/acp/prompt").some((call) => JSON.parse(call.body!).text === "after clear");
     let admittedWhileClearing: boolean;
-    let sent: Promise<void> | undefined;
+    let sent: Promise<boolean> | undefined;
     let reopened: typeof first;
     try {
       act(() => first.result.current.clearQueue());
@@ -1213,9 +1236,9 @@ describe("server queue", () => {
     promptPostHeld = prompt.promise;
     queuePostUncommitted = post.promise;
     queueDeleteHeld = clear.promise;
-    let sent: Promise<void> | undefined;
+    let sent: Promise<boolean> | undefined;
     let reopened: typeof original;
-    let later: Promise<void> | undefined;
+    let later: Promise<boolean> | undefined;
     try {
       act(() => {
         sent = original.result.current.sendPrompt("old");

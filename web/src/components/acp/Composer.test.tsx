@@ -55,9 +55,11 @@ function Harness({
         availableCommands={[]}
         connected
         turnActive={isRunning}
-        enqueuePrompt={() => {}}
+        enqueuePrompt={async () => true}
+        queueClearPending={false}
         promptCapabilities={null}
         pendingAttachments={[]}
+        attachmentsSaved
         setPendingAttachments={() => {}}
         queuedPrompts={[]}
         editQueuedPrompt={() => {}}

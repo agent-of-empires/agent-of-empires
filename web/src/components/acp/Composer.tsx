@@ -11,7 +11,7 @@ import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft } from "../../lib/acpDrafts";
+import { clearDraft, retainDraftForSubmission, useDeferredDraft } from "../../lib/acpDrafts";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
@@ -97,11 +97,12 @@ interface Props {
   connecting?: boolean;
   /** Mid-turn the textarea stays editable and sends go through the queue. */
   turnActive: boolean;
-  /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
-  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<void>;
+  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[], hasDraft?: boolean) => Promise<boolean>;
+  queueClearPending: boolean;
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
   pendingAttachments: PromptAttachmentInput[];
+  attachmentsSaved: boolean;
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
   /** Replaces the text and focuses; a fresh `id` re-applies the same text. */
   primerPrefill?: { id: string; text: string } | null;
@@ -126,10 +127,21 @@ export function Composer(props: Props) {
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
   const recall = useQueueRecall(queuedPrompts, client, loadText);
-  const canSend = !props.blockedReason && (composerText.trim().length > 0 || attachments.supported.length > 0);
+  const clearPending = props.queueClearPending;
+  const draftSending = useDeferredDraft(sessionId, composerText, attachments.supported, clearPending);
+  const waitingForAttachments = clearPending && attachments.supported.length > 0 && !props.attachmentsSaved;
+  const canSend =
+    !props.blockedReason &&
+    !draftSending &&
+    !waitingForAttachments &&
+    (composerText.trim().length > 0 || attachments.supported.length > 0);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  let sendStatus = null;
+  if (waitingForAttachments) sendStatus = "Attachments must finish saving before sending during Clear all.";
+  else if (draftSending) sendStatus = clearPending ? "Waiting for Clear all…" : "Sending saved draft…";
 
   const submitComposer = useCallback(() => {
+    if (draftSending || waitingForAttachments || props.blockedReason) return;
     const cur = recall.recallRef.current;
     if (cur) {
       recall.applyRecall(null);
@@ -142,10 +154,36 @@ export function Composer(props: Props) {
         return;
       }
     }
-    sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, attachments.supported, () =>
-      props.setPendingAttachments([]),
-    );
-  }, [client, props, sessionId, attachments.supported, queuedPrompts, recall]);
+    const raw = client.getState().text;
+    const text = raw.trim();
+    const files = attachments.supported.length > 0 ? attachments.supported : undefined;
+    if (!text && !files) return;
+    if (clearPending) {
+      const finish = retainDraftForSubmission(
+        sessionId,
+        raw,
+        attachments.supported,
+        files?.length === props.pendingAttachments.length,
+      );
+      if (finish) void props.enqueuePrompt(text, files, true).then(finish);
+      return;
+    }
+    void props.enqueuePrompt(text, files);
+    client.setText("");
+    clearDraft(sessionId);
+    props.setPendingAttachments([]);
+    if (taRef.current) taRef.current.style.height = "auto";
+  }, [
+    client,
+    props,
+    sessionId,
+    attachments.supported,
+    queuedPrompts,
+    recall,
+    draftSending,
+    clearPending,
+    waitingForAttachments,
+  ]);
 
   usePluginDraftOperations(sessionId, client, taRef);
   usePrimerPrefill(props.primerPrefill, loadText);
@@ -226,6 +264,11 @@ export function Composer(props: Props) {
       >
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
           <ComposerPrimitive.Root
+            onSubmit={(e) => {
+              if (!clearPending && !draftSending) return;
+              e.preventDefault();
+              submitComposer();
+            }}
             className={[
               "group relative flex flex-col gap-2 rounded-xl border border-surface-700 bg-surface-850",
               "shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]",
@@ -320,6 +363,11 @@ export function Composer(props: Props) {
             </ComposerPrimitive.Input>
 
             <AttachmentChips attachments={attachments.supported} onRemove={attachments.remove} />
+            {sendStatus && (
+              <div role="status" className="px-4 text-xs text-text-muted">
+                {sendStatus}
+              </div>
+            )}
 
             {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
             <div
@@ -522,23 +570,4 @@ function useInitialFocus(isMobile: boolean, taRef: React.RefObject<HTMLTextAreaE
     const timers = [window.setTimeout(reclaim, 250), window.setTimeout(reclaim, 700)];
     return () => timers.forEach((t) => window.clearTimeout(t));
   }, [isMobile, taRef]);
-}
-
-/** Send text and staged attachments through the queue, then clear the composer.
- *  The persisted draft clears synchronously so a racing remount cannot restore it. */
-function sendFromTextarea(
-  taRef: React.RefObject<HTMLTextAreaElement | null>,
-  client: ComposerClient,
-  enqueuePrompt: Props["enqueuePrompt"],
-  sessionId: string,
-  attachments: PromptAttachmentInput[],
-  clearAttachments: () => void,
-): void {
-  const text = client.getState().text.trim();
-  if (!text && attachments.length === 0) return;
-  void enqueuePrompt(text, attachments.length > 0 ? attachments : undefined);
-  client.setText("");
-  clearDraft(sessionId);
-  clearAttachments();
-  if (taRef.current) taRef.current.style.height = "auto";
 }
