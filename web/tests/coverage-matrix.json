@@ -527,6 +527,7 @@
         "tests/live-terminal-compose.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
         "src/components/__tests__/LiveTerminalView.compose.test.tsx",
+        "src/components/__tests__/LiveTerminalView.composeReconnect.test.tsx",
         "src/hooks/useLiveTerminal.test.ts",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
         "src/components/__tests__/MobileTerminalToolbar.test.tsx",

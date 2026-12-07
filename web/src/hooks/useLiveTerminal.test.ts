@@ -383,6 +383,16 @@ describe("read-only policy", () => {
     expect(ws.json().filter(({ type }) => type === "paste")).toEqual([{ type: "paste", text: "owner", submit: false }]);
   });
 
+  it("forgets the old socket's owner when a reconnect replaces it before its close", () => {
+    const { result, ws } = mount();
+    ws.deliver({ type: "size_owner", is_owner: false, owner: "tui" });
+    expect(result.current.state).toMatchObject({ ownerKnown: true, isOwner: false, ownerKind: "tui" });
+    ws.readyState = FakeWS.CLOSING;
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(FakeWS.sockets).toHaveLength(2);
+    expect(result.current.state).toMatchObject({ ownerKnown: false, isOwner: false, ownerKind: null });
+  });
+
   it("does not replay a writable grid or unsent input when reconnecting as an observer", () => {
     const { result, rerender } = renderHook(({ readOnly }) => useLiveTerminal("s1", readOnly, "live-ws"), {
       initialProps: { readOnly: false },

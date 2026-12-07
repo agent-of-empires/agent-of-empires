@@ -164,6 +164,12 @@ export function useLiveTerminal(
       if (disposed) return;
       disposeInflater();
       ownerKnownRef.current = false;
+      // A replaced socket's onclose returns early, so its ownership must not outlive it here.
+      setState((prev) =>
+        prev.ownerKnown || prev.isOwner || prev.ownerKind !== null
+          ? { ...prev, isOwner: false, ownerKnown: false, ownerKind: null }
+          : prev,
+      );
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const url = wsPath.startsWith("/")
         ? `${proto}//${location.host}${wsPath}`
