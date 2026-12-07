@@ -238,7 +238,14 @@ jobs:
           set -euo pipefail
           make_latest="$MAKE_LATEST"
           if [ "$make_latest" = true ]; then
-            current="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            if current="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>&1)"; then
+              case "$current" in v[0-9]*) ;; *) echo "::error::Unexpected latest release: $current"; exit 1 ;; esac
+            elif [[ "$current" == *"Not Found"* ]]; then
+              current=""
+            else
+              echo "::error::Could not read the latest release: $current"
+              exit 1
+            fi
             if [ -n "$current" ] && [ "$current" != "$TAG" ] \
               && [ "$(printf '%s\n%s\n' "$current" "$TAG" | sort -V | tail -1)" = "$current" ]; then
               make_latest=false
