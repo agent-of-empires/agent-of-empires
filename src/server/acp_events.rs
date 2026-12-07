@@ -813,8 +813,9 @@ async fn seed_deferred_statuses(state: Arc<AppState>, rows: Vec<(String, Status,
 /// While the fold holds nothing past `boot_head`, it seeds as boot does: every
 /// later frame reaches the listener after this write. Once it does, it only
 /// lifts a row to a busy status, since a turn end the listener has not yet
-/// applied must stay its Running to Idle edge for the unread mark. A row that
-/// moved since boot, or that a Retry owns, is left alone.
+/// applied must stay its Running to Idle edge for the unread mark, and never
+/// wakes a Stopped row: it may have been woken and stopped again since boot. A
+/// row that moved since boot, or that a Retry owns, is left alone.
 async fn seed_deferred_status(state: &AppState, id: &str, boot_status: Status, boot_head: u64) {
     let changed = {
         let mut instances = state.instances.write().await;
@@ -843,7 +844,16 @@ async fn seed_deferred_status(state: &AppState, id: &str, boot_status: Status, b
             );
             return;
         }
-        apply_status_seed(inst, projected, &state.status_tx);
+        if last_seq == boot_head {
+            apply_status_seed(inst, projected, &state.status_tx);
+        } else {
+            apply_status_intent(
+                inst,
+                StatusPolicy::Authoritative,
+                projected,
+                &state.status_tx,
+            );
+        }
         inst.status != boot_status
     };
     if changed {
@@ -4179,6 +4189,28 @@ mod tests {
         let _ = listener.await;
         seed_deferred_status(&state, &id, Status::Idle, 1).await;
         assert_eq!(state.instances.read().await[0].status, Status::Idle);
+
+        // Live output that bears no status still lifts a stale row to the
+        // fold's Running, but never wakes a Stopped one.
+        for (boot_status, want) in [
+            (Status::Idle, Status::Running),
+            (Status::Stopped, Status::Stopped),
+        ] {
+            let (state, id) = deferred_seed_fixture(boot_status);
+            state.session_service.fold_control_state(&id).await;
+            publish_live(
+                &state,
+                &id,
+                2,
+                crate::acp::state::test_support::chunk("..."),
+            );
+            seed_deferred_status(&state, &id, boot_status, 1).await;
+            assert_eq!(
+                state.instances.read().await[0].status,
+                want,
+                "{boot_status:?}"
+            );
+        }
     }
 
     #[tokio::test]
