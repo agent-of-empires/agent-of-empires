@@ -84,6 +84,7 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", FakeWS);
 });
 afterEach(() => {
+  window.localStorage.clear();
   cleanup();
   resize.clear();
   delete (window as { isSecureContext?: boolean }).isSecureContext;
@@ -152,7 +153,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
       socket.deliver(frame(`passive-${surface}`));
       expect(await screen.findByText(`passive-${surface}`)).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Take control" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Compose" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Compose/ })).toBeNull();
       expect(
         screen.queryByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to row title" }),
       ).toBeNull();
@@ -209,18 +210,18 @@ describe("read-only live consumers with the real socket and terminal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
     expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "Minimize. Your draft is kept" }));
     fireEvent.click(screen.getByRole("button", { name: "Take control" }));
     // jsdom reports no size, so the view sends no new grid and the claim waits for its deadline.
     await waitFor(() => expect(socket.controls().at(-1)).toEqual({ type: "claim" }), { timeout: 2000 });
     socket.deliver({ type: "size_owner", is_owner: true });
-    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.click(screen.getByRole("button", { name: "Compose, draft saved. Tap to continue" }));
     expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([
       { type: "paste", text: "keep this draft", submit: true },
     ]);
-    expect(screen.queryByRole("dialog", { name: "Compose" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
   });
 
   it("refuses proxy edits during revocation instead of buffering them for writable restoration", async () => {
@@ -426,7 +427,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
         finish(oldText);
       });
       expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
-      expect(screen.queryByRole("dialog", { name: "Compose" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
       expect(FakeWS.sockets).toHaveLength(1);
       readText.mockResolvedValueOnce("fresh clipboard");
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));

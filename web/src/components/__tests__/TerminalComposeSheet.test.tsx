@@ -3,8 +3,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
+import { toastBus, type ToastApi } from "../../lib/toastBus";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+  toastBus.handler = null;
+});
+
+const MINIMIZE = "Minimize. Your draft is kept";
 
 function renderSheet(draftKey: string, delivered = true) {
   const onSubmit = vi.fn<(text: string, submit: boolean) => boolean>(() => delivered);
@@ -13,6 +20,7 @@ function renderSheet(draftKey: string, delivered = true) {
     <TerminalComposeSheet
       readOnly={false}
       draftKey={draftKey}
+      title="api"
       bottomInset={0}
       onSubmit={onSubmit}
       notSentReason="Not sent: terminal not connected."
@@ -46,19 +54,52 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet(key).text.value).toBe("");
   });
 
-  it("keeps the draft per terminal across close, backdrop, and Escape", () => {
+  it("keeps the draft per terminal across minimize, a swipe down, backdrop, and Escape", () => {
     const sheet = renderSheet("keep-a");
+    expect(screen.getByRole("dialog", { name: "Compose a message to api" })).toBeTruthy();
     sheet.type("half written");
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: MINIMIZE }));
+    const header = screen.getByRole("button", { name: MINIMIZE }).closest(".touch-none")!;
+    const swipe = (dy: number) => {
+      fireEvent.touchStart(header, { touches: [{ clientY: 100 }] });
+      fireEvent.touchEnd(header, { changedTouches: [{ clientY: 100 + dy }] });
+    };
+    swipe(30);
+    expect(sheet.onClose, "a short drag springs back").toHaveBeenCalledTimes(1);
+    swipe(120);
     fireEvent.click(document.querySelector("[data-compose-backdrop]")!);
     fireEvent.keyDown(sheet.text, { key: "Escape" });
-    expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false]]);
+    expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false], [false]]);
     expect(sheet.onSubmit).not.toHaveBeenCalled();
     sheet.unmount();
 
     expect(renderSheet("keep-a").text.value).toBe("half written");
     cleanup();
     expect(renderSheet("keep-b").text.value).toBe("");
+  });
+
+  it("discards the draft from the bin, and Undo brings back the exact text with the caret at the end", () => {
+    let undo: (() => boolean | void) | undefined;
+    const infoAction = vi.fn((_message: string, _label: string, onAction: () => boolean | void) => {
+      undo = onAction;
+      return () => {};
+    });
+    toastBus.handler = { infoAction } as unknown as ToastApi;
+    const sheet = renderSheet("discard");
+    expect(screen.getByRole("button", { name: "Discard draft" })).toHaveProperty("disabled", true);
+    const draft = "first line\n  second line  ";
+    sheet.type(draft);
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    expect(sheet.onClose).toHaveBeenCalledWith(false);
+    expect(infoAction).toHaveBeenCalledWith("Draft discarded", "Undo", expect.any(Function));
+    sheet.unmount();
+    expect(renderSheet("discard").text.value, "discarded").toBe("");
+    cleanup();
+
+    undo!();
+    const back = renderSheet("discard");
+    expect(back.text.value).toBe(draft);
+    expect([back.text.selectionStart, back.text.selectionEnd]).toEqual([draft.length, draft.length]);
   });
 
   it("keeps the reason given at the refusal while Send still can't work, and drops it once Send would", () => {
@@ -70,6 +111,7 @@ describe("TerminalComposeSheet", () => {
         <TerminalComposeSheet
           readOnly={false}
           draftKey="reason-snapshot"
+          title="api"
           bottomInset={0}
           onSubmit={sheet.onSubmit}
           notSentReason={notSentReason}
@@ -110,33 +152,33 @@ describe("TerminalComposeSheet", () => {
   });
 
   it.each([
-    ["empty", "", "Close"],
+    ["empty", "", "Message"],
     ["nonempty", "draft", "Send"],
   ])("wraps Tab and Shift+Tab inside the sheet with a %s draft", (_name, draft, lastName) => {
     const sheet = renderSheet(`wrap-${_name}`);
     if (draft) sheet.type(draft);
-    const last = screen.getByRole("button", { name: lastName });
+    const first = screen.getByRole("button", { name: MINIMIZE });
+    const last = lastName === "Message" ? sheet.text : screen.getByRole("button", { name: lastName });
 
     last.focus();
     expect(fireEvent.keyDown(last, { key: "Tab" })).toBe(false);
-    expect(document.activeElement).toBe(sheet.text);
+    expect(document.activeElement).toBe(first);
 
-    expect(fireEvent.keyDown(sheet.text, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
     expect(document.activeElement).toBe(last);
 
     // Mid-sheet Tab is left to the browser.
-    const close = screen.getByRole("button", { name: "Close" });
-    close.focus();
-    expect(fireEvent.keyDown(close, { key: "Tab", shiftKey: true })).toBe(true);
+    sheet.text.focus();
+    if (draft) expect(fireEvent.keyDown(sheet.text, { key: "Tab", shiftKey: true })).toBe(true);
   });
 
   it("closes on Escape from every control and keeps the draft", () => {
     const sheet = renderSheet("escape-all");
     sheet.type("keep me");
-    for (const name of ["Close", "Insert", "Send"]) {
+    for (const name of [MINIMIZE, "Discard draft", "Insert", "Send"]) {
       fireEvent.keyDown(screen.getByRole("button", { name }), { key: "Escape" });
     }
-    expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false]]);
+    expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false], [false]]);
     sheet.unmount();
     expect(renderSheet("escape-all").text.value).toBe("keep me");
   });
