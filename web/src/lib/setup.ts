@@ -46,6 +46,12 @@ export const SETUP_STEP_INFO: Record<SetupStepKey, SetupStepInfo> = {
     link: "/settings/notifications",
     linkLabel: "Settings › Notifications",
   },
+  first_session: {
+    title: "First session",
+    lead: "Start a session in your Project. You write its first prompt in the next form.",
+    link: "/setup?step=first_session",
+    linkLabel: "Setup › First session",
+  },
 };
 
 /** Done for the wizard rail: configured, or deliberately skipped. */

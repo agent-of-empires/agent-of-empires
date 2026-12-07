@@ -1018,8 +1018,26 @@ export interface PluginAgentProfile {
   mobile_monitor_only?: boolean;
 }
 
+export interface PluginAcpDeclaration {
+  id: string;
+  aliases?: string[];
+  display_name: string;
+  proxy: { command: string };
+  adapter?: {
+    upstream_package: string;
+    upstream_pin: string;
+    package_dir: string;
+    binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
+  };
+  env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
+  compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
+  profile?: { modes?: { id: string; approval_class: string }[] };
+  failure_policy: "neutral_boot" | "refuse";
+}
+
 export interface PluginAgentIntegration {
   tool: string;
+  acp?: PluginAcpDeclaration;
   command?: string;
   provider_versions?: string[];
   replies?: boolean;
@@ -3814,14 +3832,21 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
 
 // --- Setup wizard ---
 
-export type SetupStepKey = "theme_telemetry" | "agents" | "project" | "worktrees" | "sandbox" | "notifications";
+export type SetupStepKey =
+  | "theme_telemetry"
+  | "agents"
+  | "project"
+  | "worktrees"
+  | "sandbox"
+  | "notifications"
+  | "first_session";
 
 export interface SetupStep {
   key: SetupStepKey;
   required: boolean;
   /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
   configured: boolean;
-  /** The user kept this optional step's defaults in the wizard. */
+  /** Configured only because the user kept this optional step's defaults in the wizard. */
   confirmed: boolean;
   skipped: boolean;
 }
@@ -3832,6 +3857,10 @@ export interface SetupStatus {
   deferred: boolean;
   banner_dismissed: boolean;
   steps: SetupStep[];
+  /** Where the first session starts, from this wizard or the TUI welcome. */
+  project_path?: string;
+  /** Agent hooks are approved; only the Daemon host grants that (`aoe hooks approve`). */
+  agent_hooks_acknowledged: boolean;
   tmux: boolean;
   git: boolean;
   access: { serve_mode: string; tunnel_url?: string };
@@ -3844,6 +3873,8 @@ export type SetupPatch = Partial<{
   finished: boolean;
   deferred: boolean;
   banner_dismissed: boolean;
+  /** Where the first session starts. An empty string clears it. */
+  project_path: string;
 }>;
 
 export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";

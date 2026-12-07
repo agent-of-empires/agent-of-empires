@@ -53,6 +53,8 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             }),
             RunState::Ended => events.push(Event::BackgroundTaskFinished {
                 task_id: task.id.clone(),
+                status: task.status.map(Into::into),
+                exit_code: task.exit_code,
                 ended_at: None,
             }),
         }
@@ -937,7 +939,7 @@ mod tests {
             .raw_input(json!({ "plan": "- a\n- b" }));
         let mut proposal = AcpToolCall::new("tc-proposal", "Tool");
         proposal.meta =
-            json!({"aoe": {"v": 2, "key": "k", "plan_proposal": {"markdown": "- a\n- b"}}})
+            json!({"aoe": {"v": 3, "key": "k", "plan_proposal": {"markdown": "- a\n- b"}}})
                 .as_object()
                 .cloned();
         let checklist = ["tool_call_started", "plan_updated", "tool_call_completed"];
@@ -2064,7 +2066,7 @@ mod tests {
         }
         let path = || vec![ToolCallLocation::new("/m/a.md")];
         let aoe = |primitive: serde_json::Value| {
-            let mut aoe = json!({"v": 2, "key": "k1"});
+            let mut aoe = json!({"v": 3, "key": "k1"});
             aoe.as_object_mut()
                 .unwrap()
                 .extend(primitive.as_object().unwrap().clone());
@@ -2113,7 +2115,7 @@ mod tests {
     #[test]
     fn a_renewal_of_an_open_id_does_not_restart_it() {
         let aoe = json!({
-            "v": 2, "key": "k",
+            "v": 3, "key": "k",
             "background_task": {"id": "b", "state": "started", "ttl_ms": 5},
             "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5,
                              "progress": {"label": "step", "completed": 2, "total": 3}},
@@ -2126,7 +2128,7 @@ mod tests {
     #[test]
     fn lifecycle_primitives_map_to_events() {
         let events = lifecycle_events(&envelope(json!({
-            "v": 2, "key": "k",
+            "v": 3, "key": "k",
             "background_task": {"id": "b", "state": "started", "ttl_ms": 5},
             "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5,
                              "progress": {"label": "step", "completed": 1, "total": 3}},
@@ -2155,14 +2157,16 @@ mod tests {
         assert_eq!(events.len(), 5);
 
         let ended = lifecycle_events(&envelope(json!({
-            "v": 2, "key": "k",
-            "background_task": {"id": "b", "state": "ended"},
+            "v": 3, "key": "k",
+            "background_task": {"id": "b", "state": "ended", "status": "failed", "exit_code": 2},
             "workflow_run": {"id": "w", "state": "ended"},
         })));
-        assert!(
-            matches!(&ended[0], Event::BackgroundTaskFinished { task_id, .. } if task_id == "b")
-        );
+        assert!(matches!(
+            &ended[0],
+            Event::BackgroundTaskFinished { task_id, status: Some(crate::acp::state::BackgroundTaskStatus::Failed), exit_code: Some(2), .. }
+                if task_id == "b"
+        ));
         assert!(matches!(&ended[1], Event::WorkflowRunFinished { run_id } if run_id == "w"));
-        assert!(lifecycle_events(&envelope(json!({"v": 2, "key": "k"}))).is_empty());
+        assert!(lifecycle_events(&envelope(json!({"v": 3, "key": "k"}))).is_empty());
     }
 }

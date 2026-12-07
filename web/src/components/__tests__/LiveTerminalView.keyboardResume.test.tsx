@@ -2,17 +2,18 @@
 
 import type { ComponentProps, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
 import type { TypedLineEvent } from "../../lib/typedLine";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
+import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
 import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
-const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown }));
+const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown, sent: [] as string[] }));
 vi.mock("../../hooks/useLiveTerminal", () => ({
   useLiveTerminal: () => ({
     state: {
@@ -26,7 +27,9 @@ vi.mock("../../hooks/useLiveTerminal", () => ({
       transport: null,
       stats: { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 },
     },
-    sendData: vi.fn(),
+    sendData: (data: string) => {
+      live.sent.push(data);
+    },
     sendPaste: vi.fn(),
     maxRetries: 5,
     manualReconnect: vi.fn(),
@@ -600,6 +603,31 @@ describe("LiveTerminalView key row before the socket opens", () => {
       ).toBe(false);
     } finally {
       live.connected = true;
+    }
+  });
+
+  it("a Backspace hold on a terminal that goes inactive stops, and its release sends nothing", async () => {
+    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["backspace"] }));
+    const view = (active: boolean) => (
+      <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} active={active} />
+    );
+    const { rerender } = render(view(true));
+    const back = await screen.findByRole("button", { name: "Backspace" });
+    live.sent.length = 0;
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerDown(back);
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + HOLD_REPEAT_INTERVAL_MS));
+      const before = live.sent.length;
+      expect(before, "the hold repeats while active").toBeGreaterThan(0);
+      rerender(view(false));
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_INTERVAL_MS * 3));
+      fireEvent.pointerUp(back);
+      fireEvent.click(back, { detail: 1 });
+      expect(live.sent.length, "sends after the terminal went inactive").toBe(before);
+    } finally {
+      vi.useRealTimers();
+      localStorage.removeItem("aoe-web-settings");
     }
   });
 });

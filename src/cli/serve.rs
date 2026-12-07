@@ -5273,6 +5273,7 @@ mod tests {
                                 manifest.as_bytes(),
                             ),
                             capabilities: vec![],
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()

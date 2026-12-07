@@ -224,6 +224,9 @@ pub struct CapabilityGrant {
     /// The capabilities the user approved.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Digest of the bundled env the manifest's inheriting takeovers keep; `None` when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_policy: Option<String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }
@@ -1020,6 +1023,9 @@ pub struct AppStateConfig {
     /// The user closed the dashboard's "Finish setting up" banner.
     #[serde(default)]
     pub setup_banner_dismissed: bool,
+    /// Where the first session starts, from either first-run surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_project_path: Option<String>,
 
     /// Server-side mirror of the web dashboard's syncable UI state, keyed by
     /// the frontend's localStorage key (the value is the opaque string the
