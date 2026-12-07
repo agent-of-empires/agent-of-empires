@@ -324,7 +324,9 @@ describe("reconnect", () => {
       act(() => vi.advanceTimersByTime(2_001));
       expect(FakeWS.sockets).toHaveLength(2);
 
-      // The replacement is this resume's redial, so the resume's next event leaves it alone.
+      // The replacement is this resume's redial, so the resume's next event leaves it alone,
+      // even well past the window the resume first opened.
+      act(() => vi.advanceTimersByTime(1_500));
       act(() => window.dispatchEvent(new Event("pageshow")));
       expect(FakeWS.sockets).toHaveLength(2);
       expect(FakeWS.sockets[1]!.readyState).not.toBe(FakeWS.CLOSED);

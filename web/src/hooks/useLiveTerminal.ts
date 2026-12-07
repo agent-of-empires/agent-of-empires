@@ -156,6 +156,8 @@ export function useLiveTerminal(
 
     let disposed = false;
     let resumeWindowEnd = 0;
+    // Set while the redial a resume asked for is still to be dialed, after its close settles.
+    let resumeRedial = false;
     const stats: LiveStats = { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 };
     let inflater: FrameInflater | null = null;
     const disposeInflater = () => {
@@ -166,7 +168,10 @@ export function useLiveTerminal(
     function connect() {
       if (disposed) return;
       // A dial that answers this resume keeps its grace open for the resume's later events.
-      if (Date.now() <= resumeWindowEnd) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
+      if (resumeRedial) {
+        resumeRedial = false;
+        resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
+      }
       disposeInflater();
       ownerKnownRef.current = false;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -346,6 +351,7 @@ export function useLiveTerminal(
         if (paneDead) {
           retryCountRef.current = MAX_RETRIES;
         } else if (redial) {
+          resumeRedial = true;
           connect();
           return;
         }
@@ -390,6 +396,7 @@ export function useLiveTerminal(
         retryTimerRef.current = setTimeout(() => {
           if (redialRef.current !== ws) return;
           redialRef.current = null;
+          resumeRedial = true;
           setState((prev) => ({
             ...prev,
             connected: false,
