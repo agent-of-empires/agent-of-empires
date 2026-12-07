@@ -108,12 +108,7 @@ pub struct ProjectEditArgs {
     scope: Option<ScopeArg>,
 
     /// Agent that new sessions in this project start with
-    #[arg(
-        long,
-        value_parser = non_blank_tool,
-        group = "default_tool_change",
-        conflicts_with = "clear_default_tool"
-    )]
+    #[arg(long, value_parser = non_blank_tool, group = "default_tool_change")]
     default_tool: Option<String>,
 
     /// Remove the project's default tool, so the profile's default tool applies
@@ -236,14 +231,12 @@ fn project_path(name_or_path: &str, scope: ProjectScope, profile: Option<&str>) 
     // The raw argument stays a candidate name; the Daemon also gets it anchored
     // here, because it would otherwise resolve a path in its own cwd.
     let anchored = std::path::absolute(name_or_path)?;
+    let anchored = anchored.to_string_lossy();
+    let segment = path_segment(name_or_path).or_else(|_| path_segment(&anchored))?;
     let mut path = format!(
-        "/api/projects/{}?scope={}&path={}",
-        path_segment(name_or_path)?,
+        "/api/projects/{segment}?scope={}&path={}",
         scope.as_str(),
-        percent_encoding::utf8_percent_encode(
-            &anchored.to_string_lossy(),
-            percent_encoding::NON_ALPHANUMERIC
-        )
+        percent_encoding::utf8_percent_encode(&anchored, percent_encoding::NON_ALPHANUMERIC)
     );
     if let Some(profile) = profile {
         path.push_str(&format!(

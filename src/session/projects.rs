@@ -13,8 +13,8 @@ use thiserror::Error;
 use super::{get_app_dir_path, get_profile_dir_path};
 
 /// Distinct failure modes for registry mutations. The web layer maps these to
-/// HTTP status codes (Conflict → 409, NotFound → 404, Invalid → 400, Other → 500); CLI/TUI
-/// callers convert via `Into<anyhow::Error>` and surface the message verbatim.
+/// HTTP status codes (Conflict → 409, NotFound → 404, Invalid → 400, Other → 500);
+/// CLI/TUI callers convert via `Into<anyhow::Error>` and surface the message verbatim.
 #[derive(Debug, Error)]
 pub enum RegistryError {
     /// A project with the same name or canonical path already exists in the
@@ -31,7 +31,6 @@ pub enum RegistryError {
     #[error("{0}")]
     Forbidden(String),
 
-    /// A guard refused a value in the write as invalid.
     #[error("{0}")]
     Invalid(String),
 
@@ -559,9 +558,7 @@ pub fn update(
     update_guarded(profile, scope, name_or_path, None, patch, |_, _| Ok(()))
 }
 
-/// [`update`] matching the name first, then `anchored_path` (default `name_or_path`) like
-/// [`remove_guarded`]. `guard` sees the matched entry and the patch under the registry locks, before
-/// the patch is applied, and can veto or rewrite it.
+/// `guard` runs under the registry locks before the patch applies, and may rewrite the patch.
 pub fn update_guarded(
     profile: &str,
     scope: ProjectScope,
@@ -1287,6 +1284,78 @@ mod tests {
         assert_eq!(
             kept.projects[kept.result].overrides.default_tool.as_deref(),
             Some("opencode")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn update_matches_the_name_before_a_path_and_applies_the_guard_under_the_lock() -> Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let first_path = first.path().to_string_lossy().to_string();
+        let second_path = second.path().to_string_lossy().to_string();
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new(&second_path, &first_path, ProjectScope::Global),
+            false,
+        )
+        .unwrap();
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new("second", &second_path, ProjectScope::Global),
+            false,
+        )
+        .unwrap();
+        let tool_patch = |tool: &str| ProjectPatch {
+            default_tool: Some(Some(tool.to_owned())),
+            ..Default::default()
+        };
+        let tools = || -> Result<Vec<Option<String>>> {
+            Ok(load_global()?
+                .into_iter()
+                .map(|project| project.overrides.default_tool)
+                .collect())
+        };
+
+        update(
+            "default",
+            ProjectScope::Global,
+            &second_path,
+            tool_patch("codex"),
+        )?;
+        assert_eq!(tools()?, [Some("codex".to_owned()), None]);
+
+        let before = fs::read_to_string(global_path()?).unwrap();
+        let refused = update_guarded(
+            "default",
+            ProjectScope::Global,
+            "second",
+            None,
+            tool_patch("claude"),
+            |_, _| Err(RegistryError::Invalid("no".into())),
+        );
+        assert!(matches!(refused, Err(RegistryError::Invalid(message)) if message == "no"));
+        assert_eq!(fs::read_to_string(global_path()?).unwrap(), before);
+
+        update_guarded(
+            "default",
+            ProjectScope::Global,
+            "second",
+            None,
+            tool_patch("claude"),
+            |entry, patch| {
+                assert_eq!(entry.name, "second");
+                patch.default_tool = Some(Some("opencode".to_owned()));
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            tools()?,
+            [Some("codex".to_owned()), Some("opencode".to_owned())]
         );
         Ok(())
     }

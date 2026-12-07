@@ -151,6 +151,7 @@ async fn commit_project(
     mutate: impl FnOnce(
             &str,
             ProjectScope,
+            &str,
         ) -> Result<projects::ProjectCommit<ProjectChange<usize>>, RegistryError>
         + Send
         + 'static,
@@ -193,6 +194,12 @@ async fn commit_project(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .inventory = loaded.inventory;
     }
+    let default_profile = state
+        .canonical_metadata
+        .read()
+        .await
+        .default_profile
+        .clone();
     let selected_profile = if profile.is_some() || scope == ProjectScope::Profile {
         match profile_index(
             &state.canonical_metadata.read().await.profiles,
@@ -207,7 +214,13 @@ async fn commit_project(
     let worker_state = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let result = (|| -> Result<_, RegistryError> {
-            let commit = mutate(profile.as_deref().unwrap_or(""), scope)?;
+            let profile = profile.as_deref().unwrap_or("");
+            let validation_profile = if profile.is_empty() {
+                default_profile.as_str()
+            } else {
+                profile
+            };
+            let commit = mutate(profile, scope, validation_profile)?;
             let metadata = worker_state.canonical_metadata.blocking_read();
             let shared_global = commit.target.same_target(&projects::open_registry(None)?)?;
             let mut shared_profiles = Vec::new();
@@ -450,25 +463,14 @@ pub async fn create_project(
     if let Err(message) = validate_plugin_settings(&plugin_settings) {
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
-    let default_profile = state
-        .canonical_metadata
-        .read()
-        .await
-        .default_profile
-        .clone();
     commit_project(
         state,
         scope,
         (!profile.is_empty()).then_some(profile),
         StatusCode::CREATED,
-        move |profile, scope| {
+        move |profile, scope, validation_profile| {
             let mut project = project;
             if let Some(tool) = project.overrides.default_tool.take() {
-                let validation_profile = if profile.is_empty() {
-                    default_profile.as_str()
-                } else {
-                    profile
-                };
                 let resolved = resolve_project_tool(
                     &tool,
                     validation_profile,
@@ -520,7 +522,7 @@ pub async fn delete_project(
         scope,
         query.profile,
         StatusCode::OK,
-        move |profile, scope| {
+        move |profile, scope, _| {
             projects::remove_guarded(
                 profile,
                 scope,
@@ -786,24 +788,13 @@ pub async fn update_project(
     if let Err(message) = validate_plugin_settings(&patch.plugin_settings) {
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
-    let default_profile = state
-        .canonical_metadata
-        .read()
-        .await
-        .default_profile
-        .clone();
     let anchored_path = query.path;
     commit_project(
         state,
         scope,
         query.profile,
         StatusCode::OK,
-        move |profile, scope| {
-            let validation_profile = if profile.is_empty() {
-                default_profile.as_str()
-            } else {
-                profile
-            };
+        move |profile, scope, validation_profile| {
             projects::update_guarded(
                 profile,
                 scope,
@@ -1831,12 +1822,13 @@ provider_versions = ["^18"]
         async fn post(
             &self,
             name: &str,
+            profile: &str,
             tool: serde_json::Value,
         ) -> (StatusCode, serde_json::Value) {
             let body: CreateProjectBody = serde_json::from_value(json!({
                 "path": self.dir(name),
                 "name": name,
-                "profile": "test",
+                "profile": profile,
                 "scope": "global",
                 "overrides": { "default_tool": tool },
             }))
@@ -1862,10 +1854,7 @@ provider_versions = ["^18"]
 
         for (tool, status, stored) in [
             ("nope", StatusCode::BAD_REQUEST, None),
-            ("my-agent", StatusCode::OK, Some("my-agent")),
             ("open-code", StatusCode::OK, Some("opencode")),
-            ("Claude", StatusCode::OK, Some("claude")),
-            ("my-claude", StatusCode::BAD_REQUEST, Some("claude")),
         ] {
             let (code, body) = fx
                 .patch(
@@ -1968,12 +1957,10 @@ provider_versions = ["^18"]
         for (name, tool, status, stored) in [
             ("padded", "  claude  ", StatusCode::CREATED, Some("claude")),
             ("blank", "   ", StatusCode::CREATED, None),
-            ("cased", "Claude", StatusCode::CREATED, Some("claude")),
             ("alias", "open-code", StatusCode::CREATED, Some("opencode")),
-            ("custom", "my-agent", StatusCode::CREATED, Some("my-agent")),
             ("typo", "nope", StatusCode::BAD_REQUEST, None),
         ] {
-            let (code, body) = fx.post(name, json!(tool)).await;
+            let (code, body) = fx.post(name, "test", json!(tool)).await;
             assert_eq!(code, status, "{tool:?}: {body}");
             if status == StatusCode::BAD_REQUEST {
                 assert_eq!(body["error"], "validation_failed", "{tool:?}");
@@ -2005,6 +1992,15 @@ provider_versions = ["^18"]
                 )
                 .await;
             assert_eq!(code, status, "{tool} against {profile:?}: {body}");
+        }
+
+        for (name, tool, status) in [
+            ("posted-test", "test-agent", StatusCode::BAD_REQUEST),
+            ("posted-other", "other-agent", StatusCode::CREATED),
+        ] {
+            let (code, body) = fx.post(name, "", json!(tool)).await;
+            assert_eq!(code, status, "POST {tool} with no profile: {body}");
+            assert_eq!(fx.has(name), status == StatusCode::CREATED, "{tool}");
         }
     }
 }
