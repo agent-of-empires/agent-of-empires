@@ -1084,8 +1084,7 @@ impl<'a> AgentStop<'a> {
         title: &'a str,
         shared_suffix: bool,
     ) -> anyhow::Result<Self> {
-        let file = open_agent_retirement(id)?;
-        let had_pending = read_agent_retirement(&file, id)?.is_some();
+        let had_pending = AgentRetirementSlot::open(id)?.read()?.is_some();
         let target = if had_pending {
             None
         } else {
@@ -1109,66 +1108,95 @@ impl<'a> AgentStop<'a> {
         let selected = target.is_some();
         if let Some(target) = target {
             let retirement = target.capture_retirement(id)?;
-            let file = open_agent_retirement(id)?;
-            anyhow::ensure!(
-                read_agent_retirement(&file, id)?.is_none(),
-                "Another Terminal retirement is pending"
-            );
-            finish_agent_retirement(&file, retirement)?;
+            AgentRetirementSlot::open(id)?.finish(retirement, None)?;
         }
         Ok(retried || selected)
     }
 
     /// Settle only the recorded incarnation under its instance lifecycle lock.
     pub(crate) fn settle_pending(id: &str) -> anyhow::Result<bool> {
-        let file = open_agent_retirement(id)?;
-        let Some(retirement) = read_agent_retirement(&file, id)? else {
+        let slot = AgentRetirementSlot::open(id)?;
+        let Some((retirement, content)) = slot.read()? else {
             return Ok(false);
         };
-        file.require_writable_existing()?;
-        finish_agent_retirement(&file, retirement)?;
+        slot.finish(retirement, Some(content))?;
         Ok(true)
     }
 }
 
-fn finish_agent_retirement(
-    file: &crate::session::LockedDataFile,
-    mut retirement: AgentRetirement,
-) -> anyhow::Result<()> {
-    let persist = |receipt: &AgentRetirement| file.replace_and_sync(&serde_json::to_vec(receipt)?);
-    // Re-sync a visible receipt before resuming a possibly interrupted write.
-    persist(&retirement)?;
-    retirement.finish(persist)?;
-    file.remove_and_sync()?;
-    refresh_session_cache();
-    Ok(())
+struct AgentRetirementSlot<'a> {
+    id: &'a str,
+    directory: crate::session::AnchoredDir,
+    file: crate::session::ResolvedDataFile,
+}
+
+impl<'a> AgentRetirementSlot<'a> {
+    fn open(id: &'a str) -> anyhow::Result<Self> {
+        crate::session::validate_instance_id(id)?;
+        let directory = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
+        directory.require_owned_directory()?;
+        let file = directory.bind_file(agent_retirement_filename(id).as_ref())?;
+        Ok(Self {
+            id,
+            directory,
+            file,
+        })
+    }
+
+    fn read(&self) -> anyhow::Result<Option<(AgentRetirement, String)>> {
+        let Some(content) = self.file.read()? else {
+            return Ok(None);
+        };
+        let retirement: AgentRetirement = serde_json::from_str(&content)?;
+        retirement.validate(self.id)?;
+        Ok(Some((retirement, content)))
+    }
+
+    fn replace(&self, expected: Option<&str>, replacement: Option<&str>) -> anyhow::Result<()> {
+        // The lifecycle lock protects teardown; this lock only serializes receipt writes.
+        let (file, path) = self
+            .directory
+            .open_lock(".terminal-retirements.lock".as_ref())?;
+        let _lock = crate::session::acquire_open_storage_flock(file, &path)?;
+        let current = self.file.read()?;
+        anyhow::ensure!(
+            current.as_deref() == expected,
+            "Terminal retirement changed before publication or acknowledgement"
+        );
+        if current.is_some() {
+            self.file.require_writable_existing()?;
+        }
+        match replacement {
+            Some(content) => self.file.replace(content.as_bytes())?,
+            None => self.file.remove()?,
+        }
+        self.file.sync_parent()
+    }
+
+    fn finish(
+        &self,
+        mut retirement: AgentRetirement,
+        mut previous: Option<String>,
+    ) -> anyhow::Result<()> {
+        let mut persist = |receipt: &AgentRetirement| {
+            let content = serde_json::to_string(receipt)?;
+            self.replace(previous.as_deref(), Some(&content))?;
+            previous = Some(content);
+            Ok(())
+        };
+        // Re-sync a visible receipt before resuming a possibly interrupted write.
+        persist(&retirement)?;
+        retirement.finish(persist)?;
+        self.replace(previous.as_deref(), None)?;
+        refresh_session_cache();
+        Ok(())
+    }
 }
 
 const TERMINAL_RETIREMENT_VERSION: u32 = 1;
 
 fn agent_retirement_filename(id: &str) -> String {
     format!(".terminal-stop-{id}.json")
-}
-
-fn open_agent_retirement(id: &str) -> anyhow::Result<crate::session::LockedDataFile> {
-    crate::session::validate_instance_id(id)?;
-    let directory = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
-    directory.require_owned_directory()?;
-    crate::session::LockedDataFile::lock(
-        directory.bind_file(agent_retirement_filename(id).as_ref())?,
-    )
-}
-
-fn read_agent_retirement(
-    file: &crate::session::LockedDataFile,
-    id: &str,
-) -> anyhow::Result<Option<AgentRetirement>> {
-    let Some(content) = file.read()? else {
-        return Ok(None);
-    };
-    let retirement: AgentRetirement = serde_json::from_str(&content)?;
-    retirement.validate(id)?;
-    Ok(Some(retirement))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -5845,6 +5873,9 @@ mod tests {
         assert!(!crate::process::process_executing(child).unwrap());
         assert_eq!(utils::probe_pane(pane.name()), utils::PaneProbe::Missing);
         assert!(!ledger.exists());
+        assert!(!app
+            .join(format!(".{}.lock", agent_retirement_filename(id)))
+            .exists());
         assert_eq!(std::fs::read(broken).unwrap(), b"invalid retirement");
     }
 
@@ -5881,20 +5912,19 @@ mod tests {
             }
             assert!(command.output().unwrap().status.success());
 
-            let file = open_agent_retirement(id).unwrap();
-            let result = finish_agent_retirement(&file, receipt);
+            let slot = AgentRetirementSlot::open(id).unwrap();
+            let result = slot.finish(receipt, None);
             if respawn {
                 assert!(result
                     .unwrap_err()
                     .to_string()
                     .contains("teardown is unconfirmed"));
                 assert_eq!(utils::probe_pane(session.name()), utils::PaneProbe::Alive);
-                assert!(read_agent_retirement(&file, id).unwrap().is_some());
+                assert!(slot.read().unwrap().is_some());
             } else {
                 result.unwrap();
                 assert_eq!(utils::probe_pane(session.name()), utils::PaneProbe::Missing);
             }
-            drop(file);
             drop(_session);
             test_helpers::settle_server();
         }

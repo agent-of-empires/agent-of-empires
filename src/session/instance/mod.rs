@@ -815,7 +815,7 @@ pub struct Instance {
     /// Target of the last container this row built or adopted; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox_pin: Option<SandboxPin>,
-    /// Lifecycle generation whose stop verified sandbox quiescence.
+    /// Lifecycle generation whose teardown verified sandbox quiescence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox_stop_generation: Option<u64>,
     /// Filesystem generation used by this container's private agent stores.

@@ -479,18 +479,16 @@ impl Instance {
         use crate::daemon::StopTerminalOutcome;
 
         let pane = crate::tmux::AgentStop::prepare(&self.id, &self.title, shared_tmux_suffix)?;
-        // An unresolved container does not prevent teardown of the verified host resources.
-        let container = self.probe_stop_sandbox();
-        let unavailable = matches!(&container, Ok(Some(SandboxStop::Unavailable(_))));
-        let previously_quiescent = self.status == Status::Stopped
-            && self.lifecycle_reservation_is_owned(
-                LifecycleOperation::Stop,
-                self.lifecycle_generation,
-            )
+        let verified_sandbox_quiescence = self
+            .lifecycle_reservation_is_owned(LifecycleOperation::Stop, self.lifecycle_generation)
             && self
                 .lifecycle_generation
                 .checked_sub(1)
                 .is_some_and(|prior| self.sandbox_stop_generation == Some(prior));
+        // An unresolved container does not prevent teardown of the verified host resources.
+        let container = self.probe_stop_sandbox(verified_sandbox_quiescence);
+        let unavailable = matches!(&container, Ok(Some(SandboxStop::Unavailable(_))));
+        let previously_quiescent = self.status == Status::Stopped && verified_sandbox_quiescence;
         self.capture_poller.stop();
         let prime = self.prime_runtime();
         let retired_prime = prime.map_or(Ok(false), |runtime| {
@@ -597,7 +595,7 @@ impl Instance {
         }
     }
 
-    fn probe_stop_sandbox(&self) -> Result<Option<SandboxStop<'_>>> {
+    fn probe_stop_sandbox(&self, verified_quiescence: bool) -> Result<Option<SandboxStop<'_>>> {
         let Some(info) = self.sandbox_info.as_ref().filter(|info| info.enabled) else {
             return Ok(None);
         };
@@ -609,6 +607,9 @@ impl Instance {
                 }
                 Err(error) => Err(error),
             };
+        }
+        if verified_quiescence && info.container_id.is_none() {
+            return Ok(None);
         }
 
         let container = crate::containers::get_container_runtime();

@@ -659,11 +659,6 @@ impl LockedDataFile {
         self.target.sync_parent()
     }
 
-    pub(crate) fn remove_and_sync(&self) -> Result<()> {
-        self.target.remove()?;
-        self.target.sync_parent()
-    }
-
     pub(crate) fn into_target(self) -> super::anchored_fs::ResolvedDataFile {
         self.target
     }

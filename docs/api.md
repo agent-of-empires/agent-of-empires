@@ -1447,9 +1447,9 @@ that container by name. It can stop the agent pane without confirming that the
 container stopped.
 
 If the sandbox runtime is unavailable, restore the original endpoint and retry
-stop. An already stopped session can return `already_stopped` without that
-connection only if its preceding stop verified the container and no intervening
-lifecycle operation or live resource contradicts that result.
+stop. AoE can reuse a verified teardown across consecutive stops when no live
+resource contradicts it. A legacy row without the original endpoint cannot
+establish absence from a missing container on the current endpoint.
 
 An unconfirmed Terminal retirement blocks both stop and removal. This can
 happen when a process started during shutdown outlives the original pane and

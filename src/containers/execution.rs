@@ -339,7 +339,14 @@ impl RuntimeExecutionSnapshot {
             .find(|(key, _)| key == "PATH")
             .and_then(|(_, value)| value.as_deref());
         let cwd = std::env::current_dir()?;
-        let program = which::which_in(runtime.base.binary, path, &cwd)?;
+        let program =
+            which::which_in(runtime.base.binary, path, &cwd).map_err(|error| match error {
+                which::Error::CannotFindBinaryPath
+                | which::Error::CannotGetCurrentDirAndPathListEmpty => {
+                    anyhow::Error::new(super::error::DockerError::NotInstalled)
+                }
+                other => other.into(),
+            })?;
         anyhow::ensure!(
             program.to_str().is_some(),
             "runtime executable path is not UTF-8"
@@ -800,6 +807,21 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(calls)?,
             "logs slot-name\nlogs pinned-id\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_runtime_binary_is_a_runtime_outage() -> anyhow::Result<()> {
+        let empty_path = tempfile::tempdir()?;
+        let error = RuntimeExecutionSnapshot::capture_with(
+            &ContainerRuntime::from(ContainerRuntimeName::Docker),
+            &[("PATH".into(), empty_path.path().to_str().unwrap().into())],
+        )
+        .unwrap_err();
+        assert!(
+            RuntimeExecutionSnapshot::is_unavailable(&error),
+            "{error:#}"
         );
         Ok(())
     }
