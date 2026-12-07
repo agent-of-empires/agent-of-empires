@@ -291,6 +291,19 @@ pub(super) fn wrapper_substitution_for(
     Some((wrapper.to_string(), base))
 }
 
+/// The `(target, native)` keys of a generation: the agent it was launched as and the adapter
+/// it executes, which differ only for a wrapper that runs its base.
+pub(super) fn launch_keys<'a>(
+    agent: &'a str,
+    substitution: &'a Option<(String, String)>,
+) -> (&'a str, &'a str) {
+    substitution
+        .as_ref()
+        .map_or((agent, agent), |(wrapper, base)| {
+            (wrapper.as_str(), base.as_str())
+        })
+}
+
 pub(super) fn log_wrapper_substitution(session_id: &str, tool: &str, wrapper: &str, base: &str) {
     warn!(
         target: "acp.supervisor",
@@ -589,6 +602,54 @@ mod tests {
                 wrapper_substitution_for(&registry, tool, agent, from_registry, &detect_as),
                 None,
                 "{tool} -> {agent} ({from_registry}, {detect_as:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_executing_adapter_decides_credential_reference_support() {
+        let registry = AgentRegistry::with_defaults();
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // (agent, spec from registry, detect-as, expected executing adapter, expands refs)
+        for (agent, from_registry, detect_as, native, expands) in [
+            (
+                "work-claude",
+                true,
+                map(&[("work-claude", "claude")]),
+                "claude",
+                true,
+            ),
+            (
+                "work-claude",
+                true,
+                map(&[("work-claude", "codex")]),
+                "codex",
+                false,
+            ),
+            (
+                "work-claude",
+                false,
+                map(&[("work-claude", "claude")]),
+                "work-claude",
+                false,
+            ),
+            ("claude", true, map(&[("claude", "codex")]), "claude", true),
+            ("work-claude", true, HashMap::new(), "work-claude", false),
+        ] {
+            let substitution =
+                wrapper_substitution_for(&registry, agent, agent, from_registry, &detect_as);
+            let (target, got) = launch_keys(agent, &substitution);
+            assert_eq!(target, agent, "{agent} {detect_as:?}");
+            assert_eq!(got, native, "{agent} {detect_as:?}");
+            assert_eq!(
+                crate::acp::agent_profiles::resolve(got).expands_mcp_env_refs,
+                expands,
+                "{agent} {detect_as:?}"
             );
         }
     }
