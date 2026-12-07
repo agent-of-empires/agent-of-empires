@@ -24,10 +24,7 @@ pub(crate) fn run_in(path: &Path) -> Result<()> {
             return false;
         }
         session.insert("default_attach_mode".into(), "live_send".into());
-        info!(
-            "v074: moved session.default_attach_mode to live_send in {}",
-            path.display()
-        );
+        info!(target: "migrations.v074", path = %path.display(), "moved session.default_attach_mode to live_send");
         true
     })
 }
