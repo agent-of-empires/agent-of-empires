@@ -1016,6 +1016,7 @@ export interface PluginAgentProfile {
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
+  free_text_options?: { selected: string; labels: string[] } | null;
 }
 
 export interface PluginAcpDeclaration {

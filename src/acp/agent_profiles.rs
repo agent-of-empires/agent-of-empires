@@ -1,9 +1,16 @@
 //! Server-side per-agent capability and naming profiles.
 
-use aoe_daemon_client::{AgentProfileWire, SpecialTitlesWire, WIRE_VERSION};
+use aoe_daemon_client::{AgentProfileWire, FreeTextOptionsWire, SpecialTitlesWire, WIRE_VERSION};
 use std::sync::{Arc, LazyLock};
 
 use crate::json_probe::JsonProbe;
+
+/// Option labels that ask for typed text, and the marker of the highlighted option.
+#[derive(Debug, Clone, Default)]
+pub struct FreeTextOptions {
+    pub selected: String,
+    pub labels: Vec<String>,
+}
 
 /// Tool names routed to each tool card when `tool.kind` does not indicate it.
 #[derive(Debug, Clone, Default)]
@@ -78,6 +85,8 @@ pub struct AgentProfile {
     pub from_plugin: bool,
     /// The mobile terminal shows only the Monitor view for this agent.
     pub mobile_monitor_only: bool,
+    /// Options that ask for typed text, for Clients to recognise on screen.
+    pub free_text_options: Option<FreeTextOptions>,
     /// Daemon-side probe of the agent's fullscreen renderer setting. Never sent to clients.
     pub fullscreen_probe: Option<JsonProbe>,
     /// Case-insensitive regex the one-shot capture must match before banner lines are stripped.
@@ -196,6 +205,13 @@ pub(crate) fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileW
         memory_path_regex: profile.memory_path_regex.clone(),
         memory_path_bounded: profile.from_plugin,
         mobile_monitor_only: profile.mobile_monitor_only,
+        free_text_options: profile
+            .free_text_options
+            .as_ref()
+            .map(|options| FreeTextOptionsWire {
+                selected: options.selected.clone(),
+                labels: options.labels.clone(),
+            }),
         fullscreen,
     }
 }
@@ -232,6 +248,7 @@ impl AgentProfile {
             memory_path_regex: None,
             from_plugin: false,
             mobile_monitor_only: false,
+            free_text_options: None,
             fullscreen_probe: None,
             oneshot_gate: None,
             oneshot_strip_patterns: &[],
@@ -292,6 +309,13 @@ impl AgentProfile {
             memory_path_regex: decl.memory_path_regex.clone(),
             from_plugin: true,
             mobile_monitor_only: decl.mobile_monitor_only,
+            free_text_options: decl
+                .free_text_options
+                .as_ref()
+                .map(|options| FreeTextOptions {
+                    selected: options.selected.clone(),
+                    labels: options.labels.clone(),
+                }),
             ..Self::base()
         };
         profile.take_executed(resolve(key));
@@ -336,6 +360,20 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         };
         p.memory_path_regex = Some(r"/\.claude/projects/[^/]+/memory/.*\.md$".into());
         p.mobile_monitor_only = true;
+        // Claude Code 2.1.335 to 2.1.337's wording; a release that renames these needs its labels
+        // here. An empty input option draws its placeholder, or its label then the field, so the plan
+        // approval and the send-to-project dialog are listed both ways.
+        p.free_text_options = Some(FreeTextOptions {
+            selected: "❯".into(),
+            labels: strs(&[
+                "Type something",
+                "No, and tell Claude what to do differently",
+                "Deny, and tell Claude what to do differently",
+                "Tell Claude what to change",
+                "No, keep planning",
+                "tell Claude what to change",
+            ]),
+        });
         p.fullscreen_probe = Some(JsonProbe {
             path: ".claude/settings.json",
             pointer: "/tui",
@@ -772,12 +810,13 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 22] = [
+        const KEYS: [&str; 23] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
             "compact_aliases",
             "emits_heartbeat_keepalives",
+            "free_text_options",
             "fullscreen",
             "key",
             "legacy_mode_fallback",
@@ -830,6 +869,22 @@ mod tests {
         assert_eq!(claude["fullscreen"], true);
         assert!(claude["memory_path_regex"].is_string());
         assert_eq!(claude["memory_path_bounded"], false);
+        assert_eq!(
+            claude["free_text_options"],
+            serde_json::json!({
+                "selected": "❯",
+                "labels": [
+                    "Type something",
+                    "No, and tell Claude what to do differently",
+                    "Deny, and tell Claude what to do differently",
+                    "Tell Claude what to change",
+                    "No, keep planning",
+                    "tell Claude what to change",
+                ],
+            })
+        );
+        let plain = serde_json::to_value(to_wire(&DEFAULT, false)).unwrap();
+        assert!(plain["free_text_options"].is_null());
         let custom = client_profile(empty_registry(), "my-agent", &session);
         assert_eq!(custom.clear_aliases, ["/new"]);
     }

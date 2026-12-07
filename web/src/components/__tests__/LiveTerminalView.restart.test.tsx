@@ -153,7 +153,9 @@ describe("read-only live consumers with the real socket and terminal", () => {
       expect(await screen.findByText(`passive-${surface}`)).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Take control" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Compose" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Message row title" })).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to row title" }),
+      ).toBeNull();
       const input = screen.getByLabelText<HTMLTextAreaElement>("Live terminal input");
       expect(input.readOnly).toBe(true);
       fireEvent.keyDown(input, { key: "Enter" });
@@ -180,12 +182,18 @@ describe("read-only live consumers with the real socket and terminal", () => {
     socket.open();
     socket.deliver({ type: "size_owner", is_owner: true });
     socket.deliver(frame("before-policy"));
-    expect(await screen.findByRole("button", { name: "Message row title" })).toBeTruthy();
+    expect(
+      await screen.findByRole("button", {
+        name: "Type in terminal. Opens the keyboard; keys go straight to row title",
+      }),
+    ).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
     fireEvent.input(screen.getByLabelText("Message"), { target: { value: "keep this draft" } });
     const sent = socket.sent.length;
     view.rerender(<TerminalView session={session} readOnly />);
-    expect(screen.queryByRole("button", { name: "Message row title" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to row title" }),
+    ).toBeNull();
     socket.deliver({ type: "size_owner", is_owner: false });
     socket.deliver(frame("after-policy", 2));
     expect(await screen.findByText("after-policy")).toBeTruthy();
