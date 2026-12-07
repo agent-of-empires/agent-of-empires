@@ -172,6 +172,32 @@ describe("ProjectFormModal", () => {
     );
   });
 
+  it.each([
+    ["Worktree by default", "worktree_enabled"],
+    ["Smart session rename", "smart_rename"],
+    ["Start in container by default", "sandbox_enabled"],
+  ])("patches only %s when it is the one override changed", async (label, key) => {
+    mockUpdate.mockResolvedValue({ ok: true });
+    render(
+      <ProjectFormModal
+        profile="served"
+        initial={{
+          name: "extra",
+          path: "/repo/extra",
+          scope: "global",
+          pinned: false,
+          overrides: { worktree_enabled: false, smart_rename: false, sandbox_enabled: false, default_tool: "claude" },
+        }}
+        onClose={() => {}}
+        onSaved={() => {}}
+      />,
+    );
+    fireEvent.change(screen.getByText(label).nextElementSibling!, { target: { value: "on" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalledOnce());
+    expect(mockUpdate.mock.calls[0]![2]).toEqual({ default_base_branch: null, overrides: { [key]: true } });
+  });
+
   it("omits unchanged overrides while updating the base branch", async () => {
     vi.mocked(updateProject).mockResolvedValue({ ok: true });
     render(<Form />);
