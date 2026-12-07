@@ -214,7 +214,7 @@ async fn add(profile: &str, profile_explicit: bool, args: ProjectAddArgs) -> Res
         println!("  Default base branch: {base}");
     }
     if let Some(tool) = &saved.overrides.default_tool {
-        println!("  Default tool: {tool}");
+        println!("  Default tool: {}", super::terminal_text(tool));
     }
     // Only checkable where the path exists on this machine.
     let local = std::path::Path::new(&saved.path);
@@ -260,13 +260,14 @@ async fn edit(profile: &str, profile_explicit: bool, args: ProjectEditArgs) -> R
     let saved: crate::daemon::ProjectResponse = serde_json::from_value(value)?;
     match &saved.overrides.default_tool {
         Some(tool) => println!(
-            "✓ Default tool: {tool} for project '{}' [{}]",
-            saved.name,
+            "✓ Default tool: {} for project '{}' [{}]",
+            super::terminal_text(tool),
+            super::terminal_text(&saved.name),
             scope.as_str()
         ),
         None => println!(
             "✓ Cleared the default tool of project '{}' [{}]",
-            saved.name,
+            super::terminal_text(&saved.name),
             scope.as_str()
         ),
     }
