@@ -308,7 +308,7 @@ describe("reconnect", () => {
     }
   });
 
-  it("redials on the deadline when a resumed socket's close handshake stalls", () => {
+  it("redials on the deadline when a resumed socket's close handshake stalls, and holds the grace for its replacement", () => {
     vi.useFakeTimers();
     try {
       mount();
@@ -318,6 +318,11 @@ describe("reconnect", () => {
 
       act(() => vi.advanceTimersByTime(2_001));
       expect(FakeWS.sockets).toHaveLength(2);
+
+      // The replacement is this resume's redial, so the resume's next event leaves it alone.
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(FakeWS.sockets).toHaveLength(2);
+      expect(FakeWS.sockets[1]!.readyState).not.toBe(FakeWS.CLOSED);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();

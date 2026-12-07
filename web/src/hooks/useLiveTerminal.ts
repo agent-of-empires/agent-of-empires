@@ -165,6 +165,8 @@ export function useLiveTerminal(
 
     function connect() {
       if (disposed) return;
+      // A dial that answers this resume keeps its grace open for the resume's later events.
+      if (Date.now() <= resumeWindowEnd) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
       disposeInflater();
       ownerKnownRef.current = false;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
