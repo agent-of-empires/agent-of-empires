@@ -1,7 +1,7 @@
 //! The ACP event listener: turning agent events into session status,
 //! unread marks, and stored session ids.
 
-use crate::server::push::{publish_status_change, StatusChange};
+use crate::server::push::{publish_boot_seed, publish_status_change, StatusChange};
 use crate::session::Instance;
 use crate::session::Status;
 use std::sync::Arc;
@@ -726,8 +726,7 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
 /// Seed each structured session's `Instance.status` from its event log at
 /// daemon startup, before workers and the acp event listener start, so a
 /// session that was mid-turn when the previous daemon died doesn't render Idle
-/// until its next live event. Seeds go through `apply_status_intent`, so
-/// subscribers see ordinary StatusChange events (#1103).
+/// until its next live event (#1103).
 ///
 /// A session whose control checkpoint is at its log head seeds from it without
 /// folding. One a short tail behind folds before this returns, from the whole
@@ -950,7 +949,10 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
         let Some(projected) = projected else {
             return;
         };
-        apply_status_seed(inst, projected, &state.status_tx);
+        // Consumers may already listen; this corrects the boot row, not a live move.
+        if let Some(prev) = commit_status_seed(inst, projected) {
+            publish_boot_seed(&state.status_tx, inst, prev);
+        }
         inst.status != boot_row.status
     };
     if changed {
@@ -984,10 +986,17 @@ pub(crate) fn apply_status_seed(
     projected: Status,
     status_tx: &broadcast::Sender<StatusChange>,
 ) {
+    if let Some(prev) = commit_status_seed(inst, projected) {
+        publish_status_change(status_tx, inst, prev);
+    }
+}
+
+/// [`apply_status_seed`] without the publish.
+fn commit_status_seed(inst: &mut Instance, projected: Status) -> Option<Status> {
     if inst.status == Status::Stopped && matches!(projected, Status::Running | Status::Waiting) {
         inst.status = Status::Idle;
     }
-    apply_status_intent(inst, StatusPolicy::Authoritative, projected, status_tx);
+    commit_status_intent(inst, StatusPolicy::Authoritative, projected)
 }
 
 /// Whether reaching `status` should release a plugin's `sessions.turn.send` pending mark:
@@ -4391,6 +4400,41 @@ mod tests {
         publish_live(&state, &id, 3, capabilities);
         task.await.unwrap();
         assert_eq!(state.instances.read().await[0].status, Status::Idle);
+    }
+
+    /// A deferred seed corrects a status persisted before the restart. The
+    /// dashboard sees it, but no notifier treats it as a live move.
+    #[tokio::test]
+    async fn a_deferred_seed_reaches_the_dashboard_but_notifies_nothing() {
+        use crate::acp::state::test_support::stopped;
+        // (boot status, the log ends the turn, seeded status)
+        for (boot, ended, want) in [
+            (Status::Running, true, Status::Idle),
+            (Status::Stopped, false, Status::Running),
+        ] {
+            let (state, id) = deferred_seed_fixture(boot);
+            if ended {
+                state
+                    .acp_event_store
+                    .record(&id, 2, &stopped("end_turn"))
+                    .unwrap();
+            }
+            let mut rx = state.status_tx.subscribe();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            assert_eq!(state.instances.read().await[0].status, want, "{boot:?}");
+            assert!(state.runtime.take_publish_request().await, "{boot:?}");
+            let mut changes = Vec::new();
+            while let Ok(change) = rx.try_recv() {
+                changes.push(change);
+            }
+            assert_eq!(changes.last().map(|c| c.new), Some(want), "{boot:?}");
+            for change in changes {
+                assert!(change.boot_seed, "{boot:?} {change:?}");
+                let mut cues = crate::server::sound_cues::Dwells::default();
+                cues.on_change(&change, tokio::time::Instant::now());
+                assert_eq!(cues.next_due(), None, "{boot:?} {change:?}");
+            }
+        }
     }
 
     /// A deferred session with a log of `head` prompts, a checkpoint at

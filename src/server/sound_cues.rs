@@ -32,7 +32,9 @@ impl Dwells {
     }
 
     pub(super) fn on_change(&mut self, change: &StatusChange, now: Instant) {
-        if !(change.new == Status::Error && change.rearms_error()) {
+        if change.boot_seed {
+            self.0.remove(&change.instance_id);
+        } else if !(change.new == Status::Error && change.rearms_error()) {
             self.track(&change.instance_id, change.new, now);
         }
     }
@@ -107,7 +109,7 @@ async fn run_host_player(
             recv = rx.recv() => match recv {
                 Ok(change) => {
                     dwells.on_change(&change, Instant::now());
-                    match SoundEvent::for_status(change.new) {
+                    match SoundEvent::for_status(change.new).filter(|_| !change.boot_seed) {
                         Some(event @ (SoundEvent::Start | SoundEvent::Running)) => {
                             vec![(change.instance_id, event)]
                         }
@@ -186,6 +188,7 @@ mod tests {
             new,
             at: Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
         }
     }
 
@@ -301,6 +304,33 @@ mod tests {
             at - sent >= Duration::from_millis(2_000),
             "idle sounded before its dwell"
         );
+
+        state.shutdown.cancel();
+        player.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_player_plays_nothing_for_a_boot_seed() {
+        let mut row = Instance::new("b", "/tmp/aoe-host-sound-b");
+        row.status = Status::Idle;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let (played_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
+        let player = tokio::spawn(run_host_player(
+            state.clone(),
+            state.status_tx.subscribe(),
+            move |_, event| played_tx.send(event).unwrap(),
+        ));
+        for new in [Status::Running, Status::Idle] {
+            let seed = StatusChange {
+                boot_seed: true,
+                ..change(&id, new)
+            };
+            state.status_tx.send(seed).unwrap();
+        }
+        set_status(&state, &id, Status::Error).await;
+        state.status_tx.send(change(&id, Status::Error)).unwrap();
+        assert_eq!(next_played(&mut played).await, SoundEvent::Error);
 
         state.shutdown.cancel();
         player.await.unwrap();
