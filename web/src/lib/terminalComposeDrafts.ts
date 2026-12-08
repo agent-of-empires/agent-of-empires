@@ -24,6 +24,13 @@ function subscribe(cb: () => void): () => void {
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them.
 const unstored = new Map<string, string>();
+// Another tab's write supersedes this page's copy, so a stale sheet compares against that write rather than its own.
+// Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
+if (typeof window !== "undefined")
+  window.addEventListener("storage", (e) => {
+    if (e.key === null) unstored.clear();
+    else if (e.key.startsWith(PREFIX)) unstored.delete(e.key);
+  });
 // A fresh token on every write and every opening of the sheet, so a discard's Undo can tell it is stale. Tokens
 // rather than counts, so dropping a key's entry can't let an old Undo match a later one.
 const versions = new Map<string, object>();

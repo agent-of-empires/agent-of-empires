@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import {
+  clearComposeDraftIfHeld,
   composeDraftKey,
   discardComposeDraft,
   getComposeDraft,
@@ -75,6 +76,20 @@ describe("terminalComposeDrafts", () => {
       window.dispatchEvent(new StorageEvent("storage", { key: kept }));
     });
     expect(getComposeDraft(kept), "no stale memory copy shadows storage").toBe("from another tab");
+  });
+
+  it("lets another tab's saved draft replace one storage refused here, so a stale sheet can't clear it", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    const refused = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    expect(setComposeDraft(key, "a draft too long to store"), "kept in memory only").toBe(false);
+    refused.mockRestore();
+    window.localStorage.setItem(key, "shorter");
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+    expect(getComposeDraft(key), "this tab reads the other tab's draft").toBe("shorter");
+    expect(clearComposeDraftIfHeld(key, "a draft too long to store"), "not cleared").toBe(false);
+    expect(window.localStorage.getItem(key)).toBe("shorter");
   });
 
   it("sweeping a gone Session dismisses its discard's Undo, which then can't write the draft back", () => {
