@@ -4090,7 +4090,9 @@ mod tests {
                     title: None,
                     description: None,
                     tool_call_id: None,
-                    questions: Vec::new(),
+                    kind: crate::acp::elicitations::ElicitationKind::Form {
+                        questions: Vec::new(),
+                    },
                     requested_at: Timestamp::now(),
                     resolved: None,
                 },
