@@ -3217,7 +3217,8 @@ pub(super) async fn prepare_agent_session(
     preparation: AgentPreparation,
     restart: Option<Arc<crate::daemon::RestartSessionBody>>,
 ) -> axum::response::Response {
-    prepare_agent_session_inner(
+    // Keep the launch state off the caller's stack during response projection.
+    Box::pin(prepare_agent_session_inner(
         state,
         id,
         body,
@@ -3226,7 +3227,7 @@ pub(super) async fn prepare_agent_session(
         None,
         RestartOrigin::Explicit,
         None,
-    )
+    ))
     .await
 }
 
