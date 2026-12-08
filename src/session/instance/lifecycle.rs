@@ -311,7 +311,7 @@ impl Instance {
         probe: &resume::LaunchProbe,
         sandbox_prior: Option<&resume::LaunchSandboxSnapshot>,
     ) -> Result<()> {
-        let birth_proven = probe.probe_birth().unwrap_or(false);
+        let birth_proven = probe.probe_birth()?;
         let (status, unproven_birth) = storage.update(|rows, _| {
             let row = rows
                 .iter_mut()
@@ -1654,20 +1654,15 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn indeterminate_release_retains_birth_marker_without_a_matching_live_pane() {
-        use crate::session::{LegacyToolIdentity, LegacyToolObservation, TmuxServerIdentity};
-
+    fn indeterminate_release_retries_probe_errors_but_not_missing_receipts() {
+        crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
-        let pid = std::process::id();
-        let birth = crate::process::process_birth_identity(pid)
-            .unwrap()
-            .unwrap();
-        for proved in [false, true] {
-            let profile = if proved {
-                "proved-pane"
+        for with_receipt in [false, true] {
+            let profile = if with_receipt {
+                "transient-probe-error"
             } else {
-                "unproved-pane"
+                "missing-receipt"
             };
             let mut instance = Instance::new(profile, root.path().to_str().unwrap());
             instance.source_profile = profile.into();
@@ -1692,35 +1687,58 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            let session = instance.tmux_session().unwrap();
+            let guard = with_receipt
+                .then(|| crate::tmux::test_helpers::TmuxTestSession::from_name(session.name()));
+            let receipt = guard.as_ref().map(|_| {
+                session
+                    .create_with_size_env_and_container_env(
+                        root.path().to_str().unwrap(),
+                        Some("exec sleep 60"),
+                        None,
+                        profile,
+                        &[],
+                        &[],
+                        None,
+                    )
+                    .unwrap()
+                    .expect("real pane receipt")
+            });
+            let pane_id = receipt
+                .as_ref()
+                .map(|receipt| receipt.identity.pane_id.clone());
             let probe = resume::LaunchProbe {
-                tmux_session: profile.into(),
-                pane: proved.then(|| {
-                    std::sync::Arc::new(LegacyToolObservation {
-                        identity: LegacyToolIdentity {
-                            session_id: "$1".into(),
-                            pane_id: "%1".into(),
-                            pane_pid: Some(pid),
-                        },
-                        server: std::sync::Arc::new(TmuxServerIdentity {
-                            socket: "test-socket".into(),
-                            pid,
-                            birth: birth.clone(),
-                        }),
-                    })
-                }),
+                tmux_session: session.name().to_owned(),
+                pane: receipt.map(std::sync::Arc::new),
                 expected: instance.conversation_state(),
             };
+            if with_receipt {
+                let observer =
+                    crate::tmux::utils::owned_probe_test_support::Observer::install(|output| {
+                        output.stdout.clear();
+                    });
+                assert!(instance
+                    .release_indeterminate_launch(&storage, generation, &probe, None)
+                    .is_err());
+                let row = storage.load().unwrap().remove(0);
+                assert!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation));
+                assert_eq!(row.unproven_native_birth_generation, Some(generation));
+                drop(observer);
+            }
 
             instance
                 .release_indeterminate_launch(&storage, generation, &probe, None)
                 .unwrap();
 
-            let expected = Some(generation);
+            let expected = (!with_receipt).then_some(generation);
             assert_eq!(instance.unproven_native_birth_generation, expected);
-            assert_eq!(
-                storage.load().unwrap()[0].unproven_native_birth_generation,
-                expected
-            );
+            let row = storage.load().unwrap().remove(0);
+            assert_eq!(row.unproven_native_birth_generation, expected);
+            assert!(row.lifecycle_reservation.is_none());
+            if let Some(pane_id) = pane_id {
+                assert_eq!(crate::tmux::first_pane_id(session.name()), Some(pane_id));
+                assert!(session.exists_live() && !session.is_pane_dead());
+            }
         }
     }
 
