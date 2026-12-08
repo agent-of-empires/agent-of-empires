@@ -871,25 +871,41 @@ async fn deferred_sessions_past_boot(state: &AppState) -> Vec<String> {
 /// applies later keeps its Running to Idle edge. A row that moved since boot,
 /// or that a Retry owns, is left alone.
 pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
-    let Some(boot_head) = boot_seed_head(&state.boot_seeds, id) else {
+    let Some((boot_status, boot_head)) = lock_boot_seeds(&state.boot_seeds).get(id).copied() else {
         return;
     };
-    let projected = boot_head_status(state, id, boot_head).await;
-    let changed = {
-        let mut instances = state.instances.write().await;
-        let Some((boot_status, _)) = lock_boot_seeds(&state.boot_seeds).remove(id) else {
-            return;
-        };
-        state.acp_control_cache.unmark(id);
-        let (Some(inst), Some(projected)) = (instances.iter_mut().find(|i| i.id == id), projected)
-        else {
-            return;
-        };
-        let retrying = state
+    let retrying = || {
+        state
             .retry_starting
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains_key(id);
+            .contains_key(id)
+    };
+    // Skip the fold for a row that already moved; the check under the write
+    // lock below decides.
+    let moved = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|i| i.id == id)
+        .is_none_or(|i| i.status != boot_status)
+        || retrying();
+    let projected = if moved {
+        None
+    } else {
+        boot_head_status(state, id, boot_head).await
+    };
+    let changed = {
+        let mut instances = state.instances.write().await;
+        if lock_boot_seeds(&state.boot_seeds).remove(id).is_none() {
+            return;
+        }
+        state.acp_control_cache.unmark(id);
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        let retrying = retrying();
         if inst.status != boot_status || retrying {
             tracing::debug!(
                 target: "acp.control_fold",
@@ -901,6 +917,9 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
             );
             return;
         }
+        let Some(projected) = projected else {
+            return;
+        };
         apply_status_seed(inst, projected, &state.status_tx);
         inst.status != boot_status
     };
@@ -4187,11 +4206,18 @@ mod tests {
                     .unwrap()
                     .insert(id.clone(), RetryAttempt::rolled_back_for_test());
             }
+            let before = state.acp_event_store.rows_read();
             task.await.unwrap();
             assert_eq!(
                 state.instances.read().await[0].status,
                 want,
                 "{moved_to:?} {retrying}"
+            );
+            let skipped = moved_to.is_some() || retrying;
+            assert_eq!(
+                state.acp_event_store.rows_read() - before,
+                u64::from(!skipped),
+                "a skipped seed folds nothing: {moved_to:?} {retrying}"
             );
         }
     }
