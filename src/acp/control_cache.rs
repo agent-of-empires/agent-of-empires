@@ -277,8 +277,15 @@ pub fn hydrate(
     {
         tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head = page.highest_seq, "dropped a control checkpoint the log no longer continues");
         store.delete_checkpoint(session_id);
+        if since > page.highest_seq {
+            page = store.replay_page(session_id, 0, None);
+        } else {
+            // Only pinned rows survive at or below the checkpoint.
+            let tail = std::mem::take(&mut page.events);
+            page.events = store.replay_through(session_id, 0, since);
+            page.events.extend(tail);
+        }
         (state, since) = (fresh(), 0);
-        page = store.replay_page(session_id, 0, None);
     }
     let from_checkpoint = since > 0;
     let replayed = page.events.len() as u64;
@@ -387,7 +394,9 @@ mod tests {
                 store.record("s-1", seq, &chunk("x")).unwrap();
             }
             let mut retained = seed();
-            for (seq, event) in store.replay_from("s-1", 0) {
+            let log = store.replay_from("s-1", 0);
+            let log_rows = log.len() as u64;
+            for (seq, event) in log {
                 let _ = retained.apply_event(seq, event);
             }
             assert_ne!(retained.sidebar_status(), Status::Waiting, "cap {cap}");
@@ -415,6 +424,7 @@ mod tests {
             if cap == 0 {
                 assert_eq!(rows, head - 2, "only the tail is read");
             } else {
+                assert_eq!(rows, log_rows, "the retained log is read once");
                 assert_eq!(
                     store.load_checkpoint("s-1").unwrap().last_seq,
                     head,
