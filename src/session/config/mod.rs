@@ -912,6 +912,11 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_non_git_project_warning: bool,
 
+    /// The TUI Projects add form's More options was left open. Missing means folded, so older
+    /// state files need no rewrite.
+    #[serde(default)]
+    pub projects_more_options_open: bool,
+
     #[serde(default)]
     pub has_acknowledged_agent_hooks: bool,
 

@@ -24,6 +24,7 @@
       "project_group_collapsed": [
         "string"
       ],
+      "projects_more_options_open": "boolean",
       "sessions_created": "number",
       "sessions_created_seeded": "boolean",
       "setup_banner_dismissed": "boolean",
