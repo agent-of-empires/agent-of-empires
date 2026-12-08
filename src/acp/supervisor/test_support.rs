@@ -265,6 +265,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await;
     }
 
+    /// Owes `session_id` a `Stopped` with `reason`, as a failed teardown write leaves it.
+    pub(crate) fn test_owe_stop(&self, session_id: &str, reason: &'static str) {
+        lock_recover(&self.orphan_stops)
+            .insert(session_id.into(), super::teardown::OrphanStop::owed(reason));
+    }
+
     pub(crate) fn test_current_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle).current_lease(session_id)
     }

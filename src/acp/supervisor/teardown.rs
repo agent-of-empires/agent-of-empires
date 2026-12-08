@@ -1154,6 +1154,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         )
     }
 
+    /// Settles the `Stopped` owed for one session. False while it stays owed.
+    pub(crate) async fn settle_owed_stop(&self, session_id: &str) -> bool {
+        // The worker gate excludes admission between the lease check and the append.
+        let _workers = self.workers.lock().await;
+        self.settle_orphan_stop(session_id)
+    }
+
     #[cfg(test)]
     fn finish_orphan_stop(&self, session_id: &str, settled: bool) {
         finish_orphan_entry(&self.orphan_stops, session_id, settled);
