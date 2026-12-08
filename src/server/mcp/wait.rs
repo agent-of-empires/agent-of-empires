@@ -182,13 +182,12 @@ impl McpServer {
                 break false;
             }
             current = match self.next_change(&id, &mut changes, deadline).await {
-                // Unknown and Idle can read differently to Clients; see `Instance::shown_status`.
-                Woke::Changed(status) if !matches!(status, Status::Unknown | Status::Idle) => {
-                    status
-                }
-                Woke::Changed(_) | Woke::Lagged => {
-                    self.status_of(&id).await.ok_or_else(|| not_found(&id))?
-                }
+                // The notified status, not the latest: a newer change has its own notification.
+                Woke::Changed(status) => self
+                    .shown(&id, |session| session.shown_status_of(status))
+                    .await
+                    .ok_or_else(|| not_found(&id))?,
+                Woke::Lagged => self.status_of(&id).await.ok_or_else(|| not_found(&id))?,
                 Woke::Deadline => break true,
                 Woke::Shutdown => {
                     return Err(tool_error("busy", "The daemon is shutting down"));
@@ -354,13 +353,21 @@ impl McpServer {
     }
 
     async fn status_of(&self, id: &str) -> Option<Status> {
+        self.shown(id, |session| session.shown_status()).await
+    }
+
+    async fn shown(
+        &self,
+        id: &str,
+        status: impl FnOnce(&crate::session::Instance) -> Status,
+    ) -> Option<Status> {
         self.state
             .instances
             .read()
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| i.shown_status())
+            .map(status)
     }
 
     /// Whether `status` ends a wait for `states`. Status lags the event log, so with `after_seq`

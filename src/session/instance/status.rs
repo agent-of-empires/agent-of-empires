@@ -104,18 +104,23 @@ impl Instance {
     /// The status the Daemon reports to Clients. A live pane whose agent cannot report status
     /// reads Running; the stored status is left alone so hooks and transitions never see it.
     pub fn shown_status(&self) -> Status {
-        if self.is_live_without_detection() {
+        self.shown_status_of(self.status)
+    }
+
+    /// `status` as Clients read it, for a change that was notified but may no longer be stored.
+    pub fn shown_status_of(&self, status: Status) -> Status {
+        if self.is_live_without_detection(status) {
             Status::Running
         } else {
-            self.status
+            status
         }
     }
 
     /// A live pane whose agent cannot report status, such as a shell or a custom agent with
     /// neither `agent_detect_as` nor status rules. Polling reads it as Unknown, or as Idle
     /// when the pane holds output, which would tell a Client the agent had finished.
-    fn is_live_without_detection(&self) -> bool {
-        let live_pane = match self.status {
+    fn is_live_without_detection(&self, status: Status) -> bool {
+        let live_pane = match status {
             // An archived pane is not polled, so its Unknown says nothing about liveness.
             Status::Unknown => !self.is_archived(),
             Status::Idle => !self.is_structured() && !self.is_archived(),

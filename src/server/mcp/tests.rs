@@ -2448,6 +2448,40 @@ async fn wait_for_sees_a_session_without_detection_as_running() {
     }
 }
 
+/// A notified Idle ends a wait for Idle even when the next turn has started by the time the
+/// waiter runs: both changes are committed before it reads either.
+#[tokio::test]
+#[serial_test::serial]
+async fn wait_for_keeps_an_idle_notification_that_running_already_followed() {
+    use crate::session::Status;
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let id = "mcp-wait-idle-then-running";
+    let mut session = structured_session(id);
+    session.status = Status::Running;
+    let (app, state) = seeded_app(vec![session], false).await;
+    let subscribers = state.status_tx.receiver_count();
+    let waiter = tokio::spawn({
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "wait_for",
+                json!({"session_id": id, "states": ["Idle"], "timeout_s": 300}),
+            )
+            .await
+        }
+    });
+    await_subscriber(&state, subscribers).await;
+    move_status(&state, id, Status::Idle).await;
+    move_status(&state, id, Status::Running).await;
+    let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+        .await
+        .expect("wait_for returned on the Idle broadcast")
+        .unwrap();
+    assert_eq!(woke["status"], "Idle", "{woke}");
+    assert_eq!(woke["timed_out"], false);
+}
+
 /// With `after_seq`, an `Idle` read before that turn ended is the previous turn's, so the
 /// wait goes on; once the turn ends the result carries the transcript after the prompt.
 #[tokio::test]
