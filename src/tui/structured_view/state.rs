@@ -50,6 +50,9 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
+    /// True once a reduced state has arrived since the socket last dropped or
+    /// lagged. Gates actions with side effects the Daemon may have outdated.
+    pub snapshot_fresh: bool,
     /// Toast banner that appears briefly above the composer, e.g.
     /// "prompt sent" or an HTTP error.
     pub toast: Option<ToastBanner>,
@@ -118,6 +121,10 @@ pub struct StructuredViewState {
     /// Clickable popup rows and buttons painted by the most recent draw.
     /// Interior-mutable because the render borrows the state immutably.
     pub mouse_targets: std::cell::RefCell<MouseTargets>,
+    /// Set by render: the open URL picker could not show its whole link.
+    pub link_clipped: std::cell::Cell<bool>,
+    /// Nonce whose URL elicitation link was already launched.
+    pub opened_link_nonce: Option<String>,
     /// The button under the pointer. Visual only; never moves keyboard focus.
     pub hover: HoverState,
     /// Floating single-choice picker: the permission-mode picker (Shift+Tab), or
@@ -257,6 +264,9 @@ pub enum ChoicePurpose {
     /// Accepting POSTs the approval with the chosen `option_id`, for a request
     /// whose options carry a question rather than an allow/deny vocabulary (#3741).
     Approval { nonce: String },
+    /// Accepting "open" launches the link and, only if that worked, answers the
+    /// URL elicitation; the other row declines it.
+    ElicitationUrl { nonce: String, url: String },
     /// Accepting records the answer and either advances to the next single-select
     /// question or, when `remaining` is empty, POSTs the accumulated answers.
     Elicitation {
@@ -455,6 +465,7 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
+            snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
@@ -479,6 +490,8 @@ impl StructuredViewState {
             last_pane_scroll_max: std::cell::Cell::new(0),
             layout: None,
             mouse_targets: Default::default(),
+            link_clipped: Default::default(),
+            opened_link_nonce: None,
             hover: HoverState::default(),
             choice: None,
             auto_presented_elicitation: None,
