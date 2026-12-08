@@ -4173,8 +4173,8 @@ mod tests {
         assert_eq!(state.instances.read().await[0].status, Status::Starting);
     }
 
-    /// Boot reads no event rows for sessions whose checkpoint is current, however
-    /// long their logs, and leaves their folds cold.
+    /// Boot reads no event rows for quiet sessions whose checkpoint is current,
+    /// however long their logs, and leaves their folds cold.
     #[tokio::test]
     async fn boot_seeds_from_current_checkpoints_without_reading_the_log() {
         use crate::acp::state::test_support::prompt;
