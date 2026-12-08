@@ -12895,6 +12895,7 @@ async fn a_conflict_names_the_holder_only_where_the_caller_can_see_it() {
             provider_id: "acme.gh".into(),
             id: "42".into(),
             profile: Some("default".into()),
+            source_url: None,
         };
         let refused = || async {
             let response = create::claim_suggestion_link(
@@ -12927,6 +12928,32 @@ async fn a_conflict_names_the_holder_only_where_the_caller_can_see_it() {
             "{starting}"
         );
     }
+}
+
+/// The origin a start claims carries the item's own source, read from the store,
+/// so the Session records what it is about after the item stops being published.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_claimed_link_carries_the_items_source() {
+    let (_guards, state) = suggestion_state_in(false).await;
+    let host = state.plugin_host.clone().unwrap();
+    crate::server::api::suggestions_tests::seed_item_on(&host, "42", None, "42");
+    let origin = crate::session::SuggestionOrigin {
+        provider_id: "acme.gh".into(),
+        id: "42".into(),
+        profile: Some("default".into()),
+        source_url: None,
+    };
+    let link = create::claim_suggestion_link(
+        &state,
+        Some(&origin),
+        "new",
+        crate::plugin::suggestions::StartedVia::Wizard,
+    )
+    .await
+    .expect("the link is free")
+    .expect("a claimed link");
+    assert_eq!(link.0.source_url.as_deref(), Some("https://example.com/1"));
 }
 
 #[tokio::test]

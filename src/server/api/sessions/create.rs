@@ -1225,7 +1225,26 @@ pub(super) async fn claim_suggestion_link(
                 .iter()
                 .any(|i| i.id == *id && (!cityhall || i.is_structured())),
         };
-        Ok::<_, rusqlite::Error>((claim, visible))
+        // The item's own source, read from the store rather than the request, so the
+        // Session records what it was started for even once the item stops being
+        // published. A lookup that fails leaves it unset rather than failing the start.
+        let source_url = match &claim {
+            Claim::Won => host.with_suggestions_db(|conn, profile| {
+                crate::plugin::suggestions::providers()
+                    .into_iter()
+                    .find(|p| p.id == item.provider_id)
+                    .and_then(|p| {
+                        crate::plugin::suggestions::find_item_with_mapping(
+                            conn, profile, &p, &item.id,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .and_then(|(item, _)| Some(item.source_url).filter(|url| !url.is_empty()))
+            }),
+            _ => None,
+        };
+        Ok::<_, rusqlite::Error>((claim, visible, source_url))
     })
     .await;
     let conflict = |message: &str, holder: String, visible: bool| {
@@ -1236,13 +1255,20 @@ pub(super) async fn claim_suggestion_link(
         (StatusCode::CONFLICT, Json(body)).into_response()
     };
     match claimed {
-        Ok(Ok((Claim::Won, _))) => Ok(Some((origin.clone(), session_id.to_owned(), starting))),
-        Ok(Ok((Claim::Session(holder), visible))) => Err(conflict(
+        Ok(Ok((Claim::Won, _, source_url))) => Ok(Some((
+            crate::session::SuggestionOrigin {
+                source_url,
+                ..origin.clone()
+            },
+            session_id.to_owned(),
+            starting,
+        ))),
+        Ok(Ok((Claim::Session(holder), visible, _))) => Err(conflict(
             "This suggestion already has a Session",
             holder,
             visible,
         )),
-        Ok(Ok((Claim::Starting(holder), visible))) => Err(conflict(
+        Ok(Ok((Claim::Starting(holder), visible, _))) => Err(conflict(
             "This suggestion is already starting",
             holder,
             visible,
@@ -2178,6 +2204,11 @@ pub(crate) async fn create_session_with(
         Ok(link) => link,
         Err(response) => return response,
     };
+    // The Session stores the origin the host resolved, so its source is the item's,
+    // not whatever a client put in the request.
+    if let (Some((claimed, _, _)), Some(origin)) = (link.as_ref(), spec.suggestion.as_mut()) {
+        origin.source_url = claimed.source_url.clone();
+    }
 
     // Detached so a client that drops the connection mid-create (a backgrounded
     // mobile tab) cannot cancel it between persisting and publishing. The guard

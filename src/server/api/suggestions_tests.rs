@@ -289,6 +289,7 @@ async fn started_session_comes_from_the_link_joined_to_live_sessions() {
             provider_id: PROVIDER.into(),
             id: "a".into(),
             profile: None,
+            source_url: None,
         })
     };
     let mut linked = crate::session::Instance::new("terminal", "/tmp/x");
