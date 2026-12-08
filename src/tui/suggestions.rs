@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -980,6 +980,7 @@ impl SuggestionsView {
         // Any key but the confirming Enter cancels a permanent dismissal in waiting,
         // including one this mode does not bind.
         let forever_pending = self.take_forever_pending();
+        let held = key.kind == KeyEventKind::Repeat;
         let Some(code) = self.unstrict(key) else {
             return SuggestionsAction::Continue;
         };
@@ -1011,6 +1012,9 @@ impl SuggestionsView {
         }
         match code {
             KeyCode::Char('?') => self.help = true,
+            // A held Left leaves the pane once; the repeats would otherwise reach
+            // Home and collapse the group under the cursor.
+            KeyCode::Left if held => {}
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left => return SuggestionsAction::Unfocus,
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1),
