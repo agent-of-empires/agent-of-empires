@@ -20,6 +20,7 @@ mod projects;
 mod queue;
 mod sandbox_image;
 mod sandbox_login;
+mod scheduled_prompts;
 pub(crate) mod sessions;
 mod setup;
 mod skills;
@@ -44,6 +45,7 @@ pub(crate) use acp::{
 };
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
+pub(crate) use scheduled_prompts::{scheduled_prompts_list, scheduled_prompts_update};
 
 pub use client_log::post_client_log;
 pub use git::{clone_repo, is_git_repo, list_branches, list_worktrees};

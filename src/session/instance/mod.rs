@@ -535,6 +535,17 @@ impl TerminalHandoffIntent {
         }
     }
 }
+/// A follow-up held outside the ordinary prompt queue.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ScheduledPrompt {
+    pub id: String,
+    pub text: String,
+    pub due_at: Option<crate::time::Timestamp>,
+    /// Persisted before dispatch. An interrupted dispatch requires manual review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_started: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -773,6 +784,9 @@ pub struct Instance {
     /// here so the daemon can drain them without a connected client.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_prompts: Vec<ScheduledPrompt>,
 
     /// Monotonic counter for `QueuedPromptEntry::seq`, so ordering is stable
     /// even after rows drain or are removed. Never reused within a session.

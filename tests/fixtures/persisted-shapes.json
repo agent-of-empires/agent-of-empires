@@ -774,6 +774,14 @@
           "source": "string"
         }
       ],
+      "scheduled_prompts": [
+        {
+          "delivery_started": "boolean",
+          "due_at": "string",
+          "id": "string",
+          "text": "string"
+        }
+      ],
       "scratch": "boolean",
       "smart_rename_attempted": "boolean",
       "snoozed_until": "string",

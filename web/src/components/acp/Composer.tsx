@@ -12,6 +12,7 @@ import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
 import { clearDraft } from "../../lib/acpDrafts";
+import { newRandomId } from "../../lib/randomId";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
@@ -37,6 +38,8 @@ import {
   UsageHint,
 } from "./ComposerControls";
 import type { SignInContext } from "./SignInPopover";
+import { SendLaterMenu } from "./ScheduledPrompts";
+import type { useScheduledPrompts } from "./useScheduledPrompts";
 import {
   acceptForCaps,
   composerWrapperLayout,
@@ -108,6 +111,7 @@ interface Props {
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
   editQueuedPrompt: (id: string, text: string) => void;
+  scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -128,6 +132,25 @@ export function Composer(props: Props) {
   const recall = useQueueRecall(queuedPrompts, client, loadText);
   const canSend = !props.blockedReason && (composerText.trim().length > 0 || attachments.supported.length > 0);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  const scheduled = props.scheduled;
+  const scheduleAttempt = useRef<{ id: string; text: string; dueAt: string | null; sessionId: string }>(undefined);
+  const saveForLater = async (dueAt: string | null) => {
+    const text = client.getState().text;
+    if (!scheduled || !text.trim() || props.pendingAttachments.length > 0) return false;
+    const previous = scheduleAttempt.current;
+    const id =
+      previous?.text === text && previous.dueAt === dueAt && previous.sessionId === sessionId
+        ? previous.id
+        : newRandomId();
+    scheduleAttempt.current = { id, text, dueAt, sessionId };
+    if (!(await scheduled.update({ action: "create", id, text, due_at: dueAt }))) return false;
+    scheduleAttempt.current = undefined;
+    if (client.getState().text === text) {
+      loadText("");
+      clearDraft(sessionId);
+    }
+    return true;
+  };
 
   const submitComposer = useCallback(() => {
     const cur = recall.recallRef.current;
@@ -416,6 +439,14 @@ export function Composer(props: Props) {
                     connecting={props.connecting}
                     disabled={!canSend}
                     onSend={submitComposer}
+                  />
+                )}
+                {scheduled && (
+                  <SendLaterMenu
+                    disabled={!canSend || props.pendingAttachments.length > 0 || !!recall.recallInfo}
+                    pending={scheduled.pending}
+                    attachments={props.pendingAttachments.length > 0}
+                    save={saveForLater}
                   />
                 )}
               </div>

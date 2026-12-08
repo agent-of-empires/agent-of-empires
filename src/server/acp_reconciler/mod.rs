@@ -321,6 +321,7 @@ pub async fn reconcile_acp_workers(
     readopt_orphan_runners(state, attempted).await;
     drain_pending_initial_turns(state).await;
     drain_queued_prompts(state).await;
+    drain_scheduled_prompts(state).await;
 
     let login = &state.session_service.sandbox_login;
     for id in release_logged_in(state, login.held_ids()).await {
@@ -697,6 +698,29 @@ async fn drain_queued_prompts(state: &Arc<AppState>) {
                 async move { service.wake_dormant_for_queue_drain(&id).await },
             );
         }
+    }
+}
+
+async fn drain_scheduled_prompts(state: &Arc<AppState>) {
+    let now = crate::time::Timestamp::now();
+    let ids: Vec<_> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|inst| {
+            is_untriaged_structured(inst)
+                && crate::server::session_service::has_due_prompt(inst, now)
+        })
+        .map(|inst| inst.id.clone())
+        .collect();
+    for id in ids {
+        let service = Arc::clone(&state.session_service);
+        crate::task_util::spawn_supervised(
+            "acp.scheduled_prompt",
+            crate::task_util::PanicPolicy::Log,
+            async move { service.drain_scheduled_prompt(&id).await },
+        );
     }
 }
 
