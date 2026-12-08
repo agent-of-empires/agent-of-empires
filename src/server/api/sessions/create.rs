@@ -1204,8 +1204,16 @@ pub(super) async fn claim_suggestion_link(
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
         let rows = instances.blocking_read();
-        let claim = host.with_suggestions_db(|conn, _| {
-            crate::plugin::suggestions::claim_link(
+        // The item's own source is read here, on the claim's own connection and
+        // profile, rather than in a second `with_suggestions_db` call: that call
+        // would resolve the default profile again (which a concurrent change can
+        // point elsewhere) and reach the store again (which a concurrent
+        // publication can empty), so the Session could record another profile's
+        // item or none at all. A lookup that fails leaves the source unset rather
+        // than failing the start.
+        let mut source_url = None;
+        let claim = host.with_suggestions_db(|conn, _current| {
+            let claim = crate::plugin::suggestions::claim_link(
                 conn,
                 &profile,
                 &item.provider_id,
@@ -1213,7 +1221,21 @@ pub(super) async fn claim_suggestion_link(
                 &claim_id,
                 via,
                 &|id| rows.iter().any(|i| i.id == id && !i.is_trashed()),
-            )
+            )?;
+            if matches!(claim, Claim::Won) {
+                source_url = crate::plugin::suggestions::providers()
+                    .into_iter()
+                    .find(|p| p.id == item.provider_id)
+                    .and_then(|p| {
+                        crate::plugin::suggestions::find_item_with_mapping(
+                            conn, &profile, &p, &item.id,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .and_then(|(item, _)| Some(item.source_url).filter(|url| !url.is_empty()));
+            }
+            Ok::<_, rusqlite::Error>(claim)
         })?;
         // The holder's id is named only to a caller that can see that Session, by
         // the rule the Suggestions feed and the session list use. One still being
@@ -1224,25 +1246,6 @@ pub(super) async fn claim_suggestion_link(
             Claim::Session(id) => rows
                 .iter()
                 .any(|i| i.id == *id && (!cityhall || i.is_structured())),
-        };
-        // The item's own source, read from the store rather than the request, so the
-        // Session records what it was started for even once the item stops being
-        // published. A lookup that fails leaves it unset rather than failing the start.
-        let source_url = match &claim {
-            Claim::Won => host.with_suggestions_db(|conn, profile| {
-                crate::plugin::suggestions::providers()
-                    .into_iter()
-                    .find(|p| p.id == item.provider_id)
-                    .and_then(|p| {
-                        crate::plugin::suggestions::find_item_with_mapping(
-                            conn, profile, &p, &item.id,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .and_then(|(item, _)| Some(item.source_url).filter(|url| !url.is_empty()))
-            }),
-            _ => None,
         };
         Ok::<_, rusqlite::Error>((claim, visible, source_url))
     })
