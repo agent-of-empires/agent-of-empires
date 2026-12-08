@@ -1049,12 +1049,15 @@ fn question_actions(
     let Some(push) = state.push.as_ref() else {
         return Vec::new();
     };
+    let crate::acp::elicitations::ElicitationKind::Form { questions } = &elicitation.kind else {
+        // A URL elicitation has nothing to answer from the lock screen.
+        return Vec::new();
+    };
     // AskUserQuestion pairs every selectable question with a free-text `_custom` box, so the
     // form has two fields for the common case. Count only the selectable ones.
-    let fields: Vec<&crate::acp::elicitations::ElicitationQuestion> = elicitation
-        .questions
+    let fields: Vec<&crate::acp::elicitations::ElicitationQuestion> = questions
         .iter()
-        .filter(|field| !is_custom_companion(field, &elicitation.questions))
+        .filter(|field| !is_custom_companion(field, questions))
         .collect();
     let [question] = fields.as_slice() else {
         return Vec::new();
@@ -2976,7 +2979,7 @@ mod tests {
 
     use crate::acp::approvals::{Approval, ApprovalOption, ApprovalOptionKind};
     use crate::acp::elicitations::{
-        Elicitation, ElicitationFieldKind, ElicitationOption, ElicitationQuestion,
+        Elicitation, ElicitationFieldKind, ElicitationKind, ElicitationOption, ElicitationQuestion,
     };
     use crate::acp::state::ToolCall;
 
@@ -3185,10 +3188,22 @@ mod tests {
             title: None,
             description: None,
             tool_call_id: None,
-            questions,
+            kind: ElicitationKind::Form { questions },
             requested_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
             resolved: None,
         }
+    }
+
+    #[test]
+    fn a_url_elicitation_gets_no_answer_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let mut url = elicitation(Vec::new());
+        url.kind = ElicitationKind::Url {
+            url: "https://example.test/authorize".into(),
+            elicitation_id: "e-1".into(),
+        };
+        assert!(question_actions(&state, "s1", &url, &subscription("https://p/a")).is_empty());
     }
 
     #[test]
