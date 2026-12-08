@@ -191,6 +191,7 @@ impl HomeView {
             sandbox_login_retiring: Vec::new(),
             sandbox_login_clock: Default::default(),
             sandbox_login_selection: None,
+            mcp_login_dialog: None,
             command_palette: None,
             serve_view: None,
             serve_jobs: super::super::dialogs::ServeJobs::default(),

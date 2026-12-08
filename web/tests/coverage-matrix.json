@@ -245,6 +245,71 @@
       "components": ["web/src/components/McpServers.tsx", "web/src/components/McpServerForm.tsx"]
     },
     {
+      "id": "settings.mcp-login",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/mcp-login.spec.ts"],
+      "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
+      "notes": "A global http MCP server logs in against a loopback OAuth server whose consent page is another site, in token and passphrase mode: the browser's cookie-less cross-site redirect reaches the Daemon callback and the dialog finishes without a paste, shows as logged in, leaves no token or code in storage or the page, and logs out. The login button comes from the Daemon's probe of the server: a server that answers without a 401 shows no action, an unreachable one shows Check login with its reason."
+    },
+    {
+      "id": "settings.mcp-login.handlers",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/__tests__/McpLogin.test.tsx"],
+      "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
+      "notes": "Start and complete payloads, polling that continues while pasting, a cancel during start that withdraws the late attempt, CityHall refusing the server and login lists, Login required only for a login that needs one, no actions in CityHall mode, the action the Daemon names per server (Log in, Log in again, Check login with a refresh probe, none), a never-checked server offering Check login because the list sends no probe, disabled servers with the same actions, polling while a probe is pending, eligibility (aoe-owned http only), elevation, error-code mapping without the daemon's text, and secret hygiene after close."
+    },
+    {
+      "id": "settings.mcp-login.browser",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/mcp-login-dialog.spec.ts", "tests/cityhall-mode.spec.ts"],
+      "components": ["web/src/components/McpLogin.tsx"],
+      "notes": "Focus and Escape, the real passphrase prompt above the dialog, the read-only CityHall tab showing Login required without actions, and Check login re-probing a server whose login need is unknown."
+    },
+    {
+      "id": "settings.mcp-toggles",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/mcp-toggles.spec.ts"],
+      "components": [
+        "web/src/components/McpToggles.tsx",
+        "web/src/components/McpServers.tsx",
+        "web/src/hooks/useMcpToggles.ts",
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/sidebar/SessionMcpModal.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx"
+      ],
+      "notes": "A global server switched off with the control on its own row in the MCP servers list and switched back on for one Session persists across a reload, the row keeps its Off state, and the Session's dialog names the Session as the deciding layer."
+    },
+    {
+      "id": "settings.mcp-toggles.handlers",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/__tests__/McpToggles.test.tsx",
+        "src/components/__tests__/SessionMcpModal.test.tsx",
+        "src/components/__tests__/ProjectFormModal.test.tsx",
+        "src/components/__tests__/SessionRowMenuOrder.test.tsx",
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/__tests__/McpServers.test.tsx",
+        "src/components/__tests__/McpServerToggles.test.tsx"
+      ],
+      "components": [
+        "web/src/components/McpToggles.tsx",
+        "web/src/hooks/useMcpToggles.ts",
+        "web/src/components/sidebar/SessionMcpModal.tsx",
+        "web/src/components/ProjectFormModal.tsx",
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/sidebar/sessionActionTargets.ts",
+        "web/src/components/McpServers.tsx"
+      ],
+      "notes": "Inherit, on and off per layer with the deciding layer; PUT payload per layer; reset sends enabled null; unknown keys offer removal; plugin listing states, including one line per plugin that listed no servers; the shadowed-name note; the next-agent-start hint on a running Session; 403 elevation_required opens the passphrase prompt; read-only renders no controls; the Session menu entry only for structured-view Sessions and never in CityHall mode; a switched-off server stays in the MCP servers list as Off with edit and delete; on the global tab the default control sits on each own server's row (not on agent-native or project-local rows), a write reloads servers and toggles, and only plugin servers, unknown keys and silent plugins remain in the separate section, which is absent when empty."
+    },
+    {
       "id": "settings.skills-management",
       "kind": "live-playwright",
       "risk": "high",

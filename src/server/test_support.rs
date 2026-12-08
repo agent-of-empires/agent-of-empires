@@ -274,6 +274,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         token_manager: Arc::new(TokenManager::new(token, Duration::from_secs(3600))),
         login_manager: Arc::new(login::LoginManager::new(None)),
         mcp_session_secret: None,
+        mcp_oauth_proxy_secret: None,
         passkey_manager: Arc::new(super::passkeys::PasskeyManager::in_memory()),
         rate_limiter: Arc::new(RateLimiter::new()),
         behind_tunnel: false,
@@ -319,6 +320,14 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         acp_control_cache,
         acp_supervisor: supervisor,
         plugin_host: None,
+        mcp_auth: Arc::new(
+            crate::server::mcp_auth::LoginManager::new(
+                &crate::session::get_app_dir().expect("app dir"),
+                None,
+            )
+            .expect("MCP login manager"),
+        ),
+        mcp_callback_base: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
         push_enabled: false,
@@ -451,6 +460,23 @@ pub async fn has_disk_watch_handle(state: &Arc<AppState>, profile: &str) -> bool
 
 pub fn build_router_for_test(state: Arc<AppState>) -> axum::Router {
     super::router::build_router(state)
+}
+
+pub async fn token_auth_failures_for_test(state: &Arc<AppState>, ip: std::net::IpAddr) -> u32 {
+    state
+        .rate_limiter
+        .failure_count(ip, super::rate_limit::AuthBudget::Token)
+        .await
+}
+
+#[cfg(target_os = "linux")]
+pub fn serve_sandbox_mcp_socket_for_test(
+    state: Arc<AppState>,
+    dir: &Path,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let socket = super::plugin_mcp_socket::bind_in(dir)?
+        .ok_or_else(|| anyhow::anyhow!("another process answers on the socket"))?;
+    Ok(tokio::spawn(super::plugin_mcp_socket::serve(state, socket)))
 }
 
 pub async fn disk_watch_handle_count(state: &Arc<AppState>) -> usize {
