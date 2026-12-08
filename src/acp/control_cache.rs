@@ -224,18 +224,23 @@ fn parse_checkpoint(stored: &StoredCheckpoint) -> Option<AcpState> {
         .flatten()
 }
 
-/// The session's checkpoint and its last seq, if it is usable and folds no
-/// event after `through`.
+/// The session's checkpoint, its last seq and the events after it through
+/// `through`, if the checkpoint is usable and the log still continues it.
 pub fn checkpoint_through(
     store: &EventStore,
     session_id: &str,
     through: u64,
-) -> Option<(AcpState, u64)> {
-    let stored = store.load_checkpoint(session_id).filter(|stored| {
-        stored.last_seq == through
-            || stored.last_seq < through && !store.pruned_past(session_id, stored.last_seq)
-    })?;
-    parse_checkpoint(&stored).map(|state| (state, stored.last_seq))
+) -> Option<(AcpState, u64, Vec<(u64, Event)>)> {
+    let stored = store
+        .load_checkpoint(session_id)
+        .filter(|stored| stored.last_seq <= through)?;
+    let state = parse_checkpoint(&stored)?;
+    let tail = store.replay_through(session_id, stored.last_seq, through);
+    // Checked after the tail read, so a prune racing it is caught.
+    if stored.last_seq < through && store.pruned_past(session_id, stored.last_seq) {
+        return None;
+    }
+    Some((state, stored.last_seq, tail))
 }
 
 /// Fold a session from its checkpoint plus the events after it, or from the
@@ -401,14 +406,14 @@ mod tests {
             }
             assert_ne!(retained.sidebar_status(), Status::Waiting, "cap {cap}");
 
-            let (mut projected, since) =
-                checkpoint_through(&store, "s-1", head).unwrap_or_else(|| (seed(), 0));
+            let (mut projected, since, tail) = checkpoint_through(&store, "s-1", head)
+                .unwrap_or_else(|| (seed(), 0, store.replay_through("s-1", 0, head)));
             assert_eq!(
                 since,
                 if cap == 0 { 2 } else { 0 },
                 "cap {cap}: resumed from"
             );
-            for (seq, event) in store.replay_through("s-1", since, head) {
+            for (seq, event) in tail {
                 let _ = projected.apply_event(seq, event);
             }
             assert_eq!(

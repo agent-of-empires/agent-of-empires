@@ -2708,15 +2708,16 @@ impl SessionService {
         let behind = fold.last_seq > seq;
         tokio::task::spawn_blocking(move || {
             if behind {
-                let (mut state, since) =
+                let (mut state, since, tail) =
                     crate::acp::control_cache::checkpoint_through(&store, &sid, seq)
                         .unwrap_or_else(|| {
                             let fresh = AcpSessionId(sid.clone());
-                            (AcpState::new(fresh, AgentName(String::new()), None), 0)
+                            let fresh = AcpState::new(fresh, AgentName(String::new()), None);
+                            (fresh, 0, store.replay_through(&sid, 0, seq))
                         });
                 let mut folded = 0usize;
                 let mut found_event = since > 0;
-                for (at, event) in store.replay_through(&sid, since, seq) {
+                for (at, event) in tail {
                     found_event = true;
                     if state.apply_event(at, event).is_ok() {
                         folded += 1;
