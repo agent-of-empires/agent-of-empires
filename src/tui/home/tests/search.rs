@@ -409,6 +409,7 @@ fn persist_tips_outcome_merges_seen_sets_disabled_and_updates_badge() {
 #[serial]
 fn footer_tips_badge_renders_hovers_and_opens_overlay() {
     let mut env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
     // A healthy runtime, so the R entry carries the Web dashboard rather than a Daemon limit.
     let _runtime = env.view.session_feed.terminal_driver_for_test();
     earn_tip(&mut env);

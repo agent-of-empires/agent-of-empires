@@ -429,12 +429,12 @@ fn complete_retained_reads_have_subquadratic_sqlite_work() {
         let mut identity = None;
         loop {
             let next = if replay {
-                let (mut page, current) = store
+                let (mut snapshot, current) = store
                     .retained_page("s", after, None, 1, identity.as_deref())
                     .unwrap()
                     .unwrap();
                 identity = Some(current);
-                page.events.pop()
+                snapshot.page.events.pop()
             } else {
                 let query = RetainedSourceQuery {
                     after,

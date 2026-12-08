@@ -34,7 +34,8 @@ use crate::acp::state::{
     PendingWakeup, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord, SubagentState,
 };
 use crate::acp::transcript::{
-    patch_transcript_row, upsert_transcript_row, TranscriptDelta, TranscriptRow, TranscriptRowKind,
+    merge_transcript_rows, patch_transcript_row, upsert_transcript_row, TranscriptDelta,
+    TranscriptRow, TranscriptRowKind,
 };
 
 #[derive(Debug, Clone)]
@@ -276,9 +277,7 @@ impl AcpTranscript {
     /// by id. Idempotent, so the connect snapshot overlapping the initial
     /// replay is a no-op. See [`upsert_transcript_row`].
     pub fn merge_server_rows(&mut self, rows: Vec<TranscriptRow>) {
-        for row in rows {
-            upsert_transcript_row(&mut self.server_rows, row);
-        }
+        merge_transcript_rows(&mut self.server_rows, rows);
         self.projection_revision += 1;
     }
 
@@ -337,6 +336,14 @@ impl AcpTranscript {
     pub fn drop_rows(&mut self) {
         self.server_rows.clear();
         self.projection_revision += 1;
+    }
+
+    /// Forget the cursor and rows when the server reports our cursor is
+    /// outside its retained history. The snapshots that follow carry the
+    /// retained head, which may be below the old cursor, and must be applied.
+    pub fn reset_for_resync(&mut self) {
+        self.last_seq = 0;
+        self.drop_rows();
     }
 
     /// Optimistically clear an approval card by nonce after the resolve
@@ -1142,6 +1149,30 @@ mod tests {
         assert!(t.turn_active, "a lag does not end the running turn");
         assert_eq!(t.pending_approvals.len(), 1, "the shelf survives a lag");
         assert_eq!(t.last_seq, 4, "the reconnect cursor survives a lag");
+    }
+
+    #[test]
+    fn reset_for_resync_accepts_a_snapshot_below_the_old_cursor() {
+        let mut t = AcpTranscript::new("s-1");
+        t.apply_reduced_state(20, reduced(&[]), &[]);
+        t.merge_server_rows(server_rows(&[Event::AgentMessageChunk {
+            text: "gone".into(),
+            message_id: None,
+        }]));
+
+        t.reset_for_resync();
+        let mut head = reduced(&[]);
+        head.turn_active = true;
+        t.apply_reduced_state(8, head, &[]);
+        assert_eq!(t.last_seq, 8);
+        assert!(t.turn_active, "the head-8 snapshot is applied");
+        assert!(t.server_rows.is_empty(), "stale rows are dropped");
+
+        let mut next = reduced(&[]);
+        next.turn_active = false;
+        t.apply_reduced_state(9, next, &[]);
+        assert_eq!(t.last_seq, 9);
+        assert!(!t.turn_active, "the following frame is applied");
     }
 
     #[test]

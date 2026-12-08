@@ -26,7 +26,7 @@ use crate::events;
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use rate_limit::{RateLimitPark, ResetProvenance};
-pub use replay::ReplayPage;
+pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
 pub(crate) use source::RetainedSourceRead;
 pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
@@ -101,6 +101,8 @@ pub struct EventStore {
     revision: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
+    #[cfg(test)]
+    floor_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
 }
@@ -180,6 +182,8 @@ impl EventStore {
             revision: AtomicU64::new(0),
             #[cfg(test)]
             retained_read_gate: Mutex::new(None),
+            #[cfg(test)]
+            floor_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
         })
@@ -242,6 +246,13 @@ impl EventStore {
         self.conn()
             .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
             .unwrap();
+    }
+
+    /// Make the replay floor read fail while the bounds and row scans keep working.
+    #[cfg(test)]
+    pub(crate) fn test_fail_floor_reads(&self) {
+        self.floor_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Append one event (a duplicate seq is ignored), then prune past the retention cap.

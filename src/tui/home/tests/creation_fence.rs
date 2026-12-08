@@ -698,11 +698,10 @@ fn a_hook_failure_offers_retry_create_without_setup_or_cancel() {
     }
 }
 
-/// The wizard's agent is the new-session dialog's default tool, not an override
-/// for the first Structured session: a tool chosen in the dialog wins.
+/// The dialog's tool decides which ACP agent a Structured session runs.
 #[test]
 #[serial]
-fn the_wizard_agent_seeds_the_dialog_without_outranking_its_tool() {
+fn the_dialog_tool_decides_the_structured_agent() {
     use crate::tui::session_feed::CommandFailure;
     let bundle = crate::acp::quickstart::BUNDLED_AGENT;
     for (tool, agent_name) in [("claude", None), (bundle, Some(bundle))] {
@@ -716,7 +715,6 @@ fn the_wizard_agent_seeds_the_dialog_without_outranking_its_tool() {
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
         view.apply_session_feed();
-        view.first_session_agent = Some(bundle.to_string());
         let mut data = creation_data(&project_dir, "First", "test");
         data.tool = tool.to_string();
         data.structured = true;
@@ -998,7 +996,7 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
 
 /// The bundled adapter is offered wherever it can run, beside native tools as
 /// well as instead of them, and the gate sees it: a host with only the bundle
-/// gets the dialog, not the setup pointer, seeded with the wizard's agent.
+/// gets the dialog, not the setup pointer.
 #[test]
 #[serial]
 fn the_new_session_dialog_offers_a_runnable_bundle_beside_native_tools() {
@@ -1015,18 +1013,12 @@ fn the_new_session_dialog_offers_a_runnable_bundle_beside_native_tools() {
             expected,
             "a runnable bundle is offered {native:?}"
         );
-        view.first_session_agent = Some(bundle.to_string());
         view.open_new_session_dialog_with(tools);
         assert!(
             view.no_agents_dialog.is_none(),
             "the dialog opens with a runnable bundle {native:?}"
         );
-        let dialog = view.new_dialog.as_ref().expect("the dialog opens");
-        assert_eq!(
-            dialog.selected_tool(),
-            bundle,
-            "the wizard's agent is the default {native:?}"
-        );
+        assert!(view.new_dialog.is_some(), "the dialog opens {native:?}");
     }
 
     // Without a runnable bundle nothing changes: native tools alone, and the

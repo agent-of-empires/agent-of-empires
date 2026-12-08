@@ -65,6 +65,26 @@ describe("ForwardScrollbar", () => {
     expect(scrollNotches.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 
+  it("ends a held arrow once disabled, and enabling again doesn't resume it", () => {
+    const scrollNotches = vi.fn();
+    const bar = (disabled: boolean) => (
+      <ForwardScrollbar
+        disabled={disabled}
+        pageNotches={() => PAGE}
+        scrollNotches={scrollNotches}
+        cancelScroll={vi.fn()}
+      />
+    );
+    const { rerender } = render(bar(false));
+    fireEvent.pointerDown(screen.getByLabelText("Scroll up"), { button: 0 });
+    act(() => vi.advanceTimersByTime(400 + 80));
+    expect(scrollNotches, "held").toHaveBeenCalledTimes(2);
+    rerender(bar(true));
+    rerender(bar(false));
+    act(() => vi.advanceTimersByTime(80 * 5));
+    expect(scrollNotches).toHaveBeenCalledTimes(2);
+  });
+
   it("ignores every control while disabled", () => {
     const { scrollNotches, thumb } = setup(true);
     fireEvent.click(screen.getByLabelText("Scroll down"));

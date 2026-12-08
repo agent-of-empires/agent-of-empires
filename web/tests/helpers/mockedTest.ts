@@ -94,9 +94,12 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/sessions/search", { results: [] });
   await inert(/^\/api\/sessions\/[^/]+\/account-targets$/, { targets: [] });
   await inert("/api/docker/status", {});
+  await inert("/api/mcp/toggles", { rows: [], plugins: [] });
+  await inert("/api/mcp/auth", { logins: [] });
   await page.route("**/api/sessions/*/ensure", (r) =>
     r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback(),
   );
+  await inert("/api/mcp/toggles", { rows: [], plugins: [], layers_unreadable: false });
   await inert("/api/sandbox/login", { status: { state: "not_applicable" }, running: null, held_sessions: 0 });
   await inert(/^\/api\/sessions\/[^/]+\/queue$/, []);
   await inert(/^\/api\/sessions\/[^/]+\/diff\/files$/, { files: [], per_repo_bases: [], warning: null });

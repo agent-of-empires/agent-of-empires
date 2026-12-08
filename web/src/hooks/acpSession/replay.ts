@@ -26,6 +26,9 @@ type ReplayPageResponse = {
 
 type Dispatch = (action: Action) => void;
 
+/** The server reported the cursor outside its retained history. */
+class CursorLost extends Error {}
+
 const getReplay = (sid: string, params: string, signal?: AbortSignal): Promise<Response> =>
   fetch(`/api/sessions/${encodeURIComponent(sid)}/acp/replay?${params}`, { credentials: "same-origin", signal });
 
@@ -41,7 +44,8 @@ const readRows = async (res: Response): Promise<TranscriptRow[]> =>
  * (`oldestSeq` 0) recovers its transcript from the tail, then folds frames forward from its own cursor; the
  * tail is published only once that catch-up succeeds, so a failed one cannot leave a tail the socket snapshot
  * would append older rows after.
- * Errors are swallowed; a later lagged notice retries.
+ * A cursor the server no longer retains resets the state and reloads the tail once.
+ * Other errors are swallowed; a later lagged notice retries.
  * Aborting `signal` cancels the requests and stops every later state write, so a stale snapshot cannot land
  * over newer socket content.
  */
@@ -66,8 +70,33 @@ export async function fetchReplay(
       };
       await fetchTail(sid, lastSeq, catchUp, dispatch, setHasMoreOlder, signal);
     } else await fetchForward(sid, lastSeq.current, dispatch, signal);
+  } catch (error) {
+    if (error instanceof CursorLost && !signal.aborted) {
+      await recoverFromLostCursor(sid, lastSeq, dispatch, setHasMoreOlder, signal);
+    }
+    // Otherwise best effort.
+  }
+}
+
+/**
+ * Drop state tied to a cursor the server no longer retains, then reload the tail and adopt its head as the
+ * cursor. Not recursive: a second lost report ends the attempt. Resolves whether the tail was applied;
+ * `onCommitted` fires as soon as it is, with the head the transcript rows cover, before the optional handshake backfill.
+ */
+export async function recoverFromLostCursor(
+  sid: string,
+  lastSeq: { current: number },
+  dispatch: Dispatch,
+  setHasMoreOlder: (value: boolean) => void,
+  signal: AbortSignal,
+  onCommitted?: (rowsHead: number) => void,
+): Promise<boolean> {
+  dispatch({ kind: "reset" });
+  lastSeq.current = 0;
+  try {
+    return await fetchTail(sid, lastSeq, null, dispatch, setHasMoreOlder, signal, onCommitted);
   } catch {
-    // Best effort.
+    return false; // Best effort; the next dial opens cold from cursor 0.
   }
 }
 
@@ -81,18 +110,16 @@ async function fetchTail(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
-): Promise<void> {
+  onCommitted?: (rowsHead: number) => void,
+): Promise<boolean> {
   const applyFrames = catchUp === null;
   const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${REPLAY_PAGE_SIZE}`, signal);
-  if (!tailRes.ok) return;
+  if (!tailRes.ok) return false;
   const tail = (await tailRes.json()) as ReplayPageResponse;
   signal.throwIfAborted();
-  if (tail.lost) {
-    dispatch({ kind: "lagged", skipped: tail.highest_seq });
-    return;
-  }
-  if (!tailRowsRes.ok) return;
-  let rows = toActivityRows(await readRows(tailRowsRes), sid);
+  if (!tailRowsRes.ok) return false;
+  const tailRows = (await tailRowsRes.json()) as ReplayPageResponse;
+  let rows = toActivityRows(tailRows.rows ?? [], sid);
   let cursor = tail.next_cursor ?? 0;
   let hasMore = tail.has_more ?? false;
   // The handshake lives at the start of the log, which row pages do not carry.
@@ -123,7 +150,7 @@ async function fetchTail(
   if (catchUp && reached === null) {
     signal.throwIfAborted();
     caughtUp.filter((a) => a.kind === "lagged").forEach(dispatch);
-    return;
+    return false;
   }
   signal.throwIfAborted();
   dispatch({ kind: "frames", frames: applyFrames ? (tail.frames ?? []) : [], rows, oldestSeq: cursor });
@@ -132,20 +159,27 @@ async function fetchTail(
   if (reached !== null && reached > lastSeq.current) lastSeq.current = reached;
   setHasMoreOlder(hasMore);
   if (applyFrames && tail.highest_seq > lastSeq.current) lastSeq.current = tail.highest_seq;
+  onCommitted?.(tailRows.highest_seq);
   if (needsHandshake) {
-    const hsRes = await getReplay(sid, `since=0&limit=${HANDSHAKE_PREFIX_SIZE}`, signal);
-    if (hsRes.ok) {
-      const hs = (await hsRes.json()) as ReplayPageResponse;
+    try {
+      const hsRes = await getReplay(sid, `since=0&limit=${HANDSHAKE_PREFIX_SIZE}`, signal);
+      if (hsRes.ok) {
+        const hs = (await hsRes.json()) as ReplayPageResponse;
+        signal.throwIfAborted();
+        if ((hs.frames ?? []).length > 0) dispatch({ kind: "handshake", frames: hs.frames });
+      }
+    } catch {
+      // The tail is already published; only an abort ends the recovery.
       signal.throwIfAborted();
-      if ((hs.frames ?? []).length > 0) dispatch({ kind: "handshake", frames: hs.frames });
     }
   }
   dispatch({ kind: "lagged_resolved" });
+  return true;
 }
 
 type ForwardLegs = "both" | "frames" | "rows";
 
-/** Returns the seq the catch-up reached, or null when a failed request or a lost log ended it early. */
+/** Returns the seq the catch-up reached, or null when a failed request ended it early. Throws `CursorLost`. */
 async function fetchForward(
   sid: string,
   lastSeq: number,
@@ -156,6 +190,7 @@ async function fetchForward(
 ): Promise<number | null> {
   const firstSince = Math.max(0, lastSeq - overlap);
   let cursor = firstSince;
+  let overlapped = overlap > 0;
   let target: number | null = null;
   for (;;) {
     const params = `since=${cursor}&limit=${REPLAY_PAGE_SIZE}`;
@@ -175,9 +210,13 @@ async function fetchForward(
       if (data.highest_seq < firstSince) dispatch({ kind: "reset" });
     }
     if (data.lost) {
-      dispatch({ kind: "lagged", skipped: data.highest_seq });
-      return null;
+      // The server judges the overlapped start; retry from the real cursor before declaring the history lost.
+      if (!overlapped) throw new CursorLost();
+      overlapped = false;
+      cursor = lastSeq;
+      continue;
     }
+    overlapped = false;
     if ((data.frames ?? []).length > 0 || pageRows.length > 0) {
       dispatch({ kind: "frames", frames: data.frames ?? [], rows: toActivityRows(pageRows, sid) });
     }
@@ -190,10 +229,16 @@ async function fetchForward(
 }
 
 /** Fetch the page below `before`. Returns whether more older history remains, or null on failure. */
-export async function fetchOlderPage(sid: string, before: number, dispatch: Dispatch): Promise<boolean | null> {
-  const res = await getReplay(sid, `before=${before}&limit=${REPLAY_PAGE_SIZE}&view=rows`);
+export async function fetchOlderPage(
+  sid: string,
+  before: number,
+  dispatch: Dispatch,
+  signal: AbortSignal,
+): Promise<boolean | null> {
+  const res = await getReplay(sid, `before=${before}&limit=${REPLAY_PAGE_SIZE}&view=rows`, signal);
   if (!res.ok) return null;
   const data = (await res.json()) as ReplayPageResponse;
+  signal.throwIfAborted();
   const rows = toActivityRows(data.rows ?? [], sid);
   if (rows.length > 0) dispatch({ kind: "prepend", rows, oldestSeq: data.next_cursor ?? before });
   return data.has_more ?? false;
