@@ -4180,7 +4180,10 @@ mod tests {
                 }
                 let json = fold.to_checkpoint().unwrap();
                 let status = fold.sidebar_status();
-                assert!(store.write_checkpoint(&inst.id, events_per_session, status, &json));
+                assert_eq!(
+                    store.write_checkpoint(&inst.id, events_per_session, status, &json),
+                    crate::acp::event_store::CheckpointWrite::Written
+                );
             }
             let before = store.rows_read();
             seed_acp_statuses(state.clone()).await.await.unwrap();
@@ -4416,7 +4419,10 @@ mod tests {
         }
         if let Some(at) = checkpoint {
             let json = fold.to_checkpoint().unwrap();
-            assert!(store.write_checkpoint(&id, at, fold.sidebar_status(), &json));
+            assert_eq!(
+                store.write_checkpoint(&id, at, fold.sidebar_status(), &json),
+                crate::acp::event_store::CheckpointWrite::Written
+            );
         }
         seed_acp_statuses(state.clone()).await.abort();
         assert_eq!(boot_seed_head(&state.boot_seeds, &id), Some(head));

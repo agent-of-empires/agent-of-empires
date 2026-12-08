@@ -25,6 +25,15 @@ pub(super) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()>
     ))
 }
 
+/// The outcome of [`EventStore::write_checkpoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointWrite {
+    Written,
+    /// Past the stored log, or not newer than the stored checkpoint.
+    Refused,
+    Failed,
+}
+
 /// A stored checkpoint, as `AcpState::to_checkpoint` wrote it.
 pub struct StoredCheckpoint {
     pub last_seq: u64,
@@ -105,7 +114,7 @@ impl EventStore {
         last_seq: u64,
         sidebar_status: Status,
         state_json: &str,
-    ) -> bool {
+    ) -> CheckpointWrite {
         let sql = format!(
             "INSERT INTO {CHECKPOINT_TABLE}
                 (session_id, last_seq, fold_version, sidebar_status, state_json)
@@ -131,10 +140,11 @@ impl EventStore {
             ],
         );
         match written {
-            Ok(rows) => rows != 0,
+            Ok(0) => CheckpointWrite::Refused,
+            Ok(_) => CheckpointWrite::Written,
             Err(e) => {
                 warn!(target: "acp.event_store", session = %session_id, "write checkpoint: {e}");
-                false
+                CheckpointWrite::Failed
             }
         }
     }

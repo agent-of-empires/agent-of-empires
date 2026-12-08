@@ -7,7 +7,7 @@ use tokio::sync::broadcast;
 use crate::acp::acp_client::FIVE_HOUR_WINDOW_SECS;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::{
-    AttachmentBlob, EventStore, ResetProvenance, UnresolvedBackgroundAgentLaunch,
+    AttachmentBlob, CheckpointWrite, EventStore, ResetProvenance, UnresolvedBackgroundAgentLaunch,
 };
 use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord};
 
@@ -490,7 +490,9 @@ impl Persister {
                             &due.state_json,
                         )
                     });
-                    if !written {
+                    // The next event's checkpoint is newer, so the store
+                    // takes it. A failing store waits for the next due one.
+                    if written == CheckpointWrite::Refused {
                         self.control_cache.rearm_checkpoint(&session_id, &due);
                     }
                 }
@@ -607,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_checkpoint_write_is_retried_on_the_next_event() {
+    fn a_failed_checkpoint_write_waits_for_the_next_due_checkpoint() {
         use crate::acp::state::test_support::{prompt, stopped};
         let (sink, store, _rx, _tmp) = channel_sink();
         sink.persister
@@ -624,9 +626,13 @@ mod tests {
         sink.flush();
         rename("parked_checkpoint", "acp_control_checkpoint");
         assert!(store.load_checkpoint("s-1").is_none());
+        // A failing store is not retried on every event.
         assert!(sink.publish_persisted("s-1", 2, &prompt("go")));
         sink.flush();
-        assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(2));
+        assert!(store.load_checkpoint("s-1").is_none());
+        assert!(sink.publish_persisted("s-1", 3, &stopped("end_turn")));
+        sink.flush();
+        assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(3));
     }
 
     /// A failed writer job must not discard the publications queued behind it.

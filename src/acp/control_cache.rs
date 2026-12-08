@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::event_store::{EventStore, StoredCheckpoint};
+use super::event_store::{CheckpointWrite, EventStore, StoredCheckpoint};
 use super::state::{AcpSessionId, AcpState, AgentName, Event, FOLD_VERSION};
 use crate::session::Status;
 
@@ -116,7 +116,7 @@ impl ControlStateCache {
         })
     }
 
-    /// Make a checkpoint whose write failed due again, unless the fold has
+    /// Make a checkpoint the store refused due again, unless the fold has
     /// been replaced since it was taken.
     pub fn rearm_checkpoint(&self, session_id: &str, due: &DueCheckpoint) {
         let slot = self.slot(session_id);
@@ -331,7 +331,9 @@ pub fn hydrate(
     if write {
         match state.to_checkpoint() {
             Ok(json) => {
-                if store.write_checkpoint(session_id, last_seq, state.sidebar_status(), &json) {
+                if store.write_checkpoint(session_id, last_seq, state.sidebar_status(), &json)
+                    == CheckpointWrite::Written
+                {
                     checkpointed = last_seq;
                 }
             }

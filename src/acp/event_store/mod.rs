@@ -25,7 +25,7 @@ use crate::events;
 
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
-pub use checkpoint::{CheckpointHead, StoredCheckpoint};
+pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
