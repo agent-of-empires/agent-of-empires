@@ -3226,9 +3226,10 @@
       "components": [
         "web/src/components/plugin/PluginSlots.tsx",
         "web/src/components/acp/Composer.tsx",
-        "web/src/components/acp/ComposerControls.tsx"
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/components/acp/SessionConfigControls.tsx"
       ],
-      "notes": "The composer-status slot renders beside the usage hint for its own session only, ordered by payload order. The Playwright story proves a long status truncates inside the footer at 360px without overflow or pushing Send off screen."
+      "notes": "The composer-status slot renders beside the usage hint for its own session only, ordered by payload order. The Playwright story proves a long status truncates inside the footer at 360px without overflow or pushing Send off screen, and that composer actions wrap onto their own row below the config chips instead of squeezing them."
     },
     {
       "id": "sidebar.plugin-row-badge-link",

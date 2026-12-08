@@ -3,7 +3,13 @@
 // Real CSS, which jsdom cannot reproduce.
 
 import { test, expect } from "./helpers/mockedTest";
-import { mockAcpSession, openStructuredSession, usageUpdated, waitForComposerConnected } from "./helpers/acpMock";
+import {
+  configOptionsUpdated,
+  mockAcpSession,
+  openStructuredSession,
+  usageUpdated,
+  waitForComposerConnected,
+} from "./helpers/acpMock";
 
 const LONG_STATUS = "a-deliberately-very-long-composer-status-text-that-would-overflow-a-narrow-footer";
 
@@ -96,4 +102,57 @@ test("many composer-status items stay capped and keep Send on screen", async ({ 
   const actions = await page.getByTestId("composer-actions").boundingBox();
   expect(actions!.x + actions!.width).toBeLessThanOrEqual(viewport.width);
   expect(actions!.y + actions!.height).toBeLessThanOrEqual(viewport.height);
+});
+
+test("composer actions wrap below the config chips instead of squeezing them", async ({ page }) => {
+  await page.setViewportSize({ width: 400, height: 740 });
+  const mock = await mockAcpSession(page, {
+    title: "composer-footer-wrap",
+    initialEvents: [
+      configOptionsUpdated([
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          current_value: "claude-sonnet-5-5",
+          options: [{ value: "claude-sonnet-5-5", name: "Sonnet 5.5" }],
+        },
+        {
+          id: "effort",
+          name: "Reasoning Effort",
+          category: "thought_level",
+          current_value: "default",
+          options: [
+            { value: "default", name: "Default" },
+            { value: "high", name: "High" },
+          ],
+        },
+      ]),
+    ],
+  });
+  await page.route("**/api/plugins/ui-state", (r) =>
+    r.fulfill({
+      json: {
+        entries: ["Not now", "Another action"].map((label, i) => ({
+          plugin_id: "acme.kit",
+          slot: "composer-action",
+          id: `action-${i}`,
+          session_id: mock.sessionId,
+          payload: { label, method: "acme.act" },
+        })),
+        notifications: [],
+      },
+    }),
+  );
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+
+  await expect(page.getByRole("button", { name: "Not now" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Another action" })).toBeVisible();
+  await expect(page.getByTestId("config-option-model")).toBeVisible();
+  const model = await page.getByTestId("config-option-model").boundingBox();
+  const actions = await page.getByTestId("composer-actions").boundingBox();
+  expect(actions!.y).toBeGreaterThanOrEqual(model!.y + model!.height);
+  const viewport = page.viewportSize()!;
+  expect(actions!.x + actions!.width).toBeLessThanOrEqual(viewport.width);
 });
