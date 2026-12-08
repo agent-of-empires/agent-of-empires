@@ -2254,10 +2254,14 @@ mod tests {
             .map(|(_, event)| match event {
                 Event::Stopped { .. } => "stopped",
                 Event::AgentStartupError { .. } => "loss report",
+                Event::SessionNotice { .. } => "spawn notice",
                 _ => "replacement",
             })
             .collect();
-        assert_eq!(kinds, ["loss report", "stopped", "replacement"]);
+        assert_eq!(
+            kinds,
+            ["loss report", "stopped", "spawn notice", "replacement"]
+        );
         assert!(lock_recover(&sup.orphan_stops).is_empty());
     }
 
