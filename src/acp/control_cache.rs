@@ -35,6 +35,9 @@ type Slot = Arc<Mutex<Option<Cached>>>;
 #[derive(Debug, Default)]
 pub struct ControlStateCache {
     sessions: Mutex<HashMap<String, Slot>>,
+    /// A seq per session whose sidebar status the next hydrate past it
+    /// records, and that status once recorded.
+    marks: Mutex<HashMap<String, (u64, Option<Status>)>>,
 }
 
 /// Recover a poisoned lock rather than propagating the panic: a poisoned
@@ -129,6 +132,40 @@ impl ControlStateCache {
         );
     }
 
+    /// Have the next hydrate that folds through `seq` record the sidebar status
+    /// there, so a reader of that seq shares its replay.
+    pub fn mark(&self, session_id: &str, seq: u64) {
+        lock(&self.marks).insert(session_id.to_string(), (seq, None));
+    }
+
+    /// The marked seq, while no hydrate has recorded its status.
+    pub fn unresolved_mark(&self, session_id: &str) -> Option<u64> {
+        lock(&self.marks)
+            .get(session_id)
+            .and_then(|(seq, status)| status.is_none().then_some(*seq))
+    }
+
+    /// Record the status at the session's mark, if it is still at `seq`.
+    pub fn resolve_mark(&self, session_id: &str, seq: u64, status: Status) {
+        if let Some(mark) = lock(&self.marks)
+            .get_mut(session_id)
+            .filter(|(at, _)| *at == seq)
+        {
+            mark.1 = Some(status);
+        }
+    }
+
+    /// The status a hydrate recorded at the session's mark.
+    pub fn marked_status(&self, session_id: &str) -> Option<Status> {
+        lock(&self.marks)
+            .get(session_id)
+            .and_then(|(_, status)| *status)
+    }
+
+    pub fn unmark(&self, session_id: &str) {
+        lock(&self.marks).remove(session_id);
+    }
+
     /// The session's control state, running `hydrate` on a miss.
     pub fn get_or_hydrate(
         &self,
@@ -181,14 +218,16 @@ pub fn checkpoint_through(
 }
 
 /// Fold a session from its checkpoint plus the events after it, or from the
-/// whole log when there is no usable checkpoint. Returns the fold and the last
-/// seq read. A replay from the start or a long tail leaves a checkpoint behind.
+/// whole log when there is no usable checkpoint. Returns the fold, the last seq
+/// read, and the sidebar status at `mark` if the fold passed through it. A
+/// replay from the start or a long tail leaves a checkpoint behind.
 pub fn hydrate(
     store: &EventStore,
     session_id: &str,
     agent: AgentName,
     model: Option<String>,
-) -> (AcpState, u64) {
+    mark: Option<u64>,
+) -> (AcpState, u64, Option<Status>) {
     let restored = store.load_checkpoint(session_id).and_then(|stored| {
         let state = parse_checkpoint(&stored)
             // Agent switches are logged, so a differing agent means the
@@ -219,11 +258,23 @@ pub fn hydrate(
     let from_checkpoint = since > 0;
     let replayed = page.events.len() as u64;
     let mut last_seq = since;
+    let mark = mark.filter(|at| since <= *at);
+    // Whether the fold holds an event at or below the mark.
+    let mut reached_mark = since > 0;
+    let mut at_mark = None;
     // Like a live fold, an event that does not apply is skipped, and gaps left
     // by retention or undecodable rows are expected.
     for (seq, event) in page.events {
+        match mark {
+            Some(at) if seq <= at => reached_mark = true,
+            Some(_) if reached_mark && at_mark.is_none() => at_mark = Some(state.sidebar_status()),
+            _ => {}
+        }
         let _ = state.apply_event(seq, event);
         last_seq = seq;
+    }
+    if reached_mark && at_mark.is_none() && mark.is_some_and(|at| last_seq <= at) {
+        at_mark = Some(state.sidebar_status());
     }
     tracing::debug!(
         target: "acp.control_fold",
@@ -248,7 +299,7 @@ pub fn hydrate(
             }
         }
     }
-    (state, last_seq)
+    (state, last_seq, at_mark)
 }
 
 #[cfg(test)]
@@ -306,7 +357,7 @@ mod tests {
         }
         let counted = |model: Option<String>| {
             let before = store.rows_read();
-            let (state, last_seq) = hydrate(&store, "s-1", claude(), model);
+            let (state, last_seq, _) = hydrate(&store, "s-1", claude(), model, None);
             (state, last_seq, store.rows_read() - before)
         };
 
@@ -365,7 +416,7 @@ mod tests {
         store.delete_session("s-1");
         assert!(store.load_checkpoint("s-1").is_none());
         store.record("s-2", 1, &prompt("go")).unwrap();
-        hydrate(&store, "s-2", claude(), None);
+        hydrate(&store, "s-2", claude(), None, None);
         assert!(
             store.load_checkpoint("s-2").is_some(),
             "a full replay checkpoints"

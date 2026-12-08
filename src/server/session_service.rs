@@ -2626,8 +2626,14 @@ impl SessionService {
         // The hydrate closure runs under the cache's per-session lock and does a locking
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
         tokio::task::spawn_blocking(move || {
+            let mark = cache.unresolved_mark(&sid);
             cache.get_or_hydrate(&sid, || {
-                crate::acp::control_cache::hydrate(&store, &sid, agent, model)
+                let (state, last_seq, at_mark) =
+                    crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark);
+                if let (Some(seq), Some(status)) = (mark, at_mark) {
+                    cache.resolve_mark(&sid, seq, status);
+                }
+                (state, last_seq)
             })
         })
         .await

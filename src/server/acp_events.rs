@@ -801,6 +801,7 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
         deferred
             .into_iter()
             .map(|(id, boot_status, boot_head)| {
+                state.acp_control_cache.mark(&id, boot_head);
                 seeds.insert(id.clone(), (boot_status, boot_head));
                 id
             })
@@ -852,12 +853,13 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
     let Some(boot_head) = boot_seed_head(&state.boot_seeds, id) else {
         return;
     };
-    let projected = state.session_service.sidebar_status_at(id, boot_head).await;
+    let projected = boot_head_status(state, id, boot_head).await;
     let changed = {
         let mut instances = state.instances.write().await;
         let Some((boot_status, _)) = lock_boot_seeds(&state.boot_seeds).remove(id) else {
             return;
         };
+        state.acp_control_cache.unmark(id);
         let (Some(inst), Some(projected)) = (instances.iter_mut().find(|i| i.id == id), projected)
         else {
             return;
@@ -884,6 +886,17 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
     if changed {
         state.note_row_mutation();
         state.runtime.request_publish();
+    }
+}
+
+/// The sidebar status at a deferred session's boot head. Any hydrate of the
+/// session records it on the way past, so the seed and the fold share one
+/// replay; only a fold warmed before the boot mark replays to it again.
+async fn boot_head_status(state: &AppState, id: &str, boot_head: u64) -> Option<Status> {
+    state.session_service.fold_control_state(id).await;
+    match state.acp_control_cache.marked_status(id) {
+        Some(status) => Some(status),
+        None => state.session_service.sidebar_status_at(id, boot_head).await,
     }
 }
 
@@ -4279,6 +4292,72 @@ mod tests {
         publish_live(&state, &id, 3, capabilities);
         task.await.unwrap();
         assert_eq!(state.instances.read().await[0].status, Status::Idle);
+    }
+
+    /// A deferred session with a log of `head` prompts, a checkpoint at
+    /// `checkpoint` if given, and its seed task aborted before it ran.
+    async fn deferred_seed_log(
+        boot_status: Status,
+        head: u64,
+        checkpoint: Option<u64>,
+    ) -> (Arc<AppState>, String) {
+        use crate::acp::state::test_support::prompt;
+        let (state, id) = deferred_seed_fixture(boot_status);
+        let inst = state.instances.read().await[0].clone();
+        let agent = inst.agent_name.clone().unwrap_or(inst.tool.clone());
+        let mut fold = crate::acp::state::AcpState::new(
+            crate::acp::state::AcpSessionId(id.clone()),
+            crate::acp::state::AgentName(agent),
+            None,
+        );
+        let _ = fold.apply_event(1, prompt("go"));
+        let store = &state.acp_event_store;
+        for seq in 2..=head {
+            store.record(&id, seq, &prompt("go")).unwrap();
+            if checkpoint.is_some_and(|at| seq <= at) {
+                let _ = fold.apply_event(seq, prompt("go"));
+            }
+        }
+        if let Some(at) = checkpoint {
+            let json = fold.to_checkpoint().unwrap();
+            assert!(store.write_checkpoint(&id, at, fold.sidebar_status(), &json));
+        }
+        seed_acp_statuses(state.clone()).await.abort();
+        assert_eq!(boot_seed_head(&state.boot_seeds, &id), Some(head));
+        (state, id)
+    }
+
+    /// A live frame that reaches a deferred session before its seed task does
+    /// costs one replay of the log in total: the frame's hydrate and the seed
+    /// share it, from the start or from an old checkpoint.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_frame_before_the_deferred_seed_replays_the_log_once() {
+        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+        use crate::acp::state::test_support::stopped;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::set_unread_enabled(true);
+        for (checkpoint, head) in [(None, 50), (Some(10), 12 + CHECKPOINT_INTERVAL)] {
+            let (state, id) = deferred_seed_log(Status::Idle, head, checkpoint).await;
+            seed_profile_store("acp-deferred-seed", state.instances.read().await.clone());
+            let store = &state.acp_event_store;
+            let frame = publish_live(&state, &id, head + 1, stopped("end_turn"));
+            assert_eq!(frame.sidebar_status, None, "the fold is cold");
+            // Retention may have pruned the log's start.
+            let log = store.replay_from(&id, checkpoint.unwrap_or(0)).len() as u64;
+            let before = store.rows_read();
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            await_subscribed(&state).await;
+            state.acp_events_tx.send(frame).unwrap();
+            // The seed's Running, then the frame's Idle.
+            let row = await_row(&state, &id, |i| i.unread, "the turn end marks unread").await;
+            listener.abort();
+            let _ = listener.await;
+            assert_eq!(row.status, Status::Idle);
+            let rows = store.rows_read() - before;
+            assert!(rows <= log, "{checkpoint:?}: read {rows} rows of {log}");
+        }
     }
 
     #[tokio::test]
