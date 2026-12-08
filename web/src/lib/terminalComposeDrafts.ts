@@ -52,6 +52,14 @@ export function setComposeDraft(key: string, text: string): boolean {
   return stored;
 }
 
+/** Clears the draft only while it still holds `text`, so a sheet left open in another tab can't wipe the newer draft
+ *  that tab saved. Whether it cleared. */
+export function clearComposeDraftIfHeld(key: string, text: string): boolean {
+  if (getComposeDraft(key) !== text) return false;
+  setComposeDraft(key, "");
+  return true;
+}
+
 /** The draft and whether storage holds it, read without side effects so a render can call it. */
 export function readComposeDraft(key: string): { text: string; stored: boolean } {
   return { text: getComposeDraft(key), stored: !unstored.has(key) };
@@ -64,15 +72,16 @@ export function markComposeDraftOpened(key: string): void {
 }
 
 /**
- * Clears the draft and offers an Undo through `offerUndo`, which returns the toast's dismiss. The Undo restores
- * `text` only while nothing has written the draft or opened it since; the first such write or opening dismisses it.
+ * Clears the draft if it still holds `text` and offers an Undo through `offerUndo`, which returns the toast's dismiss.
+ * The Undo restores `text` only while nothing has written the draft or opened it since; the first such write or
+ * opening dismisses it.
  */
 export function discardComposeDraft(
   key: string,
   text: string,
   offerUndo: (undo: () => void) => (() => void) | undefined,
 ): void {
-  setComposeDraft(key, "");
+  if (!clearComposeDraftIfHeld(key, text)) return;
   const at = versions.get(key);
   const dismiss = offerUndo(() => {
     if (versions.get(key) === at && getComposeDraft(key) === "") setComposeDraft(key, text);

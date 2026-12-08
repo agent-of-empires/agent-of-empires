@@ -166,6 +166,23 @@ describe("TerminalComposeSheet", () => {
     expect(errors.mock.calls.flat().join(" ")).not.toMatch(/Cannot update a component/);
   });
 
+  it.each(["Send", "Discard draft"])(
+    "%s from a sheet left open in another tab keeps the newer draft that tab saved",
+    (action) => {
+      toastBus.handler = { infoAction: vi.fn(() => () => {}) } as unknown as ToastApi;
+      setComposeDraft("two-tabs", "older");
+      const sheet = renderSheet("two-tabs");
+      expect(sheet.text.value).toBe("older");
+      // The other tab edits and minimizes: only storage changes here.
+      window.localStorage.setItem("two-tabs", "newer");
+      window.dispatchEvent(new StorageEvent("storage", { key: "two-tabs", newValue: "newer" }));
+
+      fireEvent.click(screen.getByRole("button", { name: action }));
+      expect(sheet.onClose).toHaveBeenCalled();
+      expect(getComposeDraft("two-tabs")).toBe("newer");
+    },
+  );
+
   it("keeps a draft the browser won't store until a reload, and says so instead of Draft saved", () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
