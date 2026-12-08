@@ -737,20 +737,20 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
 pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
     use crate::acp::state::FOLD_VERSION;
-    let rows: Vec<(String, Status)> = state
+    let rows: Vec<(String, BootRow)> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|i| i.is_structured())
-        .map(|i| (i.id.clone(), i.status))
+        .map(|i| (i.id.clone(), BootRow::of(i)))
         .collect();
     let store = Arc::clone(&state.acp_event_store);
     let heads = tokio::task::spawn_blocking(move || store.checkpoint_heads())
         .await
         .unwrap_or_default();
     let mut deferred = Vec::new();
-    for (id, boot_status) in rows {
+    for (id, boot_row) in rows {
         let usable = heads
             .get(&id)
             .filter(|h| h.fold_version == FOLD_VERSION && h.last_seq <= h.head_seq);
@@ -765,7 +765,7 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
                 folded_sidebar_status(&state.session_service, &id).await
             }
             _ => {
-                deferred.push((id, boot_status));
+                deferred.push((id, boot_row));
                 continue;
             }
         };
@@ -782,26 +782,29 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
     let mut deferred = tokio::task::spawn_blocking(move || {
         deferred
             .into_iter()
-            .map(|(id, boot_status)| {
-                let boot_head = store.highest_seq(&id);
-                (id, boot_status, boot_head)
+            .map(|(id, row)| {
+                let head = store.highest_seq(&id);
+                (id, BootSeed { row, head })
             })
-            .filter(|(_, _, boot_head)| *boot_head > 0)
+            .filter(|(_, seed)| seed.head > 0)
             .collect::<Vec<_>>()
     })
     .await
     .unwrap_or_default();
     // Rows that were busy fold first: they are the likeliest to be wrong.
-    deferred.sort_by_key(|(_, status, _)| {
-        !matches!(status, Status::Running | Status::Waiting | Status::Error)
+    deferred.sort_by_key(|(_, seed)| {
+        !matches!(
+            seed.row.status,
+            Status::Running | Status::Waiting | Status::Error
+        )
     });
     let ids = {
         let mut seeds = lock_boot_seeds(&state.boot_seeds);
         deferred
             .into_iter()
-            .map(|(id, boot_status, boot_head)| {
-                state.acp_control_cache.mark(&id, boot_head);
-                seeds.insert(id.clone(), (boot_status, boot_head));
+            .map(|(id, seed)| {
+                state.acp_control_cache.mark(&id, seed.head);
+                seeds.insert(id.clone(), seed);
                 id
             })
             .collect()
@@ -826,19 +829,43 @@ async fn seed_deferred_statuses(state: Arc<AppState>, ids: Vec<String>) {
         .await;
 }
 
-/// Deferred boot seeds by session id: the row's status at boot and its log
-/// head then. Never held across an await. Order: `instances`, then this map.
-pub(crate) type BootSeeds = std::sync::Mutex<std::collections::HashMap<String, (Status, u64)>>;
+/// A row as boot saw it. Every start, stop and handoff takes a new lifecycle
+/// generation, so a row that went there and back no longer matches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BootRow {
+    status: Status,
+    lifecycle_generation: u64,
+}
+
+impl BootRow {
+    fn of(inst: &Instance) -> Self {
+        Self {
+            status: inst.status,
+            lifecycle_generation: inst.lifecycle_generation,
+        }
+    }
+}
+
+/// A deferred boot seed: the row at boot and its log head then.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BootSeed {
+    row: BootRow,
+    head: u64,
+}
+
+/// Deferred boot seeds by session id. Never held across an await. Order:
+/// `instances`, then this map.
+pub(crate) type BootSeeds = std::sync::Mutex<std::collections::HashMap<String, BootSeed>>;
 
 fn lock_boot_seeds(
     seeds: &BootSeeds,
-) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, (Status, u64)>> {
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, BootSeed>> {
     seeds.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The log head at boot of a session whose boot seed is still pending.
 fn boot_seed_head(seeds: &BootSeeds, id: &str) -> Option<u64> {
-    lock_boot_seeds(seeds).get(id).map(|(_, head)| *head)
+    lock_boot_seeds(seeds).get(id).map(|seed| seed.head)
 }
 
 /// Deferred sessions whose logs grew past their boot heads. Only these can have
@@ -846,7 +873,7 @@ fn boot_seed_head(seeds: &BootSeeds, id: &str) -> Option<u64> {
 async fn deferred_sessions_past_boot(state: &AppState) -> Vec<String> {
     let pending: Vec<(String, u64)> = lock_boot_seeds(&state.boot_seeds)
         .iter()
-        .map(|(id, (_, head))| (id.clone(), *head))
+        .map(|(id, seed)| (id.clone(), seed.head))
         .collect();
     if pending.is_empty() {
         return Vec::new();
@@ -866,12 +893,15 @@ async fn deferred_sessions_past_boot(state: &AppState) -> Vec<String> {
 /// Apply a deferred session's boot seed, once: the sidebar status as of its
 /// boot head, as the boot seed would have written it.
 ///
-/// Every writer that applies a status from past the boot head calls this
-/// first, so the seed always lands before them and a turn end the listener
-/// applies later keeps its Running to Idle edge. A row that moved since boot,
-/// or that a Retry owns, is left alone.
+/// The writers that apply a status from the log call this first, so a turn
+/// end the listener applies later keeps its Running to Idle edge. A row that
+/// moved since boot, or that a Retry owns, is left alone.
 pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
-    let Some((boot_status, boot_head)) = lock_boot_seeds(&state.boot_seeds).get(id).copied() else {
+    let Some(BootSeed {
+        row: boot_row,
+        head: boot_head,
+    }) = lock_boot_seeds(&state.boot_seeds).get(id).copied()
+    else {
         return;
     };
     let retrying = || {
@@ -889,7 +919,7 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
         .await
         .iter()
         .find(|i| i.id == id)
-        .is_none_or(|i| i.status != boot_status)
+        .is_none_or(|i| BootRow::of(i) != boot_row)
         || retrying();
     let projected = if moved {
         None
@@ -906,12 +936,12 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
             return;
         };
         let retrying = retrying();
-        if inst.status != boot_status || retrying {
+        if BootRow::of(inst) != boot_row || retrying {
             tracing::debug!(
                 target: "acp.control_fold",
                 session = %id,
-                boot = ?boot_status,
-                now = ?inst.status,
+                boot = ?boot_row,
+                now = ?BootRow::of(inst),
                 retrying,
                 "skipped a deferred status seed"
             );
@@ -921,7 +951,7 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
             return;
         };
         apply_status_seed(inst, projected, &state.status_tx);
-        inst.status != boot_status
+        inst.status != boot_row.status
     };
     if changed {
         state.note_row_mutation();
@@ -4188,17 +4218,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_deferred_seed_leaves_a_row_that_moved_since_boot_or_a_retry_owns() {
-        // (status the row moved to after boot, a Retry owns it, want)
+        type Move = fn(&mut Instance);
+        let idle: Move = |i| i.status = Status::Idle;
+        // A user start then stop with no frame between: back to its boot status.
+        let restarted: Move = |i| {
+            let generation = i.lifecycle_generation;
+            i.resume_structured_after_retirement(generation).unwrap();
+            crate::server::api::sessions::reserve_structured_user_stop(i).unwrap();
+        };
+        // (how the row moved after boot, a Retry owns it, want)
         for (moved_to, retrying, want) in [
             (None, false, Status::Running),
-            (Some(Status::Idle), false, Status::Idle),
+            (Some(("idle", idle)), false, Status::Idle),
+            (Some(("restarted", restarted)), false, Status::Stopped),
             (None, true, Status::Stopped),
         ] {
             let (state, id) = deferred_seed_fixture(Status::Stopped);
             let task = seed_acp_statuses(state.clone()).await;
-            if let Some(status) = moved_to {
-                state.instances.write().await[0].status = status;
+            if let Some((_, move_row)) = moved_to {
+                move_row(&mut state.instances.write().await[0]);
             }
+            let moved_to = moved_to.map(|(name, _)| name);
             if retrying {
                 state
                     .retry_starting
