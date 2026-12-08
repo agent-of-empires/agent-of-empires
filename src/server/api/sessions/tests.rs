@@ -6420,6 +6420,38 @@ async fn create_rejects_a_workspace_without_a_worktree() {
     assert!(state.instances.read().await.is_empty());
 }
 
+/// The bundled agent is no `agents` entry but a Structured create names it; a Terminal one can't run it.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_takes_the_bundled_agent_only_in_structured_view() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir().unwrap();
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    for (view, refused_as) in [
+        ("terminal", Some("aoe-agent runs only in Structured view")),
+        ("structured", None),
+    ] {
+        let (status, json) = post_create(
+            &state,
+            serde_json::json!({
+                "path": project.path().to_string_lossy(),
+                "tool": "aoe-agent",
+                "title": "bundled",
+                "view": view,
+            }),
+        )
+        .await;
+        match refused_as {
+            Some(message) => {
+                assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+                assert_eq!(json["message"], message);
+            }
+            // No adapter is installed here, so only the identity check is in question.
+            None => assert_ne!(json["message"], "Unknown agent 'aoe-agent'", "{json}"),
+        }
+    }
+}
+
 #[test]
 fn fork_from_rejects_ambiguous_parent_session_id() {
     let binding = |store: &str| crate::session::ConversationBinding {
