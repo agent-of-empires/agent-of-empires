@@ -250,6 +250,18 @@ fn enter_tab_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
         );
         env.view.handle_key(key(KeyCode::Char('k')), None);
         assert_ne!(env.view.cursor, row, "Home's list has the keys again");
+
+        // Vim `l` stays out of the pane, so `h` next to it is never a way out; the
+        // arrow keys pair up instead.
+        env.view.cursor = row;
+        env.view.update_selected();
+        env.view.handle_key(key(KeyCode::Char('l')), None);
+        assert!(!env.view.suggestions_focused, "vim `l` stays out");
+        env.view.handle_key(key(KeyCode::Right), None);
+        assert!(env.view.suggestions_focused);
+        env.view.handle_key(key(KeyCode::Left), None);
+        assert!(!env.view.suggestions_focused, "← leaves the pane");
+        assert_eq!(env.view.cursor, row);
     }
 }
 
