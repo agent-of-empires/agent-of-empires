@@ -4385,7 +4385,7 @@ mod tests {
 
     /// A live frame that reaches a deferred session before its seed task does
     /// costs one replay of the log in total: the frame's hydrate and the seed
-    /// share it, from the start or from an old checkpoint.
+    /// share it, from the start or past a checkpoint retention pruned past.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_live_frame_before_the_deferred_seed_replays_the_log_once() {

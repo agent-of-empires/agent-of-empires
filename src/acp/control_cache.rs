@@ -403,6 +403,11 @@ mod tests {
 
             let (mut projected, since) =
                 checkpoint_through(&store, "s-1", head).unwrap_or_else(|| (seed(), 0));
+            assert_eq!(
+                since,
+                if cap == 0 { 2 } else { 0 },
+                "cap {cap}: resumed from"
+            );
             for (seq, event) in store.replay_through("s-1", since, head) {
                 let _ = projected.apply_event(seq, event);
             }
