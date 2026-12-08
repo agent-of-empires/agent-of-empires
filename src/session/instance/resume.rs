@@ -2256,6 +2256,7 @@ mod tests {
                 let logs = crate::session::test_support::LogCapture::start();
                 let dead_first = fault == "dead" || fault.starts_with("dead_");
                 let expects_peer_publication = matches!(fault, "superseded" | "dead_recheck_owner");
+                let expects_probe_debt = matches!(fault, "failed" | "malformed");
                 let root = tempdir().unwrap();
                 let _app = crate::session::test_support::isolate_app_dir_at(root.path());
                 let _native_helper = crate::session::instance::test_helpers::frozen_test_helper(
@@ -2690,7 +2691,18 @@ mod tests {
                     stored.lifecycle_generation,
                     canonical_before.lifecycle_generation + u64::from(expects_peer_publication)
                 );
-                assert!(stored.lifecycle_reservation.is_none());
+                if expects_probe_debt {
+                    assert!(stored.lifecycle_reservation_is_owned(
+                        LifecycleOperation::Launch,
+                        owned_generation
+                    ));
+                    assert_eq!(
+                        stored.unproven_native_birth_generation,
+                        Some(owned_generation)
+                    );
+                } else {
+                    assert!(stored.lifecycle_reservation.is_none());
+                }
                 assert_eq!(instance.capture_started_at, before.capture_started_at);
                 assert_eq!(released.get(), 0);
                 let transcript = root
@@ -2763,6 +2775,32 @@ mod tests {
                         ),
                         "{error:#}"
                     );
+                } else if expects_probe_debt {
+                    let error =
+                        result.expect_err("the persistent probe error must defer settlement");
+                    let pending = error
+                        .downcast_ref::<LaunchFinalizationPending>()
+                        .expect("the release must hand its evidence to the retry path");
+                    assert_eq!(pending.generation, owned_generation);
+                    assert_eq!(pending.cause, LaunchIndeterminateCause::ObservationFailed);
+                    assert!(pending.probe_birth().is_err(), "the fault is still active");
+                    drop(_observation);
+                    let birth_proven = pending.probe_birth().expect("tmux observation recovered");
+                    assert!(birth_proven, "the original pane remains provable");
+                    storage
+                        .update(|rows, _| {
+                            let row = rows.iter_mut().find(|row| row.id == stored.id).unwrap();
+                            pending.apply(row, birth_proven);
+                            Ok(())
+                        })
+                        .unwrap();
+                    let settled = storage.load().unwrap().remove(0);
+                    assert_eq!(settled.lifecycle_generation, owned_generation);
+                    assert!(settled.lifecycle_reservation.is_none());
+                    assert!(settled.unproven_native_birth_generation.is_none());
+                    assert_eq!(settled.conversation_state(), stored.conversation_state());
+                    assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
+                    assert_eq!(released.get(), 0);
                 } else {
                     let outcome = result.unwrap();
                     if fault == "cached_absence" {
