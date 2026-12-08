@@ -728,11 +728,12 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
 /// session that was mid-turn when the previous daemon died doesn't render Idle
 /// until its next live event (#1103).
 ///
-/// A session whose control checkpoint is at its log head seeds from it without
-/// folding. One a short tail behind, or a busy row whose runner may reattach,
-/// folds before this returns, from the whole log if the checkpoint proves
-/// unusable. The rest are left in [`AppState::boot_seeds`] and seeded by the
-/// returned task, or earlier by [`seed_boot_status`].
+/// A busy row, whose runner may reattach, folds before this returns, so its
+/// fold is warm. A quiet row whose control checkpoint is at its log head seeds
+/// from it without folding; one a short tail behind folds before this returns.
+/// Folds start from the whole log if the checkpoint proves unusable. The rest
+/// are left in [`AppState::boot_seeds`] and seeded by the returned task, or
+/// earlier by [`seed_boot_status`].
 pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
     use crate::acp::state::FOLD_VERSION;
@@ -754,20 +755,20 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
             .get(&id)
             .filter(|h| h.fold_version == FOLD_VERSION && h.last_seq <= h.head_seq);
         let projected = match usable {
+            // A busy row's runner may reattach and stream into a cold fold.
+            _ if matches!(
+                boot_row.status,
+                Status::Running | Status::Waiting | Status::Error
+            ) =>
+            {
+                folded_sidebar_status(&state.session_service, &id).await
+            }
             Some(head) if head.last_seq == head.head_seq && head.sidebar_status.is_some() => {
                 head.sidebar_status
             }
             Some(head)
                 if head.last_seq < head.head_seq
                     && head.head_seq - head.last_seq <= CHECKPOINT_INTERVAL =>
-            {
-                folded_sidebar_status(&state.session_service, &id).await
-            }
-            // A busy row's runner may reattach and stream into a cold fold.
-            _ if matches!(
-                boot_row.status,
-                Status::Running | Status::Waiting | Status::Error
-            ) =>
             {
                 folded_sidebar_status(&state.session_service, &id).await
             }
@@ -4207,7 +4208,8 @@ mod tests {
     }
 
     /// A busy row's runner may reattach and stream at once, so boot folds it
-    /// before returning; a quiet row with no checkpoint is left to the seed task.
+    /// before returning, from a checkpoint at its head without reading the log.
+    /// A quiet row stays cold: deferred with no checkpoint, seeded from one.
     #[tokio::test]
     async fn boot_folds_busy_rows_inline_and_defers_quiet_ones() {
         use crate::acp::state::test_support::{prompt, stopped};
@@ -4218,38 +4220,49 @@ mod tests {
             Status::Idle,
             Status::Stopped,
         ];
-        let instances = statuses
-            .iter()
-            .map(|status| {
-                let mut inst = stopped_structured_instance();
-                inst.status = *status;
-                inst
-            })
-            .collect();
-        let state = test_support::build_test_app_state(instances);
-        let ids: Vec<String> = state
-            .instances
-            .read()
-            .await
-            .iter()
-            .map(|i| i.id.clone())
-            .collect();
-        for id in &ids {
+        for checkpointed in [false, true] {
+            let instances = statuses
+                .iter()
+                .map(|status| {
+                    let mut inst = stopped_structured_instance();
+                    inst.status = *status;
+                    inst
+                })
+                .collect();
+            let state = test_support::build_test_app_state(instances);
+            let ids: Vec<(String, String)> = state
+                .instances
+                .read()
+                .await
+                .iter()
+                .map(|i| (i.id.clone(), i.tool.clone()))
+                .collect();
             let store = &state.acp_event_store;
-            store.record(id, 1, &prompt("go")).unwrap();
-            store.record(id, 2, &stopped("end_turn")).unwrap();
+            for (id, tool) in &ids {
+                store.record(id, 1, &prompt("go")).unwrap();
+                store.record(id, 2, &stopped("end_turn")).unwrap();
+                if checkpointed {
+                    let agent = crate::acp::state::AgentName(tool.clone());
+                    crate::acp::control_cache::hydrate(store, id, agent, None, None);
+                }
+            }
+            let before = store.rows_read();
+            seed_acp_statuses(state.clone()).await.abort();
+            if checkpointed {
+                assert_eq!(store.rows_read() - before, 0, "no event row is read");
+            }
+            for (status, (id, _)) in statuses.iter().zip(&ids) {
+                let busy = matches!(status, Status::Running | Status::Waiting | Status::Error);
+                let case = format!("{status:?}, checkpointed {checkpointed}");
+                assert_eq!(state.acp_control_cache.is_hydrated(id), busy, "{case}");
+                assert_eq!(
+                    boot_seed_head(&state.boot_seeds, id),
+                    (!busy && !checkpointed).then_some(2),
+                    "{case}"
+                );
+            }
+            assert_eq!(state.instances.read().await[0].status, Status::Idle);
         }
-        seed_acp_statuses(state.clone()).await.abort();
-        for (status, id) in statuses.iter().zip(&ids) {
-            let busy = matches!(status, Status::Running | Status::Waiting | Status::Error);
-            assert_eq!(state.acp_control_cache.is_hydrated(id), busy, "{status:?}");
-            assert_eq!(
-                boot_seed_head(&state.boot_seeds, id),
-                (!busy).then_some(2),
-                "{status:?}"
-            );
-        }
-        assert_eq!(state.instances.read().await[0].status, Status::Idle);
     }
 
     #[tokio::test]
@@ -4272,7 +4285,10 @@ mod tests {
         let before = store.rows_read();
         seed_acp_statuses(state.clone()).await.await.unwrap();
         assert_eq!(store.rows_read() - before, 0);
-        assert!(!state.acp_control_cache.is_hydrated(&id));
+        assert!(
+            state.acp_control_cache.is_hydrated(&id),
+            "the row is now Running, so it folds from the checkpoint"
+        );
     }
 
     #[tokio::test]
