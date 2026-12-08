@@ -17784,8 +17784,9 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
 async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
     use crate::acp::Event;
 
-    let (row, _a, _b, _c) =
+    let (mut row, _a, _b, _c) =
         carry_ready_row("claude", crate::session::View::Structured, false, true);
+    row.agent_name = Some("a".into());
     crate::server::test_support::seed_instances_on_disk_for_test(
         &row.source_profile,
         vec![row.clone()],
@@ -17842,6 +17843,10 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
             "{place}"
         );
     }
+    assert_eq!(
+        (on_disk.agent_name.as_deref(), live.agent_name.as_deref()),
+        (Some("a"), Some("a"))
+    );
     assert!(
         !on_disk.is_idle_dormant() && !live.is_idle_dormant(),
         "the reaper skips dormant rows, so a failed swap must not leave the restart's marker"
@@ -18401,13 +18406,22 @@ async fn a_failover_with_no_stop_in_between_launches() {
     let (launcher, launches) = rate_limited_then_working_launcher(0);
     let (state, row, _home, _a, _b, _c) = failover_pool_fixture(launcher).await;
     let head = state.acp_event_store.highest_seq(&row.id);
+    another_operation_completes(&state, &row, |row| row.agent_name = Some("a".into())).await;
+    state.instances.write().await[0].agent_name = Some("a".into());
+    let generation = state.instances.read().await[0].lifecycle_generation;
 
-    lifecycle::failover_account_swap(&state, &row.id, "b", head, row.lifecycle_generation)
+    lifecycle::failover_account_swap(&state, &row.id, "b", head, generation)
         .await
         .expect("nothing moved the row");
 
     assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(state.instances.read().await[0].tool, "b");
+    let on_disk = crate::session::Storage::open_unwatched(&row.source_profile)
+        .unwrap()
+        .load()
+        .unwrap()
+        .remove(0);
+    assert_eq!(on_disk.agent_name, None);
 }
 
 /// A rate-limit park drops its worker handle but leaves the runner alive. Retiring that runner

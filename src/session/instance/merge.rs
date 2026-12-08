@@ -352,7 +352,9 @@ impl Instance {
     /// Everything [`Self::swap_tool`] clears is cleared because it names
     /// something in the outgoing agent's namespace: a session id, a model, an
     /// effort vocabulary, a structured-view agent. None of that changes when
-    /// only the account does, so all of it survives. What the incoming account
+    /// only the account does, so all of it survives, except an `agent_name`
+    /// naming the outgoing account, which would keep launching it. A swap to the tool the row
+    /// already has repairs a row whose `agent_name` names another account. What the incoming account
     /// lacks is the transcript itself, which
     /// [`crate::session::conversation_carry`] copies into its config root.
     ///
@@ -364,7 +366,23 @@ impl Instance {
     /// Persistence has the same contract as [`Self::swap_tool`]: the caller
     /// writes the result to disk, or `reconcile_from_disk` reverts it.
     pub(crate) fn swap_account(&mut self, new_tool: &str) {
+        self.swap_account_from(new_tool, false);
+    }
+
+    /// [`Self::swap_account`] for a row whose `agent_name` may still launch another account of
+    /// the agent (`launched`, as [`crate::session::conversation_carry::launched_account`]
+    /// decides from the configuration). That name goes, unless it is the incoming tool itself.
+    pub(crate) fn swap_account_from(&mut self, new_tool: &str, launched: bool) {
+        if self.agent_name.as_deref() == Some(self.tool.as_str())
+            || (launched && self.agent_name.as_deref() != Some(new_tool))
+        {
+            self.agent_name = None;
+        }
         if new_tool == self.tool {
+            if launched {
+                self.resume_probe_failed_sid = None;
+                self.acp_load_session_capable = None;
+            }
             return;
         }
         self.adopt_tool(new_tool);
@@ -1813,6 +1831,16 @@ mod tests {
         );
         inst.swap_account("claude-2");
         assert!(inst.prior_tool_session_ids.contains_key("claude-2"));
+    }
+
+    #[test]
+    fn swap_account_drops_only_an_agent_name_bound_to_the_outgoing_account() {
+        for (agent_name, expected) in [("claude-1", None), ("claude-code", Some("claude-code"))] {
+            let mut inst = tool_instance("claude-1", "/tmp/x");
+            inst.agent_name = Some(agent_name.to_string());
+            inst.swap_account("claude");
+            assert_eq!(inst.agent_name.as_deref(), expected, "{agent_name}");
+        }
     }
 
     #[test]

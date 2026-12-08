@@ -1678,6 +1678,7 @@ mod tests {
 
             let profile = "publish-applied";
             let mut inst = omp_inst(profile, "fpaw");
+            inst.project_path = crate::session::test_support::project_dir(temp.path());
             inst.pending_host_env = vec![
                 ("OMP_PROFILE".to_string(), "work".to_string()),
                 ("PI_CONFIG_DIR".to_string(), "/custom".to_string()),
