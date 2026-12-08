@@ -1373,6 +1373,7 @@ impl AcpState {
 
     /// The sidebar status this state implies. A live background agent keeps
     /// the row `Running` between main turns.
+    // A change to this fold's semantics needs a FOLD_VERSION bump.
     pub fn sidebar_status(&self) -> Status {
         match self.sidebar_phase {
             SidebarPhase::Error => Status::Error,
@@ -1389,6 +1390,7 @@ impl AcpState {
         !self.pending_approvals.is_empty() || !self.pending_elicitations.is_empty()
     }
 
+    // A change to this fold's semantics needs a FOLD_VERSION bump.
     pub fn apply_event(&mut self, seq: u64, event: Event) -> Result<u64, StateError> {
         match event {
             Event::PlanUpdated { plan } => self.current_plan = Some(plan),
