@@ -330,32 +330,37 @@ impl DirPicker {
         format!("{}{}", ellipsis, tail)
     }
 
-    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    /// "Browse: <path>", the path cut from the left to fit `max_len` characters in all.
+    pub fn browse_title(&self, max_len: usize) -> String {
+        let path_budget = max_len.saturating_sub("Browse: ".len());
+        format!(
+            "Browse: {}",
+            Self::truncate_path(&self.cwd.to_string_lossy(), path_budget)
+        )
+    }
+
+    /// Rows a frame needs around the body to show up to 10 entries: filter, spacer, list, hint, margins.
+    pub fn body_height(&self) -> u16 {
+        self.filtered_dirs().len().min(10) as u16 + 5
+    }
+
+    /// The filter, entries and hints inside `area`, with no border: the parent frames it and titles it
+    /// with [`Self::browse_title`]. The `?` help replaces them in the same place.
+    pub fn render_in(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.dialog_area = area;
+        if self.show_help {
+            self.rows_area = Rect::default();
+            self.more_above_area = Rect::default();
+            self.more_below_area = Rect::default();
+            let help = Layout::default()
+                .margin(1)
+                .constraints([Constraint::Min(1)])
+                .split(area)[0];
+            frame.render_widget(Paragraph::new(self.help_lines(theme)), help);
+            return;
+        }
         let filtered = self.filtered_dirs();
-        let max_visible: usize = 10;
-        let list_height = filtered.len().min(max_visible) as u16;
-        // filter input (1) + spacer (1) + list + hint (1) + borders (2) + margin (2)
-        let dialog_height = (list_height + 7).min(area.height);
-        let dialog_width: u16 = 60.min(area.width.saturating_sub(4));
-
-        let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
-        self.dialog_area = dialog_area;
-        frame.render_widget(Clear, dialog_area);
-
-        // " Browse: <path> " with border chars leaves dialog_width - 2 for content,
-        // and the "Browse: " prefix + spaces take 10 chars.
-        let max_path_len = (dialog_width as usize).saturating_sub(12);
-        let path_display = Self::truncate_path(&self.cwd.to_string_lossy(), max_path_len);
-        let title = format!(" Browse: {} ", path_display);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent))
-            .title(title)
-            .title_style(Style::default().fg(theme.title).bold());
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+        let inner = area;
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -466,29 +471,9 @@ impl DirPicker {
 
         self.footer
             .render(frame, chunks[3], theme, &HINTS, Alignment::Left);
-
-        if self.show_help {
-            self.render_help_overlay(frame, area, theme);
-        }
     }
 
-    fn render_help_overlay(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let dialog_width: u16 = 50;
-        let dialog_height: u16 = 16;
-
-        let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
-        frame.render_widget(Clear, dialog_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.border))
-            .title(" Browse Help ")
-            .title_style(Style::default().fg(theme.title).bold());
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
-
+    fn help_lines(&self, theme: &Theme) -> Vec<Line<'static>> {
         let bindings: &[(&str, &str)] = &[
             ("Enter / \u{2192}", "Open directory"),
             ("Enter on ./", "Select current directory"),
@@ -514,7 +499,7 @@ impl DirPicker {
                     format!("  {:20}", key),
                     Style::default().fg(theme.accent).bold(),
                 ),
-                Span::styled(*desc, Style::default().fg(theme.text)),
+                Span::styled(desc.to_string(), Style::default().fg(theme.text)),
             ]));
         }
         lines.push(Line::from(""));
@@ -525,8 +510,7 @@ impl DirPicker {
             Span::styled("Esc", Style::default().fg(theme.hint)),
             Span::styled(" to close", Style::default().fg(theme.dimmed)),
         ]));
-
-        frame.render_widget(Paragraph::new(lines), inner);
+        lines
     }
 }
 
@@ -772,7 +756,11 @@ mod tests {
     }
 
     fn draw(picker: &mut DirPicker) -> ratatui::buffer::Buffer {
-        crate::tui::dialogs::test_render::draw(80, 30, |f, theme| picker.render(f, f.area(), theme))
+        // In a 60-wide box at the picker's usual height, as a parent frames it.
+        crate::tui::dialogs::test_render::draw(80, 30, |f, theme| {
+            let rect = crate::tui::dialogs::centered_rect(f.area(), 60, picker.body_height() + 2);
+            picker.render_in(f, rect, theme)
+        })
     }
 
     /// A click on a row does what Enter on it would, each hint segment does
