@@ -110,15 +110,19 @@ fn a_second_boot_seeds_from_checkpoints_without_replaying_logs() {
     });
     assert_eq!(listed, SESSIONS + 1);
 
-    let replayed = wait_until(Duration::from_secs(30), Duration::from_millis(200), || {
+    // Every second-boot fold logs before the seed task reports it finished.
+    let second_boot = wait_until(Duration::from_secs(30), Duration::from_millis(200), || {
         let log = std::fs::read(&debug_log).map_err(|e| e.to_string())?;
         // A rotation since the first boot leaves only the second boot's lines.
-        let second_boot = log.get(offset..).unwrap_or(&log);
-        let replayed = full_replays(&String::from_utf8_lossy(second_boot));
-        replayed
-            .contains(&control_id)
-            .then_some(replayed)
-            .ok_or_else(|| "the control session never folded".to_string())
+        let second_boot = String::from_utf8_lossy(log.get(offset..).unwrap_or(&log)).into_owned();
+        second_boot
+            .contains("boot seed finished")
+            .then_some(second_boot)
+            .ok_or_else(|| "the boot seed task never finished".to_string())
     });
-    assert_eq!(replayed, [control_id], "only the control replays its log");
+    assert_eq!(
+        full_replays(&second_boot),
+        [control_id],
+        "only the control replays its log"
+    );
 }

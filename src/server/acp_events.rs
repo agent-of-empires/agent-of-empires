@@ -828,12 +828,14 @@ const DEFERRED_SEED_WORKERS: usize = 3;
 
 async fn seed_deferred_statuses(state: Arc<AppState>, ids: Vec<String>) {
     use futures_util::StreamExt;
+    let sessions = ids.len();
     futures_util::stream::iter(ids)
         .for_each_concurrent(DEFERRED_SEED_WORKERS, |id| {
             let state = Arc::clone(&state);
             async move { seed_boot_status(&state, &id).await }
         })
         .await;
+    tracing::debug!(target: "acp.control_fold", sessions, "boot seed finished");
 }
 
 /// A row as boot saw it. Every start, stop and handoff takes a new lifecycle
