@@ -67,6 +67,7 @@ import { CreateFailureBox } from "./CreateFailureBox";
 import { failureFields, failureView, type FailureAction } from "./createFailureView";
 import { CreateProgressView } from "./CreateProgressView";
 import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
+import { MCP_ACCESS_SUMMARY } from "../../lib/mcpAccess";
 import { LaunchFooter } from "./LaunchFooter";
 import { agentsView, initialData, reducer, type WizardData } from "./wizardReducer";
 import { slugifyBranch } from "./sessionNames";
@@ -1314,6 +1315,26 @@ export function SessionWizard({
                   : "asks before running commands"
           }
         />
+        <div className="hidden md:contents">
+          <SegmentedRow
+            label="aoe tools"
+            testId="wizard-mcp-access-row"
+            value={d.mcpAccess}
+            onChange={(v) => handleChange("mcpAccess", v)}
+            options={[
+              { value: "inherit", label: "Default", name: "Use the project, profile or global setting" },
+              { value: "tree", label: "Tree", name: "Own tree" },
+              { value: "profile", label: "Profile wide", name: "Whole profile" },
+              { value: "full", label: "Full", name: "Everything" },
+            ]}
+            summary={MCP_ACCESS_SUMMARY[d.mcpAccess]}
+            note={
+              d.mcpAccess === "inherit"
+                ? undefined
+                : "Setting a reach other than the default needs a recent passphrase."
+            }
+          />
+        </div>
         <SwitchRow
           label="Worktree"
           switchLabel="Create a worktree"
