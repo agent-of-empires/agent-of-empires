@@ -1,6 +1,6 @@
 //! Input handling for HomeView
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::prelude::Position;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
@@ -2298,6 +2298,10 @@ impl HomeView {
         // it would point at unrelated content. Covers the live-send branch below too.
         self.clear_preview_selection();
         self.enforce_trash_read_only();
+        // A fresh press ends the guard that drops the Left repeats of leaving the pane.
+        if key.kind != KeyEventKind::Repeat {
+            self.swallow_left_repeat = false;
+        }
         if self.retained_reader_focused() && !self.has_non_live_send_overlay() {
             match key.code {
                 KeyCode::Esc => {
@@ -2407,7 +2411,12 @@ impl HomeView {
                 std::time::Instant::now(),
             ) {
                 SuggestionsAction::Continue => {}
-                SuggestionsAction::Unfocus => self.unfocus_suggestions(),
+                SuggestionsAction::Unfocus => {
+                    // Holding Left gives the keys back once; its repeats would otherwise
+                    // reach the sidebar and collapse the group under the cursor.
+                    self.swallow_left_repeat = key.code == KeyCode::Left;
+                    self.unfocus_suggestions();
+                }
                 SuggestionsAction::TurnOnPreTrust if !self.suggestions_feed.hold_pre_trust() => {
                     if let Some(view) = &mut self.suggestions_view {
                         view.set_error(
@@ -3463,6 +3472,7 @@ impl HomeView {
                 SidebarPosition::Left => self.grow_list(),
                 SidebarPosition::Right => self.shrink_list(),
             },
+            KeyCode::Left if self.swallow_left_repeat && key.kind == KeyEventKind::Repeat => {}
             KeyCode::Left | KeyCode::Char('h') => self.collapse_group_at_cursor(),
             // Only Right enters the suggestions pane: with `l` too, `h` looked like the
             // way back out but toggles the row instead. Tab and Enter also enter.

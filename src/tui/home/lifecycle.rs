@@ -379,6 +379,7 @@ impl HomeView {
                 .unwrap_or(true),
             trashed_section_collapsed: true,
             suggestions_focused: false,
+            swallow_left_repeat: false,
             prompt_failures_announced: std::collections::HashSet::new(),
             prompt_failures_seeded: false,
             prompt_failure_queue: Vec::new(),
