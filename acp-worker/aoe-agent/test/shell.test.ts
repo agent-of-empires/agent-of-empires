@@ -4,52 +4,32 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { shellInvocation, shellQuote } from "../src/shell.ts";
+import { shellInvocation } from "../src/shell.ts";
 
-test("quotes a word so the shell keeps it as one argument", () => {
-  const cases: [string, string][] = [
-    ["-la", "'-la'"],
-    ["hello world", "'hello world'"],
-    ["it's", "'it'\\''s'"],
-    ["", "''"],
-    ["$HOME", "'$HOME'"],
-  ];
-  for (const [word, expected] of cases) {
-    assert.equal(shellQuote(word), expected, word);
-  }
-});
-
-test("passes the script verbatim when there are no args", () => {
-  // Regression for #6632: shell syntax used to reach the daemon as the
-  // executable name and fail with ENOENT.
+test("omitted args run the command as a shell line", () => {
   assert.deepEqual(shellInvocation("pwd && ls -la"), {
     command: "/bin/sh",
     args: ["-c", "pwd && ls -la"],
   });
-  assert.deepEqual(shellInvocation("ls", []), {
-    command: "/bin/sh",
-    args: ["-c", "ls"],
-  });
 });
 
-test("quotes the program and each argument when args are given", () => {
+test("present args run the program with its argv, unchanged", () => {
   assert.deepEqual(shellInvocation("ls", ["-la"]), {
-    command: "/bin/sh",
-    args: ["-c", "'ls' '-la'"],
+    command: "ls",
+    args: ["-la"],
   });
-  assert.deepEqual(shellInvocation("git", ["commit", "-m", "a b"]), {
-    command: "/bin/sh",
-    args: ["-c", "'git' 'commit' '-m' 'a b'"],
+  // An empty array is still program mode: the path must not be split by a shell.
+  assert.deepEqual(shellInvocation("/tmp/my tools/it's", []), {
+    command: "/tmp/my tools/it's",
+    args: [],
   });
-  // A path with a space or an apostrophe must stay one word, as it did when
-  // the daemon spawned the program directly.
-  assert.deepEqual(shellInvocation("/tmp/my tools/it's", ["-v"]), {
-    command: "/bin/sh",
-    args: ["-c", "'/tmp/my tools/it'\\''s' '-v'"],
+  assert.deepEqual(shellInvocation("/tmp/my tools/it's", ["a b"]), {
+    command: "/tmp/my tools/it's",
+    args: ["a b"],
   });
 });
 
-test("the produced argv actually runs the intended command", () => {
+test("the produced invocation actually runs the intended command", () => {
   const dir = mkdtempSync(join(tmpdir(), "aoe-shell-"));
   try {
     const file = join(dir, "a word's file.txt");
@@ -59,8 +39,8 @@ test("the produced argv actually runs the intended command", () => {
     chmodSync(program, 0o755);
 
     // An empty PATH keeps command lookup off the host, so only shell
-    // builtins run and a missing program cannot resolve to something else.
-    const run = (command: string, args: string[] = []) => {
+    // builtins run and a missing name cannot resolve to an installed program.
+    const run = (command: string, args?: string[]) => {
       const inv = shellInvocation(command, args);
       return execFileSync(inv.command, inv.args, {
         cwd: dir,
@@ -69,17 +49,18 @@ test("the produced argv actually runs the intended command", () => {
       });
     };
 
-    // A pipeline is shell syntax, not an executable.
+    // Shell mode: a pipeline is shell syntax, not an executable.
     assert.equal(run("printf 'a' && printf 'b'"), "ab");
-    // Read the file through builtins to skip PATH lookup entirely.
+    // Shell mode: read the file through builtins to skip PATH lookup.
     assert.equal(
       run("IFS= read -r line < \"a word's file.txt\"; printf '%s' \"$line\""),
       "hello",
     );
-    // A program whose path has a space and an apostrophe still runs.
+    // Program mode: a path with a space and an apostrophe runs without and
+    // with explicit argv.
+    assert.equal(run(program, []), "");
     assert.equal(run(program, ["a b"]), "a b");
-    // A missing program is a normal exit status, not the ENOENT that #6632
-    // reported, because the shell is what failed to be spawned before.
+    // A missing program inside the shell is an exit status, not a spawn error.
     assert.throws(() => run("definitely-not-a-program"), { status: 127 });
   } finally {
     rmSync(dir, { recursive: true, force: true });

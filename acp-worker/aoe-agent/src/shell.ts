@@ -1,36 +1,32 @@
 /**
- * ACP `terminal/create` takes a program plus argv and runs it without a shell
- * (the daemon spawns `command` directly), so a model-written script such as
- * `pwd && ls -la` has to be handed to a shell explicitly (#6632).
+ * ACP `terminal/create` takes a program plus argv and runs it without a shell,
+ * so a model-written script such as `pwd && ls -la` needs an explicit shell.
  *
  * Its own module so it is testable: `index.ts` calls `main()` at module scope.
  */
 
 const SHELL = "/bin/sh";
 
+/** The `terminal/create` payload: a program and the argv it runs with. */
 export interface ShellInvocation {
   command: string;
   args: string[];
 }
 
-/** POSIX-quote one word so `sh -c` sees it as a single literal argument. */
-export function shellQuote(word: string): string {
-  return `'${word.replaceAll("'", "'\\''")}'`;
-}
-
 /**
- * With no `args`, `command` is the script verbatim, so shell syntax the model
- * wrote survives. With `args`, `command` is the program: it and each argument
- * are quoted, so a word with spaces or quotes stays one word instead of being
- * re-split by the shell.
+ * With no `args`, `command` is a shell line: it runs verbatim under `sh -c`,
+ * so the shell syntax the model wrote survives.
+ *
+ * With `args`, even an empty array, `command` is the program: program and argv
+ * go to ACP unchanged, so a path with spaces or quotes stays one executable and
+ * no shell can reinterpret it as a builtin or alias.
  */
 export function shellInvocation(
   command: string,
-  args: readonly string[] = [],
+  args?: readonly string[],
 ): ShellInvocation {
-  const script =
-    args.length === 0
-      ? command
-      : [shellQuote(command), ...args.map(shellQuote)].join(" ");
-  return { command: SHELL, args: ["-c", script] };
+  if (args === undefined) {
+    return { command: SHELL, args: ["-c", command] };
+  }
+  return { command, args: [...args] };
 }

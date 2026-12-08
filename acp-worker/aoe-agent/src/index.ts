@@ -215,18 +215,18 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
     }),
     Bash: tool({
       description:
-        "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported.",
+        "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported. Do not background work with `&`, which holds the output and stalls the call until the process exits.",
       inputSchema: z.object({
         command: z
           .string()
           .describe(
-            "Shell line to run under `/bin/sh -c`, so pipes, `&&` and globs work. With `args`, this is instead the program to run, on its own.",
+            "Shell line to run under `/bin/sh -c`, so pipes, `&&` and globs work. When `args` is present, this is instead the path of the program to run.",
           ),
         args: z
           .array(z.string())
           .optional()
           .describe(
-            "Arguments for a program named in `command`, each passed as one word. Requires `command` to be just the program; omit `args` to run `command` as a shell line.",
+            "Arguments for the program in `command`, each passed as one word. Any `args`, even an empty array, runs `command` as a program path; omit `args` to run `command` as a shell line.",
           ),
       }),
       execute: async ({ command, args }) => {
