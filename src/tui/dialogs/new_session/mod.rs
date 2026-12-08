@@ -2207,14 +2207,24 @@ impl NewSessionDialog {
     fn open_path_picker(&mut self) {
         let mut choices: Vec<PathChoice> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for project in crate::session::projects::load_merged(&self.profile).unwrap_or_default() {
-            if seen.insert(crate::session::projects::canonical_key(
-                project.path.clone(),
-            )) {
-                choices.push(PathChoice {
-                    label: project_picker_label(&project),
-                    path: Some(project.path),
-                });
+        match crate::session::projects::load_merged(&self.profile) {
+            Ok(projects) => {
+                for project in projects {
+                    if seen.insert(crate::session::projects::canonical_key(
+                        project.path.clone(),
+                    )) {
+                        choices.push(PathChoice {
+                            label: project_picker_label(&project),
+                            path: Some(project.path),
+                        });
+                    }
+                }
+            }
+            // A registry that cannot be read must not pass for one with no
+            // projects. The picker still opens, over the recent repos and the
+            // browser, with the reason in the hint row behind it.
+            Err(error) => {
+                self.error_message = Some(format!("Could not load saved projects: {error}"));
             }
         }
         for path in &self.recent_paths {
@@ -2252,6 +2262,7 @@ impl NewSessionDialog {
         match picked {
             Some(Some(path)) => {
                 self.path = Input::new(path);
+                self.error_message = None;
                 self.seed_defaults_for_path();
                 self.recompute_path_ghost();
             }

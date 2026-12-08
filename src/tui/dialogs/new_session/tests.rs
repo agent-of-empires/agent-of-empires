@@ -1612,6 +1612,30 @@ fn the_path_picker_labels_saved_projects_and_dedupes_the_recent_repo() {
     assert_eq!(dialog.path.value(), path);
 }
 
+/// An unreadable registry is reported rather than passing for an empty one,
+/// and the browser stays available.
+#[test]
+#[serial_test::serial]
+fn the_path_picker_reports_an_unreadable_registry() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _app = crate::session::test_support::isolate_app_dir_at(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(app_dir.join("projects.json"), "{ not json").unwrap();
+
+    let mut dialog = single_tool_dialog();
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert!(
+        dialog
+            .error_message
+            .as_deref()
+            .is_some_and(|e| e.contains("Could not load saved projects")),
+        "got {:?}",
+        dialog.error_message
+    );
+    assert!(dialog.dir_picker.is_active());
+}
+
 #[test]
 fn structured_default_reseeds_only_until_the_user_decides() {
     let cases = [
