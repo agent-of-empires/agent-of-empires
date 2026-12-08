@@ -86,10 +86,24 @@ describe("terminalComposeDrafts", () => {
     expect(setComposeDraft(key, "a draft too long to store"), "kept in memory only").toBe(false);
     refused.mockRestore();
     window.localStorage.setItem(key, "shorter");
-    window.dispatchEvent(new StorageEvent("storage", { key }));
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: "shorter" }));
     expect(getComposeDraft(key), "this tab reads the other tab's draft").toBe("shorter");
     expect(clearComposeDraftIfHeld(key, "a draft too long to store"), "not cleared").toBe(false);
     expect(window.localStorage.getItem(key)).toBe("shorter");
+  });
+
+  it("keeps a draft storage refused here when the other tab's earlier write is announced after it", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    // The other tab's write lands first; its storage event is still on the way.
+    window.localStorage.setItem(key, "shorter");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    expect(setComposeDraft(key, "a newer draft too long to store"), "kept in memory only").toBe(false);
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: "shorter" }));
+    expect(getComposeDraft(key), "the late event doesn't replace the newer draft").toBe(
+      "a newer draft too long to store",
+    );
   });
 
   it("sweeping a gone Session dismisses its discard's Undo, which then can't write the draft back", () => {
