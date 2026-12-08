@@ -98,21 +98,22 @@ impl ControlStateCache {
         let slot = self.slot(session_id);
         let mut guard = lock(&slot);
         let cached = guard.as_mut().filter(|c| c.checkpoint_due)?;
+        let state_json = cached
+            .state
+            .to_checkpoint()
+            .inspect_err(|e| {
+                tracing::warn!(target: "acp.control_fold", session = %session_id, "serialize checkpoint: {e}");
+            })
+            .ok()?;
         let previous = cached.checkpointed_seq;
         cached.checkpoint_due = false;
         cached.checkpointed_seq = cached.last_seq;
-        match cached.state.to_checkpoint() {
-            Ok(state_json) => Some(DueCheckpoint {
-                last_seq: cached.last_seq,
-                sidebar_status: cached.state.sidebar_status(),
-                state_json,
-                previous,
-            }),
-            Err(e) => {
-                tracing::warn!(target: "acp.control_fold", session = %session_id, "serialize checkpoint: {e}");
-                None
-            }
-        }
+        Some(DueCheckpoint {
+            last_seq: cached.last_seq,
+            sidebar_status: cached.state.sidebar_status(),
+            state_json,
+            previous,
+        })
     }
 
     /// Make a checkpoint whose write failed due again, unless the fold has
