@@ -1448,9 +1448,13 @@ delivery and requires a manual decision before retrying.
 
 `POST` to the same path changes the list and returns the updated rows. Send
 `{"action":"create","id":"…","text":"…","due_at":null}` with a client-minted ID.
-`edit` takes the same fields. `cancel` and `send_now` take only `action` and `id`.
-`send_now` makes the saved prompt due immediately. It still waits for an idle
-session and respects a durable Stop.
+Repeating a `create` with the same ID, text and `due_at` succeeds without adding a
+row. `edit` takes the same fields. `cancel`, `send_now` and `retry_send` take only
+`action` and `id`. `send_now` makes the saved prompt due immediately; `retry_send`
+does the same for a row with `delivery_started: true`. Either still waits for an
+idle session and respects a durable Stop. `send_now` and `edit` on a row whose
+delivery started, or `retry_send` on one whose delivery did not, answer `409` with
+`aoe-error-code: stale_target` and change nothing.
 
 ## Turn-conditioned cancel and stop
 

@@ -67,6 +67,10 @@ test("an overdue message respects a durable Stop and sends after an explicit sta
     due_at: new Date(0).toISOString(),
   });
   expect(saved.ok).toBe(true);
+  // A Retry send for a row whose delivery never started is a stale click.
+  const retry = await postAcp(serve.baseUrl, sessionId, "/scheduled-prompts", { action: "retry_send", id });
+  expect(retry.status).toBe(409);
+  expect(retry.headers.get("aoe-error-code")).toBe("stale_target");
 
   await serve.restart();
   const pending = await fetch(`${acp}/scheduled-prompts`);

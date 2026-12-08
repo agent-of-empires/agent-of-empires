@@ -4,7 +4,7 @@
 import { ComposerPrimitive } from "@assistant-ui/react";
 import { MENU } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AtSign, Paperclip, Pencil, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
@@ -39,7 +39,7 @@ import {
 } from "./ComposerControls";
 import type { SignInContext } from "./SignInPopover";
 import { SendLaterMenu } from "./ScheduledPrompts";
-import type { useScheduledPrompts } from "./useScheduledPrompts";
+import { scheduleAttemptFor, type ScheduleAttempt, type useScheduledPrompts } from "./useScheduledPrompts";
 import {
   acceptForCaps,
   composerWrapperLayout,
@@ -133,18 +133,19 @@ export function Composer(props: Props) {
   const canSend = !props.blockedReason && (composerText.trim().length > 0 || attachments.supported.length > 0);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
   const scheduled = props.scheduled;
-  const scheduleAttempt = useRef<{ id: string; text: string; dueAt: string | null; sessionId: string }>(undefined);
+  const [scheduleAttempt, setScheduleAttempt] = useState<ScheduleAttempt>();
   const saveForLater = async (dueAt: string | null) => {
     const text = client.getState().text;
     if (!scheduled || !text.trim() || props.pendingAttachments.length > 0) return false;
-    const previous = scheduleAttempt.current;
-    const id =
-      previous?.text === text && previous.dueAt === dueAt && previous.sessionId === sessionId
-        ? previous.id
-        : newRandomId();
-    scheduleAttempt.current = { id, text, dueAt, sessionId };
-    if (!(await scheduled.update({ action: "create", id, text, due_at: dueAt }))) return false;
-    scheduleAttempt.current = undefined;
+    const attempt = scheduleAttemptFor(scheduleAttempt, { text, dueAt, sessionId }, newRandomId);
+    setScheduleAttempt(attempt);
+    const result = await scheduled.update({ action: "create", id: attempt.id, text, due_at: attempt.dueAt });
+    if (result !== "saved") {
+      // Only an unknown outcome needs the same request again.
+      if (result === "refused") setScheduleAttempt(undefined);
+      return false;
+    }
+    setScheduleAttempt(undefined);
     if (client.getState().text === text) {
       loadText("");
       clearDraft(sessionId);
@@ -447,6 +448,11 @@ export function Composer(props: Props) {
                     pending={scheduled.pending}
                     attachments={props.pendingAttachments.length > 0}
                     save={saveForLater}
+                    retry={
+                      scheduleAttempt?.text === composerText && scheduleAttempt.sessionId === sessionId
+                        ? { dueAt: scheduleAttempt.dueAt }
+                        : undefined
+                    }
                   />
                 )}
               </div>

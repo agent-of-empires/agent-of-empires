@@ -22,7 +22,12 @@ pub(crate) enum ScheduledPromptAction {
         text: String,
         due_at: Option<Timestamp>,
     },
+    /// Releases a prompt whose delivery has not started.
     SendNow {
+        id: String,
+    },
+    /// Releases a prompt whose earlier delivery could not be confirmed.
+    RetrySend {
         id: String,
     },
     Cancel {
@@ -38,6 +43,8 @@ pub(crate) enum ScheduledPromptError {
     TooLarge,
     Full,
     Conflict,
+    /// The prompt's delivery state no longer matches the action.
+    Stale,
     NotPersisted,
 }
 
@@ -229,6 +236,18 @@ fn find_prompt<'a>(
         .ok_or(ScheduledPromptError::NotFound)
 }
 
+fn find_with_delivery<'a>(
+    prompts: &'a mut [ScheduledPrompt],
+    id: &str,
+    delivery_started: bool,
+) -> Result<&'a mut ScheduledPrompt, ScheduledPromptError> {
+    let entry = find_prompt(prompts, id)?;
+    if entry.delivery_started != delivery_started {
+        return Err(ScheduledPromptError::Stale);
+    }
+    Ok(entry)
+}
+
 fn validate_text(text: &str) -> Result<(), ScheduledPromptError> {
     if text.len() > MAX_QUEUED_TEXT_BYTES {
         return Err(ScheduledPromptError::TooLarge);
@@ -273,12 +292,15 @@ fn apply_action(
         }
         ScheduledPromptAction::Edit { id, text, due_at } => {
             validate_text(&text)?;
-            let entry = find_prompt(prompts, &id)?;
+            let entry = find_with_delivery(prompts, &id, false)?;
             entry.text = text;
             entry.due_at = due_at;
         }
         ScheduledPromptAction::SendNow { id } => {
-            let entry = find_prompt(prompts, &id)?;
+            find_with_delivery(prompts, &id, false)?.due_at = Some(Timestamp::now());
+        }
+        ScheduledPromptAction::RetrySend { id } => {
+            let entry = find_with_delivery(prompts, &id, true)?;
             entry.due_at = Some(Timestamp::now());
             entry.delivery_started = false;
         }
@@ -334,5 +356,91 @@ mod tests {
                 .text,
             "prompt 2"
         );
+    }
+
+    #[test]
+    fn actions_require_the_delivery_state_the_client_observed() {
+        let prompt = |delivery_started| ScheduledPrompt {
+            id: "p".to_string(),
+            text: "check".to_string(),
+            due_at: None,
+            delivery_started,
+        };
+        let send_now = || ScheduledPromptAction::SendNow { id: "p".into() };
+        let retry = || ScheduledPromptAction::RetrySend { id: "p".into() };
+        let edit = || ScheduledPromptAction::Edit {
+            id: "p".into(),
+            text: "changed".into(),
+            due_at: None,
+        };
+        let cases = [
+            (false, retry(), Err(ScheduledPromptError::Stale)),
+            (true, send_now(), Err(ScheduledPromptError::Stale)),
+            (true, edit(), Err(ScheduledPromptError::Stale)),
+            (false, send_now(), Ok(())),
+            (true, retry(), Ok(())),
+            (false, edit(), Ok(())),
+        ];
+        for (started, action, expected) in cases {
+            let mut prompts = vec![prompt(started)];
+            let before = prompts.clone();
+            assert_eq!(apply_action(&mut prompts, action), expected);
+            if expected.is_err() {
+                assert_eq!(prompts, before);
+            } else {
+                assert!(!prompts[0].delivery_started);
+            }
+        }
+    }
+
+    /// A Send now clicked before a drain claimed the prompt must not reset the
+    /// claim once the drain releases the session.
+    #[tokio::test]
+    async fn a_stale_send_now_waits_for_the_drain_and_is_refused() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("scheduled-stale", "/tmp/aoe-scheduled-stale");
+        inst.id = "sess-scheduled-stale".to_string();
+        inst.view = crate::session::View::Structured;
+        inst.status = crate::session::Status::Idle;
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = Arc::clone(&state.session_service);
+        service
+            .update_scheduled_prompt(
+                &id,
+                ScheduledPromptAction::Create {
+                    id: "p".into(),
+                    text: "check".into(),
+                    due_at: Some(Timestamp::now()),
+                },
+            )
+            .await
+            .expect("create");
+
+        // Stand in for a drain that holds the session and has claimed the prompt.
+        let delivering = service.prompt_submission(&id).await;
+        let mut claims = service.watch_submission_claims();
+        service
+            .instances
+            .write()
+            .await
+            .iter_mut()
+            .find(|inst| inst.id == id)
+            .unwrap()
+            .scheduled_prompts[0]
+            .delivery_started = true;
+
+        let send_now =
+            service.update_scheduled_prompt(&id, ScheduledPromptAction::SendNow { id: "p".into() });
+        tokio::pin!(send_now);
+        assert!(futures_util::poll!(&mut send_now).is_pending());
+        assert_eq!(claims.try_recv().expect("contender reached claim"), id);
+        drop(delivering);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), send_now)
+            .await
+            .expect("the action lands once the drain releases the session");
+        assert_eq!(result, Err(ScheduledPromptError::Stale));
+        let prompts = service.scheduled_prompts(&id).await.unwrap();
+        assert!(prompts[0].delivery_started);
     }
 }

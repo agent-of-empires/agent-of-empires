@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { BUTTON_GHOST_SM, BUTTON_PRIMARY_SM, INPUT, MENU, MENU_ITEM } from "../../lib/surfaces";
 
-import type { useScheduledPrompts } from "./useScheduledPrompts";
+import { futureDeadline, refreshClock, useNow, type useScheduledPrompts } from "./useScheduledPrompts";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 
 const presets = [
@@ -27,26 +27,40 @@ export function SendLaterMenu({
   pending,
   save,
   attachments,
+  retry,
 }: {
   disabled: boolean;
   pending: boolean;
   save: (dueAt: string | null) => Promise<boolean>;
   attachments: boolean;
+  /** An earlier save of this text whose outcome is unknown; only it can be retried. */
+  retry?: { dueAt: string | null };
 }) {
   const [open, setOpen] = useState(false);
   const [custom, setCustom] = useState(false);
   const [when, setWhen] = useState("");
-  const [openedAt, setOpenedAt] = useState(0);
+  const [invalid, setInvalid] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
 
   function close() {
     setOpen(false);
     setCustom(false);
+    setInvalid("");
     trigger.current?.focus();
   }
 
   async function submit(dueAt: string | null) {
     if (await save(dueAt)) close();
+  }
+
+  function scheduleCustom() {
+    const deadline = futureDeadline(when, Date.now());
+    if ("error" in deadline) {
+      refreshClock();
+      setInvalid(deadline.error);
+      return;
+    }
+    void submit(deadline.dueAt);
   }
 
   return (
@@ -56,6 +70,7 @@ export function SendLaterMenu({
         if (!event.currentTarget.contains(event.relatedTarget)) {
           setOpen(false);
           setCustom(false);
+          setInvalid("");
         }
       }}
       onKeyDown={(event) => {
@@ -73,58 +88,119 @@ export function SendLaterMenu({
         aria-label="Send options"
         aria-expanded={open && !disabled}
         title={attachments ? "Send later is available for text messages" : "Send options"}
-        onClick={() => {
-          if (open) close();
-          else {
-            setOpenedAt(Date.now());
-            setOpen(true);
-          }
-        }}
+        onClick={() => (open ? close() : setOpen(true))}
       >
         <ChevronDown className="size-4" />
       </button>
       {open && !disabled && (
-        <div className={`${MENU} absolute bottom-full right-0 z-30 mb-2 w-64`} role="group" aria-label="Send later">
-          <button type="button" className={MENU_ITEM} disabled={pending} onClick={() => void submit(null)}>
-            Hold for later
-          </button>
-          {presets.map(({ minutes, label }) => (
-            <button
-              key={minutes}
-              className={MENU_ITEM}
-              type="button"
-              disabled={pending}
-              onClick={() => void submit(new Date(openedAt + minutes * 60_000).toISOString())}
-            >
-              <span>In {label}</span>
-              <span className="ml-auto text-xs text-text-dim">{formatTime(new Date(openedAt + minutes * 60_000))}</span>
-            </button>
-          ))}
-          <button type="button" className={MENU_ITEM} disabled={pending} onClick={() => setCustom(!custom)}>
-            Pick a time…
-          </button>
-          {custom && (
-            <div className="grid gap-2 px-3 py-2">
-              <input
-                type="datetime-local"
-                className={INPUT}
-                aria-label="Send date and time"
-                value={when}
-                onChange={(event) => setWhen(event.target.value)}
-              />
-              <button
-                type="button"
-                className={BUTTON_PRIMARY_SM}
-                disabled={pending || !(new Date(when).getTime() > openedAt)}
-                onClick={() => void submit(new Date(when).toISOString())}
-              >
-                Schedule message
+        <div
+          className={`${MENU} absolute bottom-full right-0 z-30 mb-2 w-64`}
+          role="group"
+          aria-label="Send later"
+          onPointerEnter={refreshClock}
+        >
+          {retry ? (
+            <>
+              <p className="px-3 py-2 text-xs text-text-dim">
+                The last save may not have finished. Retry it before choosing another time.
+              </p>
+              <button type="button" className={MENU_ITEM} disabled={pending} onClick={() => void submit(retry.dueAt)}>
+                <span>Retry saving</span>
+                <span className="ml-auto text-xs text-text-dim">
+                  {retry.dueAt ? formatTime(new Date(retry.dueAt)) : "Held"}
+                </span>
               </button>
-            </div>
+            </>
+          ) : (
+            <SendLaterChoices
+              pending={pending}
+              submit={submit}
+              custom={custom}
+              toggleCustom={() => setCustom(!custom)}
+              when={when}
+              setWhen={(value) => {
+                setWhen(value);
+                setInvalid("");
+              }}
+              invalid={invalid}
+              scheduleCustom={scheduleCustom}
+            />
           )}
         </div>
       )}
     </div>
+  );
+}
+
+function SendLaterChoices({
+  pending,
+  submit,
+  custom,
+  toggleCustom,
+  when,
+  setWhen,
+  invalid,
+  scheduleCustom,
+}: {
+  pending: boolean;
+  submit: (dueAt: string | null) => Promise<void>;
+  custom: boolean;
+  toggleCustom: () => void;
+  when: string;
+  setWhen: (value: string) => void;
+  invalid: string;
+  scheduleCustom: () => void;
+}) {
+  const now = useNow();
+  return (
+    <>
+      <button type="button" className={MENU_ITEM} disabled={pending} onClick={() => void submit(null)}>
+        Hold for later
+      </button>
+      {presets.map(({ minutes, label }) => {
+        // The shown time is the deadline sent, so both come from the same refreshed clock.
+        const due = new Date(now + minutes * 60_000);
+        return (
+          <button
+            key={minutes}
+            className={MENU_ITEM}
+            type="button"
+            disabled={pending}
+            onClick={() => void submit(due.toISOString())}
+          >
+            <span>In {label}</span>
+            <span className="ml-auto text-xs text-text-dim">{formatTime(due)}</span>
+          </button>
+        );
+      })}
+      <button type="button" className={MENU_ITEM} disabled={pending} onClick={toggleCustom}>
+        Pick a time…
+      </button>
+      {custom && (
+        <div className="grid gap-2 px-3 py-2">
+          <input
+            type="datetime-local"
+            className={INPUT}
+            aria-label="Send date and time"
+            value={when}
+            onChange={(event) => setWhen(event.target.value)}
+          />
+          {invalid && (
+            <p role="alert" className="text-xs text-status-error">
+              {invalid}
+            </p>
+          )}
+          <button
+            type="button"
+            className={BUTTON_PRIMARY_SM}
+            disabled={pending || !(new Date(when).getTime() > now)}
+            onClick={scheduleCustom}
+          >
+            Schedule message
+          </button>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -137,7 +213,7 @@ export function ScheduledPromptRows({
   turnActive,
   readOnly,
 }: ReturnType<typeof useScheduledPrompts> & { turnActive: boolean; readOnly: boolean }) {
-  const [edit, setEdit] = useState<{ id: string; text: string; when: string }>();
+  const [edit, setEdit] = useState<{ id: string; text: string; when: string; invalid?: string }>();
   if (!error && prompts.length === 0) return null;
   return (
     <div className={TRANSCRIPT_COLUMN}>
@@ -176,7 +252,9 @@ export function ScheduledPromptRows({
                         className={BUTTON_GHOST_SM}
                         disabled={pending}
                         title={prompt.delivery_started ? "Check the conversation before retrying delivery" : undefined}
-                        onClick={() => void update({ action: "send_now", id: prompt.id })}
+                        onClick={() =>
+                          void update({ action: prompt.delivery_started ? "retry_send" : "send_now", id: prompt.id })
+                        }
                       >
                         {prompt.delivery_started ? "Retry send" : "Send now"}
                       </button>
@@ -216,8 +294,13 @@ export function ScheduledPromptRows({
                       className={INPUT}
                       aria-label="Send date and time"
                       value={edit.when}
-                      onChange={(event) => setEdit({ ...edit, when: event.target.value })}
+                      onChange={(event) => setEdit({ ...edit, when: event.target.value, invalid: undefined })}
                     />
+                    {edit.invalid && (
+                      <p role="alert" className="text-xs text-status-error">
+                        {edit.invalid}
+                      </p>
+                    )}
                     <span className="text-xs text-text-dim">Leave the time blank to hold the message.</span>
                     <div className="flex items-center gap-2">
                       <button
@@ -225,13 +308,16 @@ export function ScheduledPromptRows({
                         className={BUTTON_PRIMARY_SM}
                         disabled={pending || !edit.text.trim()}
                         onClick={async () => {
-                          const due_at =
-                            edit.when === localDateTime(prompt.due_at)
-                              ? prompt.due_at
-                              : edit.when
-                                ? new Date(edit.when).toISOString()
-                                : null;
-                          if (await update({ action: "edit", id: prompt.id, text: edit.text, due_at }))
+                          let due_at = prompt.due_at;
+                          if (edit.when !== localDateTime(prompt.due_at)) {
+                            const deadline = edit.when ? futureDeadline(edit.when, Date.now()) : { dueAt: null };
+                            if ("error" in deadline) {
+                              setEdit({ ...edit, invalid: deadline.error });
+                              return;
+                            }
+                            due_at = deadline.dueAt;
+                          }
+                          if ((await update({ action: "edit", id: prompt.id, text: edit.text, due_at })) === "saved")
                             setEdit(undefined);
                         }}
                       >
