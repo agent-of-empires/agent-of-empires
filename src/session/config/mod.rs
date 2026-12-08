@@ -2725,6 +2725,7 @@ pub struct WebConfig {
         widget = "number",
         min = 0,
         max = 600,
+        validate = "range:0:600",
         restart,
         global_only,
         summary = "Give yourself this many seconds to answer an approval or question before a notification is sent. 0 notifies at once."
