@@ -482,7 +482,7 @@ impl Persister {
                 // After the receipt, so no publisher waits on it. On this
                 // thread, so it lands before later events for the session.
                 if let Some(due) = self.control_cache.take_due_checkpoint(&session_id) {
-                    blocking_io(|| {
+                    let written = blocking_io(|| {
                         self.event_store.write_checkpoint(
                             &session_id,
                             due.last_seq,
@@ -490,6 +490,9 @@ impl Persister {
                             &due.state_json,
                         )
                     });
+                    if !written {
+                        self.control_cache.rearm_checkpoint(&session_id, &due);
+                    }
                 }
             }
             Job::Flush(done) => {
@@ -601,6 +604,29 @@ mod tests {
         assert!(sink.publish_persisted("s-1", 2, &stopped("end_turn")));
         sink.flush();
         assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
+    }
+
+    #[test]
+    fn a_failed_checkpoint_write_is_retried_on_the_next_event() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        sink.persister
+            .control_cache
+            .get_or_hydrate("s-1", || (crate::acp::state::AcpState::default(), 0));
+        let rename = |from: &str, to: &str| {
+            store
+                .hold_writer()
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap()
+        };
+        rename("acp_control_checkpoint", "parked_checkpoint");
+        assert!(sink.publish_persisted("s-1", 1, &stopped("end_turn")));
+        sink.flush();
+        rename("parked_checkpoint", "acp_control_checkpoint");
+        assert!(store.load_checkpoint("s-1").is_none());
+        assert!(sink.publish_persisted("s-1", 2, &prompt("go")));
+        sink.flush();
+        assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(2));
     }
 
     /// A failed writer job must not discard the publications queued behind it.

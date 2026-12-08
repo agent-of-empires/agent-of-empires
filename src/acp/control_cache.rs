@@ -27,6 +27,8 @@ pub struct DueCheckpoint {
     pub last_seq: u64,
     pub sidebar_status: Status,
     pub state_json: String,
+    /// The fold's `checkpointed_seq` before this was taken.
+    previous: u64,
 }
 
 /// Per-session slot.
@@ -96,6 +98,7 @@ impl ControlStateCache {
         let slot = self.slot(session_id);
         let mut guard = lock(&slot);
         let cached = guard.as_mut().filter(|c| c.checkpoint_due)?;
+        let previous = cached.checkpointed_seq;
         cached.checkpoint_due = false;
         cached.checkpointed_seq = cached.last_seq;
         match cached.state.to_checkpoint() {
@@ -103,11 +106,26 @@ impl ControlStateCache {
                 last_seq: cached.last_seq,
                 sidebar_status: cached.state.sidebar_status(),
                 state_json,
+                previous,
             }),
             Err(e) => {
                 tracing::warn!(target: "acp.control_fold", session = %session_id, "serialize checkpoint: {e}");
                 None
             }
+        }
+    }
+
+    /// Make a checkpoint whose write failed due again, unless the fold has
+    /// been replaced since it was taken.
+    pub fn rearm_checkpoint(&self, session_id: &str, due: &DueCheckpoint) {
+        let slot = self.slot(session_id);
+        let mut guard = lock(&slot);
+        if let Some(cached) = guard
+            .as_mut()
+            .filter(|c| c.checkpointed_seq == due.last_seq)
+        {
+            cached.checkpoint_due = true;
+            cached.checkpointed_seq = due.previous;
         }
     }
 
