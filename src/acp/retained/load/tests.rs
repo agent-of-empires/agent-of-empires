@@ -187,7 +187,9 @@ async fn retained_blocks_preserve_groups_output_precedence_and_elicitation_remov
                 title: None,
                 description: None,
                 tool_call_id: Some("question".into()),
-                questions: Vec::new(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: at,
                 resolved: None,
             },

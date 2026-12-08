@@ -25,7 +25,9 @@ fn question(id: &str) -> Event {
             title: None,
             description: None,
             tool_call_id: Some(id.into()),
-            questions: Vec::new(),
+            kind: crate::acp::elicitations::ElicitationKind::Form {
+                questions: Vec::new(),
+            },
             requested_at: at(),
             resolved: None,
         },

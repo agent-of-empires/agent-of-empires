@@ -280,7 +280,9 @@ impl Context {
         }
         if is("ElicitationRequested")? {
             let elicitation = Object::new(self, object()?.required("elicitation")?)?;
-            self.check_elicitation(&elicitation)?;
+            if !self.check_elicitation(&elicitation)? {
+                return Ok(View::Other);
+            }
             return Ok(View::ElicitationRequested {
                 tool_call_id: elicitation.optional_text("tool_call_id")?,
             });
@@ -474,14 +476,24 @@ impl Context {
         Ok(())
     }
 
-    fn check_elicitation(&self, elicitation: &Object<'_>) -> io::Result<()> {
+    fn check_elicitation(&self, elicitation: &Object<'_>) -> io::Result<bool> {
         elicitation.text("nonce")?;
         elicitation.text("message")?;
         elicitation.date("requested_at")?;
         for field in ["title", "description", "tool_call_id"] {
             elicitation.optional_text(field)?;
         }
-        self.each(self.list(elicitation.required("questions")?)?, |value| {
+        let is_form = match elicitation.optional_text("mode")? {
+            None => true,
+            Some(mode) if self.text_is(mode, "form")? => true,
+            Some(mode) if self.text_is(mode, "url")? => {
+                elicitation.text("url")?;
+                elicitation.text("elicitation_id")?;
+                false
+            }
+            Some(_) => return Err(invalid("invalid elicitation mode")),
+        };
+        let check_question = |value| {
             let question = Object::new(self, value)?;
             question.text("field_key")?;
             question.boolean("required", None)?;
@@ -502,7 +514,13 @@ impl Context {
                 option.optional_text("preview")?;
                 Ok(())
             })
-        })?;
+        };
+        if is_form {
+            self.each(
+                self.list(elicitation.required("questions")?)?,
+                check_question,
+            )?;
+        }
         if let Some(value) = elicitation.optional("resolved")? {
             let resolved = Object::new(self, value)?;
             resolved.date("resolved_at")?;
@@ -513,7 +531,7 @@ impl Context {
                 return Err(invalid("invalid elicitation outcome"));
             }
         }
-        Ok(())
+        Ok(is_form)
     }
 
     fn check_diffs(&self, diffs: List) -> io::Result<()> {

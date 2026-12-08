@@ -847,6 +847,7 @@ impl EmbeddedView {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
                 self.state.ws = None;
+                self.state.snapshot_fresh = false;
                 self.state.in_flight = false;
                 set_toast(
                     &mut self.state,

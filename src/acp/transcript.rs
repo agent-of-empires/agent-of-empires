@@ -287,7 +287,7 @@ mod tests {
 
     use super::*;
     use crate::acp::approvals::Nonce;
-    use crate::acp::elicitations::{Elicitation, ElicitationOutcome};
+    use crate::acp::elicitations::{Elicitation, ElicitationKind, ElicitationOutcome};
     use crate::acp::state::test_support::{chunk, prompt, stopped};
     use crate::acp::state::{DiffPreview, MemoryRecall};
     use crate::daemon::PromptAttachmentKind;
@@ -476,7 +476,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: Some(tool_call_id.into()),
-                questions: Vec::new(),
+                kind: ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: at(50),
                 resolved: None,
             },
@@ -1267,6 +1269,22 @@ mod tests {
             assert!(m.rows().len() == 1, "{prior:?}");
             assert_eq!(m.rows()[0].message_start, expected, "{prior:?}");
         }
+    }
+
+    /// A URL elicitation does not hide the tool's start row.
+    #[test]
+    fn url_elicitation_keeps_its_tool_row() {
+        let mut url = elicitation_requested("tc-oauth");
+        let Event::ElicitationRequested { elicitation } = &mut url else {
+            unreachable!()
+        };
+        elicitation.kind = ElicitationKind::Url {
+            url: "https://example.com/auth".into(),
+            elicitation_id: "el-1".into(),
+        };
+        let mut m = fold([started(tool("tc-oauth", "Authorize"))]);
+        assert!(m.apply_event(2, &url).is_empty());
+        assert!(m.rows().iter().any(|r| r.id == "start-tc-oauth"));
     }
 
     /// A fold that starts after `ElicitationRequested` still suppresses the

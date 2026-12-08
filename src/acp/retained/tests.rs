@@ -150,7 +150,9 @@ fn retained_snapshots_survive_eviction_reuse_and_row_removal() {
         title: None,
         description: None,
         tool_call_id: Some("ask".into()),
-        questions: Vec::new(),
+        kind: crate::acp::elicitations::ElicitationKind::Form {
+            questions: Vec::new(),
+        },
         requested_at: at(),
         resolved: None,
     };

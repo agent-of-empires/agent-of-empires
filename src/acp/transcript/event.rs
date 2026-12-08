@@ -1,6 +1,7 @@
 use crate::time::Timestamp;
 
 use super::storage::{Backend, InputTool, Memory};
+use crate::acp::elicitations::ElicitationKind;
 use crate::acp::state::Event;
 
 macro_rules! event_view {
@@ -281,9 +282,13 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             started_at: *started_at,
             diffs: diffs.as_deref(),
         },
-        Event::ElicitationRequested { elicitation } => View::ElicitationRequested {
-            tool_call_id: elicitation.tool_call_id.as_deref(),
-        },
+        Event::ElicitationRequested { elicitation }
+            if matches!(elicitation.kind, ElicitationKind::Form { .. }) =>
+        {
+            View::ElicitationRequested {
+                tool_call_id: elicitation.tool_call_id.as_deref(),
+            }
+        }
         Event::ElicitationResolved { nonce, answers, .. } => View::ElicitationResolved {
             nonce: &nonce.0,
             answers,

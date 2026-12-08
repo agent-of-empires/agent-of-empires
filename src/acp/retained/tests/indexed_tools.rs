@@ -1,4 +1,5 @@
 use super::*;
+use crate::acp::elicitations::ElicitationKind;
 use crate::acp::transcript::{storage::DeltaOf, TranscriptModel, TranscriptRow};
 
 type ToolSignature = (String, String, String, String, Option<String>, Timestamp);
@@ -109,6 +110,30 @@ fn compare(events: &[Event], split: usize) -> TranscriptModel {
 }
 
 #[test]
+fn retained_url_elicitation_preserves_tool_rows_across_replay_boundaries() {
+    let url = Event::ElicitationRequested {
+        elicitation: Elicitation {
+            nonce: Nonce("link".into()),
+            message: "Authorize".into(),
+            title: None,
+            description: None,
+            tool_call_id: Some("oauth".into()),
+            kind: ElicitationKind::Url {
+                url: "https://example.com/auth".into(),
+                elicitation_id: "el-1".into(),
+            },
+            requested_at: at(),
+            resolved: None,
+        },
+    };
+    let events = [tool("oauth"), url, tool("oauth")];
+    for split in [0, 2] {
+        let memory = compare(&events, split);
+        assert!(memory.rows().iter().any(|row| row.id == "start-oauth"));
+    }
+}
+
+#[test]
 fn retained_quota_notice_matches_memory_across_a_cursor() {
     let chunk = crate::acp::state::test_support::chunk;
     let notice = format!(
@@ -194,7 +219,9 @@ fn retained_indexed_tool_lifecycle_matches_memory_across_replay_boundaries() {
                 title: None,
                 description: None,
                 tool_call_id: Some("a".into()),
-                questions: Vec::new(),
+                kind: ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: at(),
                 resolved: None,
             },
