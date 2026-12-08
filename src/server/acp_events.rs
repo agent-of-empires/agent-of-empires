@@ -4243,7 +4243,8 @@ mod tests {
                 store.record(id, 2, &stopped("end_turn")).unwrap();
                 if checkpointed {
                     let agent = crate::acp::state::AgentName(tool.clone());
-                    crate::acp::control_cache::hydrate(store, id, agent, None, None);
+                    let gate = crate::acp::control_cache::CheckpointGate::default();
+                    crate::acp::control_cache::hydrate(store, id, agent, None, None, &gate);
                 }
             }
             let before = store.rows_read();

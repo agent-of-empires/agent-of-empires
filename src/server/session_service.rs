@@ -2627,9 +2627,9 @@ impl SessionService {
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
         tokio::task::spawn_blocking(move || {
             let mark = cache.unresolved_mark(&sid);
-            cache.get_or_hydrate(&sid, || {
+            cache.get_or_hydrate(&sid, |gate| {
                 let (state, last_seq, checkpointed, at_mark) =
-                    crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark);
+                    crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark, gate);
                 if let (Some(seq), Some(status)) = (mark, at_mark) {
                     cache.resolve_mark(&sid, seq, status);
                 }
