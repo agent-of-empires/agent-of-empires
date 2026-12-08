@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import type { McpAccessChoice, ProjectInfo } from "../lib/types";
-import { createProject, projectTarget, updateProject } from "../lib/api";
+import { createProject, fetchSettings, projectTarget, updateProject } from "../lib/api";
 import { MCP_ACCESS_HINT } from "../lib/mcpAccess";
+import { globalDefaultLabel, moreOptionsSummary, type OverrideChoice } from "../lib/projectMoreOptions";
+import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import { DirectoryBrowser } from "./DirectoryBrowser";
 import { McpToggles } from "./McpToggles";
 import { type PluginSettingsDraft, ProjectPluginSettings } from "./ProjectPluginSettings";
@@ -19,9 +22,26 @@ interface Props {
   onSaved: () => void | Promise<void>;
 }
 
-const fieldClass = `${INPUT} mb-3`;
+const fieldClass = INPUT;
 const lockedFieldClass = `${fieldClass} !text-text-secondary cursor-not-allowed`;
-const labelClass = `${FIELD_LABEL} !mb-1`;
+const labelClass = `${FIELD_LABEL} !mb-0`;
+// DESIGN.md's scale: 8px from a label to its field, 16px between fields, 24px between groups.
+const FIELD = "flex flex-col gap-2";
+const GROUP = "flex flex-col gap-4";
+const MORE_OPTIONS_ID = "project-form-more-options";
+const MORE_OPTIONS_HEADING_ID = "project-form-more-options-heading";
+// Per-browser view state: whether More options was left open, as New Session's fold remembers it.
+const MORE_OPTIONS_KEY = "aoe-project-form-more-options";
+
+interface GlobalDefaults {
+  worktree?: boolean;
+  container?: boolean;
+  rename?: boolean;
+}
+
+const SCOPE_LABEL = { global: "Global (all profiles)", profile: "Profile-only" } as const;
+
+const asBool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
 
 export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) {
   const isEdit = initial != null;
@@ -34,7 +54,6 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  type OverrideChoice = "inherit" | "on" | "off";
   const overrideChoiceFrom = (v: boolean | undefined): OverrideChoice =>
     v === true ? "on" : v === false ? "off" : "inherit";
   const initialWorktreeChoice = overrideChoiceFrom(initial?.overrides?.worktree_enabled);
@@ -46,6 +65,31 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   const initialAccess: McpAccessChoice = initial?.overrides?.mcp_access ?? "inherit";
   const [accessOverride, setAccessOverride] = useState<McpAccessChoice>(initialAccess);
   const [pluginDraft, setPluginDraft] = useState<PluginSettingsDraft>({});
+  const [moreOpen, setMoreOpen] = useState(() => safeGetItem(MORE_OPTIONS_KEY) === "open");
+  const [globals, setGlobals] = useState<GlobalDefaults>({});
+
+  useEffect(() => {
+    let live = true;
+    void fetchSettings(profile)
+      .catch(() => null)
+      .then((settings) => {
+        if (!live || !settings) return;
+        setGlobals({
+          worktree: asBool(settings.worktree?.enabled),
+          container: asBool(settings.sandbox?.enabled_by_default),
+          rename: asBool(settings.session?.smart_rename),
+        });
+      });
+    return () => {
+      live = false;
+    };
+  }, [profile]);
+
+  const toggleMore = () => {
+    const next = !moreOpen;
+    setMoreOpen(next);
+    safeSetItem(MORE_OPTIONS_KEY, next ? "open" : "closed");
+  };
 
   const close = () => {
     if (submitting) return;
@@ -119,6 +163,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
       onDismiss={close}
       footer={
         <>
+          {isEdit && <span className="mr-auto text-sm text-text-secondary">Scope: {SCOPE_LABEL[scope]}</span>}
           <CancelButton onClick={close} disabled={submitting} />
           <ConfirmButton onClick={handleSubmit} disabled={(!isEdit && !path.trim()) || submitting}>
             {isEdit ? (submitting ? "Saving…" : "Save") : submitting ? "Adding…" : "Add"}
@@ -126,170 +171,204 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         </>
       }
     >
-      {error && (
-        <div className="mb-3 rounded-lg bg-status-error/10 p-3">
-          <p className="text-[15px] md:text-sm text-status-error">{error}</p>
-        </div>
-      )}
+      <div className="flex flex-col gap-6">
+        {error && (
+          <div className="rounded-lg bg-status-error/10 p-3">
+            <p className="text-[15px] md:text-sm text-status-error">{error}</p>
+          </div>
+        )}
 
-      <label className={labelClass}>Path</label>
-      {isEdit ? (
-        <input
-          type="text"
-          value={path}
-          disabled
-          title="Path is fixed; remove and re-add the project to change it"
-          className={`${lockedFieldClass} font-mono`}
-        />
-      ) : (
-        <>
-          <div className="flex gap-2 mb-3">
+        <div className={GROUP}>
+          <div className={FIELD}>
+            <label className={labelClass}>Path</label>
+            {isEdit ? (
+              <input
+                type="text"
+                value={path}
+                disabled
+                title="Path is fixed; remove and re-add the project to change it"
+                className={`${lockedFieldClass} font-mono`}
+              />
+            ) : (
+              <>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    autoFocus={hasFinePointer()}
+                    value={path}
+                    onChange={(e) => setPath(e.target.value)}
+                    placeholder="/path/to/repo"
+                    className="flex-1 px-3 py-2 text-sm bg-surface-900 border border-surface-700/40 rounded-md text-text-primary placeholder:text-text-dim focus:outline-none focus:border-brand-600 font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowBrowser((b) => !b)}
+                    className={`${BUTTON_SECONDARY} shrink-0`}
+                  >
+                    {showBrowser ? "Hide browser" : "Browse"}
+                  </button>
+                </div>
+                {showBrowser && (
+                  <DirectoryBrowser
+                    onSelect={(p) => {
+                      setPath(p);
+                      setShowBrowser(false);
+                    }}
+                  />
+                )}
+              </>
+            )}
+          </div>
+
+          <div className={FIELD}>
+            <label className={labelClass}>Name</label>
             <input
               type="text"
-              autoFocus={hasFinePointer()}
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              placeholder="/path/to/repo"
-              className="flex-1 px-3 py-2 text-sm bg-surface-900 border border-surface-700/40 rounded-md text-text-primary placeholder:text-text-dim focus:outline-none focus:border-brand-600 font-mono"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              disabled={isEdit}
+              placeholder={isEdit ? undefined : "defaults to directory name"}
+              title={isEdit ? "Rename is not supported yet; remove and re-add to rename" : undefined}
+              className={isEdit ? lockedFieldClass : fieldClass}
             />
-            <button type="button" onClick={() => setShowBrowser((b) => !b)} className={`${BUTTON_SECONDARY} shrink-0`}>
-              {showBrowser ? "Hide browser" : "Browse"}
-            </button>
           </div>
-          {showBrowser && (
-            <div className="mb-3">
-              <DirectoryBrowser
-                onSelect={(p) => {
-                  setPath(p);
-                  setShowBrowser(false);
-                }}
-              />
+
+          {!isEdit && (
+            <>
+              <div className={FIELD}>
+                <label className={labelClass}>Scope</label>
+                <div className="flex gap-2">
+                  {(["global", "profile"] as const).map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => setScope(s)}
+                      className={`${scope === s ? CHOICE_SELECTED : CHOICE} !w-auto max-md:flex-1 text-[15px] md:text-sm text-text-primary cursor-pointer`}
+                    >
+                      {SCOPE_LABEL[s]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={allowOverride}
+                  onChange={(e) => setAllowOverride(e.target.checked)}
+                  className="mt-0.5 cursor-pointer"
+                />
+                <span className="text-[15px] md:text-sm text-text-primary">
+                  Allow override
+                  <span className={`block mt-0.5 ${FIELD_HINT}`}>
+                    Permit registering even if this path already exists in the other scope. The profile entry will
+                    shadow the global one in merged views.
+                  </span>
+                </span>
+              </label>
+            </>
+          )}
+        </div>
+
+        <div className={GROUP}>
+          <button
+            type="button"
+            // Editing fixes Path and Name, so a folded More options is the first thing to change.
+            autoFocus={isEdit && !moreOpen && hasFinePointer()}
+            aria-expanded={moreOpen}
+            aria-controls={MORE_OPTIONS_ID}
+            onClick={toggleMore}
+            className={
+              moreOpen
+                ? "flex w-full items-center justify-between gap-3 text-left cursor-pointer"
+                : "flex w-full items-center gap-3 rounded-md border border-surface-700/40 px-3 py-2 text-left cursor-pointer hover:border-surface-600"
+            }
+          >
+            {moreOpen ? (
+              <span id={MORE_OPTIONS_HEADING_ID} className="text-sm font-semibold text-text-primary">
+                New sessions in this project
+              </span>
+            ) : (
+              <>
+                <span className="shrink-0 text-[15px] md:text-sm text-text-primary">More options</span>
+                <span className="min-w-0 flex-1 truncate text-right text-[13px] md:text-xs text-text-dim">
+                  {moreOptionsSummary({
+                    baseBranch,
+                    worktree: worktreeOverride,
+                    container: sandboxOverride,
+                    rename: smartRenameOverride,
+                  })}
+                </span>
+              </>
+            )}
+            {moreOpen ? (
+              <ChevronDown aria-hidden className="h-4 w-4 shrink-0 text-text-dim" />
+            ) : (
+              <ChevronRight aria-hidden className="h-4 w-4 shrink-0 text-text-dim" />
+            )}
+          </button>
+
+          {moreOpen && (
+            <div id={MORE_OPTIONS_ID} role="group" aria-labelledby={MORE_OPTIONS_HEADING_ID} className={GROUP}>
+              <div className={FIELD}>
+                <label className={labelClass}>Base branch</label>
+                <input
+                  type="text"
+                  autoFocus={isEdit && hasFinePointer()}
+                  value={baseBranch}
+                  onChange={(e) => setBaseBranch(e.target.value)}
+                  placeholder="Global default, then the repo's"
+                  className={`${INPUT} font-mono`}
+                />
+                <p className={FIELD_HINT}>A branch picked for one session still wins.</p>
+              </div>
+
+              {(
+                [
+                  ["Worktree", worktreeOverride, setWorktreeOverride, globals.worktree],
+                  ["Start in container", sandboxOverride, setSandboxOverride, globals.container],
+                  ["Smart rename", smartRenameOverride, setSmartRenameOverride, globals.rename],
+                ] as const
+              ).map(([label, value, set, global]) => (
+                <div key={label} className={FIELD}>
+                  <label className={labelClass}>{label}</label>
+                  <select value={value} onChange={(e) => set(e.target.value as OverrideChoice)} className={fieldClass}>
+                    <option value="inherit">{globalDefaultLabel(global)}</option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </div>
+              ))}
             </div>
           )}
-        </>
-      )}
-
-      <label className={labelClass}>Name{isEdit ? "" : " (optional)"}</label>
-      <input
-        type="text"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        disabled={isEdit}
-        placeholder={isEdit ? undefined : "defaults to directory name"}
-        title={isEdit ? "Rename is not supported yet; remove and re-add to rename" : undefined}
-        className={isEdit ? lockedFieldClass : fieldClass}
-      />
-
-      <label className={labelClass}>Default base branch (optional)</label>
-      <input
-        type="text"
-        autoFocus={isEdit && hasFinePointer()}
-        value={baseBranch}
-        onChange={(e) => setBaseBranch(e.target.value)}
-        placeholder="blank = inherit global default, then auto-detect"
-        className={`${INPUT} font-mono mb-1`}
-      />
-      <p className={`${FIELD_HINT} mb-3`}>
-        Base branch new worktree branches for this project fork from. An explicit per-session base wins; blank inherits
-        the global default, then the repo's detected default branch.
-      </p>
-
-      <label className={labelClass}>Worktree by default</label>
-      <select
-        value={worktreeOverride}
-        onChange={(e) => setWorktreeOverride(e.target.value as OverrideChoice)}
-        className={fieldClass}
-      >
-        <option value="inherit">Use global default</option>
-        <option value="on">On</option>
-        <option value="off">Off</option>
-      </select>
-
-      <label className={labelClass}>Smart session rename</label>
-      <select
-        value={smartRenameOverride}
-        onChange={(e) => setSmartRenameOverride(e.target.value as OverrideChoice)}
-        className={fieldClass}
-      >
-        <option value="inherit">Use global default</option>
-        <option value="on">On</option>
-        <option value="off">Off</option>
-      </select>
-
-      <label className={labelClass}>Start in container by default</label>
-      <select
-        value={sandboxOverride}
-        onChange={(e) => setSandboxOverride(e.target.value as OverrideChoice)}
-        className={fieldClass}
-      >
-        <option value="inherit">Use global default</option>
-        <option value="on">On</option>
-        <option value="off">Off</option>
-      </select>
-
-      <label htmlFor="project-mcp-access" className={labelClass}>
-        How far a Session's aoe tools reach
-      </label>
-      <select
-        id="project-mcp-access"
-        value={accessOverride}
-        onChange={(e) => setAccessOverride(e.target.value as McpAccessChoice)}
-        className={`${INPUT} mb-1`}
-      >
-        <option value="inherit">Use the profile or global setting</option>
-        <option value="tree">Own tree</option>
-        <option value="profile">Whole profile</option>
-        <option value="full">Everything</option>
-      </select>
-      <p className={`${FIELD_HINT} mb-4`}>{MCP_ACCESS_HINT}</p>
-
-      <ProjectPluginSettings
-        stored={initial?.overrides?.plugin_settings}
-        draft={pluginDraft}
-        onChange={setPluginDraft}
-      />
-
-      {isEdit && (
-        <div className="mb-4">
-          <McpToggles scope={{ layer: "project", project: initial.path, profile }} />
         </div>
-      )}
 
-      <label className={labelClass}>Scope</label>
-      {isEdit ? (
-        <p className="mb-4 text-sm text-text-secondary capitalize">{scope}</p>
-      ) : (
-        <div className="flex gap-2 mb-4">
-          {(["global", "profile"] as const).map((s) => (
-            <button
-              key={s}
-              type="button"
-              onClick={() => setScope(s)}
-              className={`${scope === s ? CHOICE_SELECTED : CHOICE} !w-auto max-md:flex-1 text-[15px] md:text-sm text-text-primary cursor-pointer`}
-            >
-              {s === "global" ? "Global (all profiles)" : "Profile-only"}
-            </button>
-          ))}
+        <div className={FIELD}>
+          <label htmlFor="project-mcp-access" className={labelClass}>
+            How far a Session's aoe tools reach
+          </label>
+          <select
+            id="project-mcp-access"
+            value={accessOverride}
+            onChange={(e) => setAccessOverride(e.target.value as McpAccessChoice)}
+            className={fieldClass}
+          >
+            <option value="inherit">Use the profile or global setting</option>
+            <option value="tree">Own tree</option>
+            <option value="profile">Whole profile</option>
+            <option value="full">Everything</option>
+          </select>
+          <p className={FIELD_HINT}>{MCP_ACCESS_HINT}</p>
         </div>
-      )}
 
-      {!isEdit && (
-        <label className="flex items-start gap-2 mb-1 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={allowOverride}
-            onChange={(e) => setAllowOverride(e.target.checked)}
-            className="mt-0.5 cursor-pointer"
-          />
-          <span className="text-[15px] md:text-sm text-text-primary">
-            Allow override
-            <span className={`block mt-0.5 ${FIELD_HINT}`}>
-              Permit registering even if this path already exists in the other scope. The profile entry will shadow the
-              global one in merged views.
-            </span>
-          </span>
-        </label>
-      )}
+        <ProjectPluginSettings
+          stored={initial?.overrides?.plugin_settings}
+          draft={pluginDraft}
+          onChange={setPluginDraft}
+        />
+
+        {isEdit && <McpToggles scope={{ layer: "project", project: initial.path, profile }} />}
+      </div>
     </Dialog>
   );
 }

@@ -2411,7 +2411,7 @@
         "web/src/components/ProjectFormModal.tsx",
         "web/src/components/diff/comments/SendCommentsDialog.tsx"
       ],
-      "notes": "On a fine-pointer device the MCP server form focuses Name when adding and Transport when editing, the project form focuses Path when adding and the base branch when editing, and Send diff comments focuses the intro. A touch device focuses nothing."
+      "notes": "On a fine-pointer device the MCP server form focuses Name when adding and Transport when editing, the project form focuses Path when adding and, when editing, the base branch if More options is open or the More options button if folded, and Send diff comments focuses the intro. A touch device focuses nothing."
     },
     {
       "id": "wizard.scratch-toggle-visible",
@@ -5369,8 +5369,13 @@
       "id": "projects-form-modal",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/ProjectFormModal.test.tsx"],
-      "components": ["web/src/components/ProjectFormModal.tsx", "web/src/components/ProjectPluginSettings.tsx"]
+      "specs": ["src/components/__tests__/ProjectFormModal.test.tsx", "src/lib/projectMoreOptions.test.ts"],
+      "components": [
+        "web/src/components/ProjectFormModal.tsx",
+        "web/src/components/ProjectPluginSettings.tsx",
+        "web/src/lib/projectMoreOptions.ts"
+      ],
+      "notes": "Add and Edit project share one layout: Path and Name on top (and Scope and Allow override when adding), then More options, folded by default with a one-line summary of what is set and remembered open per browser. Opened it is the \"New sessions in this project\" group: Base branch, Worktree, Start in container, Smart rename, each default reading \"Global default (on|off)\" from the profile's settings. An existing project's fixed scope sits in the footer, in the Add form's words (Global (all profiles) or Profile-only)."
     },
     {
       "id": "scratch-overrides-modal",

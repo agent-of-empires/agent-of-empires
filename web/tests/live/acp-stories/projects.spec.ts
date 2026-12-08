@@ -7,7 +7,7 @@ import { test, expect, type ServeHandle, type ServeOptions } from "../../helpers
 import { resolveAoeBinary } from "../../helpers/aoeServe";
 import { initWorkingRepo } from "../../helpers/gitFixture";
 
-const BASE_BRANCH_PLACEHOLDER = "blank = inherit global default, then auto-detect";
+const BASE_BRANCH_PLACEHOLDER = "Global default, then the repo's";
 
 async function serveWithRepo(
   spawnServe: (opts?: ServeOptions) => Promise<ServeHandle>,
@@ -32,6 +32,11 @@ const projectRow = (page: Page, name: string) =>
 async function addProject(page: Page, projectPath: string, name: string) {
   await page.getByTestId("sidebar-projects-add").click();
   await page.getByPlaceholder("/path/to/repo").fill(projectPath);
+  // More options starts folded and stays open once opened, so the edit below finds it open.
+  await page
+    .getByTestId("project-form-modal")
+    .getByRole("button", { name: /More options/ })
+    .click();
   await page.getByPlaceholder(BASE_BRANCH_PLACEHOLDER).fill("develop");
   await page.getByRole("button", { name: "Add", exact: true }).click();
   const row = projectRow(page, name);
