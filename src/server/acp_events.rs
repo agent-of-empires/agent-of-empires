@@ -936,6 +936,8 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
         boot_head_status(state, id, boot_head).await
     };
     let changed = {
+        // Orders the commit against every publish, so one projects it and drains its note.
+        let _publication = state.publication.write().await;
         let mut instances = state.instances.write().await;
         if lock_boot_seeds(&state.boot_seeds).remove(id).is_none() {
             return;
@@ -963,7 +965,13 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
         if let Some(prev) = commit_status_seed(inst, projected) {
             publish_boot_seed(&state.status_tx, inst, prev);
         }
-        inst.status != boot_row.status
+        let changed = inst.status != boot_row.status;
+        if changed {
+            state
+                .runtime
+                .note_boot_seed(id.to_owned(), boot_row.status, inst.status);
+        }
+        changed
     };
     if changed {
         state.note_row_mutation();
@@ -4486,6 +4494,49 @@ mod tests {
                 cues.on_change(&change, tokio::time::Instant::now());
                 assert_eq!(cues.next_due(), None, "{boot:?} {change:?}");
             }
+        }
+    }
+
+    /// A deferred seed published after the first snapshot runs no status hook,
+    /// and a live move afterwards still runs one, even back to the boot status.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deferred_seed_runs_no_status_hook() {
+        use crate::status_hooks::{take_recorded_launches, StatusHookConfig};
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        for reverted_first in [false, true] {
+            take_recorded_launches();
+            let (state, _) = deferred_seed_fixture(Status::Idle);
+            state.canonical_metadata.write().await.status_hooks.insert(
+                "acp-deferred-seed".into(),
+                StatusHookConfig {
+                    enabled: true,
+                    on_change: Some("notify".into()),
+                    ..Default::default()
+                },
+            );
+            state.runtime.publish(&state).await.unwrap();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            if reverted_first {
+                state.instances.write().await[0].status = Status::Idle;
+                state.runtime.publish(&state).await.unwrap();
+                state.instances.write().await[0].status = Status::Running;
+            } else {
+                state.runtime.publish(&state).await.unwrap();
+                state.instances.write().await[0].status = Status::Idle;
+            }
+            state.runtime.publish(&state).await.unwrap();
+            state.runtime.work.drain().await;
+            let launches: Vec<_> = take_recorded_launches()
+                .into_iter()
+                .map(|l| (l.context.old_status, l.context.new_status))
+                .collect();
+            let live = if reverted_first {
+                (Status::Idle, Status::Running)
+            } else {
+                (Status::Running, Status::Idle)
+            };
+            assert_eq!(launches, [live], "reverted_first={reverted_first}");
         }
     }
 
