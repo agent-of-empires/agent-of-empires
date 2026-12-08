@@ -229,9 +229,10 @@ pub fn checkpoint_through(
     session_id: &str,
     through: u64,
 ) -> Option<(AcpState, u64)> {
-    let stored = store
-        .load_checkpoint(session_id)
-        .filter(|stored| stored.last_seq <= through)?;
+    let stored = store.load_checkpoint(session_id).filter(|stored| {
+        stored.last_seq == through
+            || stored.last_seq < through && !store.pruned_past(session_id, stored.last_seq)
+    })?;
     parse_checkpoint(&stored).map(|state| (state, stored.last_seq))
 }
 
@@ -267,8 +268,11 @@ pub fn hydrate(
     };
     let (mut state, mut since) = restored.unwrap_or_else(|| (fresh(), 0));
     let mut page = store.replay_page(session_id, since, None);
-    if since > page.highest_seq {
-        tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head = page.highest_seq, "dropped a control checkpoint ahead of the log");
+    // Checked after the tail read, so a prune racing it is caught.
+    if since > page.highest_seq
+        || since > 0 && !page.events.is_empty() && store.pruned_past(session_id, since)
+    {
+        tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head = page.highest_seq, "dropped a control checkpoint the log no longer continues");
         store.delete_checkpoint(session_id);
         (state, since) = (fresh(), 0);
         page = store.replay_page(session_id, 0, None);
@@ -323,7 +327,7 @@ pub fn hydrate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::state::test_support::{prompt, stopped};
+    use crate::acp::state::test_support::{chunk, prompt, stopped};
     use crate::acp::state::{AcpSessionId, AgentName};
 
     fn seed() -> AcpState {
@@ -336,6 +340,90 @@ mod tests {
             serde_json::from_str(&state.to_checkpoint().unwrap()).unwrap();
         value["state"]["updated_at"] = serde_json::Value::Null;
         value
+    }
+
+    fn approval() -> Event {
+        Event::ApprovalRequested {
+            approval: crate::acp::approvals::Approval {
+                nonce: crate::acp::approvals::Nonce("n-1".into()),
+                tool_call: crate::acp::state::ToolCall {
+                    prompt: None,
+                    id: "tc-1".into(),
+                    name: "Edit".into(),
+                    kind: "edit".into(),
+                    args_preview: String::new(),
+                    started_at: crate::time::Timestamp::now(),
+                    diffs: Vec::new(),
+                    memory_recall: None,
+                    parent_tool_call_id: None,
+                },
+                destructive: false,
+                options: Vec::new(),
+                choice: false,
+                plan: None,
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        }
+    }
+
+    /// A checkpoint whose later events retention pruned must not be resumed:
+    /// it would keep state those events cleared.
+    #[test]
+    fn a_checkpoint_past_the_retention_cutoff_is_not_resumed() {
+        const CAP: usize = 20;
+        for cap in [0, CAP] {
+            let store = EventStore::temporary_for_test(cap).unwrap();
+            let claude = || AgentName("claude".into());
+            store.record("s-1", 1, &prompt("go")).unwrap();
+            store.record("s-1", 2, &approval()).unwrap();
+            hydrate(&store, "s-1", claude(), None, None);
+            assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
+            let resolved = Event::ApprovalResolved {
+                nonce: crate::acp::approvals::Nonce("n-1".into()),
+                decision: crate::acp::approvals::ApprovalDecision::Allow,
+            };
+            store.record("s-1", 3, &resolved).unwrap();
+            let head = 3 + CAP as u64 + 5;
+            for seq in 4..=head {
+                store.record("s-1", seq, &chunk("x")).unwrap();
+            }
+            let mut retained = seed();
+            for (seq, event) in store.replay_from("s-1", 0) {
+                let _ = retained.apply_event(seq, event);
+            }
+            assert_ne!(retained.sidebar_status(), Status::Waiting, "cap {cap}");
+
+            let (mut projected, since) =
+                checkpoint_through(&store, "s-1", head).unwrap_or_else(|| (seed(), 0));
+            for (seq, event) in store.replay_through("s-1", since, head) {
+                let _ = projected.apply_event(seq, event);
+            }
+            assert_eq!(
+                comparable(&projected),
+                comparable(&retained),
+                "cap {cap}: projection"
+            );
+
+            let before = store.rows_read();
+            let (state, last_seq, _) = hydrate(&store, "s-1", claude(), None, None);
+            let rows = store.rows_read() - before;
+            assert_eq!(last_seq, head, "cap {cap}");
+            assert_eq!(
+                comparable(&state),
+                comparable(&retained),
+                "cap {cap}: hydrate"
+            );
+            if cap == 0 {
+                assert_eq!(rows, head - 2, "only the tail is read");
+            } else {
+                assert_eq!(
+                    store.load_checkpoint("s-1").unwrap().last_seq,
+                    head,
+                    "rewritten at the head"
+                );
+            }
+        }
     }
 
     #[test]
@@ -481,30 +569,8 @@ mod tests {
         assert!(state.turn_active, "the live fold reached the reader");
 
         // A repeated seq is a publish retry and must not double-apply.
-        let approval = Event::ApprovalRequested {
-            approval: crate::acp::approvals::Approval {
-                nonce: crate::acp::approvals::Nonce("n-1".into()),
-                tool_call: crate::acp::state::ToolCall {
-                    prompt: None,
-                    id: "tc-1".into(),
-                    name: "Edit".into(),
-                    kind: "edit".into(),
-                    args_preview: String::new(),
-                    started_at: crate::time::Timestamp::now(),
-                    diffs: Vec::new(),
-                    memory_recall: None,
-                    parent_tool_call_id: None,
-                },
-                destructive: false,
-                options: Vec::new(),
-                choice: false,
-                plan: None,
-                requested_at: crate::time::Timestamp::now(),
-                resolved: None,
-            },
-        };
-        cache.apply_if_cached("s-1", 2, &approval);
-        cache.apply_if_cached("s-1", 2, &approval);
+        cache.apply_if_cached("s-1", 2, &approval());
+        cache.apply_if_cached("s-1", 2, &approval());
         cache.apply_if_cached("s-1", 3, &stopped("end_turn"));
         let state = cache.get_or_hydrate("s-1", || {
             hydrate_count();

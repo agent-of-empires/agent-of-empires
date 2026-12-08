@@ -1,7 +1,7 @@
 //! Persisted control-fold checkpoints, so a cold fold replays only the tail of
 //! the log. A checkpoint summarizes the log through `last_seq`; retention may
-//! prune those events without invalidating it, and deleting the session's log
-//! deletes it.
+//! prune those events, but once it prunes past `last_seq` the tail no longer
+//! continues the checkpoint. Deleting the session's log deletes it.
 
 use std::collections::HashMap;
 
@@ -137,6 +137,18 @@ impl EventStore {
                 false
             }
         }
+    }
+
+    /// Whether retention may have pruned events after `seq`, so a checkpoint
+    /// there no longer continues into the stored tail.
+    pub fn pruned_past(&self, session_id: &str, seq: u64) -> bool {
+        crate::events::pruned_past(
+            &self.reader(),
+            &self.schema,
+            session_id,
+            seq,
+            super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+        )
     }
 
     pub fn delete_checkpoint(&self, session_id: &str) {

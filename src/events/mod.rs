@@ -353,6 +353,38 @@ pub fn prune_retention(
     }
 }
 
+/// Whether no unpinned row at or below `seq` survives. Retention deletes every
+/// unpinned row up to its cutoff, so a surviving one proves no prune passed `seq`.
+pub fn pruned_past(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    seq: u64,
+    pinned_prefixes: &[&str],
+) -> bool {
+    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
+    let sql = format!(
+        "SELECT 1 FROM {} WHERE session_id = ? AND seq <= ? {clauses}
+         ORDER BY seq DESC LIMIT 1",
+        schema.events_table()
+    );
+    let mut values = vec![
+        Value::Text(topic.to_owned()),
+        Value::Integer(i64::try_from(seq).unwrap_or(i64::MAX)),
+    ];
+    values.extend(patterns.into_iter().map(Value::Text));
+    match conn
+        .query_row(&sql, params_from_iter(values), |_| Ok(()))
+        .optional()
+    {
+        Ok(found) => found.is_none(),
+        Err(e) => {
+            warn!(target: "events", "check pruning of {topic}: {e}");
+            true
+        }
+    }
+}
+
 /// `try_scan` that logs a failure and returns no rows.
 pub fn scan(
     conn: &Connection,
