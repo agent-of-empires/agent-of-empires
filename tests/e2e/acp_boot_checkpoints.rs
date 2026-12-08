@@ -72,7 +72,7 @@ fn session_count(port: u16) -> Result<usize, String> {
 #[test]
 #[parallel]
 fn a_second_boot_seeds_from_checkpoints_without_replaying_logs() {
-    let mut h = TuiTestHarness::new("acp_boot_checkpoints");
+    let mut h = TuiTestHarness::new_in_tmp("acp_boot_checkpoints");
     h.stop_daemon_on_drop();
     h.set_env("AOE_LOG_LEVEL", "debug");
     let mut rows: Vec<Instance> = (0..SESSIONS)
