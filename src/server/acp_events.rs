@@ -127,6 +127,37 @@ fn log_frame(frame: &crate::acp::protocol::AcpBroadcastFrame) {
     }
 }
 
+/// Seed deferred sessions whose logs moved, then replay turn ends the dropped
+/// frames carried.
+async fn recover_after_lag(state: &AppState, skipped: u64) {
+    tracing::warn!(
+        target: "acp.event_listener",
+        skipped,
+        "broadcast lagged; status and acp_session_id may briefly desync"
+    );
+    for id in deferred_sessions_past_boot(state).await {
+        seed_boot_status(state, &id).await;
+    }
+    let recovered = recover_structured_unread_after_lag(
+        &state.instances,
+        &state.session_service,
+        &state.instance_locks,
+        state.file_watch.clone(),
+        &state.status_tx,
+        &state.retry_starting,
+        &state.boot_seeds,
+    )
+    .await;
+    if recovered > 0 {
+        tracing::info!(
+            target: "acp.event_listener",
+            skipped,
+            recovered,
+            "replayed turn-end unread marks missed by the lagged frames"
+        );
+    }
+}
+
 pub(super) async fn acp_event_listener(state: Arc<AppState>) {
     let mut rx = state.acp_events_tx.subscribe();
     loop {
@@ -139,32 +170,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             Ok(f) => f,
             // Unread is edge-triggered; replay missed durable turn ends.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(
-                    target: "acp.event_listener",
-                    skipped,
-                    "broadcast lagged; status and acp_session_id may briefly desync"
-                );
-                for id in deferred_sessions_past_boot(&state).await {
-                    seed_boot_status(&state, &id).await;
-                }
-                let recovered = recover_structured_unread_after_lag(
-                    &state.instances,
-                    &state.session_service,
-                    &state.instance_locks,
-                    state.file_watch.clone(),
-                    &state.status_tx,
-                    &state.retry_starting,
-                    &state.boot_seeds,
-                )
-                .await;
-                if recovered > 0 {
-                    tracing::info!(
-                        target: "acp.event_listener",
-                        skipped,
-                        recovered,
-                        "replayed turn-end unread marks missed by the lagged frames"
-                    );
-                }
+                recover_after_lag(&state, skipped).await;
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -4555,7 +4561,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn lag_recovery_leaves_quiet_deferred_sessions_to_the_seed_task() {
-        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        use crate::acp::state::test_support::{prompt, stopped};
         let temp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
         crate::session::set_unread_enabled(true);
@@ -4581,18 +4587,18 @@ mod tests {
         }
         seed_acp_statuses(state.clone()).await.abort();
         let (active, quiet) = ids.split_first().unwrap();
-        let frame = publish_live(&state, active, 21, stopped("end_turn"));
-        let listener = tokio::spawn(acp_event_listener(state.clone()));
-        await_subscribed(&state).await;
-        state.acp_events_tx.send(frame).unwrap();
-        // Overflow the channel so the Stopped frame is dropped.
-        for seq in 1..=8 {
-            let frame = publish_live(&state, "other", seq, chunk("..."));
-            state.acp_events_tx.send(frame).unwrap();
-        }
-        let row = await_row(&state, active, |i| i.unread, "the turn end marks unread").await;
-        listener.abort();
-        let _ = listener.await;
+        // A Stopped whose frame the lag dropped.
+        publish_live(&state, active, 21, stopped("end_turn"));
+        recover_after_lag(&state, 1).await;
+        let row = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == *active)
+            .cloned()
+            .unwrap();
+        assert!(row.unread, "the turn end marks unread");
         assert_eq!(row.status, Status::Idle);
         let pending = lock_boot_seeds(&state.boot_seeds).clone();
         for id in quiet {
