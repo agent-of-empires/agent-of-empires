@@ -470,9 +470,17 @@ async fn sweep_criterion(
             continue;
         }
         // The item or its preset started needing the user between admission and
-        // the create. The attempt stays spent; the note says what it needs now.
+        // the create. The attempt stays spent, so record the reason with it: the
+        // next full pass has no candidate for this item left and would prune the
+        // note away.
         if code == "eligibility_changed" {
-            skips.push((item.id.clone(), format!("{SKIPPED}{reason}")));
+            let note = format!("{SKIPPED}{reason}");
+            skips.push((item.id.clone(), note.clone()));
+            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            run(host, move |conn, profile| {
+                suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
+            })
+            .await;
             continue;
         }
         // The Project was relinked between admission and the create, so nothing

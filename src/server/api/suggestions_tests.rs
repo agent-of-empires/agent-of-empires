@@ -2269,6 +2269,46 @@ async fn a_degraded_sweep_keeps_the_notes_a_healthy_pass_wrote() {
     assert_eq!(notes(), 0, "a complete pass replaces them with its own");
 }
 
+/// An attempt that stays spent after the item started needing the user records
+/// its reason with the ledger row. The sweep has no candidate for the item on
+/// the next full pass, so its skip note is pruned: without the recorded reason
+/// the item would stay a suggestion with no explanation.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_spent_attempt_keeps_its_reason_through_a_second_full_sweep() {
+    use crate::plugin::suggestions as store;
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let note =
+        "Not auto started: its preset runs the agent in YOLO mode, which needs your approval";
+    f.host.with_suggestions_db(|conn, profile| {
+        store::claim_auto(conn, profile, PROVIDER, "a").unwrap();
+        store::fail_auto(conn, profile, PROVIDER, "a", note).unwrap();
+    });
+
+    f.call(
+        Method::PUT,
+        "/api/suggestions/auto-start",
+        json!({
+            "provider_id": PROVIDER,
+            "criterion": "assigned",
+            "enabled": true,
+            "cap": 3,
+            "in_flight": 3,
+        }),
+    )
+    .await;
+    for pass in 1..=2 {
+        super::suggestions::sweep_auto_start(&f.state).await;
+        let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+        assert_eq!(
+            items_by_id(&snapshot)["a"]["auto_note"],
+            note,
+            "pass {pass}"
+        );
+    }
+}
+
 /// The sweep prunes attribution against the Session inventory, and a reload
 /// merges that inventory before it publishes the health that clears it. A
 /// sweep must wait for the reload rather than take a Session that merge is
