@@ -82,7 +82,7 @@ describe("highlightsFreeTextOption", () => {
     expect(highlightsFreeTextOption(rows, CLAUDE, wrapped)).toBe(match);
   });
 
-  // Only a row with a border at both ends is boxed; anything else is matched as drawn.
+  // A box is a run of two or more rows bordered at both ends, or one meeting a frame edge; any other row is matched as drawn.
   it.each([
     { case: "a border marker on an unboxed row", rows: ["  1. Yes", "│ 2. Type something"], match: true },
     {
@@ -102,6 +102,28 @@ describe("highlightsFreeTextOption", () => {
     },
   ])("$case", ({ rows, match }) => {
     expect(highlightsFreeTextOption(rows, { selected: "│", labels: ["Type something"] })).toBe(match);
+  });
+
+  // A `│` marker and a label ending in `│` on one row read like a box's two borders.
+  it.each([
+    { case: "on a lone row, matched as drawn", rows: ["  1. Yes", "│ 2. Enter name│"], match: true },
+    {
+      case: "inside a box, with its borders removed",
+      rows: ["│ Your name?            │", "│   1. Yes              │", "│ │ 2. Enter name│      │"],
+      match: true,
+    },
+    {
+      case: "on a lone row inside a frame, with its borders removed",
+      rows: ["╭──────────────────────╮", "│ │ 2. Enter name│      │", "╰──────────────────────╯"],
+      match: true,
+    },
+    {
+      case: "a box's left border is never the highlight",
+      rows: ["│ Your name?            │", "│   1. Yes              │", "│   2. Enter name│      │"],
+      match: false,
+    },
+  ])("a border marker and a label ending in │ $case", ({ rows, match }) => {
+    expect(highlightsFreeTextOption(rows, { selected: "│", labels: ["Enter name│"] })).toBe(match);
   });
 
   it("keeps a label's trailing │ on an unboxed row", () => {
