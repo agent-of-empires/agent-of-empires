@@ -38,7 +38,7 @@ pub(crate) use teardown::{RetirementResources, RetirementTarget};
 pub(crate) use agents::{
     apply_agent_command_override, command_override_for_spawn, Classified, SessionAgent,
 };
-pub(crate) use launch::{host_spawn_environment, with_durable_launch};
+pub(crate) use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
 pub use sink::{BroadcastSink, ChannelSink, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
