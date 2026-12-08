@@ -495,7 +495,7 @@ impl Instance {
                 at: Timestamp::now(),
             });
             row.status = Status::Starting;
-            row.idle_entered_at = None;
+            row.set_idle_entry(None);
             let pending = row.terminal_handoff.as_mut().expect("validated handoff");
             pending.generation = generation;
             pending.launch_started = true;

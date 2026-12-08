@@ -122,6 +122,7 @@ pub(crate) fn instance() -> Value {
         "created_at": when,
         "last_accessed_at": when,
         "idle_entered_at": when,
+        "last_idle_at": when,
         "launch_executable": "/bin/claude",
         "archived_at": when,
         "ignored_at": when,

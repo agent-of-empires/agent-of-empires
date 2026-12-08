@@ -511,6 +511,7 @@
       "import_pending": "boolean",
       "last_accessed_at": "string",
       "last_auto_title": "string",
+      "last_idle_at": "string",
       "launch_executable": "string",
       "lifecycle_generation": "number",
       "lifecycle_reservation": {
