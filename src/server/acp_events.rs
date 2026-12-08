@@ -729,10 +729,10 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
 /// until its next live event (#1103).
 ///
 /// A session whose control checkpoint is at its log head seeds from it without
-/// folding. One a short tail behind folds before this returns, from the whole
-/// log if the checkpoint proves unusable. The rest are left in
-/// [`AppState::boot_seeds`] and seeded by the returned task, or earlier by
-/// [`seed_boot_status`].
+/// folding. One a short tail behind, or a busy row whose runner may reattach,
+/// folds before this returns, from the whole log if the checkpoint proves
+/// unusable. The rest are left in [`AppState::boot_seeds`] and seeded by the
+/// returned task, or earlier by [`seed_boot_status`].
 pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
     use crate::acp::state::FOLD_VERSION;
@@ -763,6 +763,14 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
             {
                 folded_sidebar_status(&state.session_service, &id).await
             }
+            // A busy row's runner may reattach and stream into a cold fold.
+            _ if matches!(
+                boot_row.status,
+                Status::Running | Status::Waiting | Status::Error
+            ) =>
+            {
+                folded_sidebar_status(&state.session_service, &id).await
+            }
             _ => {
                 deferred.push((id, boot_row));
                 continue;
@@ -778,7 +786,7 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
     }
     // No worker runs yet, so these heads are the logs this daemon did not see.
     let store = Arc::clone(&state.acp_event_store);
-    let mut deferred = tokio::task::spawn_blocking(move || {
+    let deferred = tokio::task::spawn_blocking(move || {
         deferred
             .into_iter()
             .map(|(id, row)| {
@@ -790,13 +798,6 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
     })
     .await
     .unwrap_or_default();
-    // Rows that were busy fold first: they are the likeliest to be wrong.
-    deferred.sort_by_key(|(_, seed)| {
-        !matches!(
-            seed.row.status,
-            Status::Running | Status::Waiting | Status::Error
-        )
-    });
     let ids = {
         let mut seeds = lock_boot_seeds(&state.boot_seeds);
         deferred
@@ -4205,6 +4206,52 @@ mod tests {
         assert_eq!(rows_read, [0, 0]);
     }
 
+    /// A busy row's runner may reattach and stream at once, so boot folds it
+    /// before returning; a quiet row with no checkpoint is left to the seed task.
+    #[tokio::test]
+    async fn boot_folds_busy_rows_inline_and_defers_quiet_ones() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let statuses = [
+            Status::Running,
+            Status::Waiting,
+            Status::Error,
+            Status::Idle,
+            Status::Stopped,
+        ];
+        let instances = statuses
+            .iter()
+            .map(|status| {
+                let mut inst = stopped_structured_instance();
+                inst.status = *status;
+                inst
+            })
+            .collect();
+        let state = test_support::build_test_app_state(instances);
+        let ids: Vec<String> = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        for id in &ids {
+            let store = &state.acp_event_store;
+            store.record(id, 1, &prompt("go")).unwrap();
+            store.record(id, 2, &stopped("end_turn")).unwrap();
+        }
+        seed_acp_statuses(state.clone()).await.abort();
+        for (status, id) in statuses.iter().zip(&ids) {
+            let busy = matches!(status, Status::Running | Status::Waiting | Status::Error);
+            assert_eq!(state.acp_control_cache.is_hydrated(id), busy, "{status:?}");
+            assert_eq!(
+                boot_seed_head(&state.boot_seeds, id),
+                (!busy).then_some(2),
+                "{status:?}"
+            );
+        }
+        assert_eq!(state.instances.read().await[0].status, Status::Idle);
+    }
+
     #[tokio::test]
     async fn a_deferred_boot_fold_leaves_a_checkpoint_for_the_next_boot() {
         use crate::acp::state::test_support::{prompt, stopped};
@@ -4274,23 +4321,6 @@ mod tests {
         }
     }
 
-    /// A reattached in-flight turn reseeds from the current fold after the boot
-    /// seed, which then cannot put back the boot head's Idle.
-    #[tokio::test]
-    async fn an_in_flight_reattach_seeds_the_boot_status_first() {
-        use crate::acp::state::test_support::{prompt, stopped};
-        let (state, id) = deferred_seed_fixture(Status::Running);
-        state
-            .acp_event_store
-            .record(&id, 2, &stopped("end_turn"))
-            .unwrap();
-        seed_acp_statuses(state.clone()).await.abort();
-        publish_live(&state, &id, 3, prompt("again"));
-        crate::server::acp_reconciler::seed_in_flight_status(&state, &id).await;
-        seed_deferred_statuses(state.clone(), vec![id]).await;
-        assert_eq!(state.instances.read().await[0].status, Status::Running);
-    }
-
     /// Record an event and fold it as the sink does, returning the frame it
     /// would broadcast.
     fn publish_live(state: &AppState, id: &str, seq: u64, event: Event) -> AcpBroadcastFrame {
@@ -4335,7 +4365,6 @@ mod tests {
         crate::session::set_unread_enabled(true);
         for (boot_status, first) in [
             (Status::Idle, First::Task),
-            (Status::Running, First::Task),
             (Status::Idle, First::Frame),
             (Status::Idle, First::Lag),
         ] {
@@ -4378,16 +4407,11 @@ mod tests {
         }
     }
 
-    /// A row still Running from the old daemon whose log ended the turn is
-    /// corrected even after live frames without a status advance the log.
+    /// A quiet row whose log left a turn open is lifted even after live frames
+    /// without a status advance the log.
     #[tokio::test]
-    async fn a_deferred_seed_corrects_a_busy_row_whose_log_ended_the_turn() {
-        use crate::acp::state::test_support::stopped;
-        let (state, id) = deferred_seed_fixture(Status::Running);
-        state
-            .acp_event_store
-            .record(&id, 2, &stopped("end_turn"))
-            .unwrap();
+    async fn a_deferred_seed_lifts_a_quiet_row_whose_log_left_a_turn_open() {
+        let (state, id) = deferred_seed_fixture(Status::Idle);
         let task = seed_acp_statuses(state.clone()).await;
         let capabilities = Event::PromptCapabilities {
             image: false,
@@ -4397,28 +4421,18 @@ mod tests {
             steering: false,
         };
         assert!(status_policy(&capabilities).is_none());
-        publish_live(&state, &id, 3, capabilities);
+        publish_live(&state, &id, 2, capabilities);
         task.await.unwrap();
-        assert_eq!(state.instances.read().await[0].status, Status::Idle);
+        assert_eq!(state.instances.read().await[0].status, Status::Running);
     }
 
     /// A deferred seed corrects a status persisted before the restart. The
     /// dashboard sees it, but no notifier treats it as a live move.
     #[tokio::test]
     async fn a_deferred_seed_reaches_the_dashboard_but_notifies_nothing() {
-        use crate::acp::state::test_support::stopped;
-        // (boot status, the log ends the turn, seeded status)
-        for (boot, ended, want) in [
-            (Status::Running, true, Status::Idle),
-            (Status::Stopped, false, Status::Running),
-        ] {
-            let (state, id) = deferred_seed_fixture(boot);
-            if ended {
-                state
-                    .acp_event_store
-                    .record(&id, 2, &stopped("end_turn"))
-                    .unwrap();
-            }
+        let want = Status::Running;
+        for boot in [Status::Idle, Status::Stopped] {
+            let (state, _) = deferred_seed_fixture(boot);
             let mut rx = state.status_tx.subscribe();
             seed_acp_statuses(state.clone()).await.await.unwrap();
             assert_eq!(state.instances.read().await[0].status, want, "{boot:?}");
