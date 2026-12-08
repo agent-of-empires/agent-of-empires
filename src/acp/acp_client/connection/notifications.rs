@@ -20,6 +20,7 @@ use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
 use crate::acp::acp_client::lifecycle::{
     forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
+use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{record_rate_limit_report, AgentTurnText};
 use crate::acp::acp_client::session_identity::SessionIngress;
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -107,6 +108,8 @@ pub(super) struct Shared {
     /// The agent closed the transport, as opposed to any other connection error.
     pub(super) transport_closed: AtomicBool,
     claude_home: Option<std::path::PathBuf>,
+    /// Marked assigned right before each `AcpSessionAssigned`.
+    pub(super) pre_assignment: Arc<PreAssignment>,
 }
 
 impl Shared {
@@ -121,6 +124,7 @@ impl Shared {
         sandbox: Option<&SessionSandbox>,
         ingress: Arc<SessionIngress>,
         claude_home: Option<std::path::PathBuf>,
+        pre_assignment: Arc<PreAssignment>,
     ) -> Self {
         // A sandboxed session's sub-agent transcripts live in the container.
         let bg_transcript_source = match sandbox {
@@ -167,6 +171,7 @@ impl Shared {
             aoe: AoeIngress::default(),
             transport_closed: AtomicBool::new(false),
             claude_home,
+            pre_assignment,
         }
     }
 
@@ -273,6 +278,7 @@ impl Shared {
     ) -> Result<(), agent_client_protocol::Error> {
         let _guard = self.ingress.fence.lock().await;
         let replay = self.ingress.finish(Some(id.clone()))?;
+        self.pre_assignment.mark_assigned();
         self.emit(Event::AcpSessionAssigned {
             acp_session_id: id.0.to_string(),
         })
@@ -705,6 +711,7 @@ mod tests {
             None,
             Arc::new(SessionIngress::new(Some(SessionId::from("native")))),
             None,
+            Arc::new(PreAssignment::new(false)),
         );
         (shared, event_rx)
     }
