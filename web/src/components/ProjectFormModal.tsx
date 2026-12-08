@@ -66,6 +66,9 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   const [accessOverride, setAccessOverride] = useState<McpAccessChoice>(initialAccess);
   const [pluginDraft, setPluginDraft] = useState<PluginSettingsDraft>({});
   const [moreOpen, setMoreOpen] = useState(() => safeGetItem(MORE_OPTIONS_KEY) === "open");
+  // Base branch takes focus only in a form that opens with More options already open: opening it here leaves
+  // focus on the disclosure, so a second Space closes it again.
+  const [focusBase, setFocusBase] = useState(moreOpen);
   const [globals, setGlobals] = useState<GlobalDefaults>({});
 
   useEffect(() => {
@@ -88,6 +91,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   const toggleMore = () => {
     const next = !moreOpen;
     setMoreOpen(next);
+    setFocusBase(false);
     safeSetItem(MORE_OPTIONS_KEY, next ? "open" : "closed");
   };
 
@@ -278,11 +282,12 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
             aria-expanded={moreOpen}
             aria-controls={MORE_OPTIONS_ID}
             onClick={toggleMore}
-            className={
+            // At least 44px on a phone in both states (DESIGN.md).
+            className={`flex w-full min-h-8 max-md:min-h-11 items-center gap-3 text-left cursor-pointer ${
               moreOpen
-                ? "flex w-full items-center justify-between gap-3 text-left cursor-pointer"
-                : "flex w-full items-center gap-3 rounded-md border border-surface-700/40 px-3 py-2 text-left cursor-pointer hover:border-surface-600"
-            }
+                ? "justify-between"
+                : "rounded-md border border-surface-700/40 px-3 py-2 hover:border-surface-600"
+            }`}
           >
             {moreOpen ? (
               <span id={MORE_OPTIONS_HEADING_ID} className="text-sm font-semibold text-text-primary">
@@ -314,7 +319,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
                 <label className={labelClass}>Base branch</label>
                 <input
                   type="text"
-                  autoFocus={isEdit && hasFinePointer()}
+                  autoFocus={isEdit && focusBase && hasFinePointer()}
                   value={baseBranch}
                   onChange={(e) => setBaseBranch(e.target.value)}
                   placeholder="Global default, then the repo's"

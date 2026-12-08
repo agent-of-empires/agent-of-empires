@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProjectFormModal } from "../ProjectFormModal";
 import type * as Api from "../../lib/api";
 import type { ProjectInfo } from "../../lib/types";
@@ -105,6 +105,18 @@ describe("ProjectFormModal", () => {
     expect(inherited("Start in container")).toBe("Global default (off)");
     expect(inherited("Smart rename")).toBe("Global default (on)");
     expect(fetchSettings).toHaveBeenCalledWith("alpha");
+  });
+
+  it("keeps the defaults' labels plain when the profile's settings fail to load", async () => {
+    vi.mocked(fetchSettings).mockRejectedValue(new Error("offline"));
+    render(<Form />);
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("alpha"));
+    await act(async () => {});
+    expect(
+      ["Worktree", "Start in container", "Smart rename"].map(
+        (label) => (screen.getByText(label).nextElementSibling as HTMLSelectElement).options[0]!.textContent,
+      ),
+    ).toEqual(["Global default", "Global default", "Global default"]);
   });
 
   it("shows an existing project's fixed scope in the footer", () => {

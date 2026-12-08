@@ -1,5 +1,6 @@
 import { test, expect } from "./helpers/mockedTest";
 import { Page } from "@playwright/test";
+import { openMobileSidebar } from "./helpers/sidebar";
 
 // Mocked coverage for the active-project group header's "Project settings"
 // action: an active project (one with live sessions) previously had no path
@@ -143,5 +144,56 @@ test.describe("Sidebar active-project settings (#4036)", () => {
     await expect(page.getByTestId("scratch-overrides-modal")).toBeVisible();
     await expect(page.getByText("Scratch session settings")).toBeVisible();
     await expect(page.getByTestId("project-form-modal")).toHaveCount(0);
+  });
+  test("editing keeps focus on More options as it opens and closes, and focuses Base branch when it was left open", async ({
+    page,
+  }) => {
+    await mockApis(
+      page,
+      [{ id: "s-1", title: "Mongols", project_path: "/tmp/repo-a" }],
+      [{ name: "repo-a", path: "/tmp/repo-a", scope: "global", pinned: false, default_base_branch: "develop" }],
+    );
+    await page.goto("/");
+    const header = page.locator("[data-testid='sidebar-group-header']").filter({ hasText: "repo-a" });
+    const modal = page.getByTestId("project-form-modal");
+    const openEditor = async () => {
+      await header.click({ button: "right" });
+      await page.locator("[data-testid='sidebar-group-context-menu-settings']").click();
+      await expect(modal).toBeVisible();
+    };
+    await openEditor();
+    const disclosure = modal.getByRole("button", { name: /More options/ });
+    await expect(disclosure).toBeFocused();
+
+    await page.keyboard.press("Space");
+    await expect(disclosure, "opened by Space").toHaveAttribute("aria-expanded", "true");
+    await expect(disclosure, "still focused once open").toBeFocused();
+    await page.keyboard.press("Space");
+    await expect(disclosure, "so a second Space closes it").toHaveAttribute("aria-expanded", "false");
+
+    await page.keyboard.press("Space");
+    await modal.getByRole("button", { name: "Cancel" }).click();
+    await expect(modal).toHaveCount(0);
+    await openEditor();
+    await expect(modal.getByPlaceholder("Global default, then the repo's"), "left open last time").toBeFocused();
+  });
+
+  test("More options is a 44px tap target on a phone, folded and opened", async ({ page }) => {
+    // The sidebar offers Add project only while its Projects section lists a Project with no Sessions.
+    await mockApis(
+      page,
+      [{ id: "s-1", title: "Mongols", project_path: "/tmp/repo-a" }],
+      [{ name: "saved-repo", path: "/work/saved-repo", scope: "global", pinned: false }],
+    );
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto("/");
+    await openMobileSidebar(page);
+    await page.getByTestId("sidebar-projects-add").click();
+    const disclosure = page.getByTestId("project-form-modal").getByRole("button", { name: /More options/ });
+    await expect(disclosure).toBeVisible();
+    expect((await disclosure.boundingBox())?.height, "folded").toBeGreaterThanOrEqual(44);
+    await disclosure.click();
+    await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    expect((await disclosure.boundingBox())?.height, "opened").toBeGreaterThanOrEqual(44);
   });
 });
