@@ -1140,6 +1140,30 @@ describe("SessionWizard unknown create outcome", () => {
     expect(sent.idempotency_key).not.toBe(key);
   });
 
+  it("Allow and launch on an adopted create's hooks refusal resends that create, not the open form", async () => {
+    await launchInBackgroundAndClose();
+    renderWizard({ path: "/tmp/other", tool: "claude" });
+    await waitFor(() => expect(screen.getByText(/may still be created/)).toBeTruthy());
+    const adopted = payload(0);
+    createSession.mockResolvedValue({
+      ok: false,
+      error: "not approved",
+      failure: { code: "agent_hooks_not_approved", stage: "starting", message: "not approved", reference: null },
+    });
+    await launch();
+    const allow = await screen.findByTestId("create-failure-allow_hooks");
+    const before = createSession.mock.calls.length;
+    createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
+    approveAgentHooks.mockResolvedValueOnce(null);
+    fireEvent.click(allow);
+    await waitFor(() => expect(createSession.mock.calls.length).toBe(before + 1));
+    const { idempotency_key, ...resent } = payload(before);
+    // The first send of a resend names no earlier Daemon run.
+    const { idempotency_key: adoptedKey, retry_origin: _, ...original } = adopted;
+    expect(resent).toEqual(original);
+    expect(idempotency_key).not.toBe(adoptedKey);
+  });
+
   it("an adopted create refused in the background toasts plainly, since there is no form to reopen", async () => {
     await launchInBackgroundAndClose();
     const action = vi.fn();
