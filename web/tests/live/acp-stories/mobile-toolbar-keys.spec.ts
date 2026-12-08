@@ -180,11 +180,13 @@ while True:
     await expect(ctrl).toHaveAttribute("aria-pressed", "false");
   });
 
-  await test.step("compose Send pastes through tmux into the pane", async () => {
+  await test.step("compose Send pastes through tmux into the pane and submits it", async () => {
     await page.getByRole("button", { name: "Compose", exact: true }).click();
     await page.getByRole("textbox", { name: "Message" }).fill("aoe-compose-marker");
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(page.locator("[data-live-content]").first()).toContainText("aoe-compose-marker", { timeout: 10_000 });
+    // The server awaits the paste and its Enter before reading the barrier from the same socket.
+    expect(await received()).toEqual(Buffer.from("aoe-compose-marker\r"));
   });
 
   await test.step("dragging the joystick up sends Arrow up", async () => {
