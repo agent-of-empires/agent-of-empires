@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ForwardScrollbar } from "./ForwardScrollbar";
+import { NotchPacer } from "./pacing";
 
 const PAGE = 39;
 
@@ -86,6 +87,27 @@ describe("ForwardScrollbar", () => {
     rerender(bar(false));
     act(() => vi.advanceTimersByTime(80 * 5));
     expect(scrollNotches).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops the notches a page queued in the real pacer once disabled, where an enabled bar sends them all", () => {
+    const sent = { enabled: 0, disabled: 0 };
+    const bars = (["enabled", "disabled"] as const).map((name) => {
+      const pacer = new NotchPacer();
+      const bar = (disabled: boolean) => (
+        <ForwardScrollbar
+          disabled={disabled}
+          pageNotches={() => PAGE}
+          scrollNotches={(n) => pacer.enqueue(n, (_up, count) => (sent[name] += count))}
+          cancelScroll={() => pacer.cancel()}
+        />
+      );
+      return { name, bar, ...render(bar(false)) };
+    });
+    for (const button of screen.getAllByLabelText("Page up")) fireEvent.click(button);
+    expect(sent, "a first burst each, the rest queued").toEqual({ enabled: 6, disabled: 6 });
+    bars[1]!.rerender(bars[1]!.bar(true));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(sent).toEqual({ enabled: PAGE, disabled: 6 });
   });
 
   it("ends a drag once disabled", () => {
