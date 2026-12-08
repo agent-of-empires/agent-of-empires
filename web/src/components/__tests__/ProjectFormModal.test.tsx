@@ -14,6 +14,7 @@ vi.mock("../../lib/api", async (importOriginal) => ({
   getSettingsSchema: vi.fn(),
   fetchMachineSettings: vi.fn(),
   resolvePluginOptions: vi.fn(),
+  fetchMcpToggles: vi.fn(),
 }));
 
 function Form({ saved = async () => {} }: { saved?: () => Promise<void> }) {
@@ -32,6 +33,7 @@ function Form({ saved = async () => {} }: { saved?: () => Promise<void> }) {
 import {
   createProject,
   fetchMachineSettings,
+  fetchMcpToggles,
   getSettingsSchema,
   resolvePluginOptions,
   updateProject,
@@ -49,6 +51,7 @@ beforeEach(() => {
   mockSchema.mockResolvedValue([]);
   mockSettings.mockResolvedValue(null);
   mockResolve.mockResolvedValue([]);
+  vi.mocked(fetchMcpToggles).mockResolvedValue({ rows: [], plugins: [] });
 });
 
 afterEach(() => {
@@ -58,6 +61,16 @@ afterEach(() => {
 });
 
 describe("ProjectFormModal", () => {
+  it("toggles MCP servers for an existing project only", async () => {
+    render(<Form />);
+    expect(await screen.findByTestId("mcp-toggles-project")).toBeTruthy();
+    expect(fetchMcpToggles).toHaveBeenCalledWith({ project: "/repo/extra", profile: "alpha" });
+    cleanup();
+
+    render(<ProjectFormModal profile="alpha" onClose={() => {}} onSaved={() => {}} />);
+    expect(screen.queryByTestId("mcp-toggles-project")).toBeNull();
+  });
+
   it("keeps the edited value and form open when persistence fails", async () => {
     vi.mocked(updateProject).mockResolvedValue({ ok: false, error: "Registry is read-only" });
     render(<Form />);

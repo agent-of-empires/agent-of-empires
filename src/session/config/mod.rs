@@ -849,7 +849,7 @@ pub struct AppStateConfig {
     /// first-run interactive tour. Stored server-side (rather than in
     /// per-browser localStorage) so a new browser or device does not
     /// re-show the tour. Distinct from `has_seen_welcome`, which gates
-    /// the native TUI intro.
+    /// the native TUI welcome.
     #[serde(default)]
     pub has_seen_web_tour: bool,
 
@@ -898,10 +898,8 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_split_terminal: Option<bool>,
 
-    /// True once the user has answered the telemetry opt-in prompt (in any
-    /// surface, either by enabling or declining). Gates the one-time
-    /// standalone consent popup shown to users who completed the walkthrough
-    /// before telemetry existed, so it appears once and never again.
+    /// True once the user has answered the telemetry opt-in on any surface, either
+    /// way. Gates the usage-counts line on Home.
     #[serde(default)]
     pub has_responded_to_telemetry: bool,
 
@@ -1802,10 +1800,9 @@ pub struct SessionConfig {
     pub live_send_leader: String,
 
     /// How the TUI activates an existing terminal-mode session when you press
-    /// Enter or double-click its row. `Tmux` (default) opens the tmux attach
-    /// view. `LiveSend` enters live-send mode, so the home list stays visible
-    /// and keystrokes go to the agent. Terminal/Tool views and acp sessions
-    /// ignore this setting.
+    /// Enter or double-click its row; Tab does the other. `LiveSend` (default)
+    /// keeps the home list visible and sends keystrokes to the agent. `Tmux`
+    /// opens the tmux attach view. Acp sessions ignore this setting.
     #[serde(default)]
     #[setting(
         label = "Open a Session with",
@@ -2226,14 +2223,11 @@ impl NoticePolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachMode {
-    /// Attach to the session's tmux pane (the historical behavior; the
-    /// user lands inside tmux with the agent running).
-    #[default]
+    /// Attach to the session's tmux pane; the user lands inside tmux.
     Tmux,
-    /// Enter live-send mode against the session's pane: the agent runs
-    /// in the background, the TUI stays on the home view, and
-    /// keystrokes pipe straight to the agent. Users who never want to
-    /// see a raw tmux session pick this.
+    /// Enter live-send mode against the session's pane: the TUI stays on the
+    /// home view and keystrokes pipe straight to the agent.
+    #[default]
     LiveSend,
 }
 
@@ -2828,6 +2822,10 @@ pub struct McpConfig {
         summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
     )]
     pub enabled: bool,
+
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[setting(skip)]
+    pub toggles: crate::session::mcp::mcp_toggle::McpToggles,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
@@ -4521,6 +4519,30 @@ impl Config {
         Self::load_via(&read_file)
     }
 
+    /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
+    pub fn load_mcp_toggles() -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+        let table = Self::load_raw_table()?;
+        let Some(mcp) = table.get("mcp") else {
+            return Ok(Default::default());
+        };
+        let Some(mcp) = mcp.as_table() else {
+            anyhow::bail!("[mcp] in config.toml is not a table");
+        };
+        match mcp.get("toggles") {
+            None => Ok(Default::default()),
+            Some(toggles) => toggles
+                .clone()
+                .try_into()
+                .map_err(|error: toml::de::Error| {
+                    let error = anyhow::Error::new(error);
+                    match config_path() {
+                        Ok(path) => error.context(crate::session::LoadSource(path)),
+                        Err(_) => error,
+                    }
+                }),
+        }
+    }
+
     pub(crate) fn load_via(read: ReadFile) -> Result<Self> {
         let table = Self::load_raw_table_via(read)?;
         let mut config: Config = table.try_into().map_err(|error: toml::de::Error| {
@@ -6174,6 +6196,33 @@ mod tests {
         assert_eq!(saved_image().as_deref(), Some("my/img:1"));
         update_config(|config| config.sandbox.default_image = None).unwrap();
         assert_eq!(saved_image(), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mcp_toggles_survive_load_and_save() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        fs::create_dir_all(get_app_dir().unwrap()).unwrap();
+        fs::write(
+            config_path().unwrap(),
+            "[mcp.toggles]\ndocs = false\n\"plugin:acme.tools/docs\" = false\n",
+        )
+        .unwrap();
+        let expected: crate::session::mcp::mcp_toggle::McpToggles = [
+            ("docs".to_string(), false),
+            ("plugin:acme.tools/docs".to_string(), false),
+        ]
+        .into();
+
+        update_config(|config| config.default_profile = "x".to_string()).unwrap();
+        assert_eq!(Config::load().unwrap().mcp.toggles, expected);
+
+        update_config(|config| config.mcp.toggles.clear()).unwrap();
+        let raw: toml::Table = fs::read_to_string(config_path().unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!raw["mcp"].as_table().unwrap().contains_key("toggles"));
     }
 
     #[test]

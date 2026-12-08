@@ -108,13 +108,30 @@ pub(crate) enum ToolSwap {
 /// transcript for would resume into nothing and lose the id the parking swap
 /// would have kept. Anything unresolvable therefore parks.
 pub(crate) fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolSwap {
-    if !is_account_swap(
-        &instance.source_profile,
-        &instance.tool,
-        &instance.detect_as,
-        new_profile,
-        new_tool,
-    ) || !is_carry_eligible(instance)
+    let launched = launched_account(instance);
+    let same_agent = || {
+        matches!(
+            (
+                crate::session::resolved_agent_for(
+                    &instance.source_profile,
+                    &instance.tool,
+                    &instance.detect_as,
+                ),
+                crate::session::resolved_agent_for(new_profile, new_tool, ""),
+            ),
+            (Some(from), Some(to)) if from.name == to.name
+        )
+    };
+    let repair = launched.is_some() && new_tool == instance.tool && same_agent();
+    if !(repair
+        || is_account_swap(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+            new_profile,
+            new_tool,
+        ))
+        || !is_carry_eligible(instance)
     {
         return ToolSwap::Park;
     }
@@ -132,7 +149,7 @@ pub(crate) fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -
         config_root(
             instance,
             &instance.effective_profile(),
-            &instance.tool,
+            launched.unwrap_or(&instance.tool),
             agent,
             &home,
         ),
@@ -246,6 +263,105 @@ fn shared_account_roots_carry_the_selected_external_store() {
         None,
         "a carry must not decide store export; only an attested launch may",
     );
+}
+
+/// A row left with `tool` on one account and `agent_name` launching another resumes from the
+/// account `agent_name` names, so a swap to its own tool carries from there and drops the name.
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn a_swap_to_the_current_tool_repairs_a_row_launched_as_another_account() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let stub = tempfile::tempdir().unwrap();
+    let _claude = crate::session::test_support::install_login_shell_path_command(
+        stub.path(),
+        "claude",
+        "#!/bin/sh\nexit 1\n",
+    );
+    let home = dirs::home_dir().unwrap();
+    let app = crate::session::get_app_dir().unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("config.toml"),
+        "[session.agent_detect_as]\na = \"claude\"\nb = \"claude\"\n\
+         [session.agent_config_dir]\na = \"~/a\"\nb = \"~/b\"\nclaude = \"~/default\"\n",
+    )
+    .unwrap();
+    let profile = crate::session::config::effective_profile("");
+    let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
+    crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    let project = home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let sid = "11111111-2222-3333-4444-555555555555";
+    let relative = Path::new("projects")
+        .join(crate::session::capture::encode_claude_project_path(
+            &project.to_string_lossy(),
+        ))
+        .join(format!("{sid}.jsonl"));
+    let seed = |root: &str, content: &str, seconds_ago: u64| {
+        let file = home.join(root).join(&relative);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, content).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago),
+            ))
+            .unwrap();
+        file
+    };
+    seed("b", "older\n", 3600);
+    seed("a", "older\nnewer\n", 60);
+    let mut instance = Instance::new("carry", project.to_str().unwrap());
+    instance.source_profile = profile.clone();
+    instance.tool = "b".into();
+    instance.agent_name = Some("a".into());
+    instance.command = "claude".into();
+    instance.detect_as = "claude".into();
+    instance.agent_session_id = Some(sid.into());
+
+    assert_eq!(launched_account(&instance), Some("a"));
+    let before_swap = instance.clone();
+    let mut builtin_name = instance.clone();
+    builtin_name.agent_name = Some("claude".into());
+    assert_eq!(
+        launched_account(&builtin_name),
+        None,
+        "the tool's own directory wins over a built-in agent name, so nothing is left behind"
+    );
+    let ToolSwap::KeepConversation(Some(carry)) = classify(&instance, &profile, "b") else {
+        panic!("a swap to the row's own tool must carry from the account it launches");
+    };
+    instance.swap_account_from("b", true);
+    carry.run_for(&mut instance).unwrap();
+
+    assert_eq!(instance.tool, "b");
+    assert_eq!(instance.agent_name, None);
+    assert_eq!(launched_account(&instance), None);
+    assert_eq!(
+        std::fs::read_to_string(home.join("b").join(&relative)).unwrap(),
+        "older\nnewer\n",
+        "the newer copy under the launched account reaches the tool's own account"
+    );
+
+    let _other = crate::session::install_aliases("repair-other-profile", &[("b", "codex")]);
+    assert!(
+        matches!(
+            classify(&before_swap, "repair-other-profile", "b"),
+            ToolSwap::Park
+        ),
+        "a destination profile that runs the tool as another agent never carries"
+    );
+
+    let mut consistent = instance.clone();
+    consistent.agent_name = Some("claude-code".into());
+    assert_eq!(launched_account(&consistent), None);
+    assert!(matches!(
+        classify(&consistent, &profile, "b"),
+        ToolSwap::Park
+    ));
 }
 
 /// A fork onto a tool with another account's store resumes the parent's id
@@ -873,6 +989,37 @@ pub(crate) fn declared_account_dir(profile: &str, tool: &str) -> Option<PathBuf>
     resolve_config_or_warn(profile)
         .session
         .agent_config_dir_for(tool, &dirs::home_dir()?)
+}
+
+/// The other account of the same agent that `instance.agent_name` launches the worker as, when it
+/// names one. A swap left this behind before it cleared `agent_name`: the row says one account
+/// while its worker, and so its newest transcript, belong to the other.
+pub(crate) fn launched_account(instance: &Instance) -> Option<&str> {
+    let name = instance
+        .agent_name
+        .as_deref()
+        .filter(|name| *name != instance.tool)?;
+    let profile = instance.effective_profile();
+    if instance.is_sandboxed()
+        || declared_account_dir(&profile, name).is_none()
+        || !is_account_swap(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+            &instance.source_profile,
+            name,
+        )
+    {
+        return None;
+    }
+    let native = crate::session::resolved_agent_for(&instance.source_profile, name, "")?.name;
+    let key = crate::acp::supervisor::declared_config_key(
+        &resolve_config_or_warn(&profile).session,
+        &instance.tool,
+        name,
+        native,
+    );
+    (key == name).then_some(name)
 }
 
 /// Every `projects/<encoded-cwd>/<sid>.jsonl` under `root`.

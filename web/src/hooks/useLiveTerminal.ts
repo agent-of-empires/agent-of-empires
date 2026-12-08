@@ -431,17 +431,26 @@ export function useLiveTerminal(
     [sendInput],
   );
 
-  /** Like `sendPaste`, but sends only to a confirmed owner over an open socket and never queues. */
-  const submitPaste = useCallback(
-    (text: string, submit: boolean): boolean => {
+  /** Sends only to a confirmed owner over an open socket and never queues, for input that mustn't replay later. */
+  const sendNow = useCallback(
+    (message: Uint8Array<ArrayBuffer> | string): boolean => {
       const ws = wsRef.current;
       if (readOnlyRef.current || !ownerKnownRef.current || !read().isOwner || ws?.readyState !== WebSocket.OPEN)
         return false;
-      ws.send(encodeControl({ type: "paste", text, submit }));
+      ws.send(message);
       return true;
     },
     [read],
   );
+
+  /** Like `sendPaste` with Enter, but never queued (`sendNow`). */
+  const submitPaste = useCallback(
+    (text: string) => sendNow(encodeControl({ type: "paste", text, submit: true })),
+    [sendNow],
+  );
+
+  /** Like `sendData`, but never queued (`sendNow`): a key whose effect stacks, such as a mode-cycling Shift+Tab. */
+  const sendKeysNow = useCallback((data: string) => sendNow(new TextEncoder().encode(data)), [sendNow]);
 
   // The Daemon resizes the pane to this socket's last reported grid when it grants a claim.
   const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -571,6 +580,7 @@ export function useLiveTerminal(
     sendData,
     sendPaste,
     submitPaste,
+    sendKeysNow,
     forwardWheel,
     forwardButton,
     sendResize,

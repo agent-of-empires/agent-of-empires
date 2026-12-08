@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ProjectInfo } from "../lib/types";
 import { createProject, projectTarget, updateProject } from "../lib/api";
 import { DirectoryBrowser } from "./DirectoryBrowser";
+import { McpToggles } from "./McpToggles";
 import { type PluginSettingsDraft, ProjectPluginSettings } from "./ProjectPluginSettings";
 import { hasFinePointer } from "../lib/platform";
 import { BUTTON_SECONDARY, INPUT } from "../lib/surfaces";
@@ -230,6 +231,12 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         draft={pluginDraft}
         onChange={setPluginDraft}
       />
+
+      {isEdit && (
+        <div className="mb-4">
+          <McpToggles scope={{ layer: "project", project: initial.path, profile }} />
+        </div>
+      )}
 
       <label className={labelClass}>Scope</label>
       {isEdit ? (
