@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isSecretPrompt } from "../secretPrompt";
+import { isSecretPrompt, isSecretPromptAt } from "../secretPrompt";
 
 describe("isSecretPrompt", () => {
   it("knows the prompts that read a secret without echo, and only when the prompt ends the row", () => {
@@ -42,5 +42,26 @@ describe("isSecretPrompt", () => {
       ["", false],
     ];
     for (const [row, secret] of cases) expect(isSecretPrompt(row), JSON.stringify(row)).toBe(secret);
+  });
+});
+
+describe("isSecretPromptAt", () => {
+  it("joins the wrapped rows that end at the cursor and cuts nothing typed, so an echoed command ending like a prompt counts", () => {
+    // (case, rows, wrapped, at, secret)
+    const cases: [string, string[], number[], number, boolean][] = [
+      ["a prompt on one row", ["$ sudo ls", "[sudo] password for dev:"], [], 1, true],
+      [
+        "a prompt wrapped over two rows",
+        ["$ ssh-add", "Enter passphrase for key '/home/dev/.s", "sh/id_ed25519':"],
+        [1],
+        2,
+        true,
+      ],
+      ["a row above the cursor line", ["Password:", "$ "], [], 1, false],
+      ["a command echoed at the cursor ending in password:", ["$ echo password:"], [], 0, true],
+      ["the same command once more is typed", ["$ echo password: x"], [], 0, false],
+    ];
+    for (const [name, rows, wrapped, at, secret] of cases)
+      expect(isSecretPromptAt(rows, wrapped, at), name).toBe(secret);
   });
 });

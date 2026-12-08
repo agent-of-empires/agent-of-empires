@@ -103,6 +103,12 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe mcp add`↴](#aoe-mcp-add)
 * [`aoe mcp edit`↴](#aoe-mcp-edit)
 * [`aoe mcp remove`↴](#aoe-mcp-remove)
+* [`aoe mcp enable`↴](#aoe-mcp-enable)
+* [`aoe mcp disable`↴](#aoe-mcp-disable)
+* [`aoe mcp reset`↴](#aoe-mcp-reset)
+* [`aoe mcp login`↴](#aoe-mcp-login)
+* [`aoe mcp logout`↴](#aoe-mcp-logout)
+* [`aoe mcp auth`↴](#aoe-mcp-auth)
 * [`aoe mcp config`↴](#aoe-mcp-config)
 * [`aoe skill`↴](#aoe-skill)
 * [`aoe skill list`↴](#aoe-skill-list)
@@ -1601,13 +1607,21 @@ Inspect the effective MCP server set (provenance, conflicts, drift)
 * `add` — Add an AoE-owned MCP server to the global mcp.json
 * `edit` — Edit an AoE-owned MCP server. Secrets you do not mention keep their stored value
 * `remove` — Remove an AoE-owned MCP server
+* `enable` — Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `disable` — Turn an MCP server off. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `reset` — Clear a server's toggle in one layer so it inherits from the wider layers. Clears the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `login` — Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL and waits until the browser comes back to the daemon after you sign in. With `--paste`, or when the daemon picks paste mode at startup because the browser cannot reach it, it reads the full address the browser ends up on from the terminal, or a line on stdin when there is none. A callback that fails to arrive does not switch modes: run the same command again with `--paste`
+* `logout` — Delete the stored login of an MCP server and revoke its tokens when the server offers revocation
+* `auth` — List the stored MCP logins without any secret
 * `config` — Print an MCP client config for the running daemon's `/mcp` server, ready to paste into an agent's `mcpServers` (for example a Claude Code `.mcp.json`)
 
 
 
 ## `aoe mcp list`
 
-List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config
+List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config.
+
+Toggle state and plugin-served servers come from the local daemon. When it cannot answer, or `--daemon-url` names a remote one, the list prints without them and says why.
 
 **Usage:** `aoe mcp list [OPTIONS]`
 
@@ -1676,6 +1690,112 @@ Remove an AoE-owned MCP server
 ###### **Arguments:**
 
 * `<NAME>` — Name of the AoE-owned server to remove
+
+
+
+## `aoe mcp enable`
+
+Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp enable [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp disable`
+
+Turn an MCP server off. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp disable [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp reset`
+
+Clear a server's toggle in one layer so it inherits from the wider layers. Clears the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp reset [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp login`
+
+Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL and waits until the browser comes back to the daemon after you sign in. With `--paste`, or when the daemon picks paste mode at startup because the browser cannot reach it, it reads the full address the browser ends up on from the terminal, or a line on stdin when there is none. A callback that fails to arrive does not switch modes: run the same command again with `--paste`.
+
+When several layers define the name, the definition sessions use is logged in. The Daemon keeps the tokens and refreshes them. Running sessions need a respawn to pick the login up. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose servers are resolved.
+
+**Usage:** `aoe mcp login [OPTIONS] <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Server name as `aoe mcp list` shows it
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Registered project, by path or name, for a server that comes from that project's `.mcp.json`
+* `--paste` — Paste the address the browser ends up on instead of waiting for the browser to return to the daemon
+
+
+
+## `aoe mcp logout`
+
+Delete the stored login of an MCP server and revoke its tokens when the server offers revocation
+
+**Usage:** `aoe mcp logout [OPTIONS] <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Server name as `aoe mcp auth` shows it
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Registered project, by path or name, to pick the login of a project's server when several logins share the name
+* `--global` — Pick the login of the global server when a profile's or a project's server shares the name. Not combinable with `-p/--profile`, which picks that profile's login
+* `--id <ID>` — Pick one login by the `id` that `aoe mcp auth --json` shows, for logins that share name and scope
+
+
+
+## `aoe mcp auth`
+
+List the stored MCP logins without any secret
+
+**Usage:** `aoe mcp auth [OPTIONS]`
+
+###### **Options:**
+
+* `--json` — Output machine-readable JSON instead of a table
 
 
 

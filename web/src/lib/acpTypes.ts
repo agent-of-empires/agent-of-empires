@@ -183,13 +183,12 @@ export interface ElicitationQuestion {
 }
 
 /** Mirror of `Elicitation` in src/acp/elicitations.rs. */
-export interface Elicitation {
+interface ElicitationBase {
   nonce: string;
   message: string;
   title?: string | null;
   description?: string | null;
   tool_call_id?: string | null;
-  questions: ElicitationQuestion[];
   requested_at: string;
   resolved?: {
     outcome: ElicitationOutcome;
@@ -197,10 +196,29 @@ export interface Elicitation {
   } | null;
 }
 
+export interface FormElicitation extends ElicitationBase {
+  mode: "form";
+  questions: ElicitationQuestion[];
+}
+
+export interface UrlElicitation extends ElicitationBase {
+  mode: "url";
+  url: string;
+  elicitation_id: string;
+}
+
+export type Elicitation = FormElicitation | UrlElicitation;
+
+/** Older peers and caches send forms without a `mode`. */
+export function withElicitationMode(e: Elicitation): Elicitation {
+  return (e as Partial<Elicitation>).mode ? e : ({ ...e, mode: "form" } as Elicitation);
+}
+
 export type ElicitationOutcome = "Accepted" | "Declined" | "Cancelled";
 
 export type ElicitationResolution =
   | { action: "accept"; answers: Record<string, AnswerValue> }
+  | { action: "open" }
   | { action: "decline" }
   | { action: "cancel" };
 
@@ -245,6 +263,7 @@ function renderAnswerValue(question: ElicitationQuestion, value: AnswerValue): s
 
 /** Mirrors `summarize_answers` in src/acp/elicitations.rs so the optimistic row matches the server's. */
 export function summarizeAnswers(elicitation: Elicitation, answers: Record<string, AnswerValue>): ElicitationAnswer[] {
+  if (elicitation.mode === "url") return [];
   const out: ElicitationAnswer[] = [];
   for (const question of elicitation.questions) {
     const value = answers[question.field_key];
@@ -1056,7 +1075,23 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
   };
 }
 
-/** Merge server rows by id; a sparse `tool_start` folded on a later replay page must not clobber a richer one. */
+/** Update a row already present; a sparse `tool_start` folded on a later replay page must not clobber a richer one. */
+function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
+  if (prev.kind === "tool_start" && row.kind === "tool_start" && prev.tool && row.tool) {
+    const merged = mergeToolStart(prev.tool, row.tool);
+    // Keep the earliest raw_name across a retitling merge for subagent classification.
+    if (prev.tool.raw_name) merged.raw_name = prev.tool.raw_name;
+    return {
+      ...prev,
+      tool: merged,
+      text: merged.name,
+      at: merged.started_at,
+    };
+  }
+  return row;
+}
+
+/** Merge server rows by id, appending unseen ones. */
 export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]): ActivityRow[] {
   if (incoming.length === 0) return existing;
   const indexById = new Map<string, number>();
@@ -1067,29 +1102,51 @@ export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]
   };
   for (const row of incoming) {
     const idx = indexById.get(row.id);
+    ensureCopy();
     if (idx === undefined) {
-      ensureCopy();
       indexById.set(row.id, out.length);
       out.push(row);
-      continue;
-    }
-    ensureCopy();
-    const prev = out[idx]!;
-    if (prev.kind === "tool_start" && row.kind === "tool_start" && prev.tool && row.tool) {
-      const merged = mergeToolStart(prev.tool, row.tool);
-      // Keep the earliest raw_name across a retitling merge for subagent classification.
-      if (prev.tool.raw_name) merged.raw_name = prev.tool.raw_name;
-      out[idx] = {
-        ...prev,
-        tool: merged,
-        text: merged.name,
-        at: merged.started_at,
-      };
     } else {
-      out[idx] = row;
+      out[idx] = mergeServerRow(out[idx]!, row);
     }
   }
   return out;
+}
+
+/**
+ * Merge a server-ordered snapshot by id. Unseen rows go right after the preceding snapshot row. Unseen rows
+ * before the first present one are dropped: they are older than the loaded window, and `loadOlder` fetches them.
+ * With no snapshot row present, everything is appended. `keepExisting` leaves matched rows untouched, for a
+ * snapshot taken before the existing copies were read.
+ */
+export function mergeSnapshotRows(
+  existing: ActivityRow[],
+  snapshot: ActivityRow[],
+  keepExisting = false,
+): ActivityRow[] {
+  if (snapshot.length === 0) return existing;
+  const indexById = new Map<string, number>();
+  existing.forEach((r, i) => indexById.set(r.id, i));
+  const anyPresent = snapshot.some((r) => indexById.has(r.id));
+  const out = existing.slice();
+  const after = new Map<number, ActivityRow[]>();
+  const tail: ActivityRow[] = [];
+  let anchor: number | null = null;
+  for (const row of snapshot) {
+    const idx = indexById.get(row.id);
+    if (idx === undefined) {
+      if (!anyPresent) tail.push(row);
+      else if (anchor !== null) (after.get(anchor) ?? after.set(anchor, []).get(anchor)!).push(row);
+      continue;
+    }
+    if (!keepExisting) out[idx] = mergeServerRow(out[idx]!, row);
+    anchor = idx;
+  }
+  const result: ActivityRow[] = [];
+  out.forEach((r, i) => {
+    result.push(r, ...(after.get(i) ?? []));
+  });
+  return result.concat(tail);
 }
 
 /** Replace (or append) the row with `row.id`, keeping the earliest `raw_name` on a `tool_start`. */
@@ -1801,7 +1858,7 @@ export function applyReducedState(
     plan: reduced.current_plan,
     inFlightTool: reduced.in_flight_tool,
     pendingApprovals: reduced.pending_approvals.filter((a) => !resolved.has(a.nonce)),
-    pendingElicitations: reduced.pending_elicitations.filter((e) => !resolved.has(e.nonce)),
+    pendingElicitations: reduced.pending_elicitations.filter((e) => !resolved.has(e.nonce)).map(withElicitationMode),
     thinking: reduced.thinking != null,
     rateLimit: reduced.rate_limit,
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,

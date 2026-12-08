@@ -22,7 +22,7 @@ const live = vi.hoisted(() => ({
   },
   sendData: vi.fn<(data: string) => boolean>(),
   sendPaste: vi.fn<(text: string, submit: boolean) => boolean>(),
-  submitPaste: vi.fn<(text: string, submit: boolean) => boolean>(),
+  submitPaste: vi.fn<(text: string) => boolean>(),
 }));
 
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -45,6 +45,7 @@ vi.mock("../MobileLiveTerminal", () => ({
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   toastBus.handler = null;
   live.state.isOwner = true;
   live.state.ownerKnown = true;
@@ -65,10 +66,36 @@ async function openCompose(sessionId: string, delivered: boolean) {
 }
 
 describe("LiveTerminalView compose", () => {
+  it("keeps one draft per Session terminal: another Session's is empty, and each comes back on return and after a reload", async () => {
+    const view = (id: string) => <LiveTerminalView readOnly={false} session={makeSession({ id })} />;
+    const message = () => screen.getByLabelText<HTMLTextAreaElement>("Message");
+    const minimize = () => fireEvent.click(screen.getByRole("button", { name: "Minimize. Your draft is kept" }));
+    const saved = "Compose, draft saved. Tap to continue";
+    const { rerender, unmount } = render(view("draft-a"));
+    fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
+    fireEvent.input(message(), { target: { value: "for A" } });
+    minimize();
+
+    rerender(view("draft-b"));
+    fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
+    expect(message().value, "Session B").toBe("");
+    minimize();
+
+    rerender(view("draft-a"));
+    fireEvent.click(await screen.findByRole("button", { name: saved }));
+    expect(message().value, "back on A").toBe("for A");
+    minimize();
+    unmount();
+
+    render(view("draft-a"));
+    fireEvent.click(await screen.findByRole("button", { name: saved }));
+    expect(message().value, "after a reload").toBe("for A");
+  });
+
   it("sends the draft as a submitting paste and leaves the terminal input unfocused", async () => {
     const { error } = await openCompose("compose-ok", true);
-    expect(live.submitPaste).toHaveBeenCalledWith("ship it", true);
-    expect(screen.queryByRole("dialog", { name: "Compose" })).toBeNull();
+    expect(live.submitPaste).toHaveBeenCalledWith("ship it");
+    expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
     expect(document.activeElement).toBe(document.body);
     expect(error).not.toHaveBeenCalled();
   });
@@ -89,7 +116,7 @@ describe("LiveTerminalView compose", () => {
     const { error, text } = await openCompose("compose-refused", false);
     expect(screen.getByRole("status").textContent).toBe("Not sent. Take control to type.");
     expect(error).not.toHaveBeenCalled();
-    expect(screen.getByRole("dialog", { name: "Compose" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: /^Compose a message/ })).toBeTruthy();
     expect(text.value).toBe("ship it");
   });
 
@@ -106,7 +133,7 @@ describe("LiveTerminalView compose", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(live.sendPaste).not.toHaveBeenCalled();
     expect(screen.getByRole("status").textContent).toBe("Not sent: terminal not connected.");
-    expect(screen.getByRole("dialog", { name: "Compose" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: /^Compose a message/ })).toBeTruthy();
     expect(text.value).toBe("ship it");
   });
 
@@ -122,7 +149,7 @@ describe("LiveTerminalView compose", () => {
     try {
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       act(() => vi.advanceTimersByTime(BLOCKED_HOLD_MS * 2));
-      const sheet = screen.getByRole("dialog", { name: "Compose" });
+      const sheet = screen.getByRole("dialog", { name: /^Compose a message/ });
       expect(within(sheet).getByRole("alert").textContent).toBe("Not sent: terminal not connected.");
     } finally {
       vi.useRealTimers();
@@ -134,7 +161,7 @@ describe("LiveTerminalView compose", () => {
     live.state.isOwner = false;
     const { text } = await openCompose("compose-pending", false);
     expect(live.sendPaste).not.toHaveBeenCalled();
-    const sheet = screen.getByRole("dialog", { name: "Compose" });
+    const sheet = screen.getByRole("dialog", { name: /^Compose a message/ });
     expect(within(sheet).getByRole("alert").textContent).toBe("Not sent: still connecting.");
     expect(text.value).toBe("ship it");
   });

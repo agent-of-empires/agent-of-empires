@@ -22,6 +22,8 @@ interface Props {
   captureWriteAdmission: () => () => boolean;
   /** Opens the compose sheet, also the fallback when the clipboard cannot be read. */
   onCompose: () => void;
+  /** This terminal has a Compose draft: the Compose key carries a dot and says so. */
+  hasDraft?: boolean;
   /** At a password prompt the Compose key is disabled: the sheet would show and learn the secret. */
   secretPrompt?: boolean;
   keyboardOpen: boolean;
@@ -107,6 +109,7 @@ export function MobileTerminalToolbar({
   sendPaste,
   captureWriteAdmission,
   onCompose,
+  hasDraft = false,
   secretPrompt = false,
   keyboardOpen,
   compact,
@@ -202,9 +205,9 @@ export function MobileTerminalToolbar({
           <button
             key={spec.id}
             type="button"
-            aria-label={spec.name}
+            aria-label={hasDraft ? "Compose, draft saved. Tap to continue" : spec.name}
             disabled={disabled || secretPrompt}
-            className={`${COMPOSE_KEY_CLASS} disabled:opacity-40`}
+            className={`${COMPOSE_KEY_CLASS} relative disabled:opacity-40`}
             onClick={() => {
               haptic();
               onCompose();
@@ -214,6 +217,12 @@ export function MobileTerminalToolbar({
               <path d="M12 20h9" />
               <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
             </StrokeIcon>
+            {hasDraft && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-[calc(50%-14px)] size-[7px] rounded-full bg-status-waiting"
+              />
+            )}
           </button>
         );
       case "ctrl-c":

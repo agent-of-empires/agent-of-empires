@@ -69,6 +69,33 @@ fn load_profile_config_via(profile: &str, read: super::ReadFile) -> Result<Profi
     result.map_err(|error: anyhow::Error| error.context(crate::session::LoadSource(path)))
 }
 
+/// The profile's `[mcp.toggles]` alone, so an unrelated wrong-typed override does not hide it.
+pub fn load_profile_mcp_toggles(
+    profile: &str,
+) -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+    let path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
+    let result = (|| {
+        let Some(content) = super::read_optional_config(&path, &super::read_file)? else {
+            return Ok(Default::default());
+        };
+        if content.trim().is_empty() {
+            return Ok(Default::default());
+        }
+        let table: toml::Table = toml::from_str(&content)?;
+        let Some(mcp) = table.get("mcp") else {
+            return Ok(Default::default());
+        };
+        let Some(mcp) = mcp.as_table() else {
+            anyhow::bail!("[mcp] in the profile config is not a table");
+        };
+        match mcp.get("toggles") {
+            None => Ok(Default::default()),
+            Some(toggles) => Ok(toggles.clone().try_into()?),
+        }
+    })();
+    result.map_err(|error: anyhow::Error| error.context(crate::session::LoadSource(path)))
+}
+
 /// Merge a sparse override object onto a full serialized `Config::default()`,
 /// yielding the resolved JSON that would land in memory if this profile were
 /// applied. Shared prelude for [`validate_overrides_typecheck`] (which

@@ -12,7 +12,7 @@ provider code lives once that hole is closed.
 
 ## Context
 
-- The `agent_integrations` section of a Manifest (API 21 through 35) already
+- The `agent_integrations` section of a Manifest (API 21 through 39) already
   declares a tool's launch command, flags, ready markers, resume argv, capture
   contexts, reply keys, status hooks, trust record and structured-view profile.
   Core consumes those declarations through `DeclaredAgent`, with offline

@@ -29,6 +29,8 @@ export interface SessionResponse {
   group_path: string;
   sort_index?: number | null;
   tool: string;
+  /** The agent's mode as its mode line shows it, such as "auto mode on"; absent when no mode line is read. */
+  agent_mode?: string;
   status: SessionStatus;
   /** Worker auto-stopped for inactivity (resumable), unlike a deliberate Stop. */
   dormant: boolean;
@@ -410,6 +412,7 @@ export interface ProjectOverrides {
   default_tool?: string;
   /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
   plugin_settings?: Record<string, Record<string, unknown>>;
+  mcp_toggles?: Record<string, boolean>;
 }
 
 export interface ProjectInfo {
