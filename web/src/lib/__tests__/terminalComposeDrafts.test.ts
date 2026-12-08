@@ -39,6 +39,21 @@ describe("terminalComposeDrafts", () => {
     expect(result.current, "cleared in another tab").toBe(false);
   });
 
+  it("clears a draft on this page when storage refuses to remove it", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    setComposeDraft(key, "sent already");
+    const { result } = renderHook(() => useComposeDraftSaved(key));
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    act(() => expect(setComposeDraft(key, ""), "not removed from storage").toBe(false));
+    expect(window.localStorage.getItem(key), "storage still holds it").toBe("sent already");
+    expect(getComposeDraft(key), "but this page reads it as cleared").toBe("");
+    expect(result.current, "and the Draft dot goes").toBe(false);
+    setComposeDraft(key, "  \n");
+    expect(getComposeDraft(key), "whitespace clears it too").toBe("");
+  });
+
   it("keeps a draft storage refuses in memory until a stored write or a sweep replaces it", () => {
     const refused = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");

@@ -41,14 +41,13 @@ export function getComposeDraft(key: string): string {
   return unstored.get(key) ?? safeGetItem(key) ?? "";
 }
 
-/** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage holds it. */
+/** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
 export function setComposeDraft(key: string, text: string): boolean {
   bump(key);
-  let stored = true;
-  if (text.trim()) stored = safeSetItem(key, text);
-  else safeRemoveItem(key);
+  // A removal storage refuses leaves the old text there, so an empty entry here hides it until a reload.
+  const stored = text.trim() ? safeSetItem(key, text) : safeRemoveItem(key);
   if (stored) unstored.delete(key);
-  else unstored.set(key, text);
+  else unstored.set(key, text.trim() ? text : "");
   for (const cb of listeners) cb();
   return stored;
 }
