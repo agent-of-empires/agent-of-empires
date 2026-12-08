@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
-import { expect, test } from "./helpers/mockedTest";
+import { expect, pressShortcut, test } from "./helpers/mockedTest";
 
 async function openQueue(page: Page, clearStatus = 204) {
   const mock = await mockAcpSession(page, {
@@ -40,6 +40,7 @@ for (const accepted of [true, false]) {
     page,
   }) => {
     const { mock, composer, started, release } = await openQueue(page, accepted ? 204 : 403);
+    const palette = page.getByPlaceholder("Search actions, sessions, settings…");
     await page.route("**/api/sessions/*/queue/old-1", (route) => route.fulfill({ status: 204 }));
     await composer.fill("original draft");
     await composer.evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(0, 0));
@@ -51,11 +52,17 @@ for (const accepted of [true, false]) {
       await started.promise;
       await composer.press("Enter");
       await expect(composer).toHaveValue("edited follow-up");
+      if (accepted) {
+        await pressShortcut(page, "ControlOrMeta+k");
+        await expect(palette).toBeFocused();
+      }
     } finally {
       release.resolve();
     }
     if (accepted) {
       await expect(composer).toHaveValue("original draft");
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect(palette).toBeFocused();
     } else {
       await expect(page.getByRole("button", { name: "second follow-up" })).toBeVisible();
       const patch = page.waitForRequest(
@@ -103,6 +110,30 @@ for (const clearStatus of [204, 403]) {
     }
   });
 }
+
+test("resuming after an unconfirmed Clear keeps the draft for a manual send", async ({ page }) => {
+  const { mock, composer, started, release } = await openQueue(page, 503);
+  const resume = page.getByRole("button", { name: "Resume sending" });
+  const send = page.getByRole("button", { name: "Send message", exact: true });
+  try {
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await started.promise;
+    await composer.fill("keep my draft");
+    await send.click();
+    await expect(resume).toHaveCount(0);
+  } finally {
+    release.resolve();
+  }
+  await expect(resume).toBeVisible();
+  await expect(page.getByText(/A late Clear may still remove new queued messages/)).toBeVisible();
+  await expect(send).toBeDisabled();
+  await resume.click();
+  await expect(page.getByRole("button", { name: "first follow-up", exact: true })).toBeVisible();
+  await expect(composer).toHaveValue("keep my draft");
+  expect(mock.promptBodies).toEqual([]);
+  await send.click();
+  await expect.poll(() => mock.promptBodies).toMatchObject([{ text: "keep my draft" }]);
+});
 
 test("reload restores the editable draft and requires a new Send", async ({ page }) => {
   const { mock, composer, started, release, cleared } = await openQueue(page);

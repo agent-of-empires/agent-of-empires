@@ -5823,7 +5823,7 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Queue lists reconcile after Clear (#6279). Hook tests cover both admission paths, in-flight sends, separate Sessions, Clear deadlines, and retiring old cached retries before DELETE (#6602)."
+      "notes": "Queue lists reconcile after Clear (#6279). Tests cover both admission paths, independent Session reads and sends, Clear deadlines, retiring old cached retries, and re-listing after manual recovery (#6602)."
     },
     {
       "id": "acp.story.queue-clear-order",
@@ -5839,7 +5839,7 @@
       "risk": "high",
       "specs": ["tests/acp-queue-clear.spec.ts"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/useComposerHooks.ts"],
-      "notes": "Clear works without Promise.withResolvers. Send keeps the editable draft and files during Clear. Reload restores the draft for manual send. Old rows stay out of editing and recall."
+      "notes": "Clear works without Promise.withResolvers. Drafts and files survive the wait and reload. Resume leaves the draft for a manual send. Restoring a recalled draft leaves the command palette focused."
     },
     {
       "id": "acp.story.queue-recall-arrow",

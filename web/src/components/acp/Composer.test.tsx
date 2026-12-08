@@ -57,6 +57,7 @@ function Harness({
         turnActive={isRunning}
         enqueuePrompt={() => {}}
         queueClearState={null}
+        resumeAfterClear={() => {}}
         promptCapabilities={null}
         pendingAttachments={[]}
         setPendingAttachments={() => {}}

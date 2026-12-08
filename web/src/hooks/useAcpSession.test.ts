@@ -7,6 +7,7 @@ import { emptyAcpState } from "../lib/acpTypes";
 import { STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
 import { listServerQueue, reportAcpInteraction, WRITE_RECEIPT_DEADLINE_MS, type ServerQueuedPrompt } from "../lib/api";
 import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
+import { reportError } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet, loadPersistedState } from "./acpSession/stateCache";
 import { ACP_DIAL_TIMEOUT_MS, ACP_MAX_RETRIES, ACP_WS_STALE_MS, acpRetryDelayMs } from "./acpSession/useAcpConnection";
@@ -28,6 +29,7 @@ vi.mock("../lib/api", async (importActual) => {
   const actual = await importActual<typeof import("../lib/api")>();
   return { ...actual, reportAcpInteraction: vi.fn(), listServerQueue: vi.fn(actual.listServerQueue) };
 });
+vi.mock("../lib/toastBus", { spy: true });
 
 type HookArgs = Parameters<typeof useAcpSession>;
 
@@ -1041,6 +1043,7 @@ describe("server queue", () => {
     queuePatchHeld = null;
     vi.mocked(reportAcpInteraction).mockClear();
     vi.mocked(listServerQueue).mockClear();
+    vi.mocked(reportError).mockClear();
     calls = installAcpFakes(({ url, method, body }) => {
       const sessionId = url.split("/")[3] ?? "";
       const queue = otherQueues.get(sessionId) ?? serverQueue;
@@ -1260,17 +1263,53 @@ describe("server queue", () => {
     expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "keep local fallback", pending: true }]);
   });
 
-  it.each([503, "network"] as const)("keeps a Clear fence after an ambiguous %s result", async (error) => {
+  it.each([408, 503, "network"] as const)("re-lists after resuming from an ambiguous %s result", async (error) => {
     const id = `sess-clear-uncertain-${error}`;
+    serverQueue.set("old", row("old", "cached row"));
     const hook = await openSession(id);
+    await waitFor(() =>
+      expect(hook.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["cached row"]),
+    );
     queueClearError = error;
     act(() => hook.result.current.clearQueue());
-    await waitFor(() => expect(hook.result.current.queueClearState).toBe("unconfirmed"));
+    await waitFor(() => expect(hook.result.current.queueClearState).toBe("resumable"));
     hook.unmount();
     const reopened = await openSession(id);
-    expect(reopened.result.current.queueClearState).toBe("unconfirmed");
-    await reopened.result.current.sendPrompt("still a draft");
+    expect(reopened.result.current.queueClearState).toBe("resumable");
+    await reopened.result.current.sendPrompt("/compact");
+    expect(reportError).toHaveBeenCalledWith("Clear all is unconfirmed. Your message was not sent.");
+
+    serverQueue.clear();
+    serverQueue.set("current", row("current", "current server row"));
+    act(() => reopened.result.current.resumeAfterClear());
+    expect(reopened.result.current.state.queuedPrompts).toEqual([]);
+    await waitFor(() =>
+      expect(reopened.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["current server row"]),
+    );
+    expect(clearRequests(id)).toHaveLength(1);
     expect(posts("/acp/prompt")).toEqual([]);
+  });
+
+  it("offers manual recovery after a timed-out DELETE settles without a clear result", async () => {
+    vi.useFakeTimers();
+    const id = "sess-clear-late-failure";
+    const hook = await openSession(id);
+    const release = Promise.withResolvers<void>();
+    queueDeleteHeld = release.promise;
+    queueClearError = 503;
+    try {
+      act(() => hook.result.current.clearQueue());
+      await flushAsync();
+      expect(clearRequests(id)).toHaveLength(1);
+      await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+      act(() => hook.result.current.resumeAfterClear());
+      expect(hook.result.current.queueClearState).toBe("unconfirmed");
+    } finally {
+      await act(async () => release.resolve());
+    }
+    expect(hook.result.current.queueClearState).toBe("resumable");
+    act(() => hook.result.current.resumeAfterClear());
+    expect(hook.result.current.queueClearState).toBeNull();
   });
 
   it("retires cached retries before issuing Clear so a page reload cannot replay them", async () => {
@@ -1300,10 +1339,9 @@ describe("server queue", () => {
     }
   });
 
-  it("admits another session's prompt while a clear is pending", async () => {
+  it("lists and admits another session's prompts while a clear is pending", async () => {
     const a = await openSession("sess-clear-a");
-    const b = await openSession("sess-clear-b");
-    const bQueue = new Map<string, ServerQueuedPrompt>();
+    const bQueue = new Map([["existing", row("existing", "already in B's queue")]]);
     otherQueues.set("sess-clear-b", bQueue);
     serverBusy = true;
     const clear = Promise.withResolvers<void>();
@@ -1311,15 +1349,19 @@ describe("server queue", () => {
     try {
       act(() => a.result.current.clearQueue());
       await waitFor(() => expect(clearRequests("sess-clear-a")).toHaveLength(1));
-      act(() => void b.result.current.sendPrompt("another session"));
-      await waitFor(() => expect(textsOnServer(bQueue)).toEqual(["another session"]));
+      const b = await openSession("sess-clear-b");
       await waitFor(() =>
-        expect(b.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["another session"]),
+        expect(b.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["already in B's queue"]),
+      );
+      act(() => void b.result.current.sendPrompt("another session"));
+      await waitFor(() => expect(textsOnServer(bQueue)).toEqual(["already in B's queue", "another session"]));
+      await waitFor(() =>
+        expect(b.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(textsOnServer(bQueue)),
       );
     } finally {
       await act(async () => clear.resolve());
     }
-    expect(textsOnServer(bQueue)).toEqual(["another session"]);
+    expect(textsOnServer(bQueue)).toEqual(["already in B's queue", "another session"]);
   });
 
   it("admits another prompt while an earlier prompt response is pending without a Clear", async () => {

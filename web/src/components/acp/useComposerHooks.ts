@@ -45,15 +45,15 @@ export function useComposerClient() {
   return { client, composerText, draftTextRef };
 }
 
-/** Set the text, then focus with the caret at the end and resize (setText fires no input event). */
+/** Set the text, move the caret to the end, and resize (setText fires no input event). */
 export function useLoadText(client: ComposerClient, taRef: TextareaRef) {
   return useCallback(
-    (text: string) => {
+    (text: string, focus = true) => {
       client.setText(text);
       requestAnimationFrame(() => {
         const el = taRef.current;
         if (!el) return;
-        el.focus();
+        if (focus) el.focus();
         const len = el.value.length;
         try {
           el.setSelectionRange(len, len);
@@ -190,7 +190,7 @@ export function useTriggerAdapters(sessionId: string, availableCommands: AcpStat
 export function useQueueRecall(
   queuedPrompts: QueuedPrompt[],
   client: ComposerClient,
-  loadText: (text: string) => void,
+  loadText: ReturnType<typeof useLoadText>,
   clearing: boolean,
 ) {
   const recallRef = useRef<RecallCursor | null>(null);
@@ -228,15 +228,18 @@ export function useQueueRecall(
       ),
     [queuedPrompts, client, applyNav],
   );
-  const cancelToDraft = useCallback(() => {
-    const cur = recallRef.current;
-    if (!cur) return;
-    loadText(cur.stashedDraft);
-    applyRecall(null);
-  }, [loadText, applyRecall]);
+  const cancelToDraft = useCallback(
+    (focus = true) => {
+      const cur = recallRef.current;
+      if (!cur) return;
+      loadText(cur.stashedDraft, focus);
+      applyRecall(null);
+    },
+    [loadText, applyRecall],
+  );
   const restoreClearedRecall = useEffectEvent(() => {
     const cursor = recallRef.current;
-    if (cursor && !queuedPrompts.some((row) => row.id === cursor.id)) cancelToDraft();
+    if (cursor && !queuedPrompts.some((row) => row.id === cursor.id)) cancelToDraft(false);
   });
   const wasClearing = useRef(false);
   useEffect(() => {

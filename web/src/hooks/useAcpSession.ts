@@ -170,10 +170,10 @@ interface QueuePosts {
 }
 const queuePosts = new Map<string, QueuePosts>();
 
-type QueueClearState = "pending" | "unconfirmed";
+type QueueClearState = "pending" | "unconfirmed" | "resumable";
 interface QueueAdmissionOrder {
   pending: Set<Promise<void>>;
-  clear?: { state: QueueClearState; allowAdmission: Promise<boolean> };
+  clear?: { state: QueueClearState; allowAdmission: Promise<boolean>; resume: () => void };
 }
 const queueAdmissionOrder = new Map<string, QueueAdmissionOrder>();
 const queueClearListeners = new Set<() => void>();
@@ -200,7 +200,12 @@ function forgetSettledOrder(sessionId: string, order: QueueAdmissionOrder): void
 function orderQueueAdmission(sessionId: string, task: () => Promise<void>): Promise<void> {
   const order = admissionOrder(sessionId);
   const clear = order.clear;
-  const run = clear ? clear.allowAdmission.then((allow) => (allow ? task() : undefined)) : task();
+  const run = clear
+    ? clear.allowAdmission.then((allow) => {
+        if (allow) return task();
+        reportError("Clear all is unconfirmed. Your message was not sent.");
+      })
+    : task();
   order.pending.add(run);
   const settle = () => {
     order.pending.delete(run);
@@ -228,11 +233,6 @@ function startQueueClear(sessionId: string): void {
   const earlier = Promise.allSettled([...order.pending, queuePosts.get(sessionId)?.tail]);
   let release!: (allow: boolean) => void;
   const allowAdmission = new Promise<boolean>((resolve) => (release = resolve));
-  const clear = { state: "pending" as QueueClearState, allowAdmission };
-  order.clear = clear;
-  bumpQueueMutations();
-  notifyQueueClears();
-
   const finish = () => {
     bumpQueueMutations();
     order.clear = undefined;
@@ -240,15 +240,30 @@ function startQueueClear(sessionId: string): void {
     release(true);
     notifyQueueClears();
   };
+  const resetQueueAndFinish = () => {
+    // Keep stale rows out of the view until it re-lists the queue.
+    flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue" }));
+    finish();
+  };
+  const clear = { state: "pending" as QueueClearState, allowAdmission, resume: resetQueueAndFinish };
+  order.clear = clear;
+  bumpQueueMutations();
+  notifyQueueClears();
+
+  const pause = (state: "unconfirmed" | "resumable") => {
+    clear.state = state;
+    release(false);
+    notifyQueueClears();
+  };
   const settle = (result: Awaited<ReturnType<typeof clearServerQueue>>) => {
-    if (result === "uncertain") return;
-    if (result === "cleared") {
-      // Commit queue removal before a reopened view can resume cache migration.
-      flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue" }));
+    if (result === "uncertain") {
+      pause("resumable");
+    } else if (result === "cleared") {
+      resetQueueAndFinish();
     } else {
       reportError("Could not clear queued messages. Try again.");
+      finish();
     }
-    finish();
   };
   trackQueueWrite(
     sessionId,
@@ -262,15 +277,13 @@ function startQueueClear(sessionId: string): void {
       flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", pendingOnly: true }));
       const deletion = clearServerQueue(sessionId);
       const result = await beforeClearDeadline(deletion);
-      if (result === "cleared" || result === "rejected") {
+      if (result !== undefined) {
         settle(result);
         return;
       }
-      // A deadline or transport failure does not stop an issued DELETE on the daemon.
-      clear.state = "unconfirmed";
-      release(false);
-      notifyQueueClears();
-      if (result === undefined) void deletion.then(settle);
+      // The deadline leaves the browser request running.
+      pause("unconfirmed");
+      void deletion.then(settle);
     })(),
   );
 }
@@ -745,6 +758,11 @@ export function useAcpSession(
     if (sessionId) startQueueClear(sessionId);
   }, [sessionId]);
 
+  const resumeAfterClear = useCallback(() => {
+    const clear = sessionId ? queueAdmissionOrder.get(sessionId)?.clear : undefined;
+    if (clear?.state === "resumable") clear.resume();
+  }, [sessionId]);
+
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.
   const cancelPrompt = useCallback(async () => {
     if (!sessionId) return;
@@ -852,6 +870,7 @@ export function useAcpSession(
     removeQueuedPrompt,
     editQueuedPrompt,
     clearQueue,
+    resumeAfterClear,
     sendQueuedNow,
     canSendQueuedNow:
       status === "open" &&

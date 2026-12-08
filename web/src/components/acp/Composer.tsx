@@ -2,7 +2,7 @@
 // `/` command trigger popovers, attachments, queue recall, and draft persistence.
 
 import { ComposerPrimitive } from "@assistant-ui/react";
-import { MENU } from "../../lib/surfaces";
+import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
 import { AtSign, Paperclip, Pencil, Slash } from "lucide-react";
@@ -101,6 +101,7 @@ interface Props {
   /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
   enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<void>;
   queueClearState: AcpContext["queueClearState"];
+  resumeAfterClear: () => void;
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
   pendingAttachments: PromptAttachmentInput[];
@@ -128,7 +129,8 @@ export function Composer(props: Props) {
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
   const clearing = props.queueClearState !== null;
-  const clearUnconfirmed = props.queueClearState === "unconfirmed";
+  const clearUnconfirmed = clearing && props.queueClearState !== "pending";
+  const canResumeAfterClear = props.queueClearState === "resumable";
   const recall = useQueueRecall(queuedPrompts, client, loadText, clearing);
   const { recallRef } = recall;
   const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[] } | null>(null);
@@ -388,11 +390,19 @@ export function Composer(props: Props) {
               }}
             />
             {clearing && (
-              <p role="status" className="px-4 text-xs text-text-muted">
-                {clearUnconfirmed
-                  ? "Clear all is unconfirmed. Sending is paused and your draft is kept."
-                  : "Waiting for Clear all…"}
-              </p>
+              <div className="flex flex-wrap items-center gap-2 px-4 text-xs text-text-muted">
+                <p role="status">
+                  {clearUnconfirmed
+                    ? "Clear all is unconfirmed. Sending is paused and your draft is kept."
+                    : "Waiting for Clear all…"}
+                  {canResumeAfterClear && " A late Clear may still remove new queued messages."}
+                </p>
+                {canResumeAfterClear && (
+                  <button type="button" className={BUTTON_INLINE} onClick={props.resumeAfterClear}>
+                    Resume sending
+                  </button>
+                )}
+              </div>
             )}
 
             {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
