@@ -79,7 +79,15 @@ export function ForwardScrollbar({
     setOffset(null);
     cancelScroll();
   }, [cancelScroll]);
-  useEffect(() => stopDrag, [stopDrag]);
+  // Runs on unmount and when `disabled` turns on: a drag in progress, or notches already queued, would keep
+  // scrolling a terminal that has gone inactive. A drag can't start while disabled.
+  useEffect(() => {
+    if (disabled) return;
+    return () => {
+      if (dragRef.current) stopDrag();
+      else cancelScroll();
+    };
+  }, [disabled, stopDrag, cancelScroll]);
 
   const onThumbDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (disabled || dragRef.current || e.button !== 0) return;

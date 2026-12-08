@@ -27,7 +27,7 @@
 //! - The context-loss notice is derived from the rows rather than latched
 //!   from an event. See [`AcpTranscript::context_primer_pending`].
 
-use crate::acp::elicitations::ElicitationQuestion;
+use crate::acp::elicitations::ElicitationKind;
 use crate::acp::state::{
     AcpState, ArmedMonitor, AuthStatus, AvailableCommand, ConfigOptionDescriptor,
     ConfigOptionSwitchFailure, DiffPreview, IntegrationLostReason, LifecycleRunRecord, ModeInfo,
@@ -213,9 +213,9 @@ pub struct PendingElicitation {
     /// Human-readable prompt (the question text, or a lead-in for a
     /// multi-question form).
     pub message: String,
-    /// The form's fields, kept so the TUI can answer single-select
-    /// questions natively via the `a` picker.
-    pub questions: Vec<ElicitationQuestion>,
+    /// The form's fields (answered natively via the `a` picker) or the link
+    /// to open.
+    pub kind: ElicitationKind,
 }
 
 /// Styling class for a divider / notice line the transcript projection
@@ -513,7 +513,7 @@ impl AcpTranscript {
             .map(|e| PendingElicitation {
                 nonce: e.nonce.0,
                 message: e.message,
-                questions: e.questions,
+                kind: e.kind,
             })
             .collect();
     }
@@ -550,7 +550,7 @@ impl AcpTranscript {
 mod tests {
     use super::*;
     use crate::acp::approvals::{Approval, Nonce};
-    use crate::acp::elicitations::Elicitation;
+    use crate::acp::elicitations::{Elicitation, ElicitationKind};
     use crate::acp::state::{
         AcpSessionId, AgentName, AuthStatusKind, Event, Plan, PlanStep, ThinkingSignal, ToolCall,
     };
@@ -723,7 +723,9 @@ mod tests {
             title: None,
             description: None,
             tool_call_id: None,
-            questions: Vec::new(),
+            kind: ElicitationKind::Form {
+                questions: Vec::new(),
+            },
             requested_at: Timestamp::now(),
             resolved: None,
         }];
