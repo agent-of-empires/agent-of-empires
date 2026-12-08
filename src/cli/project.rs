@@ -89,7 +89,7 @@ pub struct ProjectAddArgs {
     base_branch: Option<String>,
 
     /// Agent that new sessions at this project's exact path start with when
-    /// `aoe add` gets no `-t`, in place of the profile's default tool
+    /// `aoe add` gets no `--tool` or `--cmd`, in place of the profile's default tool
     #[arg(long, value_parser = non_blank_tool)]
     default_tool: Option<String>,
 }
@@ -108,7 +108,7 @@ pub struct ProjectEditArgs {
     scope: Option<ScopeArg>,
 
     /// Agent that new sessions at this project's exact path start with when
-    /// `aoe add` gets no `-t`, in place of the profile's default tool
+    /// `aoe add` gets no `--tool` or `--cmd`, in place of the profile's default tool
     #[arg(long, value_parser = non_blank_tool, group = "default_tool_change")]
     default_tool: Option<String>,
 
