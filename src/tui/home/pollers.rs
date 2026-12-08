@@ -282,6 +282,7 @@ impl HomeView {
             &profile,
             profiles,
         );
+        dialog.set_recent_paths(self.known_repo_paths());
         // Path first: setting it re-resolves the defaults the rest builds on.
         let path_known = start.path.is_some();
         match start.path {

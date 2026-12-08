@@ -1530,6 +1530,88 @@ fn the_directory_browser_takes_clicks_in_both_of_its_hosts() {
     }
 }
 
+/// A dialog whose Path row knows two repos, `alpha` and `beta`.
+fn path_picker_dialog(home: &std::path::Path) -> (NewSessionDialog, String, String) {
+    let alpha = home.join("alpha").to_string_lossy().to_string();
+    let beta = home.join("beta").to_string_lossy().to_string();
+    let mut dialog = single_tool_dialog();
+    dialog.set_recent_paths(vec![alpha.clone(), beta.clone()]);
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    (dialog, alpha, beta)
+}
+
+/// The Path row lists the caller's repos newest first, ends with the browser,
+/// and a pick fills the field. With nothing to offer it opens the browser.
+#[test]
+#[serial_test::serial]
+fn the_path_picker_offers_recent_repos_then_the_browser() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _app = crate::session::test_support::isolate_app_dir_at(temp_home.path());
+
+    let mut dialog = single_tool_dialog();
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert!(!dialog.path_picker.is_active());
+    assert!(dialog.dir_picker.is_active(), "no candidates means browse");
+
+    let (mut dialog, alpha, beta) = path_picker_dialog(temp_home.path());
+    assert!(dialog.path_picker.is_active());
+    assert_eq!(
+        dialog.path_picker_items(),
+        vec![alpha.clone(), beta.clone(), PATH_PICKER_BROWSE.to_string()]
+    );
+
+    // Filter to one row and take it.
+    type_str(&mut dialog, "beta");
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(!dialog.path_picker.is_active());
+    assert_eq!(dialog.path.value(), beta);
+    assert!(!dialog.dir_picker.is_active());
+
+    // The fallback row opens the directory browser instead of filling the field.
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    type_str(&mut dialog, "Browse");
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(!dialog.path_picker.is_active());
+    assert!(dialog.dir_picker.is_active());
+    assert_eq!(dialog.path.value(), beta);
+}
+
+/// A saved project is listed by its scope label and outranks a recent repo for
+/// the same path, so the picker never offers one directory twice.
+#[test]
+#[serial_test::serial]
+fn the_path_picker_labels_saved_projects_and_dedupes_the_recent_repo() {
+    use crate::session::projects::{self, Project, ProjectScope};
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _app = crate::session::test_support::isolate_app_dir_at(temp_home.path());
+    let repo = temp_home.path().join("saved");
+    fs::create_dir_all(&repo).unwrap();
+    projects::add(
+        "default",
+        ProjectScope::Global,
+        Project::new("saved", repo.to_string_lossy(), ProjectScope::Global),
+        false,
+    )
+    .unwrap();
+    let saved = projects::load_merged("default").unwrap();
+    assert_eq!(saved.len(), 1, "fixture registers one project");
+    let path = saved[0].path.clone();
+
+    let mut dialog = single_tool_dialog();
+    dialog.set_recent_paths(vec![path.clone()]);
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert_eq!(
+        dialog.path_picker_items(),
+        vec![
+            project_picker_label(&saved[0]),
+            PATH_PICKER_BROWSE.to_string()
+        ]
+    );
+
+    dialog.handle_key(key(KeyCode::Enter));
+    assert_eq!(dialog.path.value(), path);
+}
+
 #[test]
 fn structured_default_reseeds_only_until_the_user_decides() {
     let cases = [
@@ -1863,6 +1945,12 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
         |ov| ov.worktree_enabled = Some(true),
     )
     .expect("set override");
+    let repo_tail = repo
+        .path()
+        .file_name()
+        .expect("temp dir name")
+        .to_string_lossy()
+        .to_string();
 
     let mut dialog = single_tool_dialog();
     dialog.path = Input::new(repo.path().to_string_lossy().to_string());
@@ -1878,7 +1966,7 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
         "project override should win over the false global default"
     );
 
-    // Browsing to the project applies its override without resetting other edits.
+    // Picking the project applies its override without resetting other edits.
     let mut dialog = multi_tool_dialog();
     // A hand-picked tool owns the choice; only an automatic one follows the path.
     dialog.pick_tool(1);
@@ -1886,15 +1974,22 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
     dialog.focused_field = 0;
     dialog.path = Input::new(repo.path().to_string_lossy().to_string());
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert!(dialog.path_picker.is_active());
+    // Filter to this project's own row, the directory name being unique.
+    type_str(&mut dialog, &repo_tail);
     dialog.handle_key(key(KeyCode::Enter));
-    assert!(!dialog.dir_picker.is_active());
+    assert!(!dialog.path_picker.is_active());
     assert!(dialog.worktree_enabled);
     assert_eq!((dialog.tool_index, dialog.yolo_mode), (1, true));
 
+    // Browse to an arbitrary directory: the picker's last row, then Enter on `./`.
     let pick = |dialog: &mut NewSessionDialog, path: &std::path::Path| {
         dialog.focused_field = 0;
         dialog.path = Input::new(path.to_string_lossy().to_string());
         dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+        type_str(dialog, "Browse");
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.dir_picker.is_active());
         dialog.handle_key(key(KeyCode::Enter));
     };
     // Leaving the project drops its override; a direct toggle then survives picks.

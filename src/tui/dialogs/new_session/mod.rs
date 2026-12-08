@@ -57,7 +57,7 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
     },
     FieldHelp {
         name: "Path",
-        description: "Working directory for the session",
+        description: "Working directory; Ctrl+P picks a saved project, a repo from your sessions, or browses",
     },
     FieldHelp {
         name: "Tool",
@@ -294,6 +294,13 @@ pub struct NewSessionDialog {
     /// the chosen name back to a path.
     pub(super) available_projects: Vec<crate::session::Project>,
     pub(super) dir_picker: DirPicker,
+    /// Path-row picker: saved projects and repos from existing sessions, with
+    /// the directory browser as its last row.
+    pub(super) path_picker: ListPicker,
+    path_choices: Vec<PathChoice>,
+    /// Repo paths of the caller's sessions, newest first, which the Path picker
+    /// offers beside the saved projects.
+    pub(super) recent_paths: Vec<String>,
     pub(super) error_message: Option<String>,
     pub(super) show_help: bool,
     pub(super) path_invalid_flash_until: Option<Instant>,
@@ -335,6 +342,16 @@ pub struct NewSessionDialog {
     /// Rows the pointer can highlight on the visible panel, rebuilt per frame.
     pub(super) hover_rects: Vec<ratatui::layout::Rect>,
     pub(super) hover: HoverState,
+}
+
+/// Label of the Path picker's last row, which opens the directory browser.
+const PATH_PICKER_BROWSE: &str = "Browse directories\u{2026}";
+
+/// One row of the Path picker. A row without a path opens the directory
+/// browser instead of filling the field.
+struct PathChoice {
+    label: String,
+    path: Option<String>,
 }
 
 /// Editor state for the host-hook-only env list.
@@ -649,6 +666,9 @@ impl NewSessionDialog {
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
+            path_picker: ListPicker::new("Pick Project"),
+            path_choices: Vec::new(),
+            recent_paths: Vec::new(),
             worktree_enabled,
             workspace: config.worktree.workspace_by_default,
             tool_dirty: false,
@@ -922,6 +942,16 @@ impl NewSessionDialog {
     #[cfg(test)]
     pub fn path_value(&self) -> &str {
         self.path.value()
+    }
+
+    /// Rows the open Path picker is showing, after its filter.
+    #[cfg(test)]
+    pub fn path_picker_items(&self) -> Vec<String> {
+        self.path_picker
+            .filtered_items()
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     #[cfg(test)]
@@ -1393,6 +1423,9 @@ impl NewSessionDialog {
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
+            path_picker: ListPicker::new("Pick Project"),
+            path_choices: Vec::new(),
+            recent_paths: Vec::new(),
             worktree_enabled: config.worktree.enabled,
             workspace: config.worktree.workspace_by_default,
             tool_dirty: false,
@@ -1484,6 +1517,9 @@ impl NewSessionDialog {
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
+            path_picker: ListPicker::new("Pick Project"),
+            path_choices: Vec::new(),
+            recent_paths: Vec::new(),
             worktree_enabled: false,
             workspace: false,
             tool_dirty: false,
@@ -1603,6 +1639,11 @@ impl NewSessionDialog {
             }
             return Some(DialogResult::Continue);
         }
+        if self.path_picker.is_active() {
+            let result = self.path_picker.handle_click(col, row);
+            self.apply_path_picker_result(result);
+            return Some(DialogResult::Continue);
+        }
 
         // Config overlays win over the main form; their rects are populated
         // only while their mode is active.
@@ -1707,6 +1748,8 @@ impl NewSessionDialog {
             Some(self.branch_picker.handle_hover(col, row))
         } else if self.projects_picker.is_active() {
             Some(self.projects_picker.handle_hover(col, row))
+        } else if self.path_picker.is_active() {
+            Some(self.path_picker.handle_hover(col, row))
         } else {
             None
         };
@@ -1789,6 +1832,12 @@ impl NewSessionDialog {
             return DialogResult::Continue;
         }
 
+        if self.path_picker.is_active() {
+            let result = self.path_picker.handle_key(key);
+            self.apply_path_picker_result(result);
+            return DialogResult::Continue;
+        }
+
         if self.sandbox_config_mode {
             return self.handle_sandbox_config_key(key);
         }
@@ -1855,13 +1904,7 @@ impl NewSessionDialog {
 
         if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.focused_field == self.path_field() {
-                let path_value = self.path.value().trim().to_string();
-                let initial = if path_value.is_empty() {
-                    last_browse_dir().unwrap_or_default()
-                } else {
-                    path_value
-                };
-                self.dir_picker.activate(&initial);
+                self.open_path_picker();
                 return DialogResult::Continue;
             }
             if self.focused_field == fields.tool {
@@ -2150,6 +2193,82 @@ impl NewSessionDialog {
             crate::tui::components::ToolConfigOutcome::Continue => {}
         }
         DialogResult::Continue
+    }
+
+    /// Repo paths the Path picker offers beside the saved projects, newest first.
+    /// The caller owns where they come from; an empty list falls back to browse.
+    pub fn set_recent_paths(&mut self, paths: Vec<String>) {
+        self.recent_paths = paths;
+    }
+
+    /// Offer the projects this profile knows and the caller's recent repos, so
+    /// the Path row does not start from a blank prompt. With neither, the
+    /// directory browser opens directly, as it did before the picker existed.
+    fn open_path_picker(&mut self) {
+        let mut choices: Vec<PathChoice> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for project in crate::session::projects::load_merged(&self.profile).unwrap_or_default() {
+            if seen.insert(crate::session::projects::canonical_key(
+                project.path.clone(),
+            )) {
+                choices.push(PathChoice {
+                    label: project_picker_label(&project),
+                    path: Some(project.path),
+                });
+            }
+        }
+        for path in &self.recent_paths {
+            if seen.insert(crate::session::projects::canonical_key(path.clone())) {
+                choices.push(PathChoice {
+                    label: path.clone(),
+                    path: Some(path.clone()),
+                });
+            }
+        }
+        if choices.is_empty() {
+            self.activate_path_browser();
+            return;
+        }
+        choices.push(PathChoice {
+            label: PATH_PICKER_BROWSE.to_string(),
+            path: None,
+        });
+        let labels: Vec<String> = choices.iter().map(|c| c.label.clone()).collect();
+        self.path_choices = choices;
+        self.path_picker.activate(labels);
+    }
+
+    /// Land a picked project in the Path row, or fall through to the browser
+    /// for the fallback row.
+    fn apply_path_picker_result(&mut self, result: ListPickerResult) {
+        let ListPickerResult::Selected(label) = result else {
+            return;
+        };
+        let picked = self
+            .path_choices
+            .iter()
+            .find(|c| c.label == label)
+            .map(|c| c.path.clone());
+        match picked {
+            Some(Some(path)) => {
+                self.path = Input::new(path);
+                self.seed_defaults_for_path();
+                self.recompute_path_ghost();
+            }
+            Some(None) => self.activate_path_browser(),
+            None => {}
+        }
+    }
+
+    /// Open the directory browser at the typed path, or the last browsed one.
+    fn activate_path_browser(&mut self) {
+        let path_value = self.path.value().trim().to_string();
+        let initial = if path_value.is_empty() {
+            last_browse_dir().unwrap_or_default()
+        } else {
+            path_value
+        };
+        self.dir_picker.activate(&initial);
     }
 
     /// Land a directory browser result in the field that opened it.

@@ -3916,6 +3916,7 @@ impl HomeView {
                     .map(|g| crate::session::project_group_display_name(g).to_string())
             });
 
+        let recent_paths = self.known_repo_paths();
         if prefill_path.is_some() || prefill_group.is_some() || self.selected_group.is_some() {
             let existing_groups: Vec<String> = self.all_group_paths();
             let current_profile = self
@@ -3925,6 +3926,7 @@ impl HomeView {
                 list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
+            dialog.set_recent_paths(recent_paths);
             let has_prefilled_path = prefill_path.is_some();
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
@@ -4218,6 +4220,7 @@ impl HomeView {
             &current_profile,
             profiles,
         );
+        dialog.set_recent_paths(self.known_repo_paths());
         dialog.set_path(repo_path);
         if !group_path.is_empty() {
             dialog.set_group(group_path);
@@ -6222,12 +6225,9 @@ impl HomeView {
         let current_profile = self.config_profile();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        self.new_dialog = Some(NewSessionDialog::new(
-            tools,
-            existing_groups,
-            &current_profile,
-            profiles,
-        ));
+        let mut dialog = NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
+        dialog.set_recent_paths(self.known_repo_paths());
+        self.new_dialog = Some(dialog);
     }
 
     /// Open the tips overlay from `crate::tips`, shared by the palette, the `?` screen
