@@ -2,6 +2,7 @@ import type { FreeTextOptions } from "./agentProfile";
 import { cellWidth } from "./liveTermLines";
 
 const NUMBER = /^\d+\.\s+/;
+const OPTION_NUMBER = /^\d+\./;
 
 const BORDERED = /^\s*│.*│\s*$/;
 const FRAME_EDGE = /^\s*[╭┌╰└├].*[╮┐╯┘┤]\s*$/;
@@ -41,6 +42,11 @@ function boxedRows(rows: readonly string[]): ReadonlySet<number> {
     start = end;
   }
   return boxed;
+}
+
+/** Whether `text` starts with `marker` as a marker, not as the start of an option's own `<digits>.` number. */
+function startsWithMarker(text: string, marker: string): boolean {
+  return text.startsWith(marker) && marker.length >= (OPTION_NUMBER.exec(text)?.[0].length ?? 0);
 }
 
 /** A row without its box borders when `boxed`, and its leading spaces. */
@@ -83,12 +89,13 @@ export function highlightsFreeTextOption(
   const boxed = boxedRows(rows);
   for (let i = rows.length - 1; i >= 0; i--) {
     const { text, indent } = unboxed(rows[i]!, boxed.has(i));
-    if (!text.startsWith(spec.selected)) continue;
+    if (!startsWithMarker(text, spec.selected)) continue;
     const parts = [text.slice(spec.selected.length).trimStart().replace(NUMBER, "")];
     // A continuation row sits deeper than the marker and starts no option of its own.
     for (let j = i + 1; j < rows.length; j++) {
       const row = unboxed(rows[j]!, boxed.has(j));
-      if (!row.text || row.indent <= indent || row.text.startsWith(spec.selected) || NUMBER.test(row.text)) break;
+      if (!row.text || row.indent <= indent || startsWithMarker(row.text, spec.selected) || NUMBER.test(row.text))
+        break;
       parts.push(row.text);
     }
     const option = parts.join(" ");

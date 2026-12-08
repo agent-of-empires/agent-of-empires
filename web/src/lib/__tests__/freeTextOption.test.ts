@@ -143,6 +143,14 @@ describe("highlightsFreeTextOption", () => {
     );
   });
 
+  // API 38 allows a digit marker, which an unhighlighted option's own number can start with.
+  it.each([
+    { case: "an option number below is not the marker", rows: ["2 1. Type something", "  2. Yes"], match: true },
+    { case: "the highlighted fixed option still counts", rows: ["  1. Type something", "2 2. Yes"], match: false },
+  ])("a digit marker: $case", ({ rows, match }) => {
+    expect(highlightsFreeTextOption(rows, { selected: "2", labels: ["Type something"] })).toBe(match);
+  });
+
   it("matches nothing without options", () => {
     expect(highlightsFreeTextOption(["❯ 1. Type something"], null)).toBe(false);
     expect(highlightsFreeTextOption(["❯ 1. Type something"], { selected: "❯", labels: [] })).toBe(false);
