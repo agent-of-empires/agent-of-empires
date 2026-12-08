@@ -53,6 +53,76 @@ function renderWithProfile(
 }
 
 describe("QueuedPromptsStrip", () => {
+  it.each([
+    [
+      "a pointer",
+      false,
+      "Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.",
+    ],
+    ["a touch-only device", true, "Tap a queued prompt to edit it, then tap ✓ to save."],
+  ])("says how to edit a queued prompt under the rows on %s", (_device, touchOnly, hint) => {
+    const original = window.matchMedia;
+    // Touch-only: a coarse pointer and no fine one, the composer's own test.
+    window.matchMedia = ((media: string) => ({
+      matches: touchOnly ? media === "(pointer: coarse)" : media === "(any-pointer: fine)",
+      media,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as unknown as typeof window.matchMedia;
+    try {
+      renderWithProfile("claude", [mk("a", "hello")]);
+      expect(screen.getByTestId("queued-strip-edit-hint").textContent).toBe(hint);
+      // The tooltip stays for a pointer.
+      expect(screen.getByRole("button", { name: "hello" }).getAttribute("title")).toBe("Click to edit");
+    } finally {
+      window.matchMedia = original;
+    }
+  });
+
+  // jsdom has no layout, so this checks the box classes; the mocked spec measures the rendered box.
+  it("gives every row control a box of at least 32px", () => {
+    const box = (el: HTMLElement) => {
+      const classes = el.className.split(/\s+/);
+      return classes.includes("min-h-8") && classes.includes("min-w-8");
+    };
+    const reason = (action: QueuedReason["action"]): QueuedReason => ({
+      label: "Queued",
+      reason: "x",
+      action,
+      soloAction: action,
+    });
+    const cases: [string, Parameters<typeof renderWithProfile>[2]][] = [
+      ["Send now", {}],
+      ["Stop and send", { reason: reason("stopAndSend"), onStopTurn: () => {} }],
+      ["Start and send", { reason: reason("startAndSend"), onStartAndSend: () => {} }],
+      ["Send now, unavailable", { canSendNow: false }],
+      ["Stop and send, unavailable", { reason: reason("stopAndSend"), onStopTurn: () => {}, canSendNow: false }],
+      // A blocked row renders the unavailable control, whatever its action would be.
+      [
+        "any row while blocked (the unavailable control)",
+        { reason: reason("startAndSend"), onStartAndSend: () => {}, blockedReason: "why" },
+      ],
+    ];
+    for (const [label, opts] of cases) {
+      renderWithProfile("claude", [mk("a", "hello")], opts);
+      const drop = screen.getByTitle("Drop this queued message");
+      expect([label, box(screen.getByTestId("queued-send-now")), box(drop)]).toEqual([label, true, true]);
+      if (opts?.blockedReason)
+        expect(screen.getByTestId("queued-send-now").textContent).not.toContain("Start and send");
+      cleanup();
+    }
+    renderWithProfile("claude", [mk("a", "lorem ipsum ".repeat(20))]);
+    fireEvent.click(screen.getByRole("button", { name: "Show full queued message" }));
+    expect(box(screen.getByRole("button", { name: "Collapse queued message" }))).toBe(true);
+    cleanup();
+    renderWithProfile("claude", [mk("a", "lorem ipsum ".repeat(20))]);
+    expect(box(screen.getByRole("button", { name: "Show full queued message" }))).toBe(true);
+    cleanup();
+    renderWithProfile("claude", [mk("a", "hello")]);
+    fireEvent.click(screen.getByRole("button", { name: "hello" }));
+    expect(box(screen.getByTitle("Save (Enter)"))).toBe(true);
+  });
+
   it.each<[string, QueuedPrompt[], string]>([
     // The Daemon holds confirmed rows, so they send with no tab open.
     ["Daemon-held rows", [mk("a", "hello")], "Sends when Codex is free, even if you close this tab."],

@@ -1,4 +1,5 @@
-//! Unix socket serving only the plugin MCP endpoints, bind-mounted into sandboxes.
+//! Unix socket serving only the plugin MCP endpoints and the MCP OAuth proxy, bind-mounted
+//! into sandboxes.
 //!
 //! A sandbox reaches it through the `node` forwarder in the same directory, so no network route,
 //! bind address or allowed host is involved. The directory is mounted, not the socket, so a
@@ -8,11 +9,13 @@
 pub const CONTAINER_DIR: &str = "/aoe/plugin-mcp";
 pub const SOCKET_FILE: &str = "mcp.sock";
 pub const FORWARDER_FILE: &str = "forward.mjs";
+pub const OAUTH_ROUTE_ARG: &str = "--oauth";
 /// The only `Host` the socket router accepts; the forwarder sends it.
 #[cfg(target_os = "linux")]
 pub const SOCKET_HOST: &str = "aoe-plugin-mcp.invalid";
 pub const TOKEN_ENV: &str = "AOE_PLUGIN_MCP_TOKEN";
 pub const SESSION_ENV: &str = "AOE_PLUGIN_MCP_SESSION";
+pub const HEADERS_ENV: &str = "AOE_PLUGIN_MCP_HEADERS";
 
 pub fn container_socket() -> String {
     format!("{CONTAINER_DIR}/{SOCKET_FILE}")
@@ -375,13 +378,18 @@ mod linux {
         }
     }
 
-    /// Only `/mcp/plugins/{plugin}/{server}`, and only for a live derived credential: no
-    /// daemon token, no login session, no loopback trust.
+    /// Only `/mcp/plugins/{plugin}/{server}` and `/mcp/oauth/{key_id}`, and only for a live
+    /// derived credential of that route kind: no daemon token, no login session, no loopback
+    /// trust.
     pub(crate) fn router(state: Arc<AppState>) -> axum::Router {
         axum::Router::new()
             .route(
                 "/mcp/plugins/{plugin}/{server}",
                 axum::routing::any(crate::server::mcp_plugins::plugin_endpoint),
+            )
+            .route(
+                "/mcp/oauth/{key_id}",
+                axum::routing::any(crate::server::mcp_oauth_proxy::proxy_endpoint),
             )
             .fallback(|| async { StatusCode::NOT_FOUND })
             .layer(axum::middleware::from_fn_with_state(
@@ -396,7 +404,7 @@ mod linux {
         mut request: Request,
         next: Next,
     ) -> Response {
-        // CityHall denies plugin endpoints on every listener, as its TCP gate does.
+        // CityHall denies these endpoints on every listener, as its TCP gate does.
         if state.cityhall_mode {
             return crate::server::api::cityhall_response();
         }
@@ -407,19 +415,17 @@ mod linux {
         if host != Some(SOCKET_HOST) {
             return crate::server::access::access_denied();
         }
-        match crate::server::auth::socket_plugin_caller(&state, &mut request).await {
-            Some(caller) => {
-                request.extensions_mut().insert(caller);
-                next.run(request).await
-            }
-            None => (
+        match crate::server::auth::attach_socket_caller(&state, &mut request).await {
+            Ok(()) => next.run(request).await,
+            Err(StatusCode::UNAUTHORIZED) => (
                 StatusCode::UNAUTHORIZED,
                 axum::Json(serde_json::json!({
                     "error": "unauthorized",
-                    "message": "Invalid or missing plugin MCP credential"
+                    "message": "Invalid or missing MCP socket credential"
                 })),
             )
                 .into_response(),
+            Err(status) => status.into_response(),
         }
     }
 
@@ -515,8 +521,623 @@ mod linux {
             assert!(!head.contains("x-evil"), "{head}");
         }
 
-        /// `/mcp` stays off: the socket serves plugins regardless of `web.mcp_enabled`.
+        type Conn = std::os::unix::net::UnixStream;
+        type Handler = Box<dyn FnOnce(&mut Conn, &Value) + Send>;
+
+        fn read_request(reader: &mut impl std::io::BufRead) -> (String, Value) {
+            let mut head = String::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            std::io::Read::read_exact(reader, &mut body).unwrap();
+            (head, serde_json::from_slice(&body).unwrap())
+        }
+
+        fn fake_endpoint(
+            socket: &Path,
+            handlers: Vec<Handler>,
+        ) -> std::thread::JoinHandle<Vec<(String, Value)>> {
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut running = Vec::new();
+                for handler in handlers {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let (head, body) = read_request(&mut reader);
+                    seen.push((head, body.clone()));
+                    running.push(std::thread::spawn(move || handler(&mut stream, &body)));
+                }
+                for handler in running {
+                    handler.join().unwrap();
+                }
+                seen
+            })
+        }
+
+        fn reply(status: &str, extra: &str, kind: &str, body: &str) -> Handler {
+            let response = format!(
+                "HTTP/1.1 {status}\r\n{extra}content-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            Box::new(move |stream: &mut Conn, _: &Value| {
+                let _ = std::io::Write::write_all(stream, response.as_bytes());
+            })
+        }
+
+        fn answer(extra: &str, result: Value) -> Handler {
+            let extra = extra.to_string();
+            Box::new(move |stream: &mut Conn, request: &Value| {
+                let body =
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                        .to_string();
+                reply("200 OK", &extra, "application/json", &body)(stream, request);
+            })
+        }
+
+        struct Forwarder {
+            child: std::process::Child,
+            stdin: Option<std::process::ChildStdin>,
+            lines: std::sync::mpsc::Receiver<String>,
+        }
+
+        impl Forwarder {
+            fn spawn(dir: &Path, socket: &Path, key: &str) -> Option<Self> {
+                Self::spawn_with(dir, socket, key, FORWARDER, &[])
+            }
+
+            fn spawn_with(
+                dir: &Path,
+                socket: &Path,
+                key: &str,
+                forwarder: &str,
+                env: &[(&str, &str)],
+            ) -> Option<Self> {
+                use std::io::BufRead;
+
+                let script = dir.join(FORWARDER_FILE);
+                std::fs::write(&script, forwarder).unwrap();
+                let mut child = match std::process::Command::new("node")
+                    .arg(&script)
+                    .args([socket.to_str().unwrap(), super::super::OAUTH_ROUTE_ARG, key])
+                    .env(super::super::TOKEN_ENV, "derived")
+                    .env(super::super::SESSION_ENV, "sess-1")
+                    .envs(env.iter().copied())
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    Ok(child) => child,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(e) => panic!("spawn node: {e}"),
+                };
+                let stdout = child.stdout.take().unwrap();
+                let (tx, lines) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Some(Self {
+                    stdin: child.stdin.take(),
+                    child,
+                    lines,
+                })
+            }
+
+            fn send(&mut self, message: Value) {
+                use std::io::Write;
+                writeln!(self.stdin.as_mut().unwrap(), "{message}").unwrap();
+            }
+
+            fn next(&self) -> Value {
+                let line = self
+                    .lines
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the forwarder answers in time");
+                serde_json::from_str(&line).unwrap()
+            }
+
+            fn ask(&mut self, message: Value) -> Value {
+                self.send(message);
+                self.next()
+            }
+
+            fn close(mut self) {
+                drop(self.stdin.take());
+                self.child.wait().unwrap();
+            }
+        }
+
+        #[test]
+        fn the_forwarder_keeps_the_mcp_session_and_labels_refusals() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let version = serde_json::json!({"protocolVersion": "2025-06-18"});
+            let long_id = "x".repeat(300);
+            let server = fake_endpoint(
+                &socket,
+                vec![
+                    answer("mcp-session-id: upstream-1\r\n", version.clone()),
+                    answer("mcp-session-id: stale-2\r\n", serde_json::json!({})),
+                    answer("", serde_json::json!({})),
+                    answer(&format!("mcp-session-id: {long_id}\r\n"), version.clone()),
+                    reply("404 Not Found", "", "text/plain", "Session not found"),
+                    answer("mcp-session-id: again-3\r\n", version),
+                    reply("404 Not Found", "", "text/plain", "Session not found"),
+                    reply(
+                        "403 Forbidden",
+                        "aoe-mcp-proxy-refusal: 1\r\n",
+                        "text/plain; charset=utf-8",
+                        "Run `aoe mcp login docs`\u{202e}\u{85}, then restart this session.",
+                    ),
+                    reply(
+                        "500 Internal Server Error",
+                        "",
+                        "text/plain",
+                        "upstream broke\u{200f}",
+                    ),
+                    reply("404 Not Found", "", "text/plain", "Session not found"),
+                    answer(
+                        "mcp-session-id: again-4\r\n",
+                        serde_json::json!({"protocolVersion": "2025-06-18"}),
+                    ),
+                    answer("", serde_json::json!({})),
+                ],
+            );
+            let key = "a".repeat(64);
+            let Some(mut forwarder) = Forwarder::spawn(dir.path(), &socket, &key) else {
+                return;
+            };
+            let init = serde_json::json!(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+            );
+            let ping = |id: u32| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+            assert_eq!(
+                forwarder.ask(init.clone())["result"]["protocolVersion"],
+                "2025-06-18"
+            );
+            assert!(forwarder.ask(ping(2)).get("error").is_none());
+            assert!(forwarder.ask(ping(3)).get("error").is_none());
+            assert!(forwarder.ask(init).get("error").is_none());
+            let message = |reply: Value| reply["error"]["message"].as_str().unwrap().to_string();
+            assert_eq!(
+                message(forwarder.ask(ping(4))),
+                "The MCP session expired and could not be re-established."
+            );
+            assert_eq!(
+                message(forwarder.ask(ping(5))),
+                "Run `aoe mcp login docs` , then restart this session."
+            );
+            assert_eq!(
+                message(forwarder.ask(ping(6))),
+                "The MCP server answered HTTP 500."
+            );
+            assert!(forwarder.ask(ping(7)).get("error").is_none());
+            forwarder.close();
+            let seen = server.join().unwrap();
+
+            let path = format!("POST /mcp/oauth/{key} HTTP/1.1\r\n");
+            let sessions: Vec<Option<String>> = seen
+                .iter()
+                .map(|(head, _)| {
+                    assert!(head.starts_with(&path), "{head}");
+                    let lower = head.to_ascii_lowercase();
+                    assert!(
+                        lower.contains("authorization: bearer derived\r\n"),
+                        "{head}"
+                    );
+                    assert!(lower.contains("x-aoe-session: sess-1\r\n"), "{head}");
+                    lower
+                        .lines()
+                        .find_map(|line| line.strip_prefix("mcp-session-id: "))
+                        .map(str::to_owned)
+                })
+                .collect();
+            let want = [
+                None,
+                Some("upstream-1"),
+                Some("upstream-1"),
+                None,
+                Some(long_id.as_str()),
+                None,
+                Some("again-3"),
+                Some("again-3"),
+                Some("again-3"),
+                Some("again-3"),
+                None,
+                Some("again-4"),
+            ];
+            assert_eq!(
+                sessions,
+                want.map(|s| s.map(str::to_owned)),
+                "never on initialize, kept after a second 404 so the next 404 recovers again"
+            );
+        }
+
+        #[test]
+        fn the_forwarder_reopens_an_expired_session_once_and_retries_the_call() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let version = serde_json::json!({"protocolVersion": "2025-06-18"});
+            let accepted = || reply("202 Accepted", "", "application/json", "");
+            let server = fake_endpoint(
+                &socket,
+                vec![
+                    answer("mcp-session-id: s1\r\n", version.clone()),
+                    accepted(),
+                    reply("404 Not Found", "", "text/plain", "Session not found"),
+                    answer("mcp-session-id: s2\r\n", version),
+                    accepted(),
+                    answer("", serde_json::json!({"retried": true})),
+                    answer("", serde_json::json!({})),
+                ],
+            );
+            let key = "a".repeat(64);
+            let Some(mut forwarder) = Forwarder::spawn(dir.path(), &socket, &key) else {
+                return;
+            };
+            let ping = |id: u32| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+            forwarder.send(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            );
+            assert_eq!(forwarder.next()["id"], 1);
+            forwarder
+                .send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+            let retried = forwarder.ask(ping(2));
+            assert_eq!(retried["id"], 2, "{retried}");
+            assert_eq!(retried["result"]["retried"], true, "{retried}");
+            assert!(forwarder.ask(ping(3)).get("error").is_none());
+            forwarder.close();
+            let seen = server.join().unwrap();
+
+            let session = |head: &str| {
+                head.to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("mcp-session-id: "))
+                    .map(str::to_owned)
+            };
+            let sessions: Vec<_> = seen.iter().map(|(head, _)| session(head)).collect();
+            let want = [
+                None,
+                Some("s1"),
+                Some("s1"),
+                None,
+                Some("s2"),
+                Some("s2"),
+                Some("s2"),
+            ];
+            assert_eq!(sessions, want.map(|s| s.map(str::to_owned)));
+            let replayed = &seen[3].1;
+            assert_eq!(replayed["method"], "initialize");
+            let id = replayed["id"].as_str().expect("a synthetic string id");
+            assert!(id.starts_with("aoe-reinit-"), "{id}");
+            assert_eq!(seen[4].1["method"], "notifications/initialized");
+            assert_eq!(seen[5].1, ping(2));
+        }
+
+        #[test]
+        fn the_forwarder_reports_an_unrecoverable_expired_session_and_keeps_serving() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let version = serde_json::json!({"protocolVersion": "2025-06-18"});
+            let server = fake_endpoint(
+                &socket,
+                vec![
+                    answer("mcp-session-id: s1\r\n", version),
+                    reply("404 Not Found", "", "text/plain", "Session not found"),
+                    reply("500 Internal Server Error", "", "text/plain", "down"),
+                    answer("", serde_json::json!({})),
+                ],
+            );
+            let key = "a".repeat(64);
+            let Some(mut forwarder) = Forwarder::spawn(dir.path(), &socket, &key) else {
+                return;
+            };
+            let ping = |id: u32| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+            forwarder.send(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            );
+            assert_eq!(forwarder.next()["id"], 1);
+            let failed = forwarder.ask(ping(2));
+            assert_eq!(
+                failed["error"]["message"],
+                "The MCP session expired and could not be re-established."
+            );
+            assert!(forwarder.ask(ping(3)).get("error").is_none());
+            forwarder.close();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn the_forwarder_sends_the_servers_own_x_headers_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let server = fake_endpoint(&socket, vec![answer("", serde_json::json!({}))]);
+            let headers = serde_json::json!({
+                "X-Tenant": "acme",
+                "X-AoE-Session": "forged",
+                "X-Forwarded-For": "198.51.100.7",
+                "Cookie": "c=1",
+                "X-Evil": "a\r\nx-injected: 1",
+            })
+            .to_string();
+            let Some(mut forwarder) = Forwarder::spawn_with(
+                dir.path(),
+                &socket,
+                &"c".repeat(64),
+                FORWARDER,
+                &[(super::super::HEADERS_ENV, &headers)],
+            ) else {
+                return;
+            };
+            let reply =
+                forwarder.ask(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}));
+            assert!(reply.get("error").is_none(), "{reply}");
+            forwarder.close();
+            let seen = server.join().unwrap();
+            let head = seen[0].0.to_ascii_lowercase();
+            assert!(head.contains("x-tenant: acme\r\n"), "{head}");
+            assert!(head.contains("x-aoe-session: sess-1\r\n"), "{head}");
+            for refused in [
+                "forged",
+                "x-forwarded-for",
+                "cookie",
+                "x-evil",
+                "x-injected",
+            ] {
+                assert!(!head.contains(refused), "{refused}: {head}");
+            }
+        }
+
+        #[test]
+        fn the_forwarder_waits_for_a_silent_reply_once_its_headers_arrived() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let silent: Handler = Box::new(|stream: &mut Conn, request: &Value| {
+                use std::io::Write;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+                )
+                .unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                let reply =
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {}});
+                write!(stream, "event: message\ndata: {reply}\n\n").unwrap();
+            });
+            let mute: Handler = Box::new(|_: &mut Conn, _: &Value| {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            });
+            let server = fake_endpoint(&socket, vec![silent, mute]);
+            let short = FORWARDER.replace("const TIMEOUT_MS = 610_000;", "const TIMEOUT_MS = 200;");
+            assert_ne!(short, FORWARDER, "the timeout constant moved");
+            let Some(mut forwarder) =
+                Forwarder::spawn_with(dir.path(), &socket, &"d".repeat(64), &short, &[])
+            else {
+                return;
+            };
+            let call =
+                |id: u32| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"});
+            let streamed = forwarder.ask(call(1));
+            assert!(streamed.get("error").is_none(), "{streamed}");
+            let unanswered = forwarder.ask(call(2));
+            let message = unanswered["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("timed out"), "{unanswered}");
+            forwarder.close();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn the_forwarder_times_out_a_stalled_json_reply() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let stalled: Handler = Box::new(|stream: &mut Conn, _: &Value| {
+                use std::io::Write;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{{\"jsonrpc\":"
+                )
+                .unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            });
+            let server = fake_endpoint(&socket, vec![stalled]);
+            let short = FORWARDER.replace("const TIMEOUT_MS = 610_000;", "const TIMEOUT_MS = 200;");
+            assert_ne!(short, FORWARDER, "the timeout constant moved");
+            let Some(mut forwarder) =
+                Forwarder::spawn_with(dir.path(), &socket, &"d".repeat(64), &short, &[])
+            else {
+                return;
+            };
+            let started = std::time::Instant::now();
+            let reply = forwarder
+                .ask(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+            assert!(reply.get("error").is_some(), "{reply}");
+            assert!(started.elapsed() < std::time::Duration::from_millis(1200));
+            forwarder.close();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn the_forwarder_gives_up_on_an_event_stream_that_goes_silent() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let silent: Handler = Box::new(|stream: &mut Conn, _: &Value| {
+                use std::io::Write;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n: keepalive\n\n"
+                )
+                .unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            });
+            let server = fake_endpoint(&socket, vec![silent]);
+            let short = FORWARDER
+                .replace("const TIMEOUT_MS = 610_000;", "const TIMEOUT_MS = 200;")
+                .replace(
+                    "const STREAM_IDLE_MS = 1_800_000;",
+                    "const STREAM_IDLE_MS = 300;",
+                );
+            assert!(
+                short.contains("STREAM_IDLE_MS = 300;"),
+                "the idle constant moved"
+            );
+            let Some(mut forwarder) =
+                Forwarder::spawn_with(dir.path(), &socket, &"d".repeat(64), &short, &[])
+            else {
+                return;
+            };
+            let started = std::time::Instant::now();
+            let reply = forwarder
+                .ask(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+            assert!(reply.get("error").is_some(), "{reply}");
+            assert!(started.elapsed() < std::time::Duration::from_millis(1200));
+            forwarder.close();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn the_forwarder_frees_its_slot_when_the_reply_arrives_on_a_stream_left_open() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let (closed_tx, closed_rx) = std::sync::mpsc::channel::<bool>();
+            let lingering: Handler = Box::new(move |stream: &mut Conn, request: &Value| {
+                use std::io::{Read, Write};
+                let reply =
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {}});
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: message\ndata: {reply}\n\n"
+                )
+                .unwrap();
+                stream.flush().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(4000)))
+                    .unwrap();
+                let mut byte = [0u8; 1];
+                let closed = matches!(stream.read(&mut byte), Ok(0));
+                closed_tx.send(closed).unwrap();
+            });
+            let server = fake_endpoint(&socket, vec![lingering]);
+            let Some(mut forwarder) = Forwarder::spawn(dir.path(), &socket, &"d".repeat(64)) else {
+                return;
+            };
+            let reply = forwarder
+                .ask(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+            assert!(reply.get("error").is_none(), "{reply}");
+            assert!(
+                closed_rx.recv().unwrap(),
+                "the completed stream stays open after its reply"
+            );
+            let started = std::time::Instant::now();
+            forwarder.close();
+            assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn the_forwarder_streams_events_and_answers_server_requests_mid_stream() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s.sock");
+            let (answered_tx, answered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let stream: Handler = Box::new(move |stream: &mut Conn, request: &Value| {
+                use std::io::Write;
+                let event = |value: Value| format!("event: message\ndata: {value}\n\n");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{}",
+                    event(serde_json::json!(
+                        {"jsonrpc": "2.0", "id": "srv-1", "method": "roots/list"}
+                    ))
+                )
+                .unwrap();
+                stream.flush().unwrap();
+                answered_rx.recv().unwrap();
+                write!(
+                    stream,
+                    "{}",
+                    event(serde_json::json!(
+                        {"jsonrpc": "2.0", "id": request["id"], "result": {"tools": []}}
+                    ))
+                )
+                .unwrap();
+                stream.flush().unwrap();
+                let _ = release_rx.recv();
+            });
+            let accepted: Handler = Box::new(move |stream: &mut Conn, request: &Value| {
+                reply("202 Accepted", "", "application/json", "")(stream, request);
+                answered_tx.send(()).unwrap();
+            });
+            let oversized = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"pad\":\"{}\"}}}}",
+                "x".repeat(5 * 1024 * 1024)
+            );
+            let server = fake_endpoint(
+                &socket,
+                vec![
+                    stream,
+                    accepted,
+                    reply("200 OK", "", "application/json", &oversized),
+                ],
+            );
+            let Some(mut forwarder) = Forwarder::spawn(dir.path(), &socket, &"b".repeat(64)) else {
+                let _ = release_tx.send(());
+                return;
+            };
+
+            forwarder.send(serde_json::json!(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            ));
+            let asked = forwarder.next();
+            assert_eq!(asked["method"], "roots/list", "{asked}");
+            let response =
+                serde_json::json!({"jsonrpc": "2.0", "id": "srv-1", "result": {"roots": []}});
+            forwarder.send(response.clone());
+            let answer = forwarder.next();
+            assert_eq!(answer["id"], 1, "{answer}");
+            assert_eq!(answer["result"]["tools"], serde_json::json!([]));
+            release_tx.send(()).unwrap();
+
+            let refused = forwarder.ask(serde_json::json!(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
+            ));
+            let message = refused["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("4 MiB"), "{refused}");
+            forwarder.close();
+            let seen = server.join().unwrap();
+            assert_eq!(
+                seen[1].1, response,
+                "the agent's answer goes upstream at once"
+            );
+        }
+
+        /// `/mcp` stays off: the socket serves plugins regardless of `mcp.enabled`.
         fn state(prior: Vec<Instance>, cityhall: bool) -> (Arc<AppState>, Arc<McpSessionSecret>) {
+            state_with(prior, cityhall, true)
+        }
+
+        fn state_with(
+            prior: Vec<Instance>,
+            cityhall: bool,
+            plugin_endpoints: bool,
+        ) -> (Arc<AppState>, Arc<McpSessionSecret>) {
             let dir = tempfile::tempdir().unwrap();
             let secret =
                 Arc::new(McpSessionSecret::load_or_generate(&dir.path().join("secret")).unwrap());
@@ -526,12 +1147,95 @@ mod linux {
                 Vec::new(),
                 Some(TOKEN.to_string()),
                 |state| {
-                    state.web_config.mcp_enabled = false;
-                    state.mcp_session_secret = Some(secret.clone());
+                    state.mcp_config.enabled = false;
+                    state.mcp_session_secret = plugin_endpoints.then(|| secret.clone());
+                    state.mcp_oauth_proxy_secret = Some(secret.clone());
                     state.cityhall_mode = cityhall;
                 },
             );
             (state, secret)
+        }
+
+        const FIRST_EVENT: &str =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        const SECOND_EVENT: &str =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"done\"}\n\n";
+
+        struct Upstream {
+            id: crate::session::mcp::mcp_auth::McpAuthKeyId,
+            release: Arc<tokio::sync::Semaphore>,
+            authorizations: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        }
+
+        async fn logged_in_upstream() -> Upstream {
+            use axum::response::IntoResponse;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let authorizations = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (gate, seen) = (release.clone(), authorizations.clone());
+            let answer = move |headers: axum::http::HeaderMap| {
+                let gate = gate.clone();
+                seen.lock().unwrap().push(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                );
+                async move {
+                    let events = futures_util::stream::unfold(0u8, move |step| {
+                        let gate = gate.clone();
+                        async move {
+                            let event = match step {
+                                0 => FIRST_EVENT,
+                                1 => {
+                                    gate.acquire().await.ok()?.forget();
+                                    SECOND_EVENT
+                                }
+                                _ => return None,
+                            };
+                            Some((Ok::<_, std::convert::Infallible>(event), step + 1))
+                        }
+                    });
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(events),
+                    )
+                        .into_response()
+                }
+            };
+            let app = axum::Router::new().route("/mcp", axum::routing::any(answer));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let key = crate::session::mcp::mcp_auth::McpAuthKey::new(
+                &crate::session::mcp::mcp_model::McpProvenance::Global,
+                None,
+                "docs",
+                &url,
+            )
+            .unwrap();
+            let id = key.id();
+            crate::acp::mcp_oauth_inject::test_support::log_in(
+                &crate::session::get_app_dir().unwrap(),
+                key,
+            );
+            Upstream {
+                id,
+                release,
+                authorizations,
+            }
+        }
+
+        fn oauth_path(id: &crate::session::mcp::mcp_auth::McpAuthKeyId) -> String {
+            format!("/mcp/oauth/{}", id.as_str())
+        }
+
+        fn isolated_env(temp: &tempfile::TempDir) -> crate::session::test_support::EnvGuard {
+            crate::session::test_support::EnvGuard::set(&[
+                ("XDG_CONFIG_HOME", temp.path().to_path_buf()),
+                ("HOME", temp.path().to_path_buf()),
+                ("USERPROFILE", temp.path().to_path_buf()),
+            ])
         }
 
         async fn call(
@@ -742,6 +1446,319 @@ mod linux {
             let (status, body) = call(&router(state), endpoint, host, Some(&cred), Some(&id)).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "cityhall: {body}");
             assert_eq!(body["error"], "cityhall_mode");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn socket_serves_the_oauth_route_with_its_credential_only() {
+            let temp = tempfile::tempdir().unwrap();
+            let _env = isolated_env(&temp);
+            let upstream = logged_in_upstream().await;
+            upstream.release.add_permits(64);
+            let other_key = crate::session::mcp::mcp_auth::McpAuthKey::new(
+                &crate::session::mcp::mcp_model::McpProvenance::Global,
+                None,
+                "wiki",
+                "https://wiki.example.com/mcp",
+            )
+            .unwrap()
+            .id();
+
+            let live = Instance::new("live", "/repo");
+            let id = live.id.clone();
+            let other = Instance::new("other", "/repo");
+            let other_id = other.id.clone();
+            let mut trashed = Instance::new("trashed", "/repo");
+            trashed.trash();
+            let trashed_id = trashed.id.clone();
+            let (state, secret) = state(vec![live.clone(), other, trashed], false);
+            let app = router(state);
+            let path = oauth_path(&upstream.id);
+            let host = Some(SOCKET_HOST);
+            let ok = Some(secret.oauth_proxy_credential_for(&id, &upstream.id));
+
+            type Case<'a> = (
+                &'a str,
+                String,
+                Option<&'a str>,
+                Option<String>,
+                Option<&'a str>,
+                StatusCode,
+            );
+            let cases: Vec<Case> = vec![
+                (
+                    "derived credential",
+                    path.clone(),
+                    host,
+                    ok.clone(),
+                    Some(&id),
+                    StatusCode::OK,
+                ),
+                (
+                    "other host",
+                    path.clone(),
+                    Some("localhost"),
+                    ok.clone(),
+                    Some(&id),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    "no credential",
+                    path.clone(),
+                    host,
+                    None,
+                    None,
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    "daemon token",
+                    path.clone(),
+                    host,
+                    Some(TOKEN.into()),
+                    None,
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    "plain session credential",
+                    path.clone(),
+                    host,
+                    Some(secret.credential_for(&id)),
+                    Some(&id),
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    "derived without session header",
+                    path.clone(),
+                    host,
+                    ok.clone(),
+                    None,
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    "other session header",
+                    path.clone(),
+                    host,
+                    ok.clone(),
+                    Some(&other_id),
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    "other key",
+                    oauth_path(&other_key),
+                    host,
+                    ok.clone(),
+                    Some(&id),
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    "trashed session",
+                    path.clone(),
+                    host,
+                    Some(secret.oauth_proxy_credential_for(&trashed_id, &upstream.id)),
+                    Some(&trashed_id),
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    "trailing segment",
+                    format!("{path}/x"),
+                    host,
+                    ok.clone(),
+                    Some(&id),
+                    StatusCode::UNAUTHORIZED,
+                ),
+            ];
+            for (case, uri, host, bearer, session, want) in cases {
+                let (status, body) = call(&app, &uri, host, bearer.as_deref(), session).await;
+                assert_eq!(status, want, "{case}: {body}");
+            }
+            assert_eq!(
+                *upstream.authorizations.lock().unwrap(),
+                [Some(format!(
+                    "Bearer {}",
+                    crate::acp::mcp_oauth_inject::test_support::ACCESS_TOKEN
+                ))],
+                "only the derived credential reaches the upstream, with the stored token"
+            );
+
+            let (state, secret) = self::state(vec![live], true);
+            let cred = secret.oauth_proxy_credential_for(&id, &upstream.id);
+            let (status, body) = call(&router(state), &path, host, Some(&cred), Some(&id)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "cityhall: {body}");
+            assert_eq!(body["error"], "cityhall_mode");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn plugin_credential_cannot_open_the_oauth_route_on_the_socket() {
+            let temp = tempfile::tempdir().unwrap();
+            let _env = isolated_env(&temp);
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            crate::plugin::install_test_plugin(
+                "acme.serve",
+                26,
+                &["runtime.worker", "mcp.serve"],
+                r#"["sleep", "600"]"#,
+            );
+            crate::plugin::reload_registry();
+            let upstream = logged_in_upstream().await;
+            upstream.release.add_permits(64);
+            let live = Instance::new("live", "/repo");
+            let id = live.id.clone();
+            let (state, secret) = state(vec![live], false);
+            let app = router(state);
+            let key = upstream.id.as_str();
+            let plugin = |p: &str, s: &str| secret.plugin_server_credential_for(p, s, &id);
+            let oauth = secret.oauth_proxy_credential_for(&id, &upstream.id);
+            let host = Some(SOCKET_HOST);
+
+            for (case, uri, bearer) in [
+                (
+                    "plugin credential on the oauth route",
+                    oauth_path(&upstream.id),
+                    plugin("acme.serve", "docs"),
+                ),
+                (
+                    "plugin credential named after the key",
+                    oauth_path(&upstream.id),
+                    plugin("oauth", key),
+                ),
+                (
+                    "oauth credential on a plugin route",
+                    "/mcp/plugins/acme.serve/docs".to_string(),
+                    oauth.clone(),
+                ),
+                (
+                    "oauth credential on a plugin route named after the key",
+                    format!("/mcp/plugins/acme.serve/{key}"),
+                    oauth.clone(),
+                ),
+            ] {
+                let (status, body) = call(&app, &uri, host, Some(&bearer), Some(&id)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{case}: {body}");
+            }
+            assert!(upstream.authorizations.lock().unwrap().is_empty());
+            let (status, _) = call(
+                &app,
+                "/mcp/plugins/acme.serve/docs",
+                host,
+                Some(&plugin("acme.serve", "docs")),
+                Some(&id),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the plugin credential still opens its own route"
+            );
+            let (status, body) = call(
+                &app,
+                &oauth_path(&upstream.id),
+                host,
+                Some(&oauth),
+                Some(&id),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "the oauth credential still opens its own route: {body}"
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn default_socket_serves_the_oauth_route_but_no_plugin_route() {
+            let temp = tempfile::tempdir().unwrap();
+            let _env = isolated_env(&temp);
+            let upstream = logged_in_upstream().await;
+            upstream.release.add_permits(64);
+            let live = Instance::new("live", "/repo");
+            let id = live.id.clone();
+            let (state, secret) = state_with(vec![live], false, false);
+            let app = router(state);
+            let host = Some(SOCKET_HOST);
+
+            let oauth = secret.oauth_proxy_credential_for(&id, &upstream.id);
+            let (status, body) = call(
+                &app,
+                &oauth_path(&upstream.id),
+                host,
+                Some(&oauth),
+                Some(&id),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let plugin = secret.plugin_server_credential_for("acme.serve", "docs", &id);
+            for bearer in [Some(plugin.as_str()), None] {
+                let (status, body) = call(
+                    &app,
+                    "/mcp/plugins/acme.serve/docs",
+                    host,
+                    bearer,
+                    Some(&id),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{bearer:?}: {body}");
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn socket_streams_sse_from_the_upstream() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let temp = tempfile::tempdir().unwrap();
+            let _env = isolated_env(&temp);
+            let upstream = logged_in_upstream().await;
+            let live = Instance::new("live", "/repo");
+            let id = live.id.clone();
+            let (state, secret) = state_with(vec![live], false, false);
+            let dir = temp.path().join("socket");
+            let socket = bind_in(&dir).unwrap().expect("a fresh directory binds");
+            let served = tokio::spawn(serve(state.clone(), socket));
+
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+            let request = format!(
+                "POST {} HTTP/1.1\r\nhost: {SOCKET_HOST}\r\nauthorization: Bearer {}\r\nx-aoe-session: {id}\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                oauth_path(&upstream.id),
+                secret.oauth_proxy_credential_for(&id, &upstream.id),
+                body.len()
+            );
+            let mut stream = tokio::net::UnixStream::connect(dir.join(SOCKET_FILE))
+                .await
+                .unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut seen = Vec::new();
+            let first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut chunk = [0u8; 4096];
+                while !String::from_utf8_lossy(&seen).contains(FIRST_EVENT) {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(n, 0, "closed early: {}", String::from_utf8_lossy(&seen));
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+            })
+            .await;
+            let text = String::from_utf8_lossy(&seen).into_owned();
+            assert!(first.is_ok(), "the first event is streamed: {text}");
+            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+            assert!(!text.contains(SECOND_EVENT), "{text}");
+
+            upstream.release.add_permits(1);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stream.read_to_end(&mut seen),
+            )
+            .await
+            .expect("the stream ends after the second event")
+            .unwrap();
+            let text = String::from_utf8_lossy(&seen);
+            assert!(text.contains(SECOND_EVENT), "{text}");
+
+            state.shutdown.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(10), served)
+                .await
+                .expect("serve stops on shutdown")
+                .unwrap();
         }
 
         #[tokio::test]

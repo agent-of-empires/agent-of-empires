@@ -4,18 +4,20 @@
 //! untrusted: it is shown as plain text, control characters stripped, and the
 //! prompt Enter will send is visible before it.
 
+use std::cell::Cell;
 use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::daemon::suggestions::{DismissScope, Item, Prepared, Provider, Snapshot, Started};
 #[cfg(test)]
 use crate::daemon::suggestions::{Draft, Prefs, PreparedProject, ResolvedProject};
-use crate::daemon::suggestions::{Item, Prepared, Provider, Snapshot, Started};
 
 #[cfg(not(test))]
 use crate::acp::client::locate_daemon;
@@ -32,6 +34,10 @@ use crate::tui::home::icons::{
 use crate::tui::session_feed::MutationBlock;
 use crate::tui::styles::Theme;
 use crate::tui::worker::Worker;
+
+/// How long an `X` waits for its confirming Enter. Expiring the ask means a
+/// forgotten one cannot be confirmed much later, after the list moved on.
+const FOREVER_ARM_TTL: Duration = Duration::from_secs(10);
 
 /// Open and not started: what Start and batch marking act on.
 fn item_startable(item: &Item) -> bool {
@@ -206,6 +212,11 @@ enum Req {
         provider_id: String,
         id: String,
         dismissed: bool,
+        /// Hide the item for good, not only until its next trigger.
+        forever: bool,
+        /// The occurrence the list showed, so the daemon can refuse a dismissal
+        /// meant for content the provider already replaced.
+        trigger: Option<String>,
         origin: Option<Origin>,
     },
     Prepare {
@@ -431,17 +442,33 @@ async fn run(req: &Req) -> Res {
             provider_id,
             id,
             dismissed,
+            forever,
+            trigger,
             ..
-        } => match client
-            .set_suggestion_dismissed(expected, provider_id, id, *dismissed)
-            .await
-        {
-            Ok(()) => match load(&client, &daemon).await {
-                Ok(snapshot) => Res::Snapshot(Ok(snapshot)),
-                Err(e) => Res::DismissKept(e),
-            },
-            Err(e) => Res::Snapshot(Err(refusal(e))),
-        },
+        } => {
+            let scope = if *forever {
+                DismissScope::Item
+            } else {
+                DismissScope::Trigger
+            };
+            match client
+                .set_suggestion_dismissed(
+                    expected,
+                    provider_id,
+                    id,
+                    *dismissed,
+                    scope,
+                    trigger.as_deref(),
+                )
+                .await
+            {
+                Ok(()) => match load(&client, &daemon).await {
+                    Ok(snapshot) => Res::Snapshot(Ok(snapshot)),
+                    Err(e) => Res::DismissKept(e),
+                },
+                Err(e) => Res::Snapshot(Err(refusal(e))),
+            }
+        }
         Req::StartBatch { items, .. } => {
             let body = serde_json::json!({
                 "expected_profile": expected,
@@ -732,6 +759,14 @@ pub(super) struct SuggestionsView {
     prepared: Option<Start>,
     selected: usize,
     detail_scroll: u16,
+    /// The list and detail rects from the last render, so the wheel can tell
+    /// which one the pointer is over. Interior-mutable: the render borrows the
+    /// view immutably.
+    list_area: Cell<Rect>,
+    detail_area: Cell<Rect>,
+    /// The detail's maximum scroll offset from the last render, so a wheel step
+    /// stops at its end.
+    detail_scroll_max: Cell<u16>,
     show_dismissed: bool,
     /// The `?` key list replaces the list and detail.
     help: bool,
@@ -747,6 +782,10 @@ pub(super) struct SuggestionsView {
     pub(super) retry_pending: bool,
     /// Items marked with Space; Enter starts them all.
     marked: Vec<ItemKey>,
+    /// The item the first `X` asked to dismiss for good, the origin it was
+    /// listed under, and when; Enter on the same item within
+    /// [`FOREVER_ARM_TTL`] confirms. Enter cannot come from key repeat.
+    forever_pending: Option<(ItemKey, Option<Origin>, Instant)>,
 }
 
 impl SuggestionsView {
@@ -764,6 +803,9 @@ impl SuggestionsView {
             prepared: None,
             selected: 0,
             detail_scroll: 0,
+            list_area: Cell::new(Rect::default()),
+            detail_area: Cell::new(Rect::default()),
+            detail_scroll_max: Cell::new(0),
             show_dismissed: false,
             help: false,
             preparing: None,
@@ -772,6 +814,7 @@ impl SuggestionsView {
             pretrusted: false,
             retry_pending: false,
             marked: Vec::new(),
+            forever_pending: None,
         }
     }
 
@@ -784,6 +827,21 @@ impl SuggestionsView {
     ) {
         self.notice = None;
         store.failed = Some((key, message));
+    }
+
+    /// Takes an armed permanent dismissal with the notice that asks for its
+    /// Enter, so a key that ends the ask cannot leave the ask's text behind.
+    fn take_forever_pending(&mut self) -> Option<(ItemKey, Option<Origin>, Instant)> {
+        let pending = self.forever_pending.take();
+        if pending.is_some() {
+            self.notice = None;
+        }
+        pending
+    }
+
+    /// Ends an ask the user left open, for when the list loses the keys.
+    pub(super) fn clear_forever_pending(&mut self) {
+        self.take_forever_pending();
     }
 
     pub(super) fn set_notice(&mut self, message: impl Into<String>) {
@@ -866,21 +924,91 @@ impl SuggestionsView {
         self.detail_scroll = 0;
     }
 
+    /// Routes a wheel tick with the pointer at `(col, row)`: the detail scrolls
+    /// under it, and anywhere else in the pane moves the selection, like Home's
+    /// list. At the detail's ends the tick carries on into the selection.
+    pub(super) fn handle_wheel(&mut self, down: bool, col: u16, row: u16) -> bool {
+        const STEP: u16 = 3;
+        if self.help {
+            return false;
+        }
+        let pos = Position::from((col, row));
+        if self.detail_area.get().contains(pos) {
+            let max = self.detail_scroll_max.get();
+            // Paging can leave the offset past the current limit; normalise it so a
+            // downward tick never moves the text up.
+            let from = self.detail_scroll.min(max);
+            let target = if down {
+                from.saturating_add(STEP).min(max)
+            } else {
+                from.saturating_sub(STEP)
+            };
+            if target != self.detail_scroll {
+                self.detail_scroll = target;
+                return true;
+            }
+        }
+        if self.order.is_empty() {
+            return false;
+        }
+        let next = if down {
+            (self.selected + 1).min(self.order.len() - 1)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+        if next == self.selected {
+            return false;
+        }
+        self.select(next);
+        true
+    }
+
     /// `block` says why the daemon refuses mutations, or `None` when it allows them.
+    /// `now` keeps a held key from confirming its own confirmation press.
     pub(super) fn handle_key(
         &mut self,
         key: KeyEvent,
         block: Option<MutationBlock>,
         store: &mut SuggestionsFeed,
+        now: Instant,
     ) -> SuggestionsAction {
         let mutations_allowed = block.is_none();
         if self.help {
             self.help = false;
             return SuggestionsAction::Continue;
         }
+        // Any key but the confirming Enter cancels a permanent dismissal in waiting,
+        // including one this mode does not bind.
+        let forever_pending = self.take_forever_pending();
         let Some(code) = self.unstrict(key) else {
             return SuggestionsAction::Continue;
         };
+        // The second step of a permanent dismissal: Enter, which key repeat cannot
+        // produce, on the item the `X` was pressed on and while its ask still holds.
+        // Enter never falls through to Start while an ask is open.
+        if code == KeyCode::Enter && self.marked.is_empty() && forever_pending.is_some() {
+            if let Some(block) = block {
+                self.error = Some(block_note(block).to_string());
+                return SuggestionsAction::Continue;
+            }
+            let confirmed = forever_pending
+                .as_ref()
+                .is_some_and(|(pending, listed, armed)| {
+                    now.saturating_duration_since(*armed) < FOREVER_ARM_TTL
+                        && store.origin().as_ref() == listed.as_ref()
+                        && self.selected_key().as_ref() == Some(pending)
+                });
+            if confirmed {
+                if let Some(item) = self.item_at(store, self.selected) {
+                    let key = (item.provider_id.clone(), item.id.clone());
+                    self.begin();
+                    store.dismiss(&key, true, true);
+                }
+            } else {
+                self.notice = Some("Dismissing for good was not confirmed. Press X again.".into());
+            }
+            return SuggestionsAction::Continue;
+        }
         match code {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Esc | KeyCode::Char('q') => return SuggestionsAction::Unfocus,
@@ -935,10 +1063,38 @@ impl SuggestionsView {
                     let (key, dismissed) =
                         ((item.provider_id.clone(), item.id.clone()), !item.dismissed);
                     self.begin();
-                    store.dismiss(&key, dismissed);
+                    store.dismiss(&key, dismissed, false);
                 }
             }
             KeyCode::Char('z') => {
+                self.error = block.map(|b| block_note(b).to_string());
+            }
+            KeyCode::Char('X') if mutations_allowed => {
+                if let Some(item) = self.item_at(store, self.selected) {
+                    let key = (item.provider_id.clone(), item.id.clone());
+                    let permanent = item.dismissal == Some(DismissScope::Item);
+                    let origin = store.origin();
+                    self.begin();
+                    if permanent {
+                        self.notice = Some(format!(
+                            "Dismissed for good already; {} restores it.",
+                            self.key_label('z')
+                        ));
+                    } else if !self.marked.is_empty() {
+                        self.notice =
+                            Some("Enter starts the marked items; unmark them first.".into());
+                    } else {
+                        // A held key repeats ordinary presses, so the ask waits for
+                        // Enter rather than for a second press of this key.
+                        self.forever_pending = Some((key.clone(), origin, now));
+                        self.notice = Some(format!(
+                            "Press Enter to dismiss {}/{} for good.",
+                            key.0, key.1
+                        ));
+                    }
+                }
+            }
+            KeyCode::Char('X') => {
                 self.error = block.map(|b| block_note(b).to_string());
             }
             KeyCode::Char(' ') => {
@@ -1058,16 +1214,25 @@ impl SuggestionsView {
             KeyCode::Char(c @ ('E' | 'D' | 'H' | 'R' | 'T' | 'Z' | 'A')) => {
                 Some(KeyCode::Char(c.to_ascii_lowercase()))
             }
+            // `Ctrl+X` dismisses the update bar, and a terminal on the legacy
+            // encoding sends the same byte for `Ctrl+Shift+X`, so dismiss forever
+            // takes `Ctrl+F` instead.
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(KeyCode::Char('X'))
+            }
+            KeyCode::Char('x' | 'X' | 'f' | 'F') => None,
             KeyCode::Char('e' | 'd' | 'h' | 'r' | 't' | 'z' | 'a' | 'N') => None,
             code => Some(code),
         }
     }
 
-    /// How a key reads in the current mode: `z` shows as `Z`, `N` as `Ctrl+N` in strict mode.
+    /// How a key reads in the current mode: `z` shows as `Z`, `N` and `X` as
+    /// `Ctrl+N` and `Ctrl+F` in strict mode.
     fn key_label(&self, c: char) -> String {
         match (self.strict, c) {
             (false, c) => c.to_string(),
             (true, 'N') => "Ctrl+N".to_string(),
+            (true, 'X') => "Ctrl+F".to_string(),
             (true, c) => c.to_ascii_uppercase().to_string(),
         }
     }
@@ -1186,6 +1351,9 @@ impl SuggestionsView {
                 }
                 let verb = if item.dismissed { "restore" } else { "dismiss" };
                 keys.push(format!("{} {verb}", self.key_label('z')));
+                if item.dismissal != Some(DismissScope::Item) {
+                    keys.push(format!("{} forever", self.key_label('X')));
+                }
             }
         }
         if block.is_some() {
@@ -1226,6 +1394,10 @@ impl SuggestionsView {
                 "turn auto start on or off for the item's kind",
             ),
             (self.key_label('z'), "dismiss or restore"),
+            (
+                self.key_label('X'),
+                "dismiss forever, not just this trigger",
+            ),
             (self.key_label('d'), dismissed),
             (
                 self.key_label('t'),
@@ -1412,11 +1584,12 @@ impl SuggestionsView {
             (body, footer_area, list_area, detail_area)
         };
         let detail_rows: usize = detail.iter().map(|l| wrapped_line_count(l, width)).sum();
-        let visible = split(&units).3.height.saturating_sub(1) as usize;
+        let visible_before_hints = split(&units).3.height.saturating_sub(1) as usize;
         if focused && !self.help && self.detail_scroll > 0 {
             units.insert(units.len() - 2, "PgUp back".to_string());
         }
-        if focused && !self.help && detail_rows > visible + self.detail_scroll as usize {
+        if focused && !self.help && detail_rows > visible_before_hints + self.detail_scroll as usize
+        {
             units.insert(units.len() - 2, "PgDn more".to_string());
         }
         // `?` lists Esc too, so it goes first when the key line would wrap.
@@ -1424,6 +1597,18 @@ impl SuggestionsView {
             units.retain(|unit| unit != "Esc back");
         }
         let (body, footer_area, list_area, detail_area) = split(&units);
+        // The divider row is drawn above the text, so only the rect below it holds
+        // the detail and counts as the detail for the wheel.
+        let detail_text = Rect {
+            y: detail_area.y + 1,
+            height: detail_area.height.saturating_sub(1),
+            ..detail_area
+        };
+        self.list_area.set(list_area);
+        self.detail_area.set(detail_text);
+        // The hints above can add a footer row, so the limit follows the final viewport.
+        self.detail_scroll_max
+            .set(detail_rows.saturating_sub(detail_text.height as usize) as u16);
 
         if self.help {
             let key_width = self
@@ -1477,11 +1662,7 @@ impl SuggestionsView {
                 Paragraph::new(detail)
                     .wrap(Wrap { trim: false })
                     .scroll((self.detail_scroll, 0)),
-                Rect {
-                    y: detail_area.y + 1,
-                    height: detail_area.height.saturating_sub(1),
-                    ..detail_area
-                },
+                detail_text,
             );
         }
         footer.insert(0, Line::from(""));
@@ -1789,6 +1970,17 @@ impl SuggestionsView {
     pub(super) fn idle_for_test() -> Self {
         Self::empty()
     }
+
+    /// The areas the last render recorded and the detail's scroll state.
+    #[cfg(test)]
+    pub(super) fn wheel_state_for_test(&self) -> (Rect, Rect, u16, u16) {
+        (
+            self.list_area.get(),
+            self.detail_area.get(),
+            self.detail_scroll,
+            self.detail_scroll_max.get(),
+        )
+    }
 }
 
 /// How often the Home list reloads the suggestions snapshot.
@@ -1869,7 +2061,7 @@ pub(super) struct SuggestionsFeed {
     /// User requests that arrived while another request was in flight.
     queued: std::collections::VecDeque<Req>,
     /// The dismiss or restore request in flight, to clear only its own pending entry on failure.
-    in_flight_dismiss: Option<(ItemKey, bool)>,
+    in_flight_dismiss: Option<(ItemKey, bool, bool)>,
     /// Dismiss requests not yet answered by a snapshot showing them.
     dismissing: Vec<ItemKey>,
     /// Restore requests not yet answered by a snapshot showing them.
@@ -1937,8 +2129,12 @@ impl SuggestionsFeed {
                 provider_id,
                 id,
                 dismissed,
+                forever,
                 ..
-            } => self.in_flight_dismiss = Some(((provider_id.clone(), id.clone()), *dismissed)),
+            } => {
+                self.in_flight_dismiss =
+                    Some(((provider_id.clone(), id.clone()), *dismissed, *forever))
+            }
             _ => {}
         }
         self.worker.request(req);
@@ -2282,9 +2478,20 @@ impl SuggestionsFeed {
                     provider_id,
                     id,
                     dismissed,
+                    forever,
+                    trigger,
                     ..
                 } => {
-                    let _ = sink.send(format!("dismiss {provider_id}/{id} {dismissed}"));
+                    let shown = trigger
+                        .as_ref()
+                        .map(|t| format!(" on {t}"))
+                        .unwrap_or_default();
+                    let message = if forever {
+                        format!("dismiss forever {provider_id}/{id}{shown}")
+                    } else {
+                        format!("dismiss {provider_id}/{id} {dismissed}{shown}")
+                    };
+                    let _ = sink.send(message);
                     Res::Snapshot(parse())
                 }
                 Req::Prepare {
@@ -2366,7 +2573,7 @@ impl SuggestionsFeed {
         });
     }
 
-    pub(super) fn dismiss(&mut self, key: &ItemKey, dismissed: bool) {
+    pub(super) fn dismiss(&mut self, key: &ItemKey, dismissed: bool, forever: bool) {
         let pending = if dismissed {
             &mut self.dismissing
         } else {
@@ -2375,10 +2582,13 @@ impl SuggestionsFeed {
         if !pending.contains(key) {
             pending.push(key.clone());
         }
+        let trigger = self.item(key).and_then(|item| item.trigger.clone());
         self.submit(Req::Dismiss {
             provider_id: key.0.clone(),
             id: key.1.clone(),
             dismissed,
+            forever,
+            trigger,
             origin: self.origin(),
         });
     }
@@ -2733,7 +2943,9 @@ impl SuggestionsFeed {
                         }
                     }
                 }
-                if let (ResKind::Snapshot, Some((key, dismissed))) = (req_kind, in_flight_dismiss) {
+                if let (ResKind::Snapshot, Some((key, dismissed, _))) =
+                    (req_kind, in_flight_dismiss)
+                {
                     // A failed dismiss or restore leaves the undo window as it was.
                     let pending = if dismissed {
                         &mut self.dismissing
@@ -2751,7 +2963,7 @@ impl SuggestionsFeed {
             Res::DismissKept(e) => {
                 // The daemon accepted it: show it from the snapshot we have and
                 // open the undo window, even though the reload failed.
-                if let (Some((key, dismissed)), Some(snapshot)) =
+                if let (Some((key, dismissed, forever)), Some(snapshot)) =
                     (&in_flight_dismiss, self.snapshot.as_mut())
                 {
                     if let Some(item) = snapshot
@@ -2760,6 +2972,11 @@ impl SuggestionsFeed {
                         .find(|i| (&i.provider_id, &i.id) == (&key.0, &key.1))
                     {
                         item.dismissed = *dismissed;
+                        item.dismissal = dismissed.then_some(if *forever {
+                            DismissScope::Item
+                        } else {
+                            DismissScope::Trigger
+                        });
                     }
                     self.settle_dismissals();
                     out.changed = true;
@@ -2796,6 +3013,8 @@ mod tests {
             author: None,
             project: project.map(str::to_owned),
             dismissed,
+            dismissal: dismissed.then_some(DismissScope::Trigger),
+            trigger: Some(format!("trigger-{id}")),
             draft: Draft {
                 prompt: "do the thing".into(),
             },
@@ -2871,6 +3090,7 @@ mod tests {
             KeyEvent::new(code, KeyModifiers::NONE),
             block,
             &mut rig.store,
+            Instant::now(),
         )
     }
 
@@ -3042,6 +3262,78 @@ mod tests {
         });
         rig.view.sync(&rig.store);
         assert_eq!(rig.view.selected_key().unwrap().1, "b");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_detail_and_moves_the_selection() {
+        let mut long = item("a", None, false);
+        long.preview = (0..40)
+            .map(|i| format!("preview line {i}"))
+            .chain(["last preview line".to_string()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut rig = view_with(vec![long, item("b", None, false)], idle_worker());
+        render_sized(&rig, None, 76, 23);
+        let list = rig.view.list_area.get();
+        let detail = rig.view.detail_area.get();
+        assert!(
+            list.height > 0 && detail.height > 0,
+            "the render records both areas"
+        );
+        assert_eq!(
+            detail.y,
+            list.y + list.height + 1,
+            "the divider row above the text is not the detail"
+        );
+        // Focused, so the paging hints are added after the first split; the limit
+        // still has to reach the last detail row.
+        let max = rig.view.detail_scroll_max.get();
+        assert!(max > 0, "a long detail scrolls");
+        rig.view.detail_scroll = max;
+        let text = render_sized(&rig, None, 76, 23);
+        assert!(text.contains("last preview line"), "{text}");
+        rig.view.detail_scroll = 0;
+
+        let detail_cell = (detail.x + 1, detail.y + 1);
+        assert!(rig.view.handle_wheel(true, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 3);
+        assert_eq!(
+            rig.view.selected, 0,
+            "scrolling the detail leaves the selection"
+        );
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 0);
+
+        // Paging can overshoot; the wheel then steps from the clamped end, not the
+        // invalid offset.
+        rig.view.detail_scroll = max + 8;
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(
+            rig.view.detail_scroll,
+            max.saturating_sub(3),
+            "an overshot offset clamps to the end before stepping up"
+        );
+        rig.view.detail_scroll = 0;
+
+        let list_cell = (list.x + 1, list.y + 1);
+        assert!(rig.view.handle_wheel(true, list_cell.0, list_cell.1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the wheel over the list moves the selection"
+        );
+        assert!(
+            !rig.view.handle_wheel(true, list_cell.0, list_cell.1),
+            "the last item stops the selection"
+        );
+        assert!(rig.view.handle_wheel(false, list_cell.0, list_cell.1));
+        assert_eq!(rig.view.selected, 0, "and back up");
+
+        assert!(rig.view.handle_wheel(true, detail.x + 1, detail.y - 1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the divider row above the text moves the selection"
+        );
+        assert_eq!(rig.view.detail_scroll, 0);
     }
 
     #[test]
@@ -3440,7 +3732,7 @@ mod tests {
         rig.store.restoring.push(key.clone());
         rig.store.busy = true;
         rig.store.in_flight_user = true;
-        rig.store.in_flight_dismiss = Some((key.clone(), false));
+        rig.store.in_flight_dismiss = Some((key.clone(), false, false));
         let mut failed = FeedPoll {
             changed: false,
             refreshed: false,
@@ -3483,7 +3775,7 @@ mod tests {
         rig.store.dismissing.push(key.clone());
         rig.store.busy = true;
         rig.store.in_flight_user = true;
-        rig.store.in_flight_dismiss = Some((key.clone(), true));
+        rig.store.in_flight_dismiss = Some((key.clone(), true, false));
         let mut polled = rig.store.poll();
         for _ in 0..200 {
             if polled.error.is_some() {
@@ -4017,7 +4309,7 @@ mod tests {
             "items": [{
                 "provider_id": "p", "id": "a", "title": "a", "reason": "r",
                 "source_url": "https://example.test/a", "source_ref": "#a",
-                "preview": "", "draft": { "prompt": "x" }
+                "preview": "", "trigger": "t1", "draft": { "prompt": "x" }
             }],
         }));
         let mut view = SuggestionsView::new(&store);
@@ -4026,12 +4318,13 @@ mod tests {
             KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
             None,
             &mut store,
+            Instant::now(),
         );
         assert_eq!(
             requests
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap(),
-            "dismiss p/a true"
+            "dismiss p/a true on t1"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut polled = store.poll();
@@ -4052,6 +4345,189 @@ mod tests {
         assert!(store.expire_recent());
         assert!(store.keys().is_empty());
         assert!(requests.try_recv().is_err(), "no reload was sent");
+    }
+
+    #[test]
+    fn z_hides_this_trigger_and_x_hides_the_item_for_good() {
+        let (sink, requests) = std::sync::mpsc::channel();
+        let snapshot = || {
+            serde_json::json!({
+                "providers": [{ "id": "p", "name": "GitHub" }],
+                "items": [{
+                    "provider_id": "p", "id": "a", "title": "a", "reason": "r",
+                    "source_url": "https://example.test/a", "source_ref": "#a",
+                    "preview": "", "trigger": "t1", "draft": { "prompt": "x" }
+                }],
+            })
+        };
+        let mut store = SuggestionsFeed::recording_for_test(snapshot(), sink);
+        store.set_snapshot_for_test(snapshot());
+        let mut view = SuggestionsView::new(&store);
+        let press = |view: &mut SuggestionsView, store: &mut SuggestionsFeed, key: KeyCode| {
+            view.handle_key(
+                KeyEvent::new(key, KeyModifiers::NONE),
+                None,
+                store,
+                Instant::now(),
+            );
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        press(&mut view, &mut store, KeyCode::Char('z'));
+        assert_eq!(
+            requests.recv_timeout(timeout).unwrap(),
+            "dismiss p/a true on t1",
+            "the occurrence the list showed travels with the dismissal"
+        );
+        // Let the answer land so the next key is not queued behind it.
+        let deadline = std::time::Instant::now() + timeout;
+        while store.is_busy_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            store.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        press(&mut view, &mut store, KeyCode::Char('X'));
+        assert!(requests.try_recv().is_err(), "one X only asks");
+        assert!(
+            view.notice.as_deref().is_some_and(|n| n.contains("Enter")),
+            "{:?}",
+            view.notice
+        );
+        press(&mut view, &mut store, KeyCode::Enter);
+        assert_eq!(
+            requests.recv_timeout(timeout).unwrap(),
+            "dismiss forever p/a on t1"
+        );
+    }
+
+    /// One suggestion, listed under a daemon and profile, recording what it asks for.
+    fn forever_rig(
+        stale: bool,
+    ) -> (
+        SuggestionsView,
+        SuggestionsFeed,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (sink, requests) = std::sync::mpsc::channel();
+        let snapshot = serde_json::json!({
+            "providers": [{ "id": "p", "name": "GitHub" }],
+            "items": [{
+                "provider_id": "p", "id": "a", "title": "a", "reason": "r",
+                "source_url": "https://example.test/a", "source_ref": "#a",
+                "preview": "", "draft": { "prompt": "x" }, "stale": stale
+            }],
+        });
+        let mut store = SuggestionsFeed::recording_for_test(snapshot.clone(), sink);
+        store.set_snapshot_for_test(snapshot);
+        let view = SuggestionsView::new(&store);
+        (view, store, requests)
+    }
+
+    #[test]
+    fn a_held_x_never_confirms_dismissing_forever() {
+        let (mut view, mut store, requests) = forever_rig(false);
+        let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE);
+        let at = Instant::now();
+        // Auto-repeat reports ordinary presses, however long the terminal's repeat
+        // delay is; only the Enter that follows starts a dismissal.
+        for gap in [30, 900, 1500] {
+            view.handle_key(x, None, &mut store, at + Duration::from_millis(gap));
+        }
+        assert!(requests.try_recv().is_err(), "a held X only asks");
+        assert!(view.forever_pending.is_some());
+        view.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            None,
+            &mut store,
+            at + Duration::from_millis(1600),
+        );
+        assert_eq!(
+            requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "dismiss forever p/a"
+        );
+    }
+
+    #[test]
+    fn a_forgotten_ask_expires_before_enter_can_confirm_it() {
+        let (mut view, mut store, requests) = forever_rig(true);
+        let at = Instant::now();
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE),
+            None,
+            &mut store,
+            at,
+        );
+        view.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            None,
+            &mut store,
+            at + FOREVER_ARM_TTL,
+        );
+        assert!(requests.try_recv().is_err(), "the ask expired");
+        assert!(view.forever_pending.is_none());
+    }
+
+    #[test]
+    fn a_key_this_mode_leaves_unbound_cancels_the_confirmation() {
+        let (mut view, mut store, requests) = forever_rig(false);
+        view.strict = true;
+        let forever = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let at = Instant::now();
+        view.handle_key(forever, None, &mut store, at);
+        assert!(view.forever_pending.is_some());
+        // Bare x is unbound here, so it cancels rather than leaves the ask armed,
+        // and takes the ask's text with it.
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            None,
+            &mut store,
+            at + Duration::from_millis(10),
+        );
+        assert!(view.forever_pending.is_none());
+        assert!(view.notice.is_none(), "{:?}", view.notice);
+        view.handle_key(forever, None, &mut store, at + Duration::from_millis(20));
+        assert!(
+            requests.try_recv().is_err(),
+            "the confirmation started over"
+        );
+        assert!(
+            view.notice.as_deref().is_some_and(|n| n.contains("Enter")),
+            "{:?}",
+            view.notice
+        );
+    }
+
+    #[test]
+    fn strict_mode_spells_dismiss_forever_with_ctrl_f() {
+        let mut view = SuggestionsView::empty();
+        view.strict = true;
+        let code = |code, modifiers| view.unstrict(KeyEvent::new(code, modifiers));
+        assert_eq!(
+            code(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            Some(KeyCode::Char('X'))
+        );
+        for x in [
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::CONTROL),
+        ] {
+            assert_eq!(view.unstrict(x), None, "Ctrl+X belongs to the update bar");
+        }
+        assert_eq!(code(KeyCode::Char('X'), KeyModifiers::SHIFT), None);
+        assert_eq!(
+            code(KeyCode::Char('Z'), KeyModifiers::SHIFT),
+            Some(KeyCode::Char('z')),
+            "a plain shifted letter still dismisses the trigger"
+        );
+        assert_eq!(
+            view.key_label('X'),
+            "Ctrl+F",
+            "the label names a key every terminal can send"
+        );
     }
 
     #[test]
@@ -4299,7 +4775,8 @@ mod tests {
         assert!(!rig.view.show_dismissed && rig.view.preparing.is_none());
         press(&mut rig, KeyCode::Char('D'), true);
         assert!(rig.view.show_dismissed, "D shows dismissed");
-        rig.view.handle_key(ctrl_n, None, &mut rig.store);
+        rig.view
+            .handle_key(ctrl_n, None, &mut rig.store, Instant::now());
         assert!(rig.view.preparing.is_some() && rig.view.prepare_another);
         let text = render_text(&rig);
         assert!(text.contains("Ctrl+N another"), "{text}");
@@ -4339,9 +4816,9 @@ mod tests {
             "PgDn more",
             "? all keys",
         ];
-        assert!(lines[13].starts_with("├─ GitHub"), "11 list rows: {text}");
+        assert!(lines[12].starts_with("├─ GitHub"), "11 list rows: {text}");
         assert!(
-            lines[21].contains("↵ start") && !text.contains("Esc back"),
+            lines[20].contains("↵ start") && !text.contains("Esc back"),
             "{text}"
         );
         assert!(

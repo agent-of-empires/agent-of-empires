@@ -3,6 +3,8 @@
 
 mod config_file;
 mod legacy_scope_recovery;
+#[cfg(test)]
+mod persisted_shapes;
 pub mod progress;
 pub(crate) mod recovery;
 mod sessions_file;
@@ -79,6 +81,11 @@ mod v067_retire_restart_wake;
 mod v068_shared_sidebar_view;
 mod v069_shared_custom_order;
 mod v070_favorite_to_pin;
+mod v071_mcp_section;
+mod v072_default_instructions_sent;
+mod v073_suggestion_dismissal_trigger;
+mod v074_live_attach_default;
+mod v075_elicitation_mode_tag;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -119,7 +126,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 70;
+const CURRENT_VERSION: u32 = 75;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -352,6 +359,19 @@ const MIGRATIONS: &[Migration] = &[
     (68, "shared_sidebar_view", v068_shared_sidebar_view::run),
     (69, "shared_custom_order", v069_shared_custom_order::run),
     (70, "favorite_to_pin", v070_favorite_to_pin::run),
+    (71, "mcp_section", v071_mcp_section::run),
+    (
+        72,
+        "default_instructions_sent",
+        v072_default_instructions_sent::run,
+    ),
+    (
+        73,
+        "suggestion_dismissal_trigger",
+        v073_suggestion_dismissal_trigger::run,
+    ),
+    (74, "live_attach_default", v074_live_attach_default::run),
+    (75, "elicitation_mode_tag", v075_elicitation_mode_tag::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -549,10 +569,34 @@ fn run_migrations_inner(
             info!(target: "migrations", version, name, duration_ms = start.elapsed().as_millis() as u64, "migration completed");
         }
     }
+    // A run that just executed v002 already probed Docker.
+    if current >= 2 {
+        retry_v002_import(announce, transaction, serve)?;
+    }
     if announce {
         run_explicit_recovery(transaction, serve)?;
     }
     Ok(())
+}
+
+/// Retry v002's deferred import under the exclusion a migration needs:
+/// serve.lock, which also serializes its marker, and no live daemon. Ordinary
+/// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
+/// retry.
+fn retry_v002_import(
+    explicit: bool,
+    transaction: Option<&crate::daemon::lifecycle::Transaction>,
+    serve: Option<&crate::cli::serve::ServeLock>,
+) -> Result<()> {
+    let (Some(transaction), Some(_)) = (transaction, serve) else {
+        return Ok(());
+    };
+    if !matches!(transaction.try_lifetime(), Ok(Some(_)))
+        || crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent
+    {
+        return Ok(());
+    }
+    v002_seed_sandbox_from_volumes::retry(explicit)
 }
 
 fn run_explicit_recovery(
@@ -1002,6 +1046,8 @@ mod tests {
             let mut row = crate::session::Instance::new("old", "/tmp/repo");
             row.view = crate::session::View::Terminal;
             row.terminal_scopes = None;
+            // Already marked, so the newest migration leaves the row's bytes alone.
+            row.default_instructions_sent = true;
             store.update(|rows, _| {
                 rows.push(row.clone());
                 Ok(())

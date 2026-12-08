@@ -2812,7 +2812,7 @@ async fn trashed_row_healing_lands_through_the_native_daemon_snapshot() {
 #[serial]
 fn tui_send_refuses_a_shelved_live_pane() {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
-        eprintln!("tmux not available; skipping");
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let shelves: [(fn(&mut Instance), crate::session::StartBlocked); 2] = [
@@ -2828,10 +2828,10 @@ fn tui_send_refuses_a_shelved_live_pane() {
             let created = crate::tmux::tmux_command()
                 .args(["new-session", "-d", "-s", &pane, "sleep", "60"])
                 .status();
-            if !created.map(|s| s.success()).unwrap_or(false) {
-                eprintln!("tmux new-session failed; skipping");
-                return;
-            }
+            assert!(
+                created.map(|s| s.success()).unwrap_or(false),
+                "tmux new-session failed"
+            );
             crate::tmux::refresh_session_cache();
 
             // The branch submits a message through the daemon feed and starts

@@ -107,6 +107,22 @@ describe("PluginPageView openUrl", () => {
     expect(h.openLink.mock.calls).toEqual([[expect.any(String), "https://example.org/b"]]);
   });
 
+  it("opens the parsed link, not the raw string window.open would resolve against the dashboard", async () => {
+    const { request } = await readyFrame();
+    await request(2, "https:example.org/e");
+    expect(open.mock.calls).toEqual([["https://example.org/e", "_blank"]]);
+  });
+
+  it("refuses a link on the dashboard's own origin, opening nothing", async () => {
+    const { port, request } = await readyFrame();
+    await request(2, `${window.location.origin}/session/s`);
+    expect(lastReply(port)).toEqual(
+      expect.objectContaining({ id: 2, error: expect.objectContaining({ code: "invalid_params" }) }),
+    );
+    expect(open).not.toHaveBeenCalled();
+    expect(h.openLink).not.toHaveBeenCalled();
+  });
+
   it("still opens links read-only and in CityHall mode, which change nothing", async () => {
     const { request, rerender } = await readyFrame();
     rerender(<Host readOnly cityhall />);

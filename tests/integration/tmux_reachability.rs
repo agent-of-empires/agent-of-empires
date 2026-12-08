@@ -46,7 +46,7 @@ impl Drop for SessionCleanup<'_> {
 #[serial]
 fn probe_session_existence_reports_unknown_after_server_killed() {
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
 

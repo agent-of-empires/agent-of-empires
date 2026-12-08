@@ -25,7 +25,7 @@ export function Tooltip({
   /** A second, dimmer line. */
   detail?: string;
   children: ReactNode;
-  // Single-line callers (sidebar controls) keep the default `whitespace-nowrap` pill.
+  /** Wraps within the viewport, for text that can outgrow a phone; the default is a one-line pill. */
   multiline?: boolean;
   /** Extra classes for the bubble. */
   bubbleClassName?: string;

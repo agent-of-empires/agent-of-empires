@@ -267,7 +267,7 @@ fn a_tool_this_command_cannot_name_is_still_reported() {
 #[test]
 fn hooks_approve_clears_the_launch_gate_for_every_path() {
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");

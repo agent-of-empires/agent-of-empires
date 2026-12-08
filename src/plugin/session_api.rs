@@ -111,11 +111,11 @@ pub(crate) async fn dispatch(
     match method {
         "acp.capabilities.get" => {
             ctx.require(CAP_ACP_CAPABILITIES_READ)?;
-            capabilities_get().await
+            capabilities_get(&deps.profile).await
         }
         "acp.capabilities.probe" => {
             ctx.require(CAP_ACP_CAPABILITIES_PROBE)?;
-            capabilities_probe(params).await
+            capabilities_probe(&deps.profile, params).await
         }
         "sessions.create" => {
             ctx.require(CAP_SESSION_CREATE)?;
@@ -141,9 +141,12 @@ pub(crate) async fn dispatch(
 
 /// Merge the static agent registry with the last advertised option catalog
 /// into the stable public DTO. Pure reads; never launches an agent.
-async fn capabilities_get() -> Result<Value, DispatchError> {
+async fn capabilities_get(profile: &str) -> Result<Value, DispatchError> {
     let catalog = load_catalog().await;
-    let mut ids: Vec<String> = crate::acp::AgentRegistry::with_defaults()
+    let (registry, config) = registry_and_config(profile, None).await?;
+    let session = &config.session;
+    let default_agent = config.acp.resolved_default_agent();
+    let mut ids: Vec<String> = registry
         .list()
         .into_iter()
         .map(|(name, _)| name.clone())
@@ -180,7 +183,14 @@ async fn capabilities_get() -> Result<Value, DispatchError> {
                         .map(|choice| AcpModeCapability {
                             id: choice.value.clone(),
                             display_name: choice.name.clone(),
-                            approval_class: match classify_mode(&id, Some(&choice.value), entry) {
+                            approval_class: match classify_mode(
+                                &id,
+                                Some(&choice.value),
+                                entry,
+                                &registry,
+                                session,
+                                default_agent,
+                            ) {
                                 ModeDecision::Class(class) => class,
                                 // Advertised modes always classify; fail
                                 // closed if that invariant ever breaks.
@@ -226,7 +236,7 @@ async fn capabilities_get() -> Result<Value, DispatchError> {
 /// `acp.capabilities.get`. Each probe degrades to a no-op on failure, so a
 /// missing adapter or an agent that needs credentials the daemon lacks simply
 /// stays `Undiscovered` instead of erroring the whole call.
-async fn capabilities_probe(params: &Value) -> Result<Value, DispatchError> {
+async fn capabilities_probe(profile: &str, params: &Value) -> Result<Value, DispatchError> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct ProbeParams {
@@ -260,7 +270,7 @@ async fn capabilities_probe(params: &Value) -> Result<Value, DispatchError> {
         }
     }
 
-    capabilities_get().await
+    capabilities_get(profile).await
 }
 
 fn choices(
@@ -272,6 +282,28 @@ fn choices(
         .iter()
         .filter(move |opt| opt.category == category)
         .flat_map(|opt| opt.options.iter())
+}
+
+/// A fresh registry and the config a spawn reads (the profile's, plus the repository's when
+/// `project_path` names one), which together decide the adapter an agent name launches.
+/// Reads files, so off the runtime thread.
+async fn registry_and_config(
+    profile: &str,
+    project_path: Option<&str>,
+) -> Result<(crate::acp::AgentRegistry, crate::session::config::Config), DispatchError> {
+    let profile = profile.to_string();
+    let project_path = project_path.map(std::path::PathBuf::from);
+    tokio::task::spawn_blocking(move || {
+        let config = match &project_path {
+            Some(path) => crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &profile, path,
+            ),
+            None => crate::session::config::profile_config::resolve_config_or_warn(&profile),
+        };
+        (crate::acp::AgentRegistry::with_defaults(), config)
+    })
+    .await
+    .map_err(|e| DispatchError::internal(format!("resolve profile config: {e}")))
 }
 
 async fn load_catalog() -> OptionCatalog {
@@ -324,11 +356,14 @@ async fn admit_and_create(
     let catalog = load_catalog().await;
     let entry = catalog.agents.get(&req.agent_id);
 
+    let primary = req
+        .project_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
     // Agent must be a registry agent or one the catalog has observed.
-    let known_agent = crate::acp::AgentRegistry::with_defaults()
-        .get(&req.agent_id)
-        .is_some()
-        || entry.is_some();
+    let (registry, config) = registry_and_config(&deps.profile, primary).await?;
+    let known_agent = registry.get(&req.agent_id).is_some() || entry.is_some();
     if !known_agent {
         return Err(DispatchError::with_kind(
             codes::INVALID_PARAMS,
@@ -338,7 +373,14 @@ async fn admit_and_create(
     }
 
     // Host-side approval classification; the plugin cannot self-label.
-    let class = match classify_mode(&req.agent_id, req.mode_id.as_deref(), entry) {
+    let class = match classify_mode(
+        &req.agent_id,
+        req.mode_id.as_deref(),
+        entry,
+        &registry,
+        &config.session,
+        config.acp.resolved_default_agent(),
+    ) {
         ModeDecision::Class(class) => class,
         ModeDecision::UnknownMode => {
             return Err(DispatchError::with_kind(
@@ -382,25 +424,14 @@ async fn admit_and_create(
     // Refuse a model off the profile pin at the creation boundary instead of
     // recording it as the session's choice and silently launching the pin at
     // spawn. The pin is keyed by the agent the session spawns as, see
-    // `pinned_model_for_tool`. Config resolution reads files; keep it off the
-    // runtime thread like the canonicalization below.
+    // `pinned_model_for_tool`.
     let requested_model = req
         .model_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if let Some(model) = requested_model {
-        let profile = deps.profile.clone();
-        let agent_id = req.agent_id.clone();
-        let pinned = tokio::task::spawn_blocking(move || {
-            crate::acp::pinned_model_for_tool(
-                &crate::session::config::profile_config::resolve_config_or_warn(&profile),
-                &agent_id,
-                None,
-            )
-        })
-        .await
-        .map_err(|e| DispatchError::internal(format!("resolve profile config: {e}")))?;
+        let pinned = crate::acp::pinned_model_for_tool(&config, &req.agent_id, None);
         if let Some(pinned) = pinned.filter(|pinned| pinned != model) {
             return Err(DispatchError {
                 code: codes::INVALID_PARAMS,
@@ -444,11 +475,6 @@ async fn admit_and_create(
     // are extra repos. Canonicalize immediately before the trust-checked spawn;
     // a dangling path is the caller's error. Repo trust itself is enforced
     // inside the service, fail-closed for plugin callers.
-    let primary = req
-        .project_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
     let (project_path, extra_repo_paths, scratch) = match primary {
         None => {
             // A scratch session has no repo, so extra repos are meaningless and
@@ -557,6 +583,7 @@ async fn admit_and_create(
         import_acp_session_id: None,
         import_binding: None,
         fork_seed: None,
+        mcp_toggles: Default::default(),
         session_id: None,
         progress: None,
         cli: None,
@@ -1328,6 +1355,11 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
             "input_line_busy",
             "the agent's input box holds text someone has not sent; retry once it is sent or cleared",
         ),
+        SendKeysError::AgentBlocked => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "agent_blocked",
+            "the agent is showing a dialog of its own; answer it in the terminal and send again",
+        ),
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "plugin.host", %error, "plugin terminal send failed");
             DispatchError::internal("terminal send failed")
@@ -1390,6 +1422,28 @@ mod tests {
     use super::*;
     use crate::plugin::automation_policy::AutomationPolicy;
     use crate::session::{Instance, Status};
+
+    #[tokio::test]
+    async fn registry_and_config_reads_the_repo_redirect_a_spawn_follows() {
+        let app = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(app.path());
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path().join(".agent-of-empires");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[session.agent_detect_as]\nzeta = \"claude\"\n",
+        )
+        .unwrap();
+        let path = repo.path().to_str().unwrap();
+
+        let (registry, config) = registry_and_config("default", Some(path)).await.unwrap();
+        let row = registry.launched_row("zeta", &config.session);
+        assert_eq!(row.map(|row| row.id.as_str()), Some("claude"));
+
+        let (registry, config) = registry_and_config("default", None).await.unwrap();
+        assert!(registry.launched_row("zeta", &config.session).is_none());
+    }
 
     fn ctx_with(caps: &[&str]) -> PluginRpcContext {
         PluginRpcContext {
@@ -2199,6 +2253,7 @@ mod tests {
             ),
             (SendKeysError::NotRunning, "session_not_running"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
+            (SendKeysError::AgentBlocked, "agent_blocked"),
             (
                 SendKeysError::Transient(Status::Starting),
                 "session_transient",

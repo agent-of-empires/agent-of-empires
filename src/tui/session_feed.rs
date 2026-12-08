@@ -265,7 +265,9 @@ impl CommandFailure {
                     && *status != reqwest::StatusCode::REQUEST_TIMEOUT
                     && *code != Some(crate::daemon::ApiErrorCode::CreateOutcomeUnknown)
             }
-            DaemonClientError::PinSelection(_) => true,
+            DaemonClientError::PinSelection(_)
+            | DaemonClientError::SetBaseRefused(_)
+            | DaemonClientError::SetBaseSelectionRefused(_) => true,
             DaemonClientError::RuntimeCursorUnsupported => !submitted,
             DaemonClientError::InvalidBaseUrl { .. }
             | DaemonClientError::InvalidPathSegment
@@ -313,6 +315,11 @@ impl NativeLease {
 
     pub(crate) fn cancel_continuation(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// True once the native grant this lease was issued under has changed.
+    pub(crate) fn revoked(&self) -> bool {
+        self.grant.load(Ordering::SeqCst) != self.generation
     }
 
     #[cfg(test)]

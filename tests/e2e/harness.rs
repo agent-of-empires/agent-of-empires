@@ -11,10 +11,12 @@
 //! convert it to a GIF via `agg`. Recordings are saved to
 //! `target/e2e-media/`. Both `asciinema` and `agg` must be on `$PATH`.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -119,7 +121,7 @@ pub fn tmux_available() -> bool {
 macro_rules! require_tmux {
     () => {
         if !$crate::harness::tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            agent_of_empires::test_require::skip_or_fail("tmux not available");
             return;
         }
     };
@@ -150,7 +152,7 @@ pub fn node_available() -> bool {
 macro_rules! require_node {
     () => {
         if !$crate::harness::node_available() {
-            eprintln!("Skipping test: node not available");
+            agent_of_empires::test_require::skip_or_fail("node not available");
             return;
         }
     };
@@ -166,7 +168,7 @@ pub fn python_available() -> bool {
 macro_rules! require_python3 {
     () => {
         if !$crate::harness::python_available() {
-            eprintln!("Skipping test: python3 not available");
+            agent_of_empires::test_require::skip_or_fail("python3 not available");
             return;
         }
     };
@@ -176,11 +178,7 @@ pub(crate) use require_python3;
 /// Ephemeral port not yet issued to another test in this process. The
 /// bind-then-drop TOCTOU window remains for unrelated processes.
 pub fn pick_free_port() -> u16 {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-
-    static ISSUED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-    let issued = ISSUED.get_or_init(|| Mutex::new(HashSet::new()));
+    let issued = issued_ports();
 
     for _ in 0..64 {
         let port = {
@@ -192,6 +190,28 @@ pub fn pick_free_port() -> u16 {
         }
     }
     panic!("could not find an unissued ephemeral port after 64 attempts");
+}
+
+/// Binds a port accepted by `serve.last_port` and keeps it reserved in this process.
+pub fn bind_saved_port(host: Ipv4Addr) -> TcpListener {
+    const MIN_PORT: u16 = 49152;
+    let mut issued = issued_ports().lock().expect("issued ports mutex");
+
+    for port in MIN_PORT..=u16::MAX {
+        if issued.contains(&port) {
+            continue;
+        }
+        if let Ok(listener) = TcpListener::bind((host, port)) {
+            issued.insert(port);
+            return listener;
+        }
+    }
+    panic!("could not bind an unissued saved port on {host}");
+}
+
+fn issued_ports() -> &'static Mutex<HashSet<u16>> {
+    static ISSUED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    ISSUED.get_or_init(Mutex::default)
 }
 
 /// True while `pid` runs. An exited process waiting to be reaped counts as gone, since a
@@ -212,7 +232,7 @@ pub fn pid_alive(pid: i32) -> bool {
 }
 
 /// Poll until the daemon accepts a TCP connection on `port`. The parent
-/// `aoe serve --daemon` returns as soon as it has spawned the child, so a
+/// `aoe serve` returns as soon as it has spawned the child, so a
 /// successful exit doesn't prove the child bound the port; this is the
 /// real signal that the daemon is up.
 pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
@@ -801,7 +821,7 @@ last_seen_version = "{}"
         self.stop_daemon_on_drop = true;
     }
 
-    /// Start `aoe serve --daemon --no-auth` on a free port and wait for it to bind.
+    /// Start `aoe serve --no-auth` in the background on a free port and wait for it to bind.
     pub fn start_daemon(&self) -> u16 {
         self.start_daemon_with(&["--no-auth", "--behind-proxy", "--allowed-host", "127.0.0.1"])
     }
@@ -810,7 +830,7 @@ last_seen_version = "{}"
     pub fn start_daemon_with(&self, args: &[&str]) -> u16 {
         let port = pick_free_port();
         let port_s = port.to_string();
-        self.run_cli_ok(&[&["serve", "--daemon", "--port", &port_s], args].concat());
+        self.run_cli_ok(&[&["serve", "--port", &port_s], args].concat());
         assert!(
             wait_for_port(port, Duration::from_secs(10)),
             "daemon never bound port {port}"
@@ -1122,7 +1142,7 @@ last_seen_version = "{}"
     /// later client cannot override them. A bare `Command::new("tmux")`
     /// pre-create therefore pins the *real* environment onto the server and
     /// `spawn`'s env is silently ignored: the TUI reads the real `$HOME`
-    /// (no seeded `config.toml` or `sessions.json`, so a first-run intro over
+    /// (no seeded `config.toml` or `sessions.json`, so a first-run welcome over
     /// an empty list) and talks to the wrong tmux socket.
     pub fn tmux_new_detached(&self, name: &str, cmd: &str) {
         let output = Command::new("tmux")
@@ -1589,6 +1609,14 @@ last_seen_version = "{}"
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.
             .env_remove("CLAUDE_CONFIG_DIR")
+            // Host supervisor markers would hold `aoe serve` in the foreground.
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("XPC_SERVICE_NAME")
+            // `aoe serve` opens a browser by default; record it instead of launching one.
+            .env(
+                "AOE_OPEN_URL_TO",
+                self.home_dir.path().join("browser-opens.txt"),
+            )
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &self.extra_env_remove {
             command.env_remove(key);
@@ -1777,14 +1805,15 @@ last_seen_version = "{}"
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// Run the CLI, expect exit code 1, and return stderr.
     pub fn run_cli_err(&self, args: &[&str]) -> String {
+        self.run_cli_exit(1, args)
+    }
+
+    /// Run the CLI, expect exactly `code` and no panic, and return stderr.
+    pub fn run_cli_exit(&self, code: i32, args: &[&str]) -> String {
         let output = self.run_cli(args);
-        assert!(
-            !output.status.success(),
-            "aoe {args:?} unexpectedly succeeded.\nstdout: {}",
-            String::from_utf8_lossy(&output.stdout),
-        );
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        assert_exit(&output, code, args)
     }
 
     /// Tear down every session on this test's private tmux socket.
@@ -1795,6 +1824,21 @@ last_seen_version = "{}"
             .arg("kill-server")
             .output();
     }
+}
+
+/// Assert `output` exited with `code` without panicking; return stderr.
+/// A bare `!success()` check would accept a panic (exit 101).
+fn assert_exit(output: &Output, code: i32, args: &[&str]) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code() == Some(code)
+            && !stdout.contains("panicked at")
+            && !stderr.contains("panicked at"),
+        "aoe {args:?} expected exit {code} without a panic, got {:?}.\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code(),
+    );
+    stderr.into_owned()
 }
 
 impl Drop for TuiTestHarness {
@@ -2027,5 +2071,30 @@ fn merge_toml(base: &mut toml::Table, extra: toml::Table) {
                 base.insert(key, value);
             }
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::parallel]
+fn assert_exit_rejects_panics_and_wrong_codes() {
+    use std::os::unix::process::ExitStatusExt;
+    let out = |status: i32, stderr: &str| Output {
+        status: std::process::ExitStatus::from_raw(status << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    assert_eq!(
+        assert_exit(&out(1, "Error: nope"), 1, &["x"]),
+        "Error: nope"
+    );
+    for (case, code) in [
+        (out(101, "thread 'main' panicked at src/x.rs:1"), 1),
+        (out(1, "thread 'main' panicked at src/x.rs:1"), 1),
+        (out(2, "usage"), 1),
+        (out(1, "Error"), 2),
+    ] {
+        let res = std::panic::catch_unwind(|| assert_exit(&case, code, &["x"]));
+        assert!(res.is_err());
     }
 }

@@ -86,19 +86,32 @@ cargo nextest run --workspace
 Web changes have additional checks in [web/AGENTS.md](web/AGENTS.md).
 
 A skipped macOS check is not coverage. The `macOS gate` job in
-[tests.yml](.github/workflows/tests.yml) runs macOS for sensitive changes or
-potentially incomplete file data; when adding macOS-specific code or tests
-outside its covered paths, extend the sensitive-file list in
+[tests.yml](.github/workflows/tests.yml) runs macOS when a changed file (or
+its old name, for a rename) is on its sensitive-path list, or a changed line
+adds or removes a macOS `cfg`, a portable `aoe-daemon-client` module stops
+being portable, or the PR touches any `aoe-daemon-client` file outside the
+portable list in the gate. It also runs macOS when it cannot inspect the diff: 300 or more
+changed files, or a Rust or TOML file with no patch, by its new or old name.
+`Cargo.lock` is sensitive only in the merge queue, so a lockfile-only PR skips
+macOS and the queue runs it, unless the PR already passed macOS on that head.
+When adding macOS-specific code or tests outside its covered paths, extend the sensitive-file list in
 [macos-gate.cjs](.github/scripts/macos-gate.cjs). To force a run, add
 `ci-macos` and re-run the `macOS gate` job. The first merge-queue entry skips
 macOS when its PR already passed it on the same head, label or not.
 
 On pull requests the `Change gate` job in tests.yml skips jobs a change cannot
-affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). Docs-only PRs skip
-every web job and Rust test leg. PRs that change nothing under `web/`,
-`acp-worker/` or `.github/` skip Vitest, Bundle Analysis and mocked Playwright.
+affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). A rename counts
+under both its old and new path. Markdown, `docs/`
+and `website/` files are docs, except Markdown under `.github/`, `web/src/`
+and `web/tests/helpers/`, which counts as code, and under `acp-worker/`, which
+counts as a web change. Docs-only PRs skip
+every web job and Rust test leg. PRs with no change to a non-Markdown file under `web/` and none under
+`acp-worker/` or `.github/` (Markdown included) skip Vitest, Bundle Analysis
+and mocked Playwright.
 PRs that change only `web/` files outside `web/src/` and `web/tests/helpers/`
-skip the core-rest and bare-core legs. The merge queue runs every job.
+skip the core-rest and bare-core legs. These skips need the gate to read the
+full file list: a diff of 300 or more files, or a failed gate, runs every job
+(a same-repository `release-plz-` PR skips them either way). The merge queue runs every job.
 
 Releases ship from a release-plz PR, with daily nightlies of `main`.
 Maintainer instructions live in

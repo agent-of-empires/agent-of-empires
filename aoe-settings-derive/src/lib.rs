@@ -77,6 +77,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             None => quote!(::core::option::Option::None),
         };
 
+        let web_tab = match attrs.web_tab {
+            Some(tab) => quote!(::core::option::Option::Some(#tab.to_string())),
+            None => quote!(::core::option::Option::None),
+        };
+
         descriptors.push(quote! {
             FieldDescriptor {
                 section: #section_name.to_string(),
@@ -85,6 +90,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 label: #label.to_string(),
                 description: #description.to_string(),
                 summary: #summary,
+                web_tab: #web_tab,
                 widget: #widget,
                 web_write: #web,
                 repo_policy: #repo,
@@ -94,7 +100,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 tui_only: #tui_only,
                 web_only: #web_only,
                 restart: #restart,
-                default: ::core::option::Option::None,
+                default: ::serde_json::to_value(&defaults.#field_ident).ok(),
                 per_project: false,
             }
         });
@@ -106,6 +112,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 use crate::session::config::settings_schema::{
                     FieldDescriptor, WidgetKind, WebWritePolicy, RepoPolicy, ValidationKind, SelectOption,
                 };
+                let defaults = <Self as ::core::default::Default>::default();
                 ::std::vec![ #(#descriptors),* ]
             }
         }
@@ -170,6 +177,7 @@ struct FieldAttrs {
     label: Option<String>,
     desc: Option<String>,
     summary: Option<String>,
+    web_tab: Option<String>,
     category: Option<String>,
     widget: Option<String>,
     web: Option<String>,
@@ -209,6 +217,7 @@ fn parse_field_attrs(field: &syn::Field, field_name: &str) -> syn::Result<FieldA
                 "label" => out.label = Some(meta.value()?.parse::<LitStr>()?.value()),
                 "desc" => out.desc = Some(meta.value()?.parse::<LitStr>()?.value()),
                 "summary" => out.summary = Some(meta.value()?.parse::<LitStr>()?.value()),
+                "web_tab" => out.web_tab = Some(meta.value()?.parse::<LitStr>()?.value()),
                 "category" => out.category = Some(meta.value()?.parse::<LitStr>()?.value()),
                 "widget" => out.widget = Some(meta.value()?.parse::<LitStr>()?.value()),
                 "web" => out.web = Some(meta.value()?.parse::<LitStr>()?.value()),

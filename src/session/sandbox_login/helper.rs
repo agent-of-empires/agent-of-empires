@@ -255,6 +255,20 @@ fn create_private_root(shared: &Path) -> Result<&Path, LoginError> {
     Ok(root)
 }
 
+/// Runs `f` on the blocking pool: credential and file I/O must not stall a Tokio worker.
+async fn blocking<T, E>(op: &str, f: impl FnOnce() -> Result<T, E> + Send + 'static) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<anyhow::Error> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(e) => Err(anyhow::Error::from(e)
+            .context(format!("{op} task failed"))
+            .into()),
+    }
+}
+
 /// Why the client ended. `Exited` is the client's own exit, `Killed` is ours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelperExit {
@@ -389,30 +403,45 @@ impl LoginHelper {
         cancel: &tokio_util::sync::CancellationToken,
         admit: Admit<'_>,
     ) -> Result<Arc<Self>, LoginError> {
-        let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
-        if config.sandbox.shared_credential != SharedCredentialMode::SeparateLogin {
-            return Err(LoginError::NotSeparateLogin);
-        }
-        // The target first, as `sandbox_login_status` resolves it: an agent without a
-        // sandbox login is told so on every runtime.
-        let target = login_target_with_command(profile, tool, command)
-            .with_context(|| format!("{tool} has no sandbox login"))?;
-        // Before the credential file is created: nothing can be logged in on this runtime.
-        let runtime = crate::containers::get_container_runtime();
-        if !supports_runtime(runtime.kind) {
-            return Err(crate::session::SandboxLoginUnsupported.into());
+        let (profile, tool, command) = (
+            profile.to_string(),
+            tool.to_string(),
+            command.map(str::to_string),
+        );
+        let (config, runtime, target, lock) =
+            blocking("the sandbox login preparation", move || {
+                let config =
+                    crate::session::config::profile_config::resolve_config_or_warn(&profile);
+                if config.sandbox.shared_credential != SharedCredentialMode::SeparateLogin {
+                    return Err(LoginError::NotSeparateLogin);
+                }
+                // The target first, as `sandbox_login_status` resolves it: an agent without a
+                // sandbox login is told so on every runtime.
+                let target = login_target_with_command(&profile, &tool, command.as_deref())
+                    .with_context(|| format!("{tool} has no sandbox login"))?;
+                // Before the credential file is created: nothing can be logged in on this runtime.
+                let runtime = crate::containers::get_container_runtime();
+                if !supports_runtime(runtime.kind) {
+                    return Err(crate::session::SandboxLoginUnsupported.into());
+                }
+                create_private_root(&target.credential)?;
+                ensure_shared_credential_file(&target.credential)?;
+                // The lock first: a login that finishes meanwhile is seen by the check below
+                // instead of racing a second one.
+                let lock = LoginLock::try_acquire(&target.credential)?;
+                let content = read_shared_credential(&target.credential)?;
+                if !force && target.login.usable(content.as_deref()) {
+                    return Err(LoginError::AlreadyLoggedIn);
+                }
+                Ok((config, runtime, target, lock))
+            })
+            .await?;
+        // A held flock cannot be interrupted: a cancel takes effect once the step returns.
+        if cancel.is_cancelled() {
+            return Err(LoginError::Cancelled);
         }
         let login = target.login;
         let shared = target.credential;
-        create_private_root(&shared)?;
-        ensure_shared_credential_file(&shared)?;
-        // The lock first: a login that finishes meanwhile is seen by the check below
-        // instead of racing a second one.
-        let lock = LoginLock::try_acquire(&shared)?;
-        let content = read_shared_credential(&shared)?;
-        if !force && login.usable(content.as_deref()) {
-            return Err(LoginError::AlreadyLoggedIn);
-        }
         let binary = runtime.base.binary;
         let image = config.sandbox.effective_image();
         let automatic = config.sandbox.picks_automatic_image(&image);
@@ -454,7 +483,15 @@ impl LoginHelper {
         }
         let image = pulled?;
         let argv = helper_argv(kind, binary, &image, &name, &mounts, login, relabel)?;
-        write_home_seed(&mounts.home_seed, login.home_seed.content)?;
+        let seed = mounts.home_seed.clone();
+        let lock = blocking("the login helper seed write", move || {
+            write_home_seed(&seed, login.home_seed.content)?;
+            Ok::<_, LoginError>(lock)
+        })
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(LoginError::Cancelled);
+        }
         let cleanup = Some(rm_argv(kind, binary, &[name]));
         let parts = Parts {
             id,
@@ -679,6 +716,14 @@ impl LoginHelper {
         }
     }
 
+    async fn read_credential(&self) -> anyhow::Result<Option<String>> {
+        let shared = self.shared.clone();
+        blocking("the credential read", move || {
+            read_shared_credential(&shared)
+        })
+        .await
+    }
+
     async fn exchange(&self, code: LoginCode) -> Result<(), LoginError> {
         let Some(mut stdin) = self.stdin.lock().await.take() else {
             return Err(LoginError::Gone);
@@ -688,7 +733,7 @@ impl LoginHelper {
         }
         let mark = lock(&self.output).mark();
         // Only a credential that differs from this one counts as the new login (`--force`).
-        let before = read_shared_credential(&self.shared).ok().flatten();
+        let before = self.read_credential().await.ok().flatten();
         // A write error means the client is already gone; its exit decides below.
         let _ = async {
             stdin.write_all(code.as_bytes()).await?;
@@ -718,7 +763,7 @@ impl LoginHelper {
         };
         let Some(exited) = exited else {
             // The client may have written the credential and still not exited.
-            let landed = read_shared_credential(&self.shared).ok().flatten();
+            let landed = self.read_credential().await.ok().flatten();
             let logged_in = landed != before && self.login.usable(landed.as_deref());
             tracing::info!(target: LOG_TARGET, helper = %self.name(), logged_in, "Sandbox login helper timed out");
             self.kill_and_cleanup().await;
@@ -736,7 +781,7 @@ impl LoginHelper {
                 message: format!("{text} ({note})"),
             });
         }
-        match read_shared_credential(&self.shared) {
+        match self.read_credential().await {
             Ok(content) if !self.login.usable(content.as_deref()) => Err(LoginError::Failed {
                 message: SUCCESS_WITHOUT_CREDENTIAL.to_string(),
             }),
@@ -2217,6 +2262,7 @@ esac
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         assert!(session.ensure_sandbox_login().is_err(), "held");
         assert_eq!(
@@ -2309,6 +2355,7 @@ esac
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         assert!(session.ensure_sandbox_login().is_err(), "held");
 
@@ -2378,6 +2425,7 @@ esac
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let held = session.ensure_sandbox_login().unwrap_err();
         assert_eq!(held.command.as_deref(), Some("claude"));
@@ -2414,5 +2462,126 @@ esac
             LoginHelper::start(&profile, "personal", Some("claude"), false).await,
             Err(LoginError::AlreadyLoggedIn)
         ));
+    }
+
+    /// Holds the credential config lock on a std thread for at most `hold`, or until the
+    /// returned sender fires. Returns once the lock is held; the thread yields whether the
+    /// sender, not the timeout, released it.
+    fn hold_credential_lock(
+        shared: PathBuf,
+        hold: Duration,
+    ) -> (std::thread::JoinHandle<bool>, std::sync::mpsc::Sender<()>) {
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            crate::hooks::with_config_lock_policy(
+                &shared,
+                "lock",
+                crate::hooks::SymlinkPolicy::Never,
+                || {
+                    acquired_tx.send(()).unwrap();
+                    Ok(release_rx.recv_timeout(hold).is_ok())
+                },
+            )
+            .unwrap()
+        });
+        acquired_rx
+            .recv_timeout(DEADLINE)
+            .expect("the credential lock was taken");
+        (holder, release_tx)
+    }
+
+    fn median(samples: &mut [Duration]) -> Duration {
+        samples.sort();
+        samples[samples.len() / 2]
+    }
+
+    /// Run with `cargo nextest run --run-ignored only --no-capture`: how late a Tokio worker
+    /// runs while the credential lock is held elsewhere.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(sandbox_login_helper)]
+    #[ignore = "measurement, not a check"]
+    async fn sandbox_login_measure_worker_lateness_under_credential_lock() {
+        const TICK: Duration = Duration::from_millis(10);
+        const ITERATIONS: usize = 30;
+        let mut latency = Vec::new();
+        let mut lateness = Vec::new();
+        for _ in 0..ITERATIONS {
+            let fake = Fake::new();
+            let helper = fake.start(false).await.unwrap();
+            let (holder, _release) =
+                hold_credential_lock(fake.shared.clone(), Duration::from_millis(500));
+            let max_late = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let ticker = {
+                let max_late = max_late.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(TICK);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    let mut last = tokio::time::Instant::now();
+                    let _ = ready_tx.send(());
+                    loop {
+                        interval.tick().await;
+                        let now = tokio::time::Instant::now();
+                        let late = (now - last).saturating_sub(TICK);
+                        max_late.fetch_max(late.as_micros() as u64, Ordering::Relaxed);
+                        last = now;
+                    }
+                })
+            };
+            ready_rx.await.unwrap();
+            let started = std::time::Instant::now();
+            bounded(helper.submit_code(code("good-code#good-state")))
+                .await
+                .unwrap();
+            latency.push(started.elapsed());
+            ticker.abort();
+            holder.join().unwrap();
+            lateness.push(Duration::from_micros(max_late.load(Ordering::Relaxed)));
+        }
+        println!(
+            "helper operation latency median: {:?}",
+            median(&mut latency)
+        );
+        let median_late = median(&mut lateness);
+        println!("max tick lateness per iteration, median: {median_late:?}");
+        println!(
+            "max tick lateness per iteration, p99: {:?}",
+            lateness[(lateness.len() * 99).div_ceil(100) - 1]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(sandbox_login_helper)]
+    async fn sandbox_login_credential_lock_contention_does_not_stall_the_runtime() {
+        let fake = Fake::new();
+        let helper = fake.start(false).await.unwrap();
+        // The watchdog frees the lock if the test fails, so the stalled runtime recovers.
+        let (holder, release) = hold_credential_lock(fake.shared.clone(), Duration::from_secs(2));
+        let probe = tokio::spawn(async {
+            let started = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            started.elapsed()
+        });
+        let submit = tokio::spawn(async move {
+            helper
+                .submit_code(code("good-code#good-state"))
+                .await
+                .map(|()| helper)
+        });
+        let elapsed = probe.await.unwrap();
+        let waiting_on_the_lock = !submit.is_finished();
+        let _ = release.send(());
+        let released_by_the_test = holder.join().unwrap();
+        bounded(submit).await.unwrap().unwrap();
+        assert!(
+            released_by_the_test && waiting_on_the_lock,
+            "the lock was not held while the submission waited on it"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "a timer 50 ms out fired after {elapsed:?}: the lock wait stalled the runtime"
+        );
     }
 }

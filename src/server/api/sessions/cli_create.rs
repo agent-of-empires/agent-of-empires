@@ -77,7 +77,7 @@ pub(super) async fn resolve_cli_creation(
     let mut inherited_tool = None;
     if let Some(selector) = options.fork_source.as_deref() {
         anyhow::ensure!(
-            body.view == crate::session::View::Terminal && body.agent_name.is_none(),
+            body.view != Some(crate::session::View::Structured) && body.agent_name.is_none(),
             "--fork-from cannot be combined with --structured-view or --agent"
         );
         anyhow::ensure!(
@@ -408,7 +408,7 @@ fn resolve_host_creation(
                 .resolve_image(body.sandbox_image.take().as_deref()),
         );
     }
-    if body.view == crate::session::View::Structured {
+    if body.view == Some(crate::session::View::Structured) {
         use crate::session::builder::structured::{
             preparation_hooks_apply, validate_structured_choice, StructuredChoice,
         };
@@ -442,7 +442,7 @@ fn resolve_host_creation(
                 bail!("{error}");
             }
             warnings.push(format!("{error}; using terminal view"));
-            body.view = crate::session::View::Terminal;
+            body.view = Some(crate::session::View::Terminal);
         }
     }
     if body
@@ -452,7 +452,25 @@ fn resolve_host_creation(
     {
         bail!("--effort cannot be empty");
     }
-    if body.agent_effort.is_some() && body.view != crate::session::View::Structured {
+    // An omitted view takes the Agent's configured default, so `--effort` is judged against
+    // the view the Session will open in rather than the one the caller left unset.
+    let starts_structured = match body.view {
+        Some(view) => view == crate::session::View::Structured,
+        // A fork keeps the terminal view an omitted view has always meant.
+        None => {
+            let agent = body
+                .agent_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&body.tool);
+            !super::names_a_fork_source(&body)
+                && config
+                    .acp
+                    .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
+                && crate::session::builder::structured::tool_acp_capable(agent, &config)
+        }
+    };
+    if body.agent_effort.is_some() && !starts_structured {
         bail!("--effort needs the structured view; pass --agent or --structured-view");
     }
     if let Some(effort) = body.agent_effort.as_deref() {
@@ -515,6 +533,7 @@ provider_versions = ["^18"]
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

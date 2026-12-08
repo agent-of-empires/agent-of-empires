@@ -34,7 +34,7 @@ jobs:
       id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
@@ -93,7 +93,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false

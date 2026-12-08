@@ -85,12 +85,12 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn publish_if_seq(&self, session_id: &str, event: &Event, expected_seq: u64) -> bool {
         let counter = super::session_seq(&self.next_seqs, session_id);
         let persisted = super::sink::blocking_io(|| {
-            let mut last = super::lock_recover(&counter);
+            let mut last = super::lock_recover(&counter.next);
             if *last != expected_seq {
                 return None;
             }
-            *last = last.saturating_add(1);
-            Some(self.sink.queue_persisted(session_id, *last, event))
+            let seq = counter.allocate(&mut last);
+            Some(self.sink.queue_persisted(session_id, seq, event))
         });
         let Some(persisted) = persisted else {
             return false;
@@ -221,6 +221,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         if !persisted.wait() {
             // Roll back so refs never point at blobs that were not published.
             self.sink.delete_attachments_for_seq(session_id, seq);
+            #[cfg(test)]
+            self.pass_prompt_publish_gate().await;
             return unrecorded;
         }
         let last_seq = if is_clear && disposition == PromptDisposition::Forward {
@@ -229,12 +231,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             seq
         };
         #[cfg(test)]
-        let gate = self.prompt_publish_gate.lock().unwrap().take();
-        #[cfg(test)]
-        if let Some(gate) = gate {
-            gate.wait().await;
-            gate.wait().await;
-        }
+        self.pass_prompt_publish_gate().await;
         PublishedPrompt {
             disposition,
             seq: Some(seq),
@@ -243,6 +240,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Publish a "Send diff comments" submission; never treated as a clear command.
+    /// Returns whether the event was journaled.
     pub async fn publish_user_diff_comments_prompt(
         &self,
         session_id: &str,
@@ -251,9 +249,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         is_multi_repo: bool,
         comments: Vec<crate::acp::state::DiffComment>,
         assembled_markdown: String,
-    ) {
+    ) -> bool {
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        self.publish_next(
+        let journaled = super::publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
             session_id,
             &Event::UserDiffCommentsPrompt {
                 intro,
@@ -262,7 +262,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 comments,
                 assembled_markdown,
             },
-        );
+        )
+        .1;
+        #[cfg(test)]
+        self.pass_prompt_publish_gate().await;
+        journaled
     }
 
     /// The session's agent profile, read from its worker or registry record. A session with
@@ -434,6 +438,9 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
             session_id,
             &Event::BackgroundTaskFinished {
                 task_id,
+                // Tracking ended; this does not prove the process died.
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                exit_code: None,
                 ended_at: Some(crate::time::Timestamp::now()),
             },
         );
@@ -1085,13 +1092,23 @@ inherits-claude = "claude"
     struct LockProbeSink {
         seqs: std::sync::OnceLock<std::sync::Arc<SeqMap>>,
         held: std::sync::Mutex<Vec<(u64, bool)>>,
+        notified: tokio::sync::Notify,
+        stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     }
 
     impl BroadcastSink for LockProbeSink {
+        fn unresolved_approval_nonces(&self, _session_id: &str) -> Vec<Nonce> {
+            self.stale_nonces.lock().unwrap().clone()
+        }
+
         fn publish(&self, session_id: &str, seq: u64, _event: &Event) {
             let counter = super::super::session_seq(self.seqs.get().unwrap(), session_id);
-            let held = matches!(counter.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            let held = matches!(
+                counter.next.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
             self.held.lock().unwrap().push((seq, held));
+            self.notified.notify_one();
         }
     }
 
@@ -1156,5 +1173,66 @@ inherits-claude = "claude"
             *sink.held.lock().unwrap(),
             [(1, true), (2, true), (3, true)]
         );
+    }
+
+    /// Every site below allocates through `publish_with_next_seq`; a site that took its seq from
+    /// the closure and published after it returned would broadcast with the counter free.
+    fn assert_all_held(sink: &LockProbeSink, site: &str) {
+        let held = sink.held.lock().unwrap();
+        assert!(!held.is_empty(), "{site} published nothing");
+        assert!(
+            held.iter().all(|(_, held)| *held),
+            "{site} broadcast without its seq lock: {held:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_event_through_the_drain_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
+        sink.seqs
+            .set(std::sync::Arc::clone(&sup.next_seqs))
+            .unwrap();
+        sup.test_insert_worker("s-1").await;
+        let lease = sup.running_lease("s-1").unwrap();
+        let (events, inbound) = tokio::sync::mpsc::channel(1);
+        let drain = sup.start_drain_task("s-1".into(), lease, inbound, None);
+        events
+            .send(Event::AgentMessageChunk {
+                text: "hi".into(),
+                message_id: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), sink.notified.notified())
+            .await
+            .expect("the drain never published");
+        drain.abort();
+        assert_all_held(&sink, "drain");
+    }
+
+    #[tokio::test]
+    async fn a_teardown_publish_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink)).with_native_admission();
+        sink.seqs
+            .set(std::sync::Arc::clone(&sup.next_seqs))
+            .unwrap();
+        sup.complete_unowned_fenced_handoff("s-1", false)
+            .await
+            .unwrap();
+        assert_all_held(&sink, "teardown");
+    }
+
+    #[tokio::test]
+    async fn an_orphan_cleanup_publish_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
+        sink.seqs
+            .set(std::sync::Arc::clone(&sup.next_seqs))
+            .unwrap();
+        *sink.stale_nonces.lock().unwrap() = vec![Nonce("n".into())];
+        sup.cancel_orphaned_requests("s-1");
+        assert_all_held(&sink, "orphan cleanup");
     }
 }

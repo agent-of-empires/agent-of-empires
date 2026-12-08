@@ -102,6 +102,11 @@ test.describe("Plugin UI link navigation (#4089)", () => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto("/");
 
+    // Serve the popup an empty document so it never boots the app, which would call unmocked /api.
+    await page.context().route(
+      (url) => url.pathname === "/settings",
+      (r) => r.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+    );
     const [popup] = await Promise.all([
       page.context().waitForEvent("page"),
       page

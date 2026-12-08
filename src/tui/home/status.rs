@@ -91,7 +91,7 @@ impl HomeView {
             }
         }
         self.system_health_open = true;
-        self.suggestions_focused = false;
+        self.unfocus_suggestions();
         self.system_health_scroll = 0;
         self.diff_view = None;
         self.live_send = None;
@@ -259,7 +259,7 @@ impl HomeView {
         self.sidebar_source = source;
         if source != SidebarSource::Daemon {
             self.pending_created_attach = None;
-            self.cancel_native_attachment();
+            self.drop_native_attachment(send::Dropped::Refused(send::NATIVE_UNAVAILABLE));
             self.teardown_live_send();
             self.close_structured_preview();
             self.preview_capture_worker = None;
@@ -894,6 +894,25 @@ impl HomeView {
                                     self.instances.keys().map(String::as_str).collect();
                                 self.structured_pending_approvals
                                     .retain(|id, _| ids.contains(id.as_str()));
+                                // Every profile's rows, not just the shown ones: a draft
+                                // goes only with its row.
+                                let live: std::collections::HashSet<_> = snapshot
+                                    .contents
+                                    .sessions
+                                    .iter()
+                                    .filter(|row| row.trashed_at.is_none())
+                                    .map(|row| row.id.as_str())
+                                    .collect();
+                                self.send_drafts
+                                    .retain(|(id, _), _| live.contains(id.as_str()));
+                                // Nor does a refusal reopen its text once the row is gone.
+                                if self
+                                    .refused_send
+                                    .as_ref()
+                                    .is_some_and(|(id, ..)| !live.contains(id.as_str()))
+                                {
+                                    self.refused_send = None;
+                                }
                                 self.repository_order
                                     .clone_from(&snapshot.contents.repository_order);
                                 self.refresh_projection_presentation();
@@ -932,7 +951,7 @@ impl HomeView {
             Err(TryRecvError::Disconnected) => false,
         };
         if !self.session_feed.native_interaction_available() {
-            self.cancel_native_attachment();
+            self.drop_native_attachment(send::Dropped::Refused(send::NATIVE_UNAVAILABLE));
             if snapshot_applied || self.live_send.is_some() {
                 self.teardown_live_send();
             }

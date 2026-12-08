@@ -4,6 +4,7 @@ mod endpoint;
 mod error;
 mod runtime;
 mod scope;
+mod selector;
 pub mod suggestions;
 pub mod time;
 pub mod transport;
@@ -17,6 +18,7 @@ pub use error::{
 };
 pub use runtime::*;
 pub use scope::SessionScope;
+pub use selector::{lookup_session, SessionRef};
 pub use values::*;
 pub use wire::*;
 
@@ -128,6 +130,10 @@ pub enum DaemonClientError {
     RuntimeCursorUnsupported,
     #[error("Daemon could not resolve the pin selector")]
     PinSelection(SessionLookupError),
+    #[error("Daemon refused the diff-base update")]
+    SetBaseRefused(SetBaseRefusal),
+    #[error("Daemon could not resolve the diff-base selector")]
+    SetBaseSelectionRefused(SessionLookupError),
 }
 
 fn committed_failure_message(code: ApiErrorCode) -> &'static str {
@@ -150,6 +156,17 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
+        Some(ApiErrorCode::SessionRunning) =>
+            "Stop the session before renaming its worktree directory or branch".into(),
+        Some(ApiErrorCode::DuplicateSession) =>
+            "A session already exists with the same title and path".into(),
+        Some(ApiErrorCode::WorktreeTied) =>
+            "Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead".into(),
+        Some(ApiErrorCode::WorktreeNotManaged) =>
+            "This worktree is not managed by aoe; its workdir name cannot be edited".into(),
+        Some(ApiErrorCode::WorktreeNameUnchanged) => "The workdir name is unchanged".into(),
+        Some(ApiErrorCode::WorktreeEditConflict) if body.is_empty() =>
+            "The worktree directory or branch conflicts with the requested edit".into(),
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
@@ -180,6 +197,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::WorkingDirMissing | ApiErrorCode::BranchNotFound) => body.into(),
         Some(ApiErrorCode::PurgeFailed) => "Session purge failed".into(),
         Some(ApiErrorCode::AccountSwapUnavailable) => "Account swap refused, nothing changed. The target must be another account (a tool with its own `agent_config_dir`) of the same agent, the session needs a recorded Claude conversation and a launch that can carry it, and a terminal session needs `auto_resume_on_restart` on for the target profile".into(),
+        Some(ApiErrorCode::HostOnlyAgentInSandbox) => "That agent only runs on the host, without a sandbox or worktree; nothing changed".into(),
+        Some(ApiErrorCode::HostOnlyAgentWorkerStopped) => "That agent only runs on the host, without a sandbox or worktree; the session's agent worker was stopped, restart the session to resume it".into(),
         Some(ApiErrorCode::LifecycleLocked) => {
             "Session is busy with another operation; nothing changed, retry when it finishes".into()
         }
@@ -603,6 +622,87 @@ impl DaemonClient {
         Ok(receipt.outcome)
     }
 
+    pub async fn select_set_base(
+        &self,
+        profile: &str,
+        identifier: &str,
+        repo: Option<&str>,
+        baseline: &RuntimeCursor,
+    ) -> Result<(RuntimeCursor, SetBaseSelection), DaemonClientError> {
+        let mut url = self
+            .sessions_url
+            .join("runtime/set-base-selection")
+            .map_err(|_| DaemonClientError::Transport)?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("profile", profile)
+                .append_pair("identifier", identifier);
+            if let Some(repo) = repo {
+                query.append_pair("repo", repo);
+            }
+        }
+        let response = self
+            .request_response_with_peer(
+                self.http
+                    .get(url)
+                    .header(RUNTIME_EPOCH_HEADER, &baseline.epoch),
+                None,
+                true,
+            )
+            .await?;
+        let cursor = mutation_cursor(response.headers(), &baseline.epoch)?;
+        let selection: SetBaseSelection =
+            decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
+        if cursor.revision < baseline.revision
+            || selection.session_id.is_empty()
+            || selection.profile.is_empty()
+            || (!profile.is_empty() && selection.profile != profile)
+            || repo.is_some_and(|name| selection.repo.as_deref() != Some(name))
+        {
+            return Err(DaemonClientError::InvalidMutationReceipt);
+        }
+        Ok((cursor, selection))
+    }
+
+    pub async fn set_base(
+        &self,
+        session_id: &str,
+        body: &SetBaseBody,
+        baseline: &RuntimeCursor,
+        observed_generation: u64,
+    ) -> Result<SetBaseOutcome, DaemonClientError> {
+        let url = format!(
+            "{}/{}/diff-base",
+            self.sessions_url,
+            transport::path_segment(session_id)?
+        );
+        let response = self
+            .request_response_with_peer(
+                self.http
+                    .post(url)
+                    .json(body)
+                    .header(RUNTIME_EPOCH_HEADER, &baseline.epoch),
+                None,
+                true,
+            )
+            .await?;
+        let cursor = mutation_cursor(response.headers(), &baseline.epoch)?;
+        let outcome: SetBaseOutcome = decode_json(response).await?;
+        if cursor.revision <= baseline.revision
+            || outcome.session_id != session_id
+            || outcome.base_branch != body.base_branch
+            || outcome.repo != body.selected_repo
+            || outcome.generation <= observed_generation
+            || body
+                .expected_generation
+                .is_some_and(|generation| generation.checked_add(1) != Some(outcome.generation))
+        {
+            return Err(DaemonClientError::InvalidMutationReceipt);
+        }
+        Ok(outcome)
+    }
+
     /// Returns only the cursor; row state is adopted from the runtime stream.
     pub async fn mutate_session(
         &self,
@@ -610,13 +710,40 @@ impl DaemonClient {
         mutation: &SessionMutation,
         epoch: &str,
     ) -> Result<RuntimeCursor, DaemonClientError> {
+        self.request_mutation(self.session_mutation_request(session_id, mutation)?, epoch)
+            .await
+    }
+
+    pub async fn move_session_group(
+        &self,
+        session_id: &str,
+        destination: GroupLocation,
+        identifier: String,
+        epoch: &str,
+    ) -> Result<MutationReceipt<MoveSessionGroupOutcome>, DaemonClientError> {
+        let mutation = SessionMutation::Group(UpdateGroupBody::Move {
+            destination,
+            identifier,
+        });
+        self.request_mutation_with_outcome(
+            self.session_mutation_request(session_id, &mutation)?,
+            epoch,
+        )
+        .await
+    }
+
+    fn session_mutation_request(
+        &self,
+        session_id: &str,
+        mutation: &SessionMutation,
+    ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
         let url = format!(
             "{}/{}/{}",
             self.sessions_url,
             transport::path_segment(session_id)?,
             mutation.route(),
         );
-        let request = match mutation {
+        Ok(match mutation {
             SessionMutation::Start(body) => self
                 .http
                 .post(url)
@@ -632,8 +759,7 @@ impl DaemonClient {
             SessionMutation::Stop => self.http.post(url),
             SessionMutation::Access => self.http.patch(url),
             _ => self.http.patch(url).json(mutation),
-        };
-        self.request_mutation(request, epoch).await
+        })
     }
 
     pub async fn restore_session(
@@ -1053,13 +1179,14 @@ impl DaemonClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, DaemonClientError> {
-        self.request_response_with_peer(request, None).await
+        self.request_response_with_peer(request, None, false).await
     }
 
     async fn request_response_with_peer(
         &self,
         mut request: reqwest::RequestBuilder,
         expected_peer: Option<u32>,
+        set_base: bool,
     ) -> Result<reqwest::Response, DaemonClientError> {
         for (name, value) in &self.credentials {
             request = request.header(name.clone(), value.clone());
@@ -1080,7 +1207,7 @@ impl DaemonClient {
             }
         };
         let response = self.execute(request, expected_peer).await?;
-        self.check_response(response, creating, expected_epoch.as_ref())
+        self.check_response(response, creating, expected_epoch.as_ref(), set_base)
             .await
     }
 
@@ -1089,6 +1216,7 @@ impl DaemonClient {
         mut response: reqwest::Response,
         creating: bool,
         expected_epoch: Option<&HeaderValue>,
+        set_base: bool,
     ) -> Result<reqwest::Response, DaemonClientError> {
         let status = response.status();
         if !status.is_success() {
@@ -1160,6 +1288,23 @@ impl DaemonClient {
                 let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                 return Err(DaemonClientError::PinSelection(body));
             }
+            if set_base && code == Some(ApiErrorCode::SetBaseSelectionRefused) {
+                let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
+                return Err(DaemonClientError::SetBaseSelectionRefused(body));
+            }
+            if set_base
+                && matches!(
+                    code,
+                    Some(ApiErrorCode::SetBaseRepoRefused | ApiErrorCode::DiffBaseSuperseded)
+                )
+            {
+                let refusal: SetBaseRefusal =
+                    decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
+                if Some(refusal.code()) != code {
+                    return Err(DaemonClientError::AuthenticatedDecode);
+                }
+                return Err(DaemonClientError::SetBaseRefused(refusal));
+            }
             if !self.should_read_error_body(code) {
                 return Err(DaemonClientError::Status {
                     status,
@@ -1207,7 +1352,7 @@ impl DaemonClient {
         expected_peer: Option<u32>,
     ) -> Result<T, DaemonClientError> {
         let mut response = self
-            .request_response_with_peer(request, expected_peer)
+            .request_response_with_peer(request, expected_peer, false)
             .await?;
         let body = read_bounded_body(&mut response, MAX_SUCCESS_BODY_BYTES).await?;
         serde_json::from_slice(&body).map_err(|error| {

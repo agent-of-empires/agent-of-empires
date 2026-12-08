@@ -660,6 +660,7 @@ fn test_terminal_view_keys() {
     }
 
     let env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
     let mut view = env.view;
     assert_eq!(view.view_mode, ViewMode::Structured);
     let action = view.handle_key(key(KeyCode::Enter), None);
@@ -814,6 +815,7 @@ fn test_group_has_managed_worktrees_and_containers() {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
 
     let temp = TempDir::new().unwrap();

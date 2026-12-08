@@ -613,6 +613,7 @@ impl EmbeddedView {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
                 self.state.ws = None;
+                self.state.snapshot_fresh = false;
                 self.state.in_flight = false;
                 set_toast(
                     &mut self.state,
@@ -645,7 +646,8 @@ impl EmbeddedView {
         self.active && super::handle_hover(&mut self.state, col, row)
     }
 
-    /// When the view next changes without an event (toast or notice expiry).
+    /// When the view next changes without an event (toast or notice expiry, or
+    /// the next working frame).
     pub fn next_deadline(&self) -> Option<std::time::Instant> {
         super::next_wake(&self.state, self.toast_deadline).map(Instant::into_std)
     }

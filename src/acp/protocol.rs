@@ -204,8 +204,8 @@ pub struct ReplayQuery {
 pub struct ReplayResponse {
     /// Frames the client missed, in publish order.
     pub frames: Vec<AcpBroadcastFrame>,
-    /// True when the requested `since` predates what's still in the
-    /// buffer (the client missed events that have since been evicted).
+    /// True only when `since` predates the retained history (events were
+    /// evicted). A cursor past the head is not lost.
     pub lost: bool,
     /// Highest seq the buffer has seen, even if it's been evicted.
     pub highest_seq: u64,
@@ -296,6 +296,13 @@ pub struct TerminalCheckResponse {
     pub container: Option<ContainerState>,
 }
 
+/// The plan the dialog showed, as `terminal-check` reported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalExpected {
+    pub context: TerminalContext,
+    pub reason: Option<TerminalSwitchReason>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalConversation {
@@ -313,6 +320,9 @@ pub enum TerminalConversation {
 pub struct TerminalSwitchRequest {
     #[serde(default)]
     pub conversation: Option<TerminalConversation>,
+    /// Refuse with `plan_changed` unless a new switch would do exactly this.
+    #[serde(default)]
+    pub expected: Option<TerminalExpected>,
 }
 
 /// `POST /api/sessions/{id}/acp/switch-agent` body.

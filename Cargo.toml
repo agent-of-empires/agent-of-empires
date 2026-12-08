@@ -3,7 +3,7 @@ members = [".", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-cl
 
 [package]
 name = "agent-of-empires"
-version = "1.26.0"
+version = "1.27.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]
@@ -149,10 +149,10 @@ tempfile = "3.14"
 which = "8.0"
 
 # SQLite
-rusqlite = "0.41"
+rusqlite = "0.43"
 
 axum = { version = "0.8", features = ["ws"] }
-# Cross-platform browser launcher: `aoe serve --open`, the plugin host's
+# Cross-platform browser launcher: `aoe serve` startup, the plugin host's
 # `ui.open_url`, and structured-view link activation.
 webbrowser = "1"
 tower-http = { version = "0.7", features = ["compression-gzip", "compression-zstd", "fs"] }
@@ -199,13 +199,14 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["r
 # beneath a Dir so a component swapped after the containment check cannot
 # escape the intended root.
 cap-std = "4.0.2"
-rmcp = { version = "3.5.1", features = ["transport-streamable-http-server"] }
+rmcp = { version = "3.5.1", features = ["auth", "transport-streamable-http-server"] }
 schemars = "1"
+oauth2 = { version = "5.0.0", default-features = false }
 
 # Unix-only: O_NOFOLLOW for capability-safe filesystem operations.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["signal", "process", "net", "fs", "resource", "dir", "user", "poll", "hostname"] }
+nix = { version = "0.32", features = ["signal", "process", "net", "fs", "resource", "dir", "user", "poll", "hostname"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
@@ -245,7 +246,7 @@ typescript = ["dep:ts-rs"]
 [dev-dependencies]
 hyper = { version = "1", features = ["http1"] }
 serial_test = "4.0"
-jsonschema = { version = "0.59.0", default-features = false }
+jsonschema = { version = "0.61.2", default-features = false }
 syn = { version = "3.0", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
 # Integration tests are separate crates and don't inherit the normal

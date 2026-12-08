@@ -15,8 +15,9 @@ pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `$1` is the launch's id, `$2` the proc root (`/proc` unless a test passes one). Signals every
 /// live process whose environment carries this launch's marker: TERM, then KILL for what is left
-/// after about 2 s, reading `/proc` again on every pass. No environment value is printed. Prints
-/// `survived <n>`.
+/// after about 2 s, reading `/proc` again on every pass. The wait step is 0.2 s, or 1 s with
+/// fewer passes when `sleep` takes only whole seconds, so both waits total about 3 s. No
+/// environment value is printed. Prints `survived <n>`.
 pub(crate) const STOP_SCRIPT: &str = r#"l=$1 r=$2
 pick() {
   for d in "$r"/[0-9]*; do
@@ -29,16 +30,17 @@ pick() {
 wait_gone() {
   i=0
   while [ $i -lt "$1" ] && [ -n "$(pick)" ]; do
-    sleep 0.2 2>/dev/null || sleep 1
+    sleep $s
     i=$((i + 1))
   done
 }
+if sleep 0.2 2>/dev/null; then s=0.2 n=10 m=5; else s=1 n=2 m=1; fi
 v=$(pick)
 [ -n "$v" ] && kill -TERM $v 2>/dev/null
-wait_gone 10
+wait_gone $n
 v=$(pick)
 [ -n "$v" ] && kill -KILL $v 2>/dev/null
-wait_gone 5
+wait_gone $m
 n=0
 for p in $(pick); do n=$((n + 1)); done
 printf 'survived %s\n' "$n"
@@ -212,6 +214,70 @@ mod tests {
                 ("unmarked", None),
             ]
         );
+    }
+
+    /// The waits stay within the stop's budget whether or not `sleep` takes fractions: a
+    /// whole-second-only `sleep` must not stretch the passes into seconds each. The marked process
+    /// is a fake proc entry that never goes, so both waits run to their last pass.
+    #[test]
+    fn the_stop_waits_fit_the_timeout_on_any_sleep() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let beyond_pid_max = "999999999";
+        for (case, fractions, step, count) in [
+            ("whole-second", false, "1", 3),
+            ("fractional", true, "0.2", 16),
+        ] {
+            let bin = tempfile::tempdir().unwrap();
+            let log = bin.path().join("sleeps");
+            let check = if fractions {
+                ""
+            } else {
+                "case $1 in *[!0-9]*) exit 1;; esac\n"
+            };
+            let shim = bin.path().join("sleep");
+            std::fs::write(
+                &shim,
+                format!("#!/bin/sh\n{check}echo \"$1\" >> '{}'\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let current = uuid::Uuid::new_v4().to_string();
+            let root = tempfile::tempdir().unwrap();
+            let proc = root.path().join(beyond_pid_max);
+            std::fs::create_dir(&proc).unwrap();
+            std::fs::write(
+                proc.join("environ"),
+                format!("AOE_SESSION_SOURCE={current}\0"),
+            )
+            .unwrap();
+            std::fs::write(proc.join("stat"), format!("{beyond_pid_max} (sleep) S 1")).unwrap();
+
+            let path = format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", STOP_SCRIPT, "sh", &current])
+                .arg(root.path())
+                .env("PATH", path)
+                .env_remove("AOE_SESSION_SOURCE")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "survived 1\n",
+                "{case}: {output:?}"
+            );
+            let slept = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                slept.lines().collect::<Vec<_>>(),
+                vec![step; count],
+                "{case}"
+            );
+        }
     }
 
     /// The host side of the stop: the constant script with the launch id as its own argument,

@@ -125,12 +125,12 @@ test("MCP switch persists globally and changes route availability only after res
         },
       }),
     });
-  await page.goto(`${serve.baseUrl}/settings/notifications`);
-  const toggle = page.locator('[data-settings-field="web.mcp_enabled"]').getByRole("switch");
+  await page.goto(`${serve.baseUrl}/settings/mcp`);
+  const toggle = page.locator('[data-settings-field="mcp.enabled"]').getByRole("switch");
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   expect([404, 405]).toContain((await mcpList()).status);
   await toggle.click();
-  await expect.poll(async () => (await getJson(machineUrl)).web.mcp_enabled).toBe(true);
+  await expect.poll(async () => (await getJson(machineUrl)).mcp.enabled).toBe(true);
   expect([404, 405]).toContain((await mcpList()).status);
   await page.reload();
   await expect(toggle).toHaveAttribute("aria-checked", "true");
@@ -141,16 +141,16 @@ test("MCP switch persists globally and changes route availability only after res
     body: JSON.stringify({ name: "mcp-other" }),
   });
   expect(created.ok).toBe(true);
-  expect((await getJson(`${settingsUrl}?profile=mcp-other`)).web.mcp_enabled).toBe(true);
+  expect((await getJson(`${settingsUrl}?profile=mcp-other`)).mcp.enabled).toBe(true);
   const profileUrl = `${serve.baseUrl}/api/profiles/mcp-other/settings`;
-  expect((await getJson(profileUrl)).web?.mcp_enabled).toBeUndefined();
+  expect((await getJson(profileUrl)).mcp?.enabled).toBeUndefined();
   const rejected = await fetch(profileUrl, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ web: { mcp_enabled: false } }),
+    body: JSON.stringify({ mcp: { enabled: false } }),
   });
   expect(rejected.status).toBe(400);
-  expect((await getJson(machineUrl)).web.mcp_enabled).toBe(true);
+  expect((await getJson(machineUrl)).mcp.enabled).toBe(true);
 
   await serve.restart();
   const enabled = await mcpList();
@@ -159,7 +159,7 @@ test("MCP switch persists globally and changes route availability only after res
   await page.reload();
   await expect(toggle).toHaveAttribute("aria-checked", "true");
   await toggle.click();
-  await expect.poll(async () => (await getJson(machineUrl)).web.mcp_enabled).toBe(false);
+  await expect.poll(async () => (await getJson(machineUrl)).mcp.enabled).toBe(false);
   expect((await mcpList()).status).toBe(200);
   await serve.restart();
   expect([404, 405]).toContain((await mcpList()).status);

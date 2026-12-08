@@ -13,15 +13,13 @@ type TestResponse = Response<Full<Bytes>>;
 fn reply(
     status: u16,
     headers: impl IntoIterator<Item = (&'static str, &'static str)>,
-    body: &'static str,
+    body: impl Into<Bytes>,
 ) -> TestResponse {
     let mut response = Response::builder().status(status);
     for (name, value) in headers {
         response = response.header(name, value);
     }
-    response
-        .body(Full::new(Bytes::from_static(body.as_bytes())))
-        .unwrap()
+    response.body(Full::new(body.into())).unwrap()
 }
 
 fn serve_stream<S, H, F>(stream: S, handler: H) -> JoinHandle<()>
@@ -97,9 +95,10 @@ async fn serve_mutation_once(
     route: &'static str,
     status: u16,
     headers: Vec<(&'static str, &'static str)>,
-    body: &'static str,
+    body: impl Into<Bytes>,
     tx: tokio::sync::oneshot::Sender<CapturedRequest>,
 ) -> String {
+    let body = body.into();
     serve_tcp(move |request| async move {
         let (parts, incoming) = request.into_parts();
         let path = parts.uri.path();
@@ -267,6 +266,245 @@ async fn pin_requires_a_newer_receipt_in_the_selected_epoch() {
             serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["selector"],
             "."
         );
+    }
+}
+
+#[tokio::test]
+async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    for (status, reply_epoch) in [
+        (422, None),
+        (200, None),
+        (200, Some("replaced-epoch")),
+        (200, Some("epoch-1")),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = calls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let captured = captured.clone();
+                serve_stream(stream, move |request| async move {
+                    assert_eq!(request.method(), "PATCH");
+                    captured.fetch_add(1, Ordering::Relaxed);
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        serde_json::json!({
+                            "destination": {"profile": "work", "path": "team/new"},
+                            "identifier": "session",
+                        })
+                    );
+                    if let Some(epoch) = reply_epoch {
+                        reply(
+                            status,
+                            [
+                                (RUNTIME_EPOCH_HEADER, epoch),
+                                (RUNTIME_REVISION_HEADER, "8"),
+                            ],
+                            r#"{"previous_group":"before"}"#,
+                        )
+                    } else {
+                        reply(status, [], "")
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        });
+        let result = DaemonClient::new(&base, None)
+            .unwrap()
+            .move_session_group(
+                "session",
+                GroupLocation {
+                    profile: "work".into(),
+                    path: "team/new".into(),
+                },
+                "session".into(),
+                "epoch-1",
+            )
+            .await;
+        server.abort();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        match (status, reply_epoch) {
+            (422, _) => assert!(matches!(
+                result,
+                Err(DaemonClientError::Status { status, .. }) if status == StatusCode::UNPROCESSABLE_ENTITY
+            )),
+            (_, Some("epoch-1")) => assert_eq!(result.unwrap().outcome.previous_group, "before"),
+            _ => assert!(matches!(
+                result,
+                Err(DaemonClientError::InvalidMutationReceipt)
+            )),
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_set_base_requires_a_matching_commit_receipt() {
+    let baseline = RuntimeCursor {
+        epoch: "one".into(),
+        revision: 7,
+    };
+    let mut body = SetBaseBody {
+        profile: "default".into(),
+        identifier: "id".into(),
+        selected_repo: Some("api".into()),
+        base_branch: None,
+        repo: None,
+        expected_generation: Some(2),
+    };
+    for (epoch, revision, repo, expected, observed, generation, valid) in [
+        ("one", None, "api", Some(2), 2, 3, false),
+        ("two", Some("8"), "api", Some(2), 2, 3, false),
+        ("one", Some("7"), "api", Some(2), 2, 3, false),
+        ("one", Some("8"), "web", Some(2), 2, 3, false),
+        ("one", Some("8"), "api", Some(2), 2, 3, true),
+        ("one", Some("8"), "api", Some(2), 2, 4, false),
+        ("one", Some("8"), "api", None, 9, 8, false),
+        ("one", Some("8"), "api", None, 9, 9, false),
+        ("one", Some("8"), "api", None, 9, 10, true),
+        ("one", Some("8"), "api", None, 9, 11, true),
+    ] {
+        body.expected_generation = expected;
+        let mut headers = vec![(RUNTIME_EPOCH_HEADER, epoch)];
+        if let Some(revision) = revision {
+            headers.push((RUNTIME_REVISION_HEADER, revision));
+        }
+        let payload = serde_json::json!({
+            "session_id": "sess-1", "title": "Title", "repo": repo,
+            "base_branch": null, "generation": generation,
+        })
+        .to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let base =
+            serve_mutation_once("/api/sessions/sess-1/diff-base", 200, headers, payload, tx).await;
+        let result = DaemonClient::new(&base, None)
+            .unwrap()
+            .set_base("sess-1", &body, &baseline, observed)
+            .await;
+        if valid {
+            assert_eq!(result.unwrap().generation, generation);
+        } else {
+            assert!(matches!(
+                result,
+                Err(DaemonClientError::InvalidMutationReceipt)
+            ));
+        }
+        let request = next_request(rx).await;
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.epoch.as_deref(), Some("one"));
+    }
+}
+
+#[tokio::test]
+async fn strict_set_base_selection_requires_a_current_epoch_and_revision() {
+    let baseline = RuntimeCursor {
+        epoch: "one".into(),
+        revision: 7,
+    };
+    for (epoch, revision, accepted) in
+        [("two", "8", false), ("one", "6", false), ("one", "7", true)]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let base = serve_mutation_once(
+            "/api/runtime/set-base-selection",
+            200,
+            vec![
+                (RUNTIME_EPOCH_HEADER, epoch),
+                (RUNTIME_REVISION_HEADER, revision),
+            ],
+            r#"{"profile":"default","session_id":"sess-1","repo":"api","generation":9}"#,
+            tx,
+        )
+        .await;
+        let result = DaemonClient::new(&base, None)
+            .unwrap()
+            .select_set_base("default", "title", Some("api"), &baseline)
+            .await;
+        if accepted {
+            let (_, selection) = result.unwrap();
+            assert_eq!(selection.generation, 9);
+        } else {
+            assert!(matches!(
+                result,
+                Err(DaemonClientError::InvalidMutationReceipt)
+            ));
+        }
+        let request = next_request(rx).await;
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.epoch.as_deref(), Some("one"));
+    }
+}
+
+#[test]
+fn strict_set_base_clear_receipt_requires_explicit_nulls() {
+    let mut receipt = serde_json::json!({
+        "session_id": "sess-1", "title": "Title", "repo": null, "base_branch": null, "generation": 3,
+    });
+    let clear: SetBaseOutcome = serde_json::from_value(receipt.clone()).unwrap();
+    assert_eq!((clear.repo, clear.base_branch), (None, None));
+    for field in ["repo", "base_branch"] {
+        let value = receipt.as_object_mut().unwrap().remove(field).unwrap();
+        assert!(serde_json::from_value::<SetBaseOutcome>(receipt.clone()).is_err());
+        receipt[field] = value;
+    }
+}
+
+#[tokio::test]
+async fn strict_set_base_preserves_typed_refusals_with_credentials() {
+    let baseline = RuntimeCursor {
+        epoch: "one".into(),
+        revision: 7,
+    };
+    let body = SetBaseBody {
+        profile: "default".into(),
+        identifier: "id".into(),
+        selected_repo: None,
+        base_branch: None,
+        repo: None,
+        expected_generation: Some(2),
+    };
+    for (status, code, payload, expected) in [
+        (
+            409,
+            "diff_base_superseded",
+            r#"{"reason":"generation_mismatch","expected":2,"actual":3}"#,
+            SetBaseRefusal::GenerationMismatch {
+                expected: 2,
+                actual: 3,
+            },
+        ),
+        (
+            400,
+            "set_base_repo_refused",
+            r#"{"reason":"repo_required","available":["api","web"]}"#,
+            SetBaseRefusal::RepoRequired {
+                available: vec!["api".into(), "web".into()],
+            },
+        ),
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let base = serve_mutation_once(
+            "/api/sessions/sess-1/diff-base",
+            status,
+            vec![(ERROR_CODE_HEADER, code)],
+            payload,
+            tx,
+        )
+        .await;
+        let result = DaemonClient::new(&base, Some("token"))
+            .unwrap()
+            .set_base("sess-1", &body, &baseline, 2)
+            .await;
+        assert!(
+            matches!(result, Err(DaemonClientError::SetBaseRefused(refusal)) if refusal == expected)
+        );
+        next_request(rx).await;
     }
 }
 
@@ -1053,5 +1291,22 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
             }
             server.await.unwrap();
         }
+    }
+}
+
+#[test]
+fn host_only_refusals_print_their_fixed_texts() {
+    let status = StatusCode::CONFLICT;
+    for (code, text) in [
+        (
+            ApiErrorCode::HostOnlyAgentInSandbox,
+            "That agent only runs on the host, without a sandbox or worktree; nothing changed",
+        ),
+        (
+            ApiErrorCode::HostOnlyAgentWorkerStopped,
+            "That agent only runs on the host, without a sandbox or worktree; the session's agent worker was stopped, restart the session to resume it",
+        ),
+    ] {
+        assert_eq!(daemon_status_message(status, Some(code), ""), text);
     }
 }

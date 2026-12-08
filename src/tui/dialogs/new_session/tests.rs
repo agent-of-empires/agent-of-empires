@@ -1216,6 +1216,7 @@ kind = "always"
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: Vec::new(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..Default::default()
@@ -1560,6 +1561,68 @@ fn structured_default_reseeds_only_until_the_user_decides() {
             "default={structured_default} toggled={user_toggled}"
         );
     }
+}
+
+/// Each Agent can carry its own default view, so another Agent's view is not its own.
+#[test]
+#[serial_test::serial]
+fn switching_agent_reseeds_the_view_from_that_agents_default() {
+    use crate::session::config::StructuredView;
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = StructuredView::Terminal;
+        config.acp.structured_view_agents = vec!["codex".to_string()];
+    })
+    .expect("config");
+
+    let mut dialog = NewSessionDialog::new_with_config(
+        vec!["claude", "codex"],
+        TEST_PATH.to_string(),
+        Config::default(),
+    );
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(!dialog.structured_value(), "claude keeps terminal view");
+
+    dialog.set_tool("codex");
+    dialog.set_structured_capable(true);
+    assert!(dialog.structured_value(), "codex opens structured view");
+
+    // A hand-set view outlives the switch, so the Agent's default cannot override it.
+    dialog.set_structured(false);
+    dialog.set_tool("claude");
+    dialog.set_tool("codex");
+    dialog.set_structured_capable(true);
+    assert!(!dialog.structured_value(), "the user's choice survives");
+}
+
+/// The bundled adapter is only an ACP agent, so its tool cannot run as a
+/// terminal command. Submitting it with Structured off would launch `aoe-agent`
+/// as a terminal tool, so the view cannot be turned off.
+#[test]
+fn the_bundled_agent_cannot_leave_the_structured_view() {
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    let mut dialog = NewSessionDialog::new_with_tools(vec![bundle], TEST_PATH.to_string());
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(
+        dialog.structured_value(),
+        "the bundled agent starts structured"
+    );
+
+    dialog.set_structured(false);
+    assert!(
+        dialog.structured_value(),
+        "aoe-agent has no terminal command, so the view cannot be turned off"
+    );
+
+    // A native tool keeps the toggle.
+    let mut native = single_tool_dialog();
+    native.set_structured_capable(true);
+    native.apply_structured_default();
+    native.set_structured(false);
+    assert!(!native.structured_value());
 }
 
 /// Init a repo with one commit so it has a branch to list.
@@ -2404,6 +2467,7 @@ fn source_session(tool: &str, sandboxed: bool, yolo: bool) -> Instance {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
     }
     inst
@@ -2809,4 +2873,111 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
     ] {
         assert!(all.contains(label), "{label}: {all}");
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
+    fs::write(
+        app_dir.join("config.toml"),
+        "default_profile = \"default\"\n\n[session]\ndefault_tool = \"codex\"\n",
+    )
+    .expect("global config");
+    let repo = tempfile::tempdir().expect("temp repo");
+    let repo_path = repo.path().to_string_lossy().to_string();
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new("demo", &repo_path, crate::session::ProjectScope::Global)
+            .with_overrides(crate::session::ProjectOverrides {
+                default_tool: Some("claude".into()),
+                ..Default::default()
+            }),
+        false,
+    )
+    .expect("register project");
+    let plain = tempfile::tempdir().expect("temp plain");
+    let plain_path = plain.path().to_string_lossy().to_string();
+    let open_in = |dialog: &mut NewSessionDialog, path: &str| {
+        dialog.path = Input::default();
+        dialog.focused_field = dialog.field_indices().path;
+        type_str(dialog, path);
+        dialog.handle_key(key(KeyCode::Tab));
+    };
+    let press_on = |dialog: &mut NewSessionDialog, field: usize| {
+        dialog.focused_field = field;
+        dialog.handle_key(key(KeyCode::Char(' ')));
+    };
+    let opt_out = |dialog: &mut NewSessionDialog| {
+        assert!(dialog.yolo_mode, "Yolo starts on");
+        press_on(dialog, dialog.field_indices().yolo);
+        assert!(!dialog.yolo_mode, "opted out");
+    };
+    // (form, submitted)
+    let yolo = |dialog: &NewSessionDialog| {
+        (
+            dialog.yolo_mode,
+            submitted(dialog.build_submit_result()).yolo_mode,
+        )
+    };
+    // The test constructors don't read the config, so set its Yolo default by hand.
+    let with_yolo_default = |tools: Vec<&str>, path: String| {
+        let mut dialog = NewSessionDialog::new_with_tools(tools, path);
+        dialog.yolo_mode_default = true;
+        dialog.reset_yolo();
+        dialog
+    };
+    // Codex first, so the project's claude is a switch.
+    let tools = vec!["codex", "claude"];
+
+    // The agent a path seeds, or the one it falls back to, keeps the opt-out.
+    let mut dialog = with_yolo_default(tools.clone(), String::new());
+    opt_out(&mut dialog);
+    open_in(&mut dialog, &repo_path);
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert_eq!(yolo(&dialog), (false, false), "the project's agent");
+    open_in(&mut dialog, &plain_path);
+    assert_eq!(dialog.selected_tool(), "codex");
+    assert_eq!(yolo(&dialog), (false, false), "the profile default");
+
+    // A hand-picked agent starts over from the default.
+    dialog.set_tool("claude");
+    assert_eq!(yolo(&dialog), (true, true), "a hand-picked agent");
+
+    // Without an opt-out the seeded agent still takes the default.
+    let mut dialog = with_yolo_default(tools, String::new());
+    open_in(&mut dialog, &repo_path);
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert_eq!(yolo(&dialog), (true, true), "no opt-out");
+
+    // Leaving the lock restores the opt-out: own-pi is always Yolo in the terminal view only.
+    let mut dialog = with_yolo_default(vec!["own-pi"], plain_path);
+    dialog
+        .agent_detect_as
+        .insert("own-pi".to_string(), "pi".to_string());
+    dialog
+        .agent_acp_cmd
+        .insert("own-pi".to_string(), "own-pi-acp".to_string());
+    dialog.set_structured_capable(true);
+    let structured = |dialog: &mut NewSessionDialog| {
+        press_on(dialog, dialog.field_indices().structured);
+    };
+    structured(&mut dialog);
+    assert!(dialog.structured_enabled);
+    opt_out(&mut dialog);
+    structured(&mut dialog);
+    assert_eq!(dialog.field_indices().yolo, FieldIndices::ABSENT, "locked");
+    assert_eq!(yolo(&dialog), (true, true), "the lock");
+    structured(&mut dialog);
+    assert_eq!(yolo(&dialog), (false, false), "the lock lifted");
+
+    // Reselecting the current agent keeps the opt-out through the lock.
+    dialog.set_tool("own-pi");
+    structured(&mut dialog);
+    structured(&mut dialog);
+    assert_eq!(yolo(&dialog), (false, false), "a reselected agent");
 }

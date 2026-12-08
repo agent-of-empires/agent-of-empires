@@ -10,6 +10,7 @@ pub(super) struct LaunchCommandParts {
     omp_capture_plan: Option<OmpCapturePlan>,
     launch_env: LaunchEnvironment,
     fork_mints_child: bool,
+    fork_child_capturable: bool,
     sandbox_launch: Option<super::SandboxLaunch>,
 }
 
@@ -24,6 +25,8 @@ pub(super) struct PreparedLaunch {
     pub(super) is_existing: bool,
     pub(super) omp_capture_plan: Option<OmpCapturePlan>,
     pub(super) fork_mints_child: bool,
+    /// Whether a minted child can be captured; if not, the launch spends the fork.
+    pub(super) fork_child_capturable: bool,
     pub(super) launch_env: LaunchEnvironment,
     pub(super) expected_conversation: ConversationState,
     pub(super) sandbox_context_reset: Option<(String, Vec<String>)>,
@@ -1024,6 +1027,32 @@ impl Instance {
             .map(|(execution, _)| execution)
     }
 
+    /// Whether a Terminal launch can attest the conversation this row stores. The launch
+    /// refuses to replace one it cannot, so a switch checks this before it retires anything.
+    pub(crate) fn terminal_resume_attested(&self) -> bool {
+        let Ok((execution, _)) = self.resolve_launch_routing() else {
+            return false;
+        };
+        match execution {
+            Some(execution) if self.launch_validates_target() => self
+                .validate_conversation_target(
+                    &execution.binding,
+                    execution.target_session_id.as_deref(),
+                )
+                .is_ok(),
+            _ => true,
+        }
+    }
+
+    /// Whether the launch checks the stored conversation's binding against its execution.
+    fn launch_validates_target(&self) -> bool {
+        !matches!(self.resume_intent, ResumeIntent::Default)
+            || self
+                .conversation_target()
+                .and_then(|(_, binding, _)| binding)
+                .is_some_and(ConversationBinding::is_known)
+    }
+
     /// The unpinned routing a verified rollout admits despite `error`, if any.
     fn verified_codex_resume_routing(
         &self,
@@ -1131,11 +1160,7 @@ impl Instance {
                     self.apply_conversation_observation(&observation);
                 }
             }
-            let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
-                || self
-                    .conversation_target()
-                    .and_then(|(_, binding, _)| binding)
-                    .is_some_and(ConversationBinding::is_known);
+            let validate_target = self.launch_validates_target();
             let managed = !matches!(self.resume_intent, ResumeIntent::Cleared)
                 && (self.agent_session_id.is_some()
                     || matches!(
@@ -1210,6 +1235,7 @@ impl Instance {
                 omp_capture_plan,
                 mut launch_env,
                 fork_mints_child,
+                fork_child_capturable,
                 sandbox_launch,
             },
             mut execution,
@@ -1248,6 +1274,7 @@ impl Instance {
             omp_capture_plan,
             launch_env,
             fork_mints_child,
+            fork_child_capturable,
             expected_conversation,
             canonical_conversation,
             expected_prior_omp_generation,
@@ -1474,6 +1501,8 @@ impl Instance {
             );
             let fork_mints_child =
                 prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
+            let fork_child_capturable =
+                agent.is_some_and(|agent| agent.captures_minted_child_in(true));
             let yolo = self
                 .is_yolo_mode()
                 .then(|| agent.and_then(|agent| resolved_yolo(agent, launch_context)))
@@ -1619,6 +1648,7 @@ impl Instance {
                 is_existing,
                 omp_capture_plan,
                 fork_mints_child,
+                fork_child_capturable,
                 launch_env: LaunchEnvironment {
                     pane: Vec::new(),
                     container: fallback_environment
@@ -1732,6 +1762,8 @@ impl Instance {
             &super::execution::AgentLaunchContext::host(agent, host_command.as_ref());
         let fork_mints_child =
             prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
+        let fork_child_capturable =
+            agent.is_some_and(|agent| agent.captures_minted_child_in(false));
         let yolo = self
             .is_yolo_mode()
             .then(|| {
@@ -1872,6 +1904,7 @@ impl Instance {
                         is_existing,
                         omp_capture_plan,
                         fork_mints_child,
+                        fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
                         sandbox_launch: None,
                     })
@@ -1881,6 +1914,7 @@ impl Instance {
                     is_existing: false,
                     omp_capture_plan,
                     fork_mints_child,
+                    fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
                     sandbox_launch: None,
                 }),
@@ -1972,6 +2006,7 @@ impl Instance {
                 is_existing,
                 omp_capture_plan,
                 fork_mints_child,
+                fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
                 sandbox_launch: None,
             })
@@ -2054,6 +2089,7 @@ sandbox = "unsupported"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3174,7 +3210,7 @@ sandbox = "unsupported"
                 false,
                 &["fresh", "use", "fork", "default", "fallback"][..],
             ),
-            ("2.0.27", true, &["use", "fork"][..]),
+            ("2.0.27", true, &["use", "fork", "default"][..]),
             ("distro-build", true, &["use", "fork"][..]),
         ] {
             std::fs::write(
@@ -3573,6 +3609,177 @@ sandbox = "unsupported"
         assert!(matches!(&child.resume_intent, ResumeIntent::Fork { from } if from == parent_sid));
     }
 
+    /// The container's SessionStart writer must publish the leaf a sandboxed launch reads (#5960),
+    /// with or without an execution, and a launch's own leaf outranks a plain one.
+    #[test]
+    #[serial_test::serial]
+    fn sandboxed_claude_sidecar_reaches_its_launch() {
+        use std::io::Write;
+        if which::which("jq").is_err() {
+            eprintln!("skipping: jq not on PATH");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        // Its own hook base, never the per-user one.
+        let (_hooks, _, _hook_tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let profile = "sandbox-sidecar-leaf";
+        super::super::test_helpers::declare_execution_aliases(
+            profile,
+            &[("claude", "claude")],
+            temp.path(),
+        );
+        let mut inst = Instance::new("claude-sidecar", project.to_str().unwrap());
+        inst.tool = "claude".into();
+        inst.command = "claude".into();
+        inst.source_profile = profile.into();
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "fixture".into(),
+            container_name: "claude-sidecar".into(),
+            extra_env: None,
+            custom_instruction: None,
+            container_workdir: Some("/workspace/project".into()),
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
+        });
+        let config = inst.build_container_config_for_test().unwrap();
+        let _transport = super::super::test_helpers::install_container_transport(
+            temp.path(),
+            "claude-sidecar",
+            &config.volumes,
+        );
+        std::fs::copy(
+            temp.path().join("native-bin/prime-agent"),
+            temp.path().join("native-bin/claude"),
+        )
+        .unwrap();
+        let execution = inst.resolve_native_execution(None).unwrap();
+        let source = execution
+            .routing
+            .iter()
+            .find(|(key, _)| key == crate::hooks::SESSION_SOURCE_ENV)
+            .and_then(|(_, value)| value.clone())
+            .expect("a sandboxed launch exports its source");
+        let active = super::super::execution::ActiveExecution {
+            launch_id: execution.inputs.launch_id.clone(),
+            binding: execution.binding.clone(),
+            capture: execution.capture.clone(),
+            container: execution.inputs.container.clone(),
+            container_cwd: None,
+        };
+        let mounted = config
+            .volumes
+            .iter()
+            .find(|mount| {
+                mount
+                    .container_path
+                    .starts_with(crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER)
+            })
+            .expect("hook dir is bind-mounted");
+        let host_base = std::path::Path::new(&mounted.host_path).parent().unwrap();
+        let writer = crate::hooks::hook_command_session_id(
+            crate::hooks::HookInstallTarget::Sandbox,
+            crate::agents::HookIdentityField::SessionId,
+            None,
+        )
+        .replace(
+            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+            host_base.to_str().unwrap(),
+        );
+        let write = |source: Option<&str>, sid: &str| {
+            let mut command = std::process::Command::new("sh");
+            command
+                .args(["-c", &writer])
+                .env("AOE_INSTANCE_ID", &inst.id)
+                .env_remove(crate::hooks::SESSION_SOURCE_ENV)
+                .env_remove("AOE_AGENT_BIN")
+                .stdin(std::process::Stdio::piped());
+            if let Some(source) = source {
+                command.env(crate::hooks::SESSION_SOURCE_ENV, source);
+            }
+            let mut child = command.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!(r#"{{"session_id":"{sid}"}}"#).as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        let leaves = || {
+            let mut leaves: Vec<String> = std::fs::read_dir(host_base.join(&inst.id))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            leaves.sort();
+            leaves
+        };
+        // A launch without an execution exports an id of its own as #5858's restart marker.
+        let launch = super::super::SandboxLaunch {
+            launch_id: "5f0e1d2c-3b4a-4968-8776-655443322110".into(),
+            container: execution.inputs.container.clone().unwrap(),
+        };
+        let marker = launch.launch_id.as_str();
+        let minted = "22222222-2222-4222-8222-222222222222";
+        let older = "33333333-3333-4333-8333-333333333333";
+        // (case, the writes in order as (source, id), the leaves left, the row's records, what it reads)
+        for (case, writes, want_leaves, (row_execution, row_launch), want) in [
+            (
+                "execution",
+                vec![(Some(source.as_str()), minted)],
+                vec![format!("session_id.{source}")],
+                (Some(&active), None),
+                minted,
+            ),
+            (
+                "execution-less",
+                vec![(Some(marker), minted)],
+                vec![format!("session_id.{marker}")],
+                (None, Some(&launch)),
+                minted,
+            ),
+            // A pane whose hook predates the launch leaf still writes the plain one.
+            (
+                "plain-fallback",
+                vec![(None, minted)],
+                vec!["session_id".to_owned()],
+                (None, Some(&launch)),
+                minted,
+            ),
+            (
+                "launch-leaf-wins",
+                vec![(None, older), (Some(marker), minted)],
+                vec!["session_id".to_owned(), format!("session_id.{marker}")],
+                (None, Some(&launch)),
+                minted,
+            ),
+        ] {
+            let _ = std::fs::remove_dir_all(host_base.join(&inst.id));
+            for (source, sid) in writes {
+                write(source, sid);
+            }
+            assert_eq!(leaves(), want_leaves, "{case}");
+            let observed = super::super::execution::hook_session_observation(
+                &inst.id,
+                row_execution,
+                row_launch,
+                None,
+            );
+            assert_eq!(
+                observed.map(|observation| observation.sid).as_deref(),
+                Some(want),
+                "{case}"
+            );
+        }
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
     #[test]
     #[serial_test::serial]
     fn sandboxed_assertion_keeps_the_native_container_store() {
@@ -3601,6 +3808,7 @@ sandbox = "unsupported"
             container_workdir: Some("/workspace/project".into()),
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         let config = inst.build_container_config_for_test().unwrap();
         let _transport = super::super::test_helpers::install_container_transport(
@@ -3640,24 +3848,78 @@ sandbox = "unsupported"
                 .as_deref(),
             Some("/root/.claude")
         );
-        inst.resume_intent = ResumeIntent::Default;
-        inst.resume_binding = None;
-        inst.set_agent_conversation(
-            Some(sid.into()),
-            Some(crate::session::ConversationBinding::unknown(sid)),
-            None,
+        // A carried id resumes only when the container's store holds its transcript (#5960).
+        let transcript = resumed.binding.stores[0]
+            .join("projects")
+            .join(crate::session::capture::encode_claude_project_path(
+                "/workspace/project",
+            ))
+            .join(format!("{sid}.jsonl"));
+        for (written, want, other) in [
+            (false, "--session-id", "--resume"),
+            (true, "--resume", "--session-id"),
+        ] {
+            if written {
+                std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                std::fs::write(&transcript, "").unwrap();
+            }
+            inst.resume_intent = ResumeIntent::Default;
+            inst.resume_binding = None;
+            inst.set_agent_conversation(
+                Some(sid.into()),
+                Some(crate::session::ConversationBinding::unknown(sid)),
+                None,
+            );
+            let carried = inst
+                .prepare_launch_command(inst.conversation_state())
+                .unwrap();
+            let command = carried.command.unwrap();
+            assert!(
+                command.contains(&format!("{want} {sid}")),
+                "{written}: {command}"
+            );
+            assert!(
+                !command.contains(&format!("{other} {sid}")),
+                "{written}: only {want}: {command}"
+            );
+            assert_eq!(inst.agent_session_id.as_deref(), Some(sid), "{written}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_resume_needs_the_stored_binding_to_match_the_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _config = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
         );
-        let carried = inst
-            .prepare_launch_command(inst.conversation_state())
-            .unwrap();
-        assert!(carried
-            .command
-            .unwrap()
-            .contains(&format!("--resume {sid}")));
-        assert_eq!(
-            inst.agent_session_binding,
-            Some(crate::session::ConversationBinding::unknown(sid))
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let mut inst = tool_instance("claude", project.to_str().unwrap());
+        let execution = inst.resolve_native_execution(None).unwrap().binding;
+        let bound = |execution: ExecutionBinding| ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(execution),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+
+        inst.set_agent_conversation(Some(sid.into()), Some(bound(execution.clone())), None);
+        assert!(inst.terminal_resume_attested());
+
+        let mut moved = execution;
+        moved.cwd_filesystem = "elsewhere".into();
+        inst.set_agent_conversation(Some(sid.into()), Some(bound(moved)), None);
+        assert!(
+            inst.resolve_launch_routing().is_ok(),
+            "routing alone still resolves"
         );
+        assert!(!inst.terminal_resume_attested());
     }
 
     #[test]
@@ -5208,6 +5470,7 @@ sandbox = "unsupported"
             container_workdir: Some("/workspace/project".into()),
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         let config = inst.build_container_config_for_test().unwrap();
         let _transport = super::super::test_helpers::install_container_transport(

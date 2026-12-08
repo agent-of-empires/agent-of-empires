@@ -13,7 +13,7 @@ Add the field to the relevant `#[derive(SettingsSection)]` struct (in `src/sessi
 pub my_setting: bool,
 ```
 
-The `SettingsSection` derive turns it into a `FieldDescriptor` in `settings_schema::schema()`, and from there the TUI builds its row (`src/tui/settings/fields.rs`), the web renders the matching control from `GET /api/settings/schema`, the server validates PATCH leaves against the field's `web_write` policy and `validation` rule, profile and repo overrides merge generically, and `config.toml` round-trips through serde. Run `cargo xtask gen-settings-keys` to refresh `web/src/lib/generated/settingsKeys.ts` (CI fails if it is stale; a renamed field then fails `tsc` wherever the dashboard still reads the old name), then `cargo test` and `cargo build --features web`; the field is live everywhere.
+The `SettingsSection` derive turns it into a `FieldDescriptor` in `settings_schema::schema()` (its `default` comes from the section's `Default` impl), and from there the TUI builds its row (`src/tui/settings/fields.rs`), the web renders the matching control from `GET /api/settings/schema`, the server validates PATCH leaves against the field's `web_write` policy and `validation` rule, profile and repo overrides merge generically, and `config.toml` round-trips through serde. Run `cargo xtask gen-settings-keys` to refresh `web/src/lib/generated/settingsKeys.ts` (CI fails if it is stale; a renamed field then fails `tsc` wherever the dashboard still reads the old name), then `cargo test` and `cargo build --features web`; the field is live everywhere.
 
 ## Section and widget
 
@@ -38,6 +38,8 @@ Beyond `label`, `desc` (defaults to the doc comment), `widget`, `options`, `min`
 
 - `summary`: one short line for users, served as `summary` from `GET /api/settings/schema` (omitted when unset). The web dashboard shows it under the label as the row's plain line, and a row without one shows only its label and key. The terminal app still shows the `description`. The doc comment stays the `description`, written for developers and the docs site. Write the label in sentence case with glossary terms ("Agent", "Session", "Structured view"), and the summary as what the setting does for the user, not how it is implemented.
 
+- `web_tab`: a web dashboard tab id that overrides the section's tab for settings search and the command palette (for example `web_tab = "panels"`). The settings view relocates a field's control only for `web` fields targeting `panels` or `terminal`; any other tab still renders its fixed sections. An unknown id falls back to the section's tab.
+
 - `validate`: the server-authoritative check (`range:MIN[:MAX]`, `nonempty`, `memory_limit`, `volume_list`, `env_list`, `port_mapping_list`, `volume_ignore_list`, `capability_list`, `security_opt_list`, `network`, `systemd_slice`). If none fits, add a `ValidationKind` variant and a `validate=` keyword; that one rule drives both the client UX validator and the server gate.
 - `web`: `elevation:<reason>` (passphrase step-up to save from the web) or `local_only:<reason>` (a host-execution surface the server rejects and the dashboard never renders, such as a binary path or command argv). Omit for a plain allow.
 - `repo`: `allow` or `deny`, defaulting to the section's `repo_default`. Global-only fields are never repo-settable.
@@ -56,6 +58,7 @@ Existing examples: `theme-name` (dynamic select plus repaint), `sound-volume` (a
 - **`hooks`** has no `SettingsSection` at all. Hooks are arbitrary commands, so the hard exclusion is defense in depth against a future policy change making them web-writable.
 - **`Config.environment`** is a root-level `Vec<String>` with no section, so it is TUI and `config.toml` only. Surfacing it would need a config-layout migration.
 - **`keybinds`** is a root-level action-to-keys map, read by the TUI only and shown on a read-only Keybinds page built from `src/tui/home/keybinds.rs`, so it is `config.toml` only.
+- **`mcp.toggles`** is a server-key-to-bool map with its own per-layer surfaces (global, Profile, Project, Session), so it has no `SettingsSection`. A profile's `[mcp.toggles]` merges per key over the global table.
 - **`diff`** is schema-backed for the TUI, but the web Diff tab is intentionally client-local.
 - **`telemetry`** is in the schema, but the web toggle uses a dedicated consent endpoint that records "has responded" and honors `DO_NOT_TRACK`.
 - **`app_state`** is global-only runtime bookkeeping persisted to `state.toml` (see the [configuration reference](../guides/configuration.md#file-locations)). Read and write it through `update_app_state` / `AppStateConfig::load`, never `update_config`, which writes `config.toml` and strips `app_state` on save. Before adding a field shaped like this, reconsider whether it is a setting at all.

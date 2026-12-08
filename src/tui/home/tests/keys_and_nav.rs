@@ -1095,6 +1095,7 @@ fn test_n_opens_new_dialog() {
 #[serial]
 async fn test_b_opens_project_add_flow_when_no_projects() {
     if which::which("tmux").is_err() {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let mut env = create_test_env_empty();
@@ -1681,4 +1682,166 @@ fn a_row_does_not_move_across_the_pinned_boundary() {
         env.view.status_flash_text(),
         Some("Pinned rows stay at the top of their header")
     );
+}
+
+/// The usage-count question is a line on Home: Home keys keep acting and only a bare
+/// `+` or `-`, or a click on `+ share` or `- no`, answers it.
+#[test]
+#[serial]
+fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
+    let mut env = create_test_env_with_sessions(3);
+    for (answer, click) in [('+', false), ('-', false), ('+', true), ('-', true)] {
+        env.view.ask_telemetry();
+        assert!(!env.view.has_dialog(), "the question is not a dialog");
+        let shown = render_home_to_string(&mut env.view, 120, 24);
+        assert!(shown.contains("Share anonymous usage counts?"));
+        let labels: Vec<(bool, String)> = env
+            .view
+            .telemetry_ask_targets
+            .iter()
+            .map(|&(opt_in, rect)| {
+                let row = shown.lines().nth(rect.y as usize).unwrap();
+                let label = row.chars().skip(rect.x as usize).take(rect.width as usize);
+                (opt_in, label.collect())
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [(true, "+ share".to_string()), (false, "- no".to_string())]
+        );
+
+        env.view.cursor = 0;
+        assert_eq!(env.view.handle_key(key(KeyCode::Char('j')), None), None);
+        assert_eq!(env.view.cursor, 1, "Home navigation still works");
+        let ctrl = KeyEvent::new(KeyCode::Char(answer), KeyModifiers::CONTROL);
+        env.view.handle_key(ctrl, None);
+        assert!(env.view.telemetry_ask, "a chord with Ctrl is not an answer");
+
+        if click {
+            let (_, rect) = env.view.telemetry_ask_targets[usize::from(answer == '-')];
+            assert!(!env.view.handle_telemetry_ask_click(rect.x, rect.y + 1));
+            assert!(env
+                .view
+                .handle_telemetry_ask_click(rect.right() - 1, rect.y));
+        } else {
+            env.view.handle_key(key(KeyCode::Char(answer)), None);
+        }
+        assert!(!env.view.telemetry_ask, "{answer} answers the question");
+        let hidden = render_home_to_string(&mut env.view, 120, 24);
+        assert!(!hidden.contains("Share anonymous usage counts?"));
+        assert!(env.view.telemetry_ask_targets.is_empty());
+    }
+}
+
+/// A `[keybinds]` entry on `-` keeps the key, so the line drops its `-` hint and the
+/// `no` label still answers on a click.
+#[test]
+#[serial]
+fn telemetry_ask_omits_a_key_hint_home_binds_elsewhere() {
+    use crate::tui::home::keybinds;
+    let mut env = create_test_env_with_sessions(1);
+    let config = crate::session::Config {
+        keybinds: [("delete".to_string(), vec!["-".to_string()])].into(),
+        ..Default::default()
+    };
+    let (keymap, warnings) = keybinds::from_config(&config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    keybinds::install(keymap);
+    env.view.ask_telemetry();
+    let shown = render_home_to_string(&mut env.view, 120, 24);
+    let row = shown
+        .lines()
+        .find(|line| line.contains("Share anonymous usage counts?"))
+        .unwrap();
+    assert!(row.contains("+ share · no"), "{row}");
+    let (opt_in, no) = env.view.telemetry_ask_targets[1];
+    assert!(!opt_in);
+    assert!(env.view.handle_telemetry_ask_click(no.x, no.y));
+    assert!(!env.view.telemetry_ask);
+    keybinds::install(keybinds::Keymap::default());
+}
+
+/// The line is answered only while it is on screen: live send relays `+` and `-` to the
+/// agent, so it hides the line, and keys ignore a line that was not drawn.
+#[test]
+#[serial]
+fn telemetry_ask_hides_while_live_send_captures_and_off_screen_keys_do_not_answer() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.ask_telemetry();
+    env.view.live_send = Some(live_send_state("s1", "one", "aoe_one"));
+    let live = render_home_to_string(&mut env.view, 120, 24);
+    assert!(!live.contains("Share anonymous usage counts?"));
+    assert!(env.view.telemetry_ask_targets.is_empty());
+
+    env.view.live_send = None;
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(
+        env.view.telemetry_ask,
+        "a key cannot answer a line not drawn"
+    );
+
+    let shown = render_home_to_string(&mut env.view, 120, 24);
+    assert!(shown.contains("Share anonymous usage counts?"));
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(!env.view.telemetry_ask);
+}
+
+/// An answer given elsewhere, such as in the dashboard, hides the line on the next
+/// heartbeat, and a key or click that would override it only hides the line.
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
+    for via in ["heartbeat", "key", "click"] {
+        let mut env = create_test_env_with_sessions(1);
+        env.view.ask_telemetry();
+        render_home_to_string(&mut env.view, 120, 24);
+        let (_, share) = env.view.telemetry_ask_targets[0];
+        crate::session::update_app_state(|state| state.has_responded_to_telemetry = true).unwrap();
+
+        match via {
+            "heartbeat" => env.view.reload(),
+            "key" => {
+                env.view.handle_key(key(KeyCode::Char('+')), None);
+            }
+            _ => assert!(env.view.handle_telemetry_ask_click(share.x, share.y)),
+        }
+        assert!(!env.view.telemetry_ask, "{via}");
+        assert!(
+            !crate::tui::telemetry::consent_in_flight(),
+            "{via}: the earlier answer stands"
+        );
+    }
+}
+
+/// A machine whose only agent is the bundled adapter opens the form in Structured,
+/// since `aoe-agent` has no terminal command.
+#[test]
+#[serial]
+fn a_bundle_only_form_opens_structured() {
+    let mut env = create_test_env_with_sessions(1);
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    env.view
+        .open_new_session_dialog_with(crate::tmux::AvailableTools::with_tools(&[bundle]));
+    let dialog = env.view.new_dialog.as_ref().expect("the form opens");
+    assert!(dialog.structured_value());
+}
+
+/// A narrow Home shortens the question so both answers stay visible and clickable.
+#[test]
+#[serial]
+fn telemetry_ask_keeps_both_answers_on_a_narrow_row() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.ask_telemetry();
+    let shown = render_home_to_string(&mut env.view, 40, 24);
+    assert!(shown.contains("Usage counts?"));
+    let answers: Vec<bool> = env
+        .view
+        .telemetry_ask_targets
+        .iter()
+        .map(|&(opt_in, rect)| {
+            assert!(rect.right() <= 40);
+            opt_in
+        })
+        .collect();
+    assert_eq!(answers, [true, false]);
 }

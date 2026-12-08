@@ -147,7 +147,8 @@ fn detect(args: &DetectArgs) -> Result<bool> {
         })
         .transpose()?;
     let observation = crate::tmux::detect::Observation::new(&args.osc_title, hook, true);
-    let detection = crate::tmux::detect::detect_with_manifest_source(&source, &pane, &observation)?;
+    let report = crate::tmux::detect::detect_with_manifest_source(&source, &pane, &observation)?;
+    let detection = report.detection;
     let status = detection
         .as_ref()
         .and_then(|d| d.status)
@@ -161,6 +162,7 @@ fn detect(args: &DetectArgs) -> Result<bool> {
                 "status": status,
                 "visible": detection.as_ref().is_some_and(|d| d.visible),
                 "diagnostic": detection.as_ref().and_then(|d| d.diagnostic.as_ref()),
+                "mode": report.mode,
             })
         );
     } else if let Some(d) = &detection {
@@ -171,6 +173,9 @@ fn detect(args: &DetectArgs) -> Result<bool> {
         );
     } else {
         println!("no rule matched");
+    }
+    if let (false, Some(mode)) = (args.json, &report.mode) {
+        println!("mode {mode}");
     }
     Ok(detection.is_some())
 }

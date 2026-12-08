@@ -9,12 +9,14 @@ import { PaletteTriggerPill } from "./PaletteTriggerPill";
 import { OPEN_HEADER_MENU_EVENT, OverflowMenu, type OverflowItem } from "./OverflowMenu";
 import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { PluginHeaderStartSegments, PluginStatusBarSegments } from "./plugin/PluginSlots";
+import { SandboxPullChip } from "./SandboxPullChip";
 import { PluginPageButtons } from "./plugin/PluginPageButtons";
 import { PanelControl, TerminalToggle, type PanelControlProps } from "./PanelControl";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { StrokeIcon } from "./icons";
 import { Tooltip } from "./Tooltip";
 import { LiveSlowNotice } from "./LiveSlowNotice";
+import { LiveUpdatesStatus, type LiveUpdatesStatusProps } from "./LiveUpdatesStatus";
 
 export interface PhoneViewChoice {
   id: RightPanelView;
@@ -71,6 +73,8 @@ interface Props {
    *  column is showing (desktop, active session, not collapsed), the header's
    *  right zone widens to match it and the divider runs up through the header. */
   rightColumnVisible: boolean;
+  /** Set while live updates are delayed: the status stream is down but the API answers. */
+  liveUpdatesDelayed?: LiveUpdatesStatusProps;
 }
 
 /** The last segment of a project path, as a sidebar group names it. */
@@ -95,6 +99,7 @@ export function TopBar({
   onExitFocusMode,
   sidebarColumnVisible,
   rightColumnVisible,
+  liveUpdatesDelayed,
 }: Props) {
   // Its folder, left out where it repeats the title, as a worktree named after its Session does.
   const project = activeSession ? projectName(activeSession.project_path) : "";
@@ -335,6 +340,7 @@ export function TopBar({
           rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)]" : ""
         }`}
       >
+        <SandboxPullChip />
         <PluginStatusBarSegments />
         {isDevBuild && (
           <span
@@ -347,6 +353,7 @@ export function TopBar({
             DEV
           </span>
         )}
+        {liveUpdatesDelayed && <LiveUpdatesStatus {...liveUpdatesDelayed} />}
 
         {activeWorkspace && activeSession && (
           <>

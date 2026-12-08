@@ -195,7 +195,9 @@ main() {
     fi
 
     echo ""
-    success "Run 'aoe' to get started!"
+    info "Start with:"
+    info "  aoe          terminal UI"
+    info "  aoe serve    web UI in your browser"
     echo ""
     info "For shell completions, see: https://www.agent-of-empires.com/guides/shell-completions/"
 }

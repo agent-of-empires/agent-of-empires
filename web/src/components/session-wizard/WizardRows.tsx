@@ -137,7 +137,8 @@ export interface SegmentOption<T extends string> {
 }
 
 /** A choice between equal options, as a radio group of segments. Below `md` the
- *  summary wraps under the label and segments; at `md` the row is one line. */
+ *  summary wraps under the label and segments; at `md` the row is one line. A `note`
+ *  wraps on its own line under both, and describes the disabled options. */
 export function SegmentedRow<T extends string>({
   label,
   options,
@@ -146,6 +147,7 @@ export function SegmentedRow<T extends string>({
   summary,
   testId,
   groupRef,
+  note,
 }: {
   label: string;
   options: SegmentOption<T>[];
@@ -154,9 +156,11 @@ export function SegmentedRow<T extends string>({
   summary: ReactNode;
   testId?: string;
   groupRef?: Ref<HTMLDivElement>;
+  note?: ReactNode;
 }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const summaryId = useId();
+  const noteId = useId();
   const enabled = options.filter((o) => !o.disabled);
   const move = (step: 1 | -1) => {
     const at = enabled.findIndex((o) => o.value === value);
@@ -167,7 +171,7 @@ export function SegmentedRow<T extends string>({
   };
   return (
     <div
-      className={`flex flex-wrap items-center gap-x-2 gap-y-1 md:flex-nowrap py-2 md:py-0 ${ROW_EDGE}`}
+      className={`flex flex-wrap items-center gap-x-2 gap-y-1 py-2 ${note ? "" : "md:flex-nowrap md:py-0"} ${ROW_EDGE}`}
       data-testid={testId}
     >
       <Label>{label}</Label>
@@ -206,6 +210,7 @@ export function SegmentedRow<T extends string>({
               role="radio"
               aria-checked={selected}
               aria-label={option.name}
+              aria-describedby={option.disabled && note ? noteId : undefined}
               disabled={option.disabled}
               tabIndex={selected ? 0 : -1}
               // Re-picking the selected option must not overwrite a choice the row is overriding.
@@ -219,6 +224,11 @@ export function SegmentedRow<T extends string>({
           );
         })}
       </div>
+      {note && (
+        <div id={noteId} className="order-last basis-full text-[13px] md:text-xs text-text-secondary">
+          {note}
+        </div>
+      )}
     </div>
   );
 }

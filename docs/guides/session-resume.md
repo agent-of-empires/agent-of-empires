@@ -15,14 +15,14 @@ A cached tmux session snapshot cannot suppress recreation of a missing pane.
 | Codex | Yes | Yes | Pane-scoped native hook (host), isolated managed store (sandbox). On a macOS host the capture is unbound: no launch binding and no final flush at teardown; see [Codex](#supported-managed-contexts). |
 | Cursor Agent | Yes | Yes | `beforeSubmitPrompt` hook `conversation_id` |
 | Pi | Yes | Yes | Pane-scoped AoE extension |
-| OMP | Yes | Yes | Pane-scoped routed terminal store |
+| OMP | Plugin | Plugin | Pane-scoped hook sidecar; the plugin's extension publishes the conversation id there |
 | OpenCode | Opt-in | No | AoE-preassigned native id |
 | Hermes | Yes | Yes | `pre_llm_call` hook of the CLI or TUI foreground agent (host; subagents and background tasks are never adopted), isolated managed store (sandbox) |
 | Gemini CLI, Kimi CLI | No | Yes | Isolated managed store |
 | Prime Agent | No | Yes | Native daemon root observation and isolated managed store |
 | Vibe, Droid, Copilot CLI, Settl, Qwen Code, Kiro CLI, Antigravity | No | No | None verified |
 
-`No` means automatic discovery is unsupported there, not that resume is: a user-provided exact id stays authoritative for any agent with a verified resume contract, and agents with no such contract reject automatic resume entirely. OpenCode host capture also needs `session.opencode_preassign_session_id = true`. AoE never scans a shared store or infers an identity from recency. [Importing](#importing-an-existing-conversation) is different: you pick the conversation, and its recency only drives a warning.
+`Plugin` means the agent's own plugin supplies the identity: core captures nothing for OMP, so an absent, disabled, or unapproved integration leaves no automatic conversation id. `No` means automatic discovery is unsupported there, not that resume is: a user-provided exact id stays authoritative for any agent with a verified resume contract, and agents with no such contract reject automatic resume entirely. OpenCode host capture also needs `session.opencode_preassign_session_id = true`. AoE never scans a shared store or infers an identity from recency. [Importing](#importing-an-existing-conversation) is different: you pick the conversation, and its recency only drives a warning.
 
 Hermes host identity hooks validate the complete JSON payload while retaining only the foreground identity, not the conversation history. Payloads up to 64 MiB are accepted. Larger or malformed payloads do not update the stored identity; the previous identity remains unchanged. This transport limit bounds input processing and temporary token storage, not exact process memory usage.
 
@@ -113,7 +113,7 @@ Pi/OMP transcript rebinding is host-only. For other agents that support sandboxe
 
 This records an assertion about the intended native target, separately from any observed conversation. The pin is sticky. If the execution context changes, restore it or explicitly rebind the intended conversation before retrying. Legacy IDs and IDs from old unqualified publishers remain unknown after migration; current configuration does not relabel them.
 
-When a launch requests resume, AoE preserves an unknown stored ID and attempts it only when native execution resolves. A qualified capture can establish its binding. If the native resume probe fails, AoE preserves the ID, records a durable failure marker, and returns `resume_failed` without starting fresh in that call.
+When a launch requests resume, AoE preserves an unknown stored ID and attempts it only when native execution resolves. A qualified capture can establish its binding. If the native resume probe fails, AoE preserves the ID, records a durable failure marker, and returns `resume_failed` without starting fresh in that call. The probe watches a host resume for about 2 seconds. A sandboxed resume of an agent whose detection can read idle from the screen, by a manifest rule other than its hook or title, is watched for up to 10 seconds, until the screen reads idle, because the agent starts inside the container after `docker exec` does. Other sandboxed agents get the host's probe.
 
 Same-ID observations, including binding qualification and OMP launch confirmation, preserve the durable failure marker. Capturing a different ID clears it; an explicit `set-session-id` assertion or a successful launch can also clear it.
 
@@ -127,7 +127,7 @@ Direct `aoe session start` keeps its separate policy: it may retry a previously 
 
 An explicit pin or fork that migration left unqualified resumes against the store current configuration resolves. Agents that resolve their store or transcript before that check still refuse, for the reasons listed in [Supported managed contexts](#supported-managed-contexts). An armed pin is the exception to the rule above: no capture qualifies the binding it names.
 
-An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. A spent pin follows the `Default` failed-probe policy above. An agent without such a publisher keeps its persistent `Use` pin armed, including after a failed probe; that pin remains retryable without another assertion. Each retry still validates the resolved execution context and any qualified binding. A dispatched fork is always spent, whether or not it resumes. `set-session-id` is the only way to assert a store without launching:
+An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. A spent pin follows the `Default` failed-probe policy above. An agent without such a publisher keeps its persistent `Use` pin armed, including after a failed probe; that pin remains retryable without another assertion. Each retry still validates the resolved execution context and any qualified binding. A dispatched fork is spent whether or not it resumes, except that a fork whose agent mints the child stays pending until that child is captured, so a retried start forks the parent again. `set-session-id` is the only way to assert a store without launching:
 
 For Claude, `--store` selects its configuration directory:
 
@@ -193,7 +193,7 @@ Two tool names can also point at the same agent on different accounts, through `
 
 The carry applies only when the new tool resolves to the same built-in agent, the session has a conversation to carry, and AoE knows the agent's transcript layout (Claude Code today). Anything else takes the parking swap above.
 
-The CLI reaches this swap with `aoe session restart <session> --tool <tool>`, and for a structured session `aoe acp switch-account <session> <tool>` does the same but refuses instead of parking when the carry does not apply. A structured session parked on a rate limit continues with the interrupted prompt; see [Switching accounts manually](../structured-view/troubleshooting.md#switching-accounts-manually).
+The CLI reaches this swap with `aoe session restart <session> --tool <tool>`, and a terminal session's **Switch agent** row menu item in the web dashboard does the same. For a structured session, `aoe acp switch-account <session> <tool>` does the same but refuses instead of parking when the carry does not apply. A structured session parked on a rate limit continues with the interrupted prompt; see [Switching accounts manually](../structured-view/troubleshooting.md#switching-accounts-manually).
 
 The outgoing account keeps its own copy, so swapping accounts back and forth stays continuous: the account you swap away from is the one that was just running, so on the way back its transcript replaces the older copy the earlier swap left behind. A copy the incoming account wrote more recently than the outgoing one is left alone.
 

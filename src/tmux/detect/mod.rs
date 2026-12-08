@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use crate::session::Status;
 use adapter::Adapter;
 pub use adapter::{CapturePolicy, CaptureScope};
-pub use input_line::InputLine;
+pub use input_line::{InputLine, InputLineWait};
 pub use manifest::HookObservation;
 use manifest::Manifest;
 use region::Rows;
@@ -81,6 +81,8 @@ pub struct Detection<'a> {
     pub rule: &'static str,
     /// Source text carried only by the selected Error rule's own evidence.
     pub diagnostic: Option<&'a str>,
+    /// The agent's mode as its manifest's `[mode]` line reads it, whatever the status.
+    pub mode: Option<&'a str>,
 }
 
 impl Detection<'_> {
@@ -90,6 +92,7 @@ impl Detection<'_> {
             visible: false,
             rule: "no_rule",
             diagnostic: None,
+            mode: None,
         }
     }
 }
@@ -128,6 +131,10 @@ impl Detector {
         self.adapter.capture
     }
 
+    pub(super) fn screen_can_read_idle(&self) -> bool {
+        self.manifest.screen_can_read_idle()
+    }
+
     pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
         self.manifest.hook_age_bounds()
     }
@@ -142,15 +149,23 @@ impl Detector {
         })
     }
 
+    pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
+        self.manifest.mode_label(screen)
+    }
+
     pub(super) fn detect<'a>(
         &'static self,
         screen: &'a str,
         observation: &Observation<'a>,
     ) -> Detection<'a> {
+        let mode = self.mode_label(screen);
         let Some(evaluation) =
             (self.adapter.evaluate)(&self.manifest, Rows::new(screen), observation)
         else {
-            return Detection::idle_by_default();
+            return Detection {
+                mode,
+                ..Detection::idle_by_default()
+            };
         };
         let rule = evaluation.rule;
         tracing::trace!(target: "tmux.status", "{} detection: rule {} matched", self.manifest.id, rule.id);
@@ -159,6 +174,7 @@ impl Detector {
             visible: rule.visible,
             rule: rule.id.as_str(),
             diagnostic: evaluation.diagnostic,
+            mode,
         }
     }
 }
@@ -228,16 +244,23 @@ pub struct FixtureDetection {
     pub diagnostic: Option<String>,
 }
 
+/// A fixture run: the deciding rule, `None` when no rule matches, and the `[mode]` reading,
+/// which does not depend on a rule.
+pub struct FixtureReport {
+    pub detection: Option<FixtureDetection>,
+    pub mode: Option<String>,
+}
+
 /// Evaluate manifest `source` over a capture with the plain surface adapter, so a manifest
-/// under development can be tried against a saved pane. `None` when no rule matches.
+/// under development can be tried against a saved pane.
 pub fn detect_with_manifest_source(
     source: &str,
     pane: &str,
     observation: &Observation<'_>,
-) -> anyhow::Result<Option<FixtureDetection>> {
+) -> anyhow::Result<FixtureReport> {
     let manifest = Manifest::parse(source, adapter::PLAIN.evidence_names)?;
     let screen = crate::tmux::utils::strip_ansi(pane);
-    Ok(
+    let detection =
         (adapter::PLAIN.evaluate)(&manifest, Rows::new(&screen), observation).map(|evaluation| {
             let rule = evaluation.rule;
             FixtureDetection {
@@ -246,8 +269,11 @@ pub fn detect_with_manifest_source(
                 visible: rule.visible,
                 diagnostic: evaluation.diagnostic.map(str::to_owned),
             }
-        }),
-    )
+        });
+    Ok(FixtureReport {
+        detection,
+        mode: manifest.mode_label(&screen).map(str::to_owned),
+    })
 }
 
 #[cfg(test)]
@@ -318,6 +344,7 @@ contains = ["draft"]
         let winner = |pane: &str| {
             detect_with_manifest_source(source, pane, &Observation::new("", None, true))
                 .expect("manifest compiles")
+                .detection
                 .map(|d| d.rule)
         };
         for (name, pane, expected) in [

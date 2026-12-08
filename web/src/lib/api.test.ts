@@ -276,6 +276,19 @@ const requestCases: RequestCase[] = [
   ],
   ["POST /api/sessions/a%2Fb/acp/disable", () => api.acpDisable("a/b")],
   [
+    "POST /api/sessions/s-1/acp/disable",
+    () => api.acpDisable("s-1", "fresh", { context: "starts_fresh", reason: "no_conversation_yet" }),
+    { body: { conversation: "fresh", expected: { context: "starts_fresh", reason: "no_conversation_yet" } } },
+  ],
+  [
+    "GET /api/sessions/a%2Fb/acp/terminal-check",
+    () => api.acpTerminalCheck("a/b"),
+    {
+      respond: json({ context: "continues", reason: null, agent: "claude", container: null }),
+      result: { ok: true, data: { context: "continues", reason: null, agent: "claude", container: null } },
+    },
+  ],
+  [
     "POST /api/sessions/s1/queue",
     () =>
       api.enqueueServerPrompt("s1", {
@@ -542,6 +555,8 @@ const requestCases: RequestCase[] = [
   ],
   ["GET /api/mcp/servers", () => api.fetchMcpServers()],
   ["GET /api/mcp/servers?agent=my%20agent", () => api.fetchMcpServers("my agent")],
+  ["GET /api/mcp/servers?refresh=true", () => api.fetchMcpServers(undefined, true)],
+  ["GET /api/mcp/servers?refresh=true&only=docs%2F1", () => api.fetchMcpServers(undefined, "docs/1")],
   [
     "POST /api/mcp/servers/a%2Fb/resolve",
     () => api.resolveMcpConflict("a/b", "claude", "aoe", "fp"),
@@ -717,11 +732,42 @@ const requestCases: RequestCase[] = [
     { body: { fingerprint: "fp" }, result: { kind: "ok" } },
   ],
   ["POST /api/sandbox/image-pull", () => api.pullSandboxImage(), { result: { ok: true } }],
+  // The accepted reply names the image the Daemon pulled, which may be a default changed since the click.
+  [
+    "POST /api/sandbox/image-pull",
+    () => api.pullSandboxImage(),
+    { respond: json({ image: "sb:2", pull: { state: "running" } }, 202), result: { ok: true, image: "sb:2" } },
+  ],
   // A refusal carries the Daemon's reason for the banner to show.
   [
     "POST /api/sandbox/image-pull",
     () => api.pullSandboxImage(),
     { respond: json({ message: "pulls are off" }, 403), result: { ok: false, message: "pulls are off" } },
+  ],
+  // The cancel's reply carries the pull's new state, so the banner shows the outcome without waiting for a poll.
+  [
+    "POST /api/sandbox/image-pull/cancel",
+    () => api.cancelSandboxImagePull("sb:1"),
+    {
+      body: { image: "sb:1" },
+      respond: json({ image: "sb:1", pull: { state: "cancelled" } }),
+      result: { ok: true, pull: { state: "cancelled" } },
+    },
+  ],
+  [
+    // A reply about another image says nothing about this one's pull.
+    "POST /api/sandbox/image-pull/cancel",
+    () => api.cancelSandboxImagePull("sb:1"),
+    { body: { image: "sb:1" }, respond: json({ image: "sb:2", pull: { state: "cancelled" } }), result: { ok: true } },
+  ],
+  [
+    "POST /api/sandbox/image-pull/cancel",
+    () => api.cancelSandboxImagePull("sb:1"),
+    {
+      body: { image: "sb:1" },
+      respond: json({ message: "pulls are off" }, 403),
+      result: { ok: false, message: "pulls are off" },
+    },
   ],
   [
     "POST /api/sandbox/image-dismiss",
@@ -890,6 +936,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["fetchProfileAgents", () => api.fetchProfileAgents("work"), null],
   ["pullSandboxImage", () => api.pullSandboxImage(), { ok: false }],
   ["dismissSandboxImage", () => api.dismissSandboxImage("sha256:new"), false],
+  ["cancelSandboxImagePull", () => api.cancelSandboxImagePull("sb:1"), { ok: false }],
 ];
 
 describe("failure fallbacks", () => {
@@ -1105,14 +1152,34 @@ describe("acpDisable", () => {
     });
   });
 
-  it("surfaces recovery guidance from a refusal", async () => {
+  it("sends no body without a conversation or an expected plan", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    await api.acpDisable("s-1");
+    expect(lastCall().init?.body).toBeUndefined();
+    expect(lastCall().init?.headers).toBeUndefined();
+  });
+
+  it("sends the expected plan alone when the server picks the conversation", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;
+    await api.acpDisable("s-1", undefined, expected);
+    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
+    expect(JSON.parse(lastCall().init?.body as string)).toEqual({ expected });
+  });
+
+  it("surfaces recovery guidance and the error code from a refusal", async () => {
     fetchSpy.mockResolvedValueOnce(
-      new Response("Run set-session-id --store /path to pin the native store", { status: 409 }),
+      new Response("Run set-session-id --store /path to pin the native store", {
+        status: 409,
+        headers: { "AoE-Error-Code": "conversation_not_bound" },
+      }),
     );
-    expect(await api.acpDisable("s-1")).toEqual({
+    expect(await api.acpDisable("s-1", "continue")).toEqual({
       ok: false,
       message: "Run set-session-id --store /path to pin the native store",
+      code: "conversation_not_bound",
     });
+    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
   });
 
   it("returns a message-less failure for an empty or unreachable response", async () => {
@@ -1120,6 +1187,17 @@ describe("acpDisable", () => {
     expect(await api.acpDisable("s-1")).toEqual({ ok: false });
     offline();
     expect(await api.acpDisable("s-1")).toEqual({ ok: false });
+  });
+});
+
+describe("acpTerminalCheck", () => {
+  it("returns the server message for a refused or unreachable check", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response("This Session isn't in Structured view", { status: 409 }));
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false, message: "This Session isn't in Structured view" });
+    fetchSpy.mockResolvedValueOnce(empty(500));
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
+    offline();
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
   });
 });
 
@@ -2110,6 +2188,14 @@ describe("restartSession", () => {
 
     offline();
     expect(await api.restartSession("s1")).toEqual({ ok: false });
+  });
+
+  it("sends only the chosen tool as the JSON body", async () => {
+    fetchSpy.mockResolvedValueOnce(empty());
+    expect(await api.restartSession("s1", { tool: "codex" })).toEqual({ ok: true });
+    const { url, init } = lastCall();
+    expect(url).toBe("/api/sessions/s1/restart");
+    expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ tool: "codex" }) });
   });
 });
 

@@ -2,7 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { SetupStatus, SetupStep, SetupStepKey } from "../api";
 import { bannerSteps, firstOpenIndex, openRequiredStep, shouldRedirectToSetup } from "../setup";
 
-const KEYS: SetupStepKey[] = ["theme_telemetry", "agents", "project", "worktrees", "sandbox", "notifications"];
+const KEYS: SetupStepKey[] = [
+  "theme_telemetry",
+  "agents",
+  "project",
+  "worktrees",
+  "sandbox",
+  "notifications",
+  "first_session",
+];
 
 function status(over: Partial<SetupStatus> = {}, steps: Partial<Record<SetupStepKey, Partial<SetupStep>>> = {}) {
   return {
@@ -12,6 +20,7 @@ function status(over: Partial<SetupStatus> = {}, steps: Partial<Record<SetupStep
     tmux: true,
     git: true,
     access: { serve_mode: "local" },
+    agent_hooks_acknowledged: true,
     steps: KEYS.map((key) => ({
       key,
       required: key === "agents",
@@ -52,6 +61,7 @@ describe("bannerSteps", () => {
       "worktrees",
       "sandbox",
       "notifications",
+      "first_session",
     ]);
     expect(bannerSteps({ ...viewer, status: { ...s, banner_dismissed: true } })).toEqual([]);
     expect(bannerSteps({ ...viewer, readOnly: true, status: s })).toEqual([]);

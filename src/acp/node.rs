@@ -359,6 +359,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn a_hanging_node_probe_is_killed_after_the_timeout() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
@@ -397,6 +398,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn an_interrupted_probe_kills_its_descendants() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -456,6 +458,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn a_descendant_holding_stdout_does_not_block_the_node_probe() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
@@ -516,11 +519,106 @@ mod tests {
             ));
         }
         let Some(p) = which("node") else {
-            eprintln!("skipping: node not on PATH");
+            crate::test_require::skip_or_fail("node not on PATH");
             return;
         };
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &p)]);
         let resolved = resolve("", temp.path()).expect("env var resolves");
         assert!(matches!(resolved.source, NodeSource::Env));
+    }
+
+    #[cfg(unix)]
+    fn fake_node(path: &Path, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\necho {version}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Resolution order is env, settings, PATH, bundled; a pinned source
+    /// that fails is an error, not a fall-through.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn resolve_for_follows_the_source_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_dir = temp.path().join("app");
+        let path_dir = temp.path().join("path");
+        let settings_node = temp.path().join("settings/node");
+        let env_node = temp.path().join("env/node");
+        let current = format!("v{PINNED_NODE_VERSION}");
+        fake_node(&path_dir.join("node"), &current);
+        fake_node(&settings_node, &current);
+        let settings = settings_node.to_str().unwrap();
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_NODE"])
+            .and_set("PATH", &path_dir);
+
+        let resolved = resolve_for("", &app_dir, false).unwrap();
+        assert!(matches!(resolved.source, NodeSource::Path));
+        assert_eq!(resolved.path, path_dir.join("node"));
+        assert_eq!(resolved.version, current);
+
+        let resolved = resolve_for(settings, &app_dir, false).unwrap();
+        assert!(matches!(resolved.source, NodeSource::Settings));
+        assert_eq!(resolved.path, settings_node);
+
+        fake_node(&env_node, &current);
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &env_node)]);
+        let resolved = resolve_for(settings, &app_dir, false).unwrap();
+        assert!(matches!(resolved.source, NodeSource::Env));
+
+        // Env wins even when it is unusable.
+        fake_node(&env_node, &format!("v{}.0.0", MIN_NODE_MAJOR - 1));
+        assert!(matches!(
+            resolve_for(settings, &app_dir, false),
+            Err(NodeError::TooOld { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn resolve_for_falls_back_to_bundled_node() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_dir = temp.path().join("app");
+        let path_dir = temp.path().join("path");
+        let current = format!("v{PINNED_NODE_VERSION}");
+        let no_strip = format!("v{MIN_NODE_MAJOR}.{}.0", MIN_NODE_MINOR - 1);
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_NODE"])
+            .and_set("PATH", &path_dir);
+
+        // Nothing on PATH and nothing bundled.
+        assert!(matches!(
+            resolve_for("", &app_dir, false),
+            Err(NodeError::NoNode(_))
+        ));
+
+        fake_node(&bundled_node_path(&app_dir), &current);
+        let resolved = resolve_for("", &app_dir, false).unwrap();
+        assert!(matches!(resolved.source, NodeSource::Bundled));
+
+        // A PATH node below the major floor is passed over.
+        fake_node(
+            &path_dir.join("node"),
+            &format!("v{}.0.0", MIN_NODE_MAJOR - 1),
+        );
+        let resolved = resolve_for("", &app_dir, false).unwrap();
+        assert!(matches!(resolved.source, NodeSource::Bundled));
+
+        // A PATH node that runs but cannot strip types is kept unless the
+        // adapter ships sources.
+        fake_node(&path_dir.join("node"), &no_strip);
+        let resolved = resolve_for("", &app_dir, false).unwrap();
+        assert!(matches!(resolved.source, NodeSource::Path));
+        let resolved = resolve_for("", &app_dir, true).unwrap();
+        assert!(matches!(resolved.source, NodeSource::Bundled));
+        assert_eq!(resolved.version, current);
+
+        std::fs::remove_file(bundled_node_path(&app_dir)).unwrap();
+        assert!(matches!(
+            resolve_for("", &app_dir, true),
+            Err(NodeError::NoNode(_))
+        ));
     }
 }

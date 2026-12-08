@@ -24,7 +24,7 @@ jobs:
       pull-requests: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
 
       - uses: $/.github/actions/rust-toolchain

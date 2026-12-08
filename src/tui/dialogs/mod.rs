@@ -3,7 +3,7 @@
 use crossterm::event::KeyCode;
 use ratatui::layout::Position;
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Borders, Clear};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 use crate::tui::styles::Theme;
 
@@ -21,7 +21,7 @@ mod delete_options;
 mod group_delete_options;
 mod hooks_install;
 mod info;
-mod intro;
+mod mcp_login;
 mod new_group;
 mod new_session;
 mod no_agents;
@@ -39,10 +39,10 @@ mod send_message;
 mod serve;
 mod skills_manager;
 mod snooze_duration;
-mod telemetry_consent;
 mod tips;
 mod tool_picker;
 mod update_confirm;
+mod welcome;
 mod worktree_name;
 
 pub use agent_question::AgentQuestionDialog;
@@ -60,7 +60,7 @@ pub use delete_options::{DeleteDialogConfig, DeleteOptions, UnifiedDeleteDialog}
 pub use group_delete_options::{GroupDeleteAction, GroupDeleteOptions, GroupDeleteOptionsDialog};
 pub use hooks_install::HooksInstallDialog;
 pub use info::InfoDialog;
-pub use intro::{IntroDialog, IntroOutcome};
+pub(crate) use mcp_login::{McpLoginDialog, McpLoginRequest};
 pub use new_group::{NewGroupData, NewGroupDialog};
 pub(crate) use new_session::project_picker_label;
 pub use new_session::{NewSessionData, NewSessionDialog, PromptOrigin};
@@ -82,10 +82,10 @@ pub use serve::{
 pub(crate) use serve::{DashboardStop, ServeJobs, ServeLaunchFailure};
 pub use skills_manager::SkillsManagerDialog;
 pub use snooze_duration::SnoozeDurationDialog;
-pub use telemetry_consent::TelemetryConsentDialog;
 pub use tips::{TipsDialog, TipsOutcome};
 pub use tool_picker::ToolPickerDialog;
 pub use update_confirm::UpdateConfirmDialog;
+pub use welcome::{Surface, WelcomeDialog};
 pub use worktree_name::{WorktreeNameData, WorktreeNameDialog};
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -207,6 +207,32 @@ pub fn cycle_focus(current: usize, len: usize, backwards: bool) -> usize {
     }
 }
 
+/// Next (or previous) focus index among `len` elements, stopping at both ends.
+/// Left and Right use this so they walk checkboxes and buttons without wrapping.
+pub fn step_focus(current: usize, len: usize, forward: bool) -> usize {
+    if forward {
+        (current + 1).min(len.saturating_sub(1))
+    } else {
+        current.saturating_sub(1)
+    }
+}
+
+/// Footer hint for a dialog with checkboxes, whose focus is otherwise invisible
+/// until reached. Shortened to fit `width` on a narrow terminal.
+pub fn checkbox_hint(theme: &Theme, width: u16) -> Paragraph<'static> {
+    let text = [
+        "Tab or arrows move · Space ticks the box",
+        "Tab/arrows · Space ticks",
+        "Space ticks the box",
+        "Space ticks",
+    ]
+    .into_iter()
+    .find(|text| text.chars().count() <= usize::from(width))
+    .unwrap_or("Space ticks");
+    Paragraph::new(Span::styled(text, Style::default().fg(theme.hint).italic()))
+        .alignment(Alignment::Center)
+}
+
 /// Move `selected` to the hovered row; returns whether it changed.
 pub fn hover_select(selected: &mut usize, hovered: Option<usize>) -> bool {
     match hovered {
@@ -220,7 +246,7 @@ pub fn hover_select(selected: &mut usize, hovered: Option<usize>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::cycle_focus;
+    use super::{cycle_focus, step_focus};
 
     #[test]
     fn cycle_focus_wraps_both_ways() {
@@ -239,6 +265,25 @@ mod tests {
                 cycle_focus(current, len, backwards),
                 expected,
                 "current={current} len={len} backwards={backwards}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_focus_stops_at_both_ends() {
+        // (current, len, forward, expected)
+        for (current, len, forward, expected) in [
+            (0, 3, true, 1),
+            (2, 3, true, 2),
+            (2, 3, false, 1),
+            (0, 3, false, 0),
+            (0, 1, true, 0),
+            (0, 0, true, 0),
+        ] {
+            assert_eq!(
+                step_focus(current, len, forward),
+                expected,
+                "current={current} len={len} forward={forward}"
             );
         }
     }

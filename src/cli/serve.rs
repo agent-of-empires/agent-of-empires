@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use std::future::Future;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -39,7 +40,7 @@ impl AuthMode {
 #[derive(Args)]
 pub struct ServeArgs {
     /// Serve the private local API without opening TCP or a dashboard.
-    #[arg(long, conflicts_with_all = ["remote", "tailnet", "behind_proxy", "port", "host", "auth", "no_auth", "open", "passphrase", "allowed_host", "allowed_origin"])]
+    #[arg(long, conflicts_with_all = ["remote", "tailnet", "behind_proxy", "port", "host", "auth", "no_auth", "no_open", "passphrase", "passphrase_stdin", "allowed_host", "allowed_origin"])]
     pub core_only: bool,
 
     /// Port to listen on. Falls back to the `AOE_SERVE_PORT` environment
@@ -156,9 +157,14 @@ pub struct ServeArgs {
     )]
     pub tailnet: bool,
 
-    /// Run as a background daemon (detach from terminal)
-    #[arg(long)]
+    /// Deprecated: the Daemon starts in the background by default.
+    #[arg(long, conflicts_with = "foreground")]
     pub daemon: bool,
+
+    /// Stay attached to this terminal instead of starting the Daemon in the
+    /// background. Use it under systemd, launchd or a container.
+    #[arg(long)]
+    pub foreground: bool,
 
     /// Stop a running daemon
     #[arg(long)]
@@ -171,19 +177,19 @@ pub struct ServeArgs {
     /// without parsing `ps`.
     ///
     /// `--status` is read-only and incompatible with every flag that
-    /// would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or
+    /// would change daemon state (`--stop`, `--daemon`, `--foreground`, `--remote`, `--tailnet`) or
     /// the bind config of a fresh daemon (`--no-auth`, `--auth`,
-    /// `--behind-proxy`, `--read-only`, `--passphrase`, `--port`,
-    /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--open`,
+    /// `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`,
+    /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`,
     /// `--allowed-host`, `--allowed-origin`).
     /// Clap reports the misuse instead of silently ignoring the extras.
     #[arg(
         long,
         conflicts_with_all = [
-            "stop", "daemon", "remote", "tailnet", "restart",
+            "stop", "daemon", "foreground", "remote", "tailnet", "restart",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
-            "read_only", "cityhall", "passphrase", "port",
-            "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "open",
+            "read_only", "cityhall", "passphrase", "passphrase_stdin", "port",
+            "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "no_open",
             "allowed_host", "allowed_origin",
         ],
     )]
@@ -194,14 +200,21 @@ pub struct ServeArgs {
     #[arg(long)]
     pub passphrase: Option<String>,
 
-    /// Open the dashboard URL in the default browser during Daemon startup.
-    /// Ignored in a build with no dashboard bundle, under --daemon or --remote,
-    /// and whenever no browser the user could see is reachable: over SSH
-    /// without a forwarded display, or on Linux/BSD with no display server.
-    /// `BROWSER` overrides the check on platforms whose launcher reads it,
+    /// Read the passphrase from one line of piped stdin; a terminal is refused.
+    /// Recommended over --passphrase, which is visible in shell history and
+    /// process listings.
+    #[arg(long, conflicts_with = "passphrase")]
+    pub passphrase_stdin: bool,
+
+    /// Do not open the dashboard in the default browser at startup.
+    /// It never opens in a build with no dashboard bundle, under --daemon,
+    /// --remote or --tailnet, or when no browser the user could see is
+    /// reachable: over SSH without a forwarded display, or on Linux/BSD with no
+    /// display server.
+    /// `BROWSER` overrides that check on platforms whose launcher reads it,
     /// which excludes macOS.
     #[arg(long)]
-    pub open: bool,
+    pub no_open: bool,
 
     /// Internal marker for a detached child; selects daemon logging.
     #[arg(long, hide = true)]
@@ -216,10 +229,10 @@ pub struct ServeArgs {
     #[arg(
         long,
         conflicts_with_all = [
-            "stop", "status", "daemon", "daemon_child", "core_only", "remote", "tailnet", "rollback",
+            "stop", "status", "daemon", "foreground", "daemon_child", "core_only", "remote", "tailnet", "rollback",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
-            "read_only", "cityhall", "passphrase", "port", "host",
-            "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "open",
+            "read_only", "cityhall", "passphrase", "passphrase_stdin", "port", "host",
+            "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "no_open",
             "allowed_host", "allowed_origin",
         ],
     )]
@@ -227,10 +240,10 @@ pub struct ServeArgs {
 
     /// Restore the retained managed launch, including a core replaced by the dashboard.
     #[arg(long, conflicts_with_all = [
-        "stop", "status", "restart", "daemon", "daemon_child", "core_only",
+        "stop", "status", "restart", "daemon", "foreground", "daemon_child", "core_only",
         "remote", "tailnet", "no_auth", "auth", "behind_proxy", "read_only", "cityhall",
-        "passphrase", "port", "host", "tunnel_name", "no_tailscale",
-        "tunnel_url", "funnel_port", "open", "allowed_host", "allowed_origin",
+        "passphrase", "passphrase_stdin", "port", "host", "tunnel_name", "no_tailscale",
+        "tunnel_url", "funnel_port", "no_open", "allowed_host", "allowed_origin",
     ])]
     pub rollback: bool,
 }
@@ -242,13 +255,40 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
+    /// Consume CLI-only secret inputs before any daemon lock is taken.
+    pub fn take_cli_secrets(&mut self) -> Result<()> {
+        if self.passphrase_stdin && std::io::stdin().is_terminal() {
+            bail!(
+                "--passphrase-stdin needs piped input (stdin is a terminal, so the passphrase \
+                 would be echoed); pipe it, e.g. `pass show aoe | aoe serve --passphrase-stdin`, \
+                 or set AOE_SERVE_PASSPHRASE"
+            );
+        }
+        if self.take_cli_secrets_from(std::io::stdin().lock())? {
+            eprintln!(
+                "Warning: --passphrase is visible in shell history and process listings. \
+                 Use --passphrase-stdin or AOE_SERVE_PASSPHRASE instead."
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns whether the passphrase came from argv and deserves a warning.
+    fn take_cli_secrets_from(&mut self, input: impl std::io::BufRead) -> Result<bool> {
+        let from_argv = self.passphrase.is_some();
+        if std::mem::take(&mut self.passphrase_stdin) {
+            self.passphrase = Some(read_passphrase_line(input)?);
+        }
+        Ok(from_argv)
+    }
+
     /// Fresh acquisition uses global service opt-ins; explicit serve and replay retain their mode.
     fn resolve_launch(&mut self, requested: Option<LaunchMode>) -> Result<()> {
         let mode = match requested {
             Some(mode) => mode,
             None => {
                 let config = crate::session::config::Config::load()?;
-                if config.web.mcp_enabled && !crate::cli::graft::web_disabled(&config) {
+                if config.mcp.enabled && !crate::cli::graft::web_disabled(&config) {
                     LaunchMode::Tcp
                 } else {
                     LaunchMode::CoreOnly
@@ -263,7 +303,10 @@ impl ServeArgs {
             if requested.is_none() {
                 self.fill_tunnel(crate::session::config::ServeConfig::load()?);
             }
-            self.resolve_port()?;
+            self.resolve_port(|| match requested {
+                None => crate::acp::client::autostart::load_or_generate_port(),
+                Some(_) => crate::session::config::DEFAULT_SERVE_PORT,
+            })?;
             self.resolve_funnel_port()?;
         }
         self.cityhall = self.cityhall || std::env::var_os("AOE_CITYHALL_MODE").is_some();
@@ -286,18 +329,22 @@ impl ServeArgs {
         self.tunnel_url = non_blank(configured.tunnel_url);
     }
 
-    /// Resolve the port: explicit `--port` wins; otherwise the build default
-    /// (8081 in debug builds, 8080 in release). Fresh launches fill `port` from
-    /// `AOE_SERVE_PORT` and `[serve] port` first, in `resolve_launch`.
+    /// Whether startup should try to open the dashboard in a browser. The
+    /// deprecated `--daemon` keeps its old contract of never opening one.
+    fn opens_browser(&self) -> bool {
+        !self.no_open && !self.daemon
+    }
+
+    /// Returns the selected port or the build default (8081 in debug, 8080 in release).
     pub fn resolved_port(&self) -> u16 {
         self.port
             .unwrap_or(crate::session::config::DEFAULT_SERVE_PORT)
     }
 
-    /// Fill a missing TCP port from `AOE_SERVE_PORT`, then `[serve] port`.
-    fn resolve_port(&mut self) -> Result<()> {
+    /// Fills a missing TCP port from `AOE_SERVE_PORT`, `[serve] port`, or the fallback.
+    fn resolve_port(&mut self, fallback: impl FnOnce() -> u16) -> Result<()> {
         self.fill_port(std::env::var_os("AOE_SERVE_PORT"), || {
-            Ok(crate::session::config::ServeConfig::load()?.port)
+            crate::session::config::ServeConfig::load_port(fallback)
         })
     }
 
@@ -386,7 +433,7 @@ fn validate_auth_combination(
     // human gate, an empty wall means no auth at all.
     if matches!(auth_mode, AuthMode::Passphrase) && !has_passphrase {
         bail!(
-            "--auth=passphrase requires --passphrase <VALUE> or AOE_SERVE_PASSPHRASE.\n\
+            "--auth=passphrase requires --passphrase <VALUE>, --passphrase-stdin, or AOE_SERVE_PASSPHRASE.\n\
              Without a passphrase there is no gate. Use --auth=none if that is intended."
         );
     }
@@ -807,11 +854,13 @@ impl ServeLaunch {
             tunnel_url: self.tunnel_url.clone(),
             funnel_port: self.funnel_port,
             tailnet: self.tailnet,
-            daemon: true,
+            daemon: false,
+            foreground: false,
             stop: false,
             status: false,
             passphrase,
-            open: false,
+            passphrase_stdin: false,
+            no_open: false,
             daemon_child: false,
             read_acquisition: false,
             restart: false,
@@ -1064,6 +1113,23 @@ fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {
     Ok(Some(passphrase))
 }
 
+/// Read one passphrase line, dropping the trailing newline or CR LF.
+fn read_passphrase_line(mut input: impl std::io::BufRead) -> Result<String> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let value = match line.strip_suffix('\n') {
+        Some(v) => v.strip_suffix('\r').unwrap_or(v),
+        None => &line,
+    };
+    if value.trim().is_empty() {
+        bail!("--passphrase-stdin read an empty passphrase from stdin");
+    }
+    if value.contains(['\r', '\0']) {
+        bail!("--passphrase-stdin passphrase must not contain a carriage return or NUL byte");
+    }
+    Ok(value.to_string())
+}
+
 /// Resolve the passphrase for a launch that did not request one explicitly.
 /// `recorded` is `None` when there is no predecessor policy to replay,
 /// `Some(None)` when the predecessor ran without a passphrase, and
@@ -1090,6 +1156,50 @@ pub struct ServeUrl {
     /// None for the primary URL, which does not need one.
     pub label: Option<String>,
     pub url: String,
+}
+
+/// Whether `aoe serve` starts the Daemon in the background. `Err` names the
+/// supervisor that keeps it in the foreground without `--foreground`.
+fn detaches(
+    args: &ServeArgs,
+    supervisor: Option<&'static str>,
+) -> std::result::Result<bool, &'static str> {
+    if args.foreground || args.daemon_child {
+        return Ok(false);
+    }
+    supervisor.map_or(Ok(true), Err)
+}
+
+/// The URL a background start opens, as a foreground one would: the primary
+/// when plaintext remote is allowed, otherwise the loopback one.
+fn browser_url(urls: &[ServeUrl], allow_plaintext_remote: bool) -> Option<String> {
+    if allow_plaintext_remote {
+        urls.first().map(|u| u.url.clone())
+    } else {
+        loopback_url(urls)
+    }
+}
+
+/// The URL a browser on this machine can open: the "localhost" alternate, or a
+/// primary whose host is loopback.
+pub(crate) fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
+    use crate::server::ip_discovery::{classify_host, IpKind};
+    let loopback = |url: &str| {
+        let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let authority = authority.split(['/', '?']).next().unwrap_or_default();
+        let host = match authority.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or_default(),
+            None => authority
+                .rsplit_once(':')
+                .map_or(authority, |(host, _)| host),
+        };
+        classify_host(host) == IpKind::Loopback
+    };
+    urls.iter()
+        .find(|u| {
+            u.label.as_deref() == Some("localhost") || (u.label.is_none() && loopback(&u.url))
+        })
+        .map(|u| u.url.clone())
 }
 
 /// Read `$APP_DIR/serve.url`. Returns `[]` when the file is missing or
@@ -1619,7 +1729,7 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
             .as_deref()
             .is_none_or(|p| p.trim().is_empty())
         {
-            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase or AOE_SERVE_PASSPHRASE");
+            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase, --passphrase-stdin, or AOE_SERVE_PASSPHRASE");
         }
         let dev_plugins: Vec<String> = crate::plugin::registry()
             .active()
@@ -1768,8 +1878,32 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     }
 
     if args.daemon {
+        eprintln!(
+            "Note: --daemon is now the default and will be removed; drop it, adding \
+             --no-open to keep the browser closed. --foreground keeps aoe in this terminal."
+        );
+    }
+    let background = detaches(&args, crate::process::supervisor()).unwrap_or_else(|reason| {
+        // An inherited marker, such as NOTIFY_SOCKET in a tmux pane, would otherwise hold
+        // the terminal without saying why.
+        eprintln!("Staying in the foreground because {reason}.");
+        false
+    });
+    if background {
         drop(serve_lock);
-        return start_daemon(profile, &args, &transaction, true).await;
+        start_daemon(profile, &args, &transaction, true).await?;
+        // The child owns the Daemon now; a text browser can block for as long as it runs.
+        drop(transaction);
+        if args.opens_browser() && !args.remote && !args.tailnet && cfg!(feature = "web") {
+            if let Some(url) =
+                browser_url(&read_serve_urls(), args.dangerously_allow_plaintext_remote)
+            {
+                if let Err(e) = crate::util::open_url::open_url(&url) {
+                    tracing::info!(target: "serve.daemon", "browser open skipped: {e}");
+                }
+            }
+        }
+        return Ok(());
     }
     let _serve_lock = serve_lock;
 
@@ -1818,7 +1952,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             passphrase: args.passphrase.as_deref(),
             behind_proxy: args.behind_proxy,
             allow_plaintext_remote: args.dangerously_allow_plaintext_remote,
-            open_browser: args.open,
+            open_browser: args.opens_browser(),
             extra_allowed_hosts: args.allowed_host.clone(),
             extra_allowed_origins: args.allowed_origin.clone(),
         },
@@ -1975,7 +2109,7 @@ pub(crate) async fn ensure_local_daemon(
     let started = if existing.is_none() {
         anyhow::ensure!(
             allow_start,
-            "Local daemon autostart is disabled; start one with `aoe serve --core-only --daemon`"
+            "Local daemon autostart is disabled; start one with `aoe serve --core-only`"
         );
         let transaction = tokio::task::spawn_blocking(move || {
             let lock = try_lock_serve()?.context("Another daemon or migration owns serve.lock")?;
@@ -1996,7 +2130,7 @@ pub(crate) async fn ensure_local_daemon(
         };
         let profile = resolved_profile.as_str();
         crate::session::require_known_profile(profile)?;
-        let cli = crate::cli::Cli::try_parse_from(["aoe", "serve", "--daemon"])?;
+        let cli = crate::cli::Cli::try_parse_from(["aoe", "serve"])?;
         let Some(crate::cli::Commands::Serve(mut args)) = cli.command else {
             unreachable!()
         };
@@ -2401,8 +2535,24 @@ async fn start_daemon(
     }
 
     if announce {
-        println!("aoe serve started as daemon (PID {})", pid);
-        println!("Stop with: aoe serve --stop");
+        println!("aoe is running in the background (PID {pid}).");
+        let urls = read_serve_urls();
+        let remote = args.remote || args.tailnet;
+        if remote {
+            if let Some(url) = urls.first() {
+                crate::server::tunnel::print_qr_code(&url.url);
+            }
+        } else if args.dangerously_allow_plaintext_remote {
+            for url in &urls {
+                println!("  {}", url.url);
+            }
+        } else if let Some(url) =
+            // Local mode refuses plaintext LAN and tailnet URLs, so name the loopback one.
+            loopback_url(&urls).or_else(|| urls.first().map(|u| u.url.clone()))
+        {
+            println!("  {url}");
+        }
+        println!("Stop it with `aoe serve --stop`.");
     }
     Ok(())
 }
@@ -2578,7 +2728,7 @@ async fn replay_managed_launch(
     let Some(pid) = tokio::task::spawn_blocking(daemon_pid).await? else {
         bail!(
             "No running aoe serve daemon to restart.\n\
-             Start one with: aoe serve --daemon"
+             Start one with: aoe serve"
         );
     };
     let transaction = migrate_managed_launch(transaction, false).await?;
@@ -2594,7 +2744,7 @@ async fn replay_managed_launch(
         override_args,
         predecessor_passphrase.as_deref(),
         |args| {
-            args.resolve_port()?;
+            args.resolve_port(|| crate::session::config::DEFAULT_SERVE_PORT)?;
             args.resolve_funnel_port()
         },
     )?;
@@ -3065,7 +3215,7 @@ async fn print_status() -> Result<()> {
 
 fn print_local_status() -> Result<()> {
     let Some(pid) = daemon_pid() else {
-        bail!("Daemon: not running\nStart one with: aoe serve --daemon");
+        bail!("Daemon: not running\nStart one with: aoe serve");
     };
 
     let mode = read_serve_mode_label().unwrap_or("unknown");
@@ -3133,6 +3283,74 @@ mod tests {
         );
         assert_eq!(super::funnel_status_line("local", FunnelReach::Lost), None);
         assert_eq!(super::funnel_status_line("tunnel", FunnelReach::Lost), None);
+    }
+
+    #[test]
+    fn serve_detaches_unless_foreground_or_supervised() {
+        use clap::Parser;
+        // (flags, supervisor, result)
+        for (flags, supervisor, want) in [
+            (&[][..], None, Ok(true)),
+            (&[], Some("it runs as PID 1"), Err("it runs as PID 1")),
+            (&["--foreground"], Some("it runs as PID 1"), Ok(false)),
+            (&["--daemon"], None, Ok(true)),
+            (
+                &["--daemon"],
+                Some("NOTIFY_SOCKET is set"),
+                Err("NOTIFY_SOCKET is set"),
+            ),
+        ] {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(flags);
+            let Some(crate::cli::Commands::Serve(args)) =
+                crate::cli::Cli::try_parse_from(&argv).unwrap().command
+            else {
+                unreachable!()
+            };
+            assert_eq!(super::detaches(&args, supervisor), want, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn open_picks_the_loopback_url_unless_plaintext_remote() {
+        let url = |label: Option<&str>, url: &str| super::ServeUrl {
+            label: label.map(str::to_string),
+            url: url.to_string(),
+        };
+        // (urls, plaintext remote allowed, opened)
+        for (urls, plaintext, want) in [
+            (
+                vec![url(None, "http://127.0.0.1:8080/?token=t")],
+                false,
+                Some("http://127.0.0.1:8080/?token=t"),
+            ),
+            (
+                vec![url(None, "http://[::1]:8080/?token=t")],
+                false,
+                Some("http://[::1]:8080/?token=t"),
+            ),
+            (
+                vec![
+                    url(None, "http://192.168.1.2:8080/"),
+                    url(Some("localhost"), "http://localhost:8080/"),
+                ],
+                false,
+                Some("http://localhost:8080/"),
+            ),
+            (vec![url(None, "https://box.ts.net/")], false, None),
+            (
+                vec![url(None, "http://192.168.1.2:8080/")],
+                true,
+                Some("http://192.168.1.2:8080/"),
+            ),
+            (vec![], true, None),
+        ] {
+            assert_eq!(
+                super::browser_url(&urls, plaintext).as_deref(),
+                want,
+                "{urls:?} {plaintext}"
+            );
+        }
     }
 
     #[test]
@@ -3740,6 +3958,91 @@ mod tests {
     }
 
     #[test]
+    fn passphrase_stdin_reader_trims_line_ending_and_rejects_empty() {
+        for (input, expected) in [
+            ("secret\n", Some("secret")),
+            ("secret\r\n", Some("secret")),
+            ("secret", Some("secret")),
+            ("pw\r\r\n", None),
+            ("pw\r", None),
+            ("a\0b\n", None),
+            ("a b \nignored\n", Some("a b ")),
+            ("", None),
+            ("\n", None),
+            ("  \r\n", None),
+        ] {
+            let got = read_passphrase_line(input.as_bytes()).ok();
+            assert_eq!(got.as_deref(), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn cli_secrets_warn_only_for_argv_and_stdin_sets_passphrase() {
+        use clap::Parser;
+        for (extra, stdin, warned, expected) in [
+            (&["--passphrase", "pw"][..], "ignored\n", true, Some("pw")),
+            (&["--passphrase-stdin"], "secret\n", false, Some("secret")),
+            (&[], "ignored\n", false, None),
+        ] {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(extra);
+            let crate::cli::Cli {
+                command: Some(crate::cli::Commands::Serve(mut args)),
+                ..
+            } = crate::cli::Cli::try_parse_from(argv).unwrap()
+            else {
+                panic!("not serve");
+            };
+            assert_eq!(
+                args.take_cli_secrets_from(stdin.as_bytes()).unwrap(),
+                warned,
+                "{extra:?}"
+            );
+            assert!(!args.passphrase_stdin, "{extra:?}");
+            assert_eq!(args.passphrase.as_deref(), expected, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn serve_opens_the_browser_unless_no_open() {
+        use clap::Parser;
+        for (extra, want) in [
+            (&[][..], true),
+            (&["--no-open"], false),
+            (&["--daemon"], false),
+        ] {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(extra);
+            let Some(crate::cli::Commands::Serve(args)) =
+                crate::cli::Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("not serve");
+            };
+            assert_eq!(args.opens_browser(), want, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn passphrase_stdin_flag_parses_and_conflicts_with_passphrase() {
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(extra);
+            crate::cli::Cli::try_parse_from(argv)
+        };
+        assert!(parse(&["--passphrase-stdin"]).is_ok());
+        for extra in [
+            &["--passphrase-stdin", "--passphrase", "pw"][..],
+            &["--passphrase-stdin", "--core-only"],
+            &["--passphrase-stdin", "--status"],
+            &["--passphrase-stdin", "--restart"],
+            &["--passphrase-stdin", "--rollback"],
+        ] {
+            assert!(parse(extra).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
     fn launch_passphrase_precedence_is_explicit() {
         let cases = [
             (
@@ -4290,6 +4593,16 @@ mod tests {
     async fn lease_funnel_port_fails_when_the_daemon_exits_before_resolution() {
         use std::os::unix::process::CommandExt;
 
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                }
+                let _ = self.0.wait();
+            }
+        }
+
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("work").unwrap();
         let config = crate::session::config::config_path().unwrap();
@@ -4301,18 +4614,20 @@ mod tests {
             nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         )
         .unwrap();
-        let mut child = std::process::Command::new("cat")
-            .arg0("aoe")
-            .arg("serve")
-            .env(SERVE_INSTANCE_ENV, "lease-owner")
-            .current_dir(fixture.path())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = ChildGuard(
+            std::process::Command::new("cat")
+                .arg0("aoe")
+                .arg("serve")
+                .env(SERVE_INSTANCE_ENV, "lease-owner")
+                .current_dir(fixture.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let mut launch = sample_launch();
-        launch.pid = child.id();
+        launch.pid = child.0.id();
         launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
         launch.instance_id = Some("lease-owner".to_owned());
         launch.remote = true;
@@ -4322,14 +4637,14 @@ mod tests {
         write_serve_launch(&launch).unwrap();
         std::fs::write(
             crate::session::get_app_dir().unwrap().join("serve.pid"),
-            child.id().to_string(),
+            child.0.id().to_string(),
         )
         .unwrap();
-        let target = wait_for_test_daemon(&mut child);
+        let target = wait_for_test_daemon(&mut child.0);
         let cancel = tokio_util::sync::CancellationToken::new();
         let lease = TuiControlLease::prepare(target, &cancel).await.unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
         let port = lease.funnel_port();
         assert!(
             port.is_err(),
@@ -4958,6 +5273,7 @@ mod tests {
                                 manifest.as_bytes(),
                             ),
                             capabilities: vec![],
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -5001,7 +5317,7 @@ mod tests {
     mod autostart_tunnel_settings {
         use super::super::{validate_launch_args, ServeArgs};
         use crate::cli::{Cli, Commands};
-        use crate::session::config::{FunnelPort, ServeConfig};
+        use crate::session::config::{FunnelPort, ServeConfig, DEFAULT_SERVE_PORT};
         use clap::Parser;
         use serial_test::serial;
 
@@ -5093,19 +5409,25 @@ mod tests {
             std::fs::write(crate::session::config::config_path().unwrap(), toml).unwrap();
         }
 
-        const CONFIG: &str =
-            "[web]\nmcp_enabled = true\n[serve]\nremote = true\nno_tailscale = true\n";
+        const CONFIG: &str = "[mcp]\nenabled = true\n[serve]\nremote = true\nno_tailscale = true\n";
 
         #[test]
         #[serial]
         fn only_a_fresh_web_autostart_reads_the_tunnel_settings() {
             let _guard = crate::session::test_support::isolate_app_dir();
             write_config(CONFIG);
-            let _env = crate::session::test_support::EnvGuard::unset(&["AOE_SERVE_PASSPHRASE"]);
+            let _env = crate::session::test_support::EnvGuard::unset(&[
+                "AOE_SERVE_PASSPHRASE",
+                "AOE_SERVE_PORT",
+            ]);
+            let saved_port = 49152;
+            let app_dir = crate::session::get_app_dir().unwrap();
+            std::fs::write(app_dir.join("serve.last_port"), saved_port.to_string()).unwrap();
 
             let mut fresh = serve_args(&["aoe", "serve", "--daemon"]);
             fresh.resolve_launch(None).unwrap();
             assert!(!fresh.core_only && fresh.remote && fresh.no_tailscale);
+            assert_eq!(fresh.port, Some(saved_port));
 
             for requested in [
                 super::super::LaunchMode::Tcp,
@@ -5114,6 +5436,7 @@ mod tests {
                 let mut explicit = serve_args(&["aoe", "serve", "--daemon"]);
                 explicit.resolve_launch(Some(requested)).unwrap();
                 assert!(!explicit.remote && !explicit.no_tailscale);
+                assert_eq!(explicit.resolved_port(), DEFAULT_SERVE_PORT);
             }
 
             write_config("[serve]\nremote = true\n");

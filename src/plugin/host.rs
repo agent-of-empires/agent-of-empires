@@ -223,6 +223,16 @@ impl PluginHost {
         self.api.wait_published().await;
     }
 
+    /// Wakes the sweep for the criterion whose switch was just turned on.
+    pub(crate) fn wake_auto_start(&self, provider_id: String, criterion: String) {
+        self.api.wake_auto_start(provider_id, criterion);
+    }
+
+    /// One wake per switch turned on; see [`Self::wake_auto_start`].
+    pub(crate) fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
+        self.api.auto_start_wakes()
+    }
+
     /// The profile workers publish suggestions under; takes no lock.
     pub(crate) fn suggestions_profile(&self) -> String {
         self.api.suggestions_profile()
@@ -1752,6 +1762,7 @@ mod tests {
             old,
             new,
             at: crate::time::Timestamp::parse_rfc3339("2026-10-03T12:00:00Z").unwrap(),
+            restores_prior: false,
         }
     }
 
@@ -2199,7 +2210,7 @@ mod tests {
     async fn worker_subprocess_round_trip_and_capability_gate() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if which::which("node").is_err() {
-            eprintln!("skipping: node not found on PATH");
+            crate::test_require::skip_or_fail("node not found on PATH");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -2285,7 +2296,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"session.meta.set
     async fn host_initiated_notification_reaches_worker() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if which::which("node").is_err() {
-            eprintln!("skipping: node not found on PATH");
+            crate::test_require::skip_or_fail("node not found on PATH");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -2365,7 +2376,7 @@ rl.on('line', (line) => {
     async fn host_request_gets_the_workers_reply() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if which::which("node").is_err() {
-            eprintln!("skipping: node not found on PATH");
+            crate::test_require::skip_or_fail("node not found on PATH");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -2443,7 +2454,7 @@ rl.on('line', (line) => {
     async fn a_notification_written_just_before_the_worker_exits_is_still_handled() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if which::which("node").is_err() {
-            eprintln!("skipping: node not found on PATH");
+            crate::test_require::skip_or_fail("node not found on PATH");
             return;
         }
         const WORKER: &str = r#"
@@ -2559,7 +2570,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
     async fn a_closed_worker_stdin_does_not_cancel_accepted_calls() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if which::which("node").is_err() {
-            eprintln!("skipping: node not found on PATH");
+            crate::test_require::skip_or_fail("node not found on PATH");
             return;
         }
         const WORKER: &str = r#"
@@ -2593,7 +2604,7 @@ send({method:"events.publish", params:{topic:"last",payload:{ok:true}}});
     async fn a_pending_host_request_fails_at_eof_while_accepted_calls_finish() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if which::which("node").is_err() {
-            eprintln!("skipping: node not found on PATH");
+            crate::test_require::skip_or_fail("node not found on PATH");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -2668,7 +2679,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"test.hold",param
     async fn pipelined_storage_writes_keep_the_workers_order() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if which::which("node").is_err() {
-            eprintln!("skipping: node not found on PATH");
+            crate::test_require::skip_or_fail("node not found on PATH");
             return;
         }
         const WORKER: &str = r#"
@@ -2698,7 +2709,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', () => {
     async fn a_pending_worker_request_does_not_block_reading_a_host_request_reply() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if which::which("node").is_err() {
-            eprintln!("skipping: node not found on PATH");
+            crate::test_require::skip_or_fail("node not found on PATH");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -3537,6 +3548,7 @@ variables = []
                                 manifest.as_bytes(),
                             ),
                             capabilities: vec!["runtime.worker".to_string()],
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()

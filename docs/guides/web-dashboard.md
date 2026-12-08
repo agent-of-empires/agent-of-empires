@@ -16,13 +16,13 @@ The dashboard ships in release binaries. Source builds need the `web` Cargo feat
 ## Starting the server
 
 ```bash
-aoe serve                       # Localhost only (default)
+aoe serve                       # Localhost only (default); opens the dashboard in your browser
 aoe serve --remote              # Remote over HTTPS (Tailscale Funnel, else Cloudflare quick tunnel)
 aoe serve --tailnet             # HTTPS at https://<machine>.<tailnet>.ts.net, reachable only inside your tailnet
 aoe serve --host 0.0.0.0        # LAN/VPN bind; plain-HTTP peers get 426 unless --dangerously-allow-plaintext-remote
-aoe serve --daemon              # Run in the background (--stop to stop it)
-aoe daemon start                # Same; also stop, status, restart
-aoe serve --open                # Open the URL in a browser when ready
+aoe serve --foreground          # Stay in this terminal instead of the background (--stop stops either)
+aoe daemon start                # Background start without opening a browser; also stop, status, restart
+aoe serve --no-open             # Do not open a browser
 aoe serve --remote --read-only  # Monitor without sending keystrokes
 ```
 
@@ -34,25 +34,28 @@ Connections also replaces the home screen when the local Daemon answers but can'
 - **Restarting**: the restart is running, with its progress. `q` waits for it; `Ctrl+C` still quits.
 - **Restart failed**: the dialog shows the error, and `r` reconnects to check where the Daemon stands.
 
-The Daemon prints a URL carrying an auth token. Open it in a browser; the token becomes a cookie on first visit.
+The Daemon prints a URL carrying an auth token and opens it in your default browser; the token becomes a cookie on first visit.
 
 When a poll expires, the dashboard aborts its request and shows the server as
 unreachable while retaining the last session list and workspace order. A later
 successful poll restores the online state; **Try again** on the banner reloads
 at once. An installed dashboard that loads with no connection shows the last
 copy of the app it fetched, with that banner, or a page with **Try again** if it
-has none yet. A save acknowledgement alone does not
+has none yet. When only the live status stream is down and the Daemon still answers,
+the header says **Live updates are delayed** instead: the session list keeps
+refreshing, and status changes and their sounds follow that refresh rather than
+arriving at once. **Reconnect** retries the stream without reloading the page. A save acknowledgement alone does not
 clear a cancelled notification choice; it is reconciled against the
 affected session's canonical mutation result.
 
-`--open` is suppressed with `--daemon`, `--remote`, SSH without a forwarded `DISPLAY`, or a Linux/BSD host without a display server. `BROWSER` overrides that visibility check where the platform launcher supports it, not on macOS. Preview links use the same rules.
+The browser does not open with `--no-open`, the deprecated `--daemon`, `--remote` or `--tailnet`, a build without the dashboard bundle, SSH without a forwarded `DISPLAY`, or a Linux/BSD host without a display server. `BROWSER` overrides that visibility check where the platform launcher supports it, not on macOS. Preview links use the same rules.
 
 ### Private API and recovery
 
 Run only the private local API, without TCP or a dashboard, with:
 
 ```bash
-aoe serve --core-only --daemon
+aoe serve --core-only
 ```
 
 Fresh CLI and TUI acquisitions, including explicit reconnects, resolve global service opt-ins through the same launch preparation as explicit serving. With no inbound service enabled, or with the registered `aoe.web` plugin disabled, they stay private. Enabling the [MCP server](mcp-control.md) otherwise requests the existing loopback TCP API. A fresh autostart stays loopback-only unless `[serve] remote` is on; then it opens the configured tunnel and needs `AOE_SERVE_PASSPHRASE` (see the [`[serve]` settings](configuration.md#serve)). Builds with the `web` Cargo feature also serve the dashboard. Profile overrides cannot change this global policy. Explicit `--core-only` still suppresses TCP.
@@ -121,7 +124,8 @@ In `--remote` and `--tailnet` modes the token rotates every four hours. Use `aoe
 | `--port` | 8080 | Port to listen on |
 | `--host` | 127.0.0.1 | Bind address; `0.0.0.0` for LAN/VPN access |
 | `--auth` | `token` | `token` (URL token), `passphrase` (login wall only), `none` (requires `--behind-proxy` or `--tailnet`). `--no-auth` is an alias for `none` |
-| `--passphrase` | | Passphrase for the login wall, also read from `AOE_SERVE_PASSPHRASE`. Valid with `--auth=token` and `--auth=passphrase` |
+| `--passphrase` | | Passphrase for the login wall, also read from `AOE_SERVE_PASSPHRASE`. Valid with `--auth=token` and `--auth=passphrase`. Visible in shell history and process listings; prefer `--passphrase-stdin` |
+| `--passphrase-stdin` | | Read the passphrase from one line of piped stdin; a terminal is refused. Conflicts with `--passphrase` |
 | `--behind-proxy` | off | An external proxy terminates TLS: sets `; Secure` cookies and trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from loopback peers. Spawns no tunnel and requires at least one `--allowed-host` |
 | `--dangerously-allow-plaintext-remote` | off | Accept plain HTTP from non-loopback peers instead of answering `426`; see [Security](#security) |
 | `--allowed-host` | | Extra `Host` the [DNS-rebinding gate](#dns-rebinding) accepts (repeatable) |
@@ -131,9 +135,9 @@ In `--remote` and `--tailnet` modes the token rotates every four hours. Use `aoe
 | `--tunnel-name` / `--tunnel-url` | | Use a named Cloudflare tunnel and its hostname (with `--remote`) |
 | `--no-tailscale` | off | Skip Tailscale auto-detection and use Cloudflare |
 | `--read-only` | off | View terminals but send no keystrokes |
-| `--daemon` / `--stop` | off | Fork to the background, or stop a running daemon |
+| `--foreground` / `--stop` | off | Stay in this terminal instead of the background, or stop a running daemon. `--daemon` is deprecated |
 
-`--auth=none` always requires `--behind-proxy` or `--tailnet`: a loopback TCP peer can be a sandbox container (Docker Desktop, OrbStack and Podman machine forward `host.docker.internal` to host `127.0.0.1`) or another local user, so it cannot be trusted as the owner. `--auth=passphrase` on a non-loopback bind requires `--behind-proxy` or `--tailnet`. Passphrase mode requires `--passphrase` or `AOE_SERVE_PASSPHRASE`; combining a passphrase with `--auth=none` is refused. Public `--remote` tunnels require both token auth and a passphrase and refuse reduced-auth modes. See [Authentication](#authentication).
+`--auth=none` always requires `--behind-proxy` or `--tailnet`: a loopback TCP peer can be a sandbox container (Docker Desktop, OrbStack and Podman machine forward `host.docker.internal` to host `127.0.0.1`) or another local user, so it cannot be trusted as the owner. `--auth=passphrase` on a non-loopback bind requires `--behind-proxy` or `--tailnet`. Passphrase mode requires `--passphrase`, `--passphrase-stdin`, or `AOE_SERVE_PASSPHRASE`; combining a passphrase with `--auth=none` is refused. Public `--remote` tunnels require both token auth and a passphrase and refuse reduced-auth modes. See [Authentication](#authentication).
 
 ### CityHall client mode
 
@@ -164,7 +168,7 @@ url = "https://mcp.example.com/mcp"
 headers = { Authorization = "Bearer <token>" }
 ```
 
-Projects use git remotes, not the administrator's paths; `apply` clones into `<app_dir>/repos/<name>` and registers them. Settings are sparse section/field patches, validated like `PATCH /api/settings`.
+Projects use git remotes, not the administrator's paths; `apply` clones into `<app_dir>/repos/<name>` and registers them. Settings are sparse section/field patches, validated like `PATCH /api/settings`. `[settings.session] default_instructions` is applied too and is added to the first message of structured sessions (not slash commands).
 
 Export with `aoe cityhall export --out cityhall.toml` or **Settings > CityHall**. Exports omit host-specific/local-only fields and all credentials. Apply with `aoe cityhall apply cityhall.toml`. Application is idempotent: existing checkouts and uncommitted work stay untouched, registrations are not duplicated, and one failed clone does not stop others. Bundles set values but cannot unset them.
 
@@ -185,9 +189,9 @@ AoE refuses to start when port 443 has any Serve or Funnel config, or `tailscale
 When TLS is terminated by an external proxy (Traefik, nginx, Caddy) forwarding to `aoe serve` on loopback (often through an SSH reverse tunnel), use `--behind-proxy` so cookies carry `; Secure` and the rate limiter keys by the real client IP:
 
 ```bash
-aoe serve \
+printf '%s\n' "$AOE_PASSPHRASE" | aoe serve \
   --host 127.0.0.1 --port 42041 \
-  --auth=passphrase --passphrase "$AOE_PASSPHRASE" \
+  --auth=passphrase --passphrase-stdin \
   --behind-proxy \
   --allowed-host aoe.example.com
 ```
@@ -200,7 +204,7 @@ The local TUI and local `aoe acp` commands use the owner-verified Unix API, not 
 
 ### Running under systemd or launchd
 
-`aoe daemon start|stop|status|restart` are the `aoe serve --daemon|--stop|--status|--restart` controls. To let the OS own the daemon instead, run foreground `aoe serve` from a service unit, with no `--daemon` and no exposure flags. Substitute the absolute path from `command -v aoe`.
+`aoe daemon start|stop|status|restart` are the `aoe serve --no-open`, `--stop`, `--status` and `--restart` controls. `aoe serve` starts the Daemon in the background; the deprecated `--daemon` does the same without opening a browser. It stays in the foreground instead, with a note on stderr, when `NOTIFY_SOCKET` is nonempty, when it runs as PID 1, and under a launchd job (a nonempty `XPC_SERVICE_NAME` other than `0` or an `application.` name). Any other process supervisor or container entrypoint must pass `--foreground`, or `aoe serve` detaches and its supervisor loses it; this includes an init such as `tini` that runs `aoe serve` as a child rather than as PID 1. To let the OS own the daemon, run `aoe serve --foreground --no-open` from a service unit, with no exposure flags. Substitute the absolute path from `command -v aoe`.
 
 `~/.config/systemd/user/aoe.service`, enabled with `systemctl --user enable --now aoe.service`:
 
@@ -210,7 +214,7 @@ Description=Agent of Empires daemon
 
 [Service]
 Type=notify
-ExecStart=/path/to/aoe serve
+ExecStart=/path/to/aoe serve --foreground --no-open
 Restart=on-failure
 KillMode=process
 
@@ -228,7 +232,7 @@ WantedBy=default.target
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.agentofempires.daemon</string>
-  <key>ProgramArguments</key><array><string>/path/to/aoe</string><string>serve</string></array>
+  <key>ProgramArguments</key><array><string>/path/to/aoe</string><string>serve</string><string>--foreground</string><string>--no-open</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict>
@@ -311,4 +315,4 @@ Both flags are repeatable and replayed across `aoe serve --restart`.
 
 Install the dashboard as a Progressive Web App: Chrome's **Install Agent of Empires**, Safari's **File > Add to Dock**, iOS **Share > Add to Home Screen**, or Android's install prompt. Use a stable Funnel or named-Cloudflare URL; a quick-tunnel URL changes on restart.
 
-Keep the Daemon running with `--daemon`; stop it with `aoe serve --stop`. The PWA returns to the last session on that device, or the dashboard if no session was selected or that session is gone. Stopping a foreground or background Daemon exits within about five seconds with open tabs; clients receive `1001` (going away) and reconnect when a new Daemon runs.
+`aoe serve` keeps the Daemon running in the background; stop it with `aoe serve --stop`. The PWA returns to the last session on that device, or the dashboard if no session was selected or that session is gone. Stopping a foreground or background Daemon exits within about five seconds with open tabs; clients receive `1001` (going away) and reconnect when a new Daemon runs.

@@ -85,7 +85,7 @@ fn native_opt_out_refuses_to_open_and_reuses_existing_core() {
             "opt-out created a native listener"
         );
 
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         let original_pid = std::fs::read_to_string(app.join("serve.pid")).unwrap();
         h.spawn(args);
         h.wait_for_runtime_ready();
@@ -111,7 +111,7 @@ fn autostart_with_remote_in_config_requires_a_passphrase() {
     std::fs::create_dir_all(&app).unwrap();
     std::fs::write(
         app.join("config.toml"),
-        "[web]\nmcp_enabled = true\n[serve]\nremote = true\n",
+        "[mcp]\nenabled = true\n[serve]\nremote = true\n",
     )
     .unwrap();
 

@@ -169,8 +169,8 @@ impl HomeView {
             pending_hooks_install_data: None,
             volume_ignores_glob_dialog: None,
             pending_volume_ignores_glob_data: None,
-            intro_dialog: None,
-            pending_intro_theme: None,
+            welcome_dialog: None,
+            browser_handoff: None,
             no_agents_dialog: None,
             changelog_dialog: None,
             info_dialog: None,
@@ -191,6 +191,7 @@ impl HomeView {
             sandbox_login_retiring: Vec::new(),
             sandbox_login_clock: Default::default(),
             sandbox_login_selection: None,
+            mcp_login_dialog: None,
             command_palette: None,
             serve_view: None,
             serve_jobs: super::super::dialogs::ServeJobs::default(),
@@ -200,7 +201,8 @@ impl HomeView {
             dashboard_launch: None,
             dashboard_stop: None,
             update_confirm_dialog: None,
-            telemetry_consent_dialog: None,
+            telemetry_ask: false,
+            telemetry_ask_targets: Vec::new(),
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
@@ -245,6 +247,7 @@ impl HomeView {
             pending_paste_for_structured_view: HashMap::new(),
             pending_attach_after_warning: None,
             refused_send: None,
+            send_drafts: HashMap::new(),
             pending_stop_session: None,
             pending_stop_auxiliary: None,
             pending_legacy_tool_preparation: None,
@@ -264,6 +267,8 @@ impl HomeView {
             search_matches: Vec::new(),
             search_match_index: 0,
             available_tools,
+            bundled_ready: false,
+            detection: crate::acp::quickstart::Detection::default(),
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
             show_shortcut_bar: resolved.session.show_shortcut_bar,
@@ -490,6 +495,7 @@ impl HomeView {
     /// Refresh read-only presentation metadata, retaining the last acknowledged canonical projection.
     pub fn reload(&mut self) {
         self.refresh_shortcut_bar_tip();
+        self.drop_telemetry_ask_if_answered();
         self.reload_storage_only();
     }
 
@@ -681,6 +687,17 @@ impl HomeView {
                 .is_some_and(|d| d.title() == RELOAD_FAILED_TITLE)
         {
             self.info_dialog = None;
+            // A refusal waiting under this dialog was never shown. Without a draft holding its
+            // text, such as for a trashed row, the refusal itself is shown.
+            if let Some((session_id, target, title, _, refusal)) = self.refused_send.take() {
+                if self.send_drafts.contains_key(&(session_id, target)) {
+                    self.flash_status(format!(
+                        "Your message to {title} wasn't sent; it's kept as a draft."
+                    ));
+                } else {
+                    self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", &refusal));
+                }
+            }
             true
         } else {
             false

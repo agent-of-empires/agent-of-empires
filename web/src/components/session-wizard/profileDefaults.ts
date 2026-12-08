@@ -18,6 +18,10 @@ export function profileDefaults(settings: Settings, preferredTool: string, curre
   const worktree = settings.worktree;
   const tool = preferredTool || (session?.default_tool as string) || "";
   const structuredView = settings.acp?.structured_view ?? "auto";
+  // Agents that open in Structured view whatever the profile-wide setting says.
+  const structuredViewAgents = Array.isArray(settings.acp?.structured_view_agents)
+    ? (settings.acp?.structured_view_agents as unknown[]).filter((v): v is string => typeof v === "string")
+    : [];
   // `acp_defaults` lives in the [acp] section, not [session] (moved by v019).
   const acp = (settings.acp?.acp_defaults as Obj)?.[tool || currentTool] as Obj;
   return {
@@ -33,6 +37,7 @@ export function profileDefaults(settings: Settings, preferredTool: string, curre
     agentModel: typeof acp?.model === "string" ? acp.model : "",
     agentEffort: typeof acp?.effort === "string" ? acp.effort : "",
     structuredViewOffered: structuredView !== "off",
-    useStructuredView: structuredView === "auto" || structuredView === "structured",
+    profileStructuredDefault: structuredView === "auto" || structuredView === "structured",
+    structuredViewAgents,
   };
 }

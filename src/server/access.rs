@@ -390,6 +390,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("PATCH", "/api/sessions/{id}/archive"),
     ("PATCH", "/api/sessions/{id}/access"),
     ("PATCH", "/api/sessions/{id}/diff-base"),
+    ("POST", "/api/sessions/{id}/diff-base"),
     ("PATCH", "/api/sessions/{id}/group"),
     ("PATCH", "/api/sessions/{id}/ignored"),
     ("POST", "/api/sessions/{id}/reclaim-ownership"),
@@ -415,6 +416,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/prompt"),
     ("POST", "/api/sessions/{id}/acp/prompt/diff-comments"),
     ("POST", "/api/sessions/{id}/acp/cancel"),
+    ("POST", "/api/sessions/{id}/acp/cancel/{if_turn_seq}"),
     ("POST", "/api/sessions/{id}/acp/subagents/{child_id}/cancel"),
     ("POST", "/api/sessions/{id}/acp/force_end_turn"),
     ("POST", "/api/sessions/{id}/acp/approvals/{nonce}"),
@@ -467,6 +469,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
 pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // The setup wizard never shows in CityHall mode.
     ("PATCH", "/api/setup"),
+    ("POST", "/api/acp/quickstart"),
     ("POST", "/api/sandbox/image-pull"),
     ("POST", "/api/sandbox/image-pull/cancel"),
     ("POST", "/api/sandbox/image-dismiss"),
@@ -511,12 +514,21 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PUT", "/mcp/plugins/{plugin}/{server}"),
     ("PATCH", "/mcp/plugins/{plugin}/{server}"),
     ("DELETE", "/mcp/plugins/{plugin}/{server}"),
+    ("POST", "/mcp/oauth/{key_id}"),
+    ("PUT", "/mcp/oauth/{key_id}"),
+    ("PATCH", "/mcp/oauth/{key_id}"),
+    ("DELETE", "/mcp/oauth/{key_id}"),
     ("POST", "/api/mcp/servers"),
     ("PUT", "/api/mcp/servers/{name}"),
     ("DELETE", "/api/mcp/servers/{name}"),
     ("POST", "/api/mcp/servers/{name}/drop"),
     ("POST", "/api/mcp/servers/{name}/keep"),
     ("POST", "/api/mcp/servers/{name}/resolve"),
+    ("PUT", "/api/mcp/toggles/{layer}"),
+    ("POST", "/api/mcp/auth/start"),
+    ("POST", "/api/mcp/auth/complete"),
+    ("DELETE", "/api/mcp/auth/{id}"),
+    ("DELETE", "/api/mcp/auth/attempts/{attempt_id}"),
     // Skills mutations.
     ("POST", "/api/skills"),
     ("POST", "/api/skills/sync"),
@@ -568,6 +580,22 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PUT", "/api/workspace-ordering"),
     ("PATCH", "/api/sidebar-view"),
 ];
+
+pub(crate) const CREDENTIAL_FREE_ROUTES: &[(&str, &str, &str)] = &[(
+    "GET",
+    "/api/mcp/auth/callback",
+    "an OAuth authorization server redirects the browser here; the single-use login state is the credential",
+)];
+
+pub(crate) fn credential_free_route(
+    method: &axum::http::Method,
+    path: &str,
+) -> Option<&'static str> {
+    CREDENTIAL_FREE_ROUTES
+        .iter()
+        .find(|(m, p, _)| method.as_str() == *m && path == *p)
+        .map(|(_, _, why)| *why)
+}
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -726,8 +754,8 @@ impl<'a> RouteAudit<'a> {
             syn::Expr::Path(path) => path.path.is_ident("state"),
             syn::Expr::Field(field) => Self::condition(&field.base),
             syn::Expr::Paren(paren) => Self::condition(&paren.expr),
-            // Only `is_some()` on a state field: the plugin route is served when a session
-            // secret exists.
+            // Only `is_some()` on a state field: the plugin and OAuth proxy routes are served
+            // when their secret exists.
             syn::Expr::MethodCall(call) => {
                 call.method == "is_some"
                     && call.args.is_empty()
@@ -989,18 +1017,18 @@ mod tests {
         };
         for text in [
             "state.core_only",
-            "state.web_config.mcp_enabled",
+            "state.mcp_config.enabled",
             "state.mcp_session_secret.is_some()",
-            "state.web_config.mcp_enabled || state.mcp_session_secret.is_some()",
+            "state.mcp_config.enabled || state.mcp_session_secret.is_some()",
         ] {
             assert!(accepted(text), "{text}");
         }
         for text in [
             "state.anything()",
-            "state.web_config.mcp_enabled()",
+            "state.mcp_config.enabled()",
             "state.mcp_session_secret.is_some(true)",
             "state.mcp_session_secret.unwrap()",
-            "state.core_only && state.web_config.mcp_enabled",
+            "state.core_only && state.mcp_config.enabled",
             "!state.core_only",
             "state.core_only || other",
             "other.is_some()",
@@ -1152,6 +1180,32 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| mutating_routes(&source)).is_err(),
                 "accepted unaudited router: {router}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_mcp_login_callback_answers_without_credentials() {
+        use axum::http::Method;
+        assert_eq!(
+            CREDENTIAL_FREE_ROUTES
+                .iter()
+                .map(|(method, path, _)| (*method, *path))
+                .collect::<Vec<_>>(),
+            vec![("GET", "/api/mcp/auth/callback")]
+        );
+        assert!(credential_free_route(&Method::GET, "/api/mcp/auth/callback").is_some());
+        for (method, path) in [
+            (Method::POST, "/api/mcp/auth/callback"),
+            (Method::HEAD, "/api/mcp/auth/callback"),
+            (Method::GET, "/api/mcp/auth/callback/"),
+            (Method::GET, "/api/mcp/auth/callbacks"),
+            (Method::GET, "/api/mcp/auth"),
+            (Method::GET, "/API/mcp/auth/callback"),
+        ] {
+            assert!(
+                credential_free_route(&method, path).is_none(),
+                "{method} {path}"
             );
         }
     }
@@ -2078,5 +2132,345 @@ mod tests {
                 "CSP is missing required directive fragment `{needle}`"
             );
         }
+    }
+
+    #[derive(PartialEq)]
+    enum Elevation {
+        Elevated,
+        NotElevated,
+        Unexercised(&'static str),
+    }
+
+    const MCP_PROTOCOL: &str =
+        "MCP protocol service with its own auth, mounted only when MCP is enabled";
+    const MCP_OAUTH_PROXY: &str =
+        "MCP login proxy, opened only by a session's derived OAuth proxy credential";
+
+    /// Every mutating route and whether an authenticated, unelevated browser session is
+    /// refused with `elevation_required`. Gates: `requires_elevation` (profiles, passkeys,
+    /// device sessions), `ElevatedMutationGuard` (MCP, skills, CityHall apply),
+    /// `plugins::mutation_gate` (plugin lifecycle, sandbox login) and handler-side
+    /// `handler_elevated`. Mixed routes are `Elevated` with a body that trips the gate:
+    /// `PATCH /api/settings` (machine-wide leaves only), `POST /api/projects` and
+    /// `PATCH /api/projects/{name}` (plugin settings only) and
+    /// `PATCH /api/profiles/{name}/settings` (elevation-only leaves such as `worktree.enabled`).
+    /// `DELETE /api/projects/{name}` elevates only for stored plugin settings, so an empty
+    /// request is `NotElevated`.
+    const ELEVATION_ROUTES: &[(&str, &str, Elevation, &str)] = &[
+        ("POST", "/api/acp/quickstart", Elevation::NotElevated, "{}"),
+        ("POST", "/api/app-state/dismiss-update", Elevation::NotElevated, "{}"),
+        ("POST", "/api/app-state/tip-seen", Elevation::NotElevated, "{}"),
+        ("POST", "/api/app-state/volume-ignores-globs-acknowledged", Elevation::NotElevated, "{}"),
+        ("POST", "/api/app-state/web-tour-seen", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/app-state/web-ui-state", Elevation::NotElevated, "{}"),
+        ("POST", "/api/cityhall/apply", Elevation::Elevated, "{}"),
+        ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
+        ("POST", "/api/git/clone", Elevation::NotElevated, "{}"),
+        ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("PATCH", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("PATCH", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("POST", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("POST", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("PUT", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("PUT", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("DELETE", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("PATCH", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("POST", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("PUT", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("DELETE", "/api/groups", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/groups", Elevation::NotElevated, "{}"),
+        ("POST", "/api/groups", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/groups/collapse", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/log-level", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/elevate", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/logout-all", Elevation::Elevated, "{}"),
+        ("POST", "/api/login/passkey/finish", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/passkey/start", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/login/sessions/{id}", Elevation::Elevated, "{}"),
+        ("POST", "/api/logout", Elevation::Unexercised("revokes the session under test"), "{}"),
+        ("DELETE", "/api/mcp/auth/attempts/{attempt_id}", Elevation::Elevated, "{}"),
+        ("POST", "/api/mcp/auth/complete", Elevation::Elevated, "{}"),
+        ("POST", "/api/mcp/auth/start", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/mcp/auth/{id}", Elevation::Elevated, "{}"),
+        ("POST", "/api/mcp/servers", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/mcp/servers/{name}", Elevation::Elevated, "{}"),
+        ("PUT", "/api/mcp/servers/{name}", Elevation::Elevated, "{}"),
+        ("POST", "/api/mcp/servers/{name}/drop", Elevation::NotElevated, "{}"),
+        ("POST", "/api/mcp/servers/{name}/keep", Elevation::NotElevated, "{}"),
+        ("POST", "/api/mcp/servers/{name}/resolve", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/mcp/toggles/{layer}", Elevation::Elevated, "{}"),
+        ("POST", "/api/passkeys/register/finish", Elevation::Elevated, "{}"),
+        ("POST", "/api/passkeys/register/start", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/passkeys/{id}", Elevation::Elevated, "{}"),
+        ("POST", "/api/plugins/commands/{fqid}/invoke", Elevation::NotElevated, "{}"),
+        ("POST", "/api/plugins/install", Elevation::Elevated, "{\"source\":\"s\",\"expected_fingerprint\":\"f\"}"),
+        ("POST", "/api/plugins/install/preview", Elevation::NotElevated, "{}"),
+        ("POST", "/api/plugins/{id}/action", Elevation::NotElevated, "{}"),
+        ("POST", "/api/plugins/{id}/enabled", Elevation::Elevated, "{\"enabled\":true}"),
+        ("POST", "/api/plugins/{id}/pages/{page_id}/ticket", Elevation::NotElevated, "{}"),
+        ("POST", "/api/plugins/{id}/provider-calls/{name}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/plugins/{id}/settings/options/resolve", Elevation::NotElevated, "{}"),
+        ("POST", "/api/plugins/{id}/uninstall", Elevation::Elevated, "{}"),
+        ("POST", "/api/plugins/{id}/update/apply", Elevation::Elevated, "{}"),
+        ("POST", "/api/plugins/{id}/update/dismiss", Elevation::Elevated, "{\"fingerprint\":\"f\"}"),
+        ("POST", "/api/plugins/{id}/worker/restart", Elevation::Elevated, "{}"),
+        ("POST", "/api/presence", Elevation::NotElevated, "{}"),
+        ("POST", "/api/profiles", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/profiles/{name}", Elevation::Elevated, "{}"),
+        ("PUT", "/api/profiles/{name}/acp-defaults/{agent}/model", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/profiles/{name}/rename", Elevation::Elevated, "{}"),
+        ("PATCH", "/api/profiles/{name}/settings", Elevation::Elevated, "{\"worktree\":{\"enabled\":true}}"),
+        ("POST", "/api/projects", Elevation::Elevated, "{\"profile\":\"default\",\"scope\":\"global\",\"path\":\"/\",\"overrides\":{\"plugin_settings\":{\"a.b\":{\"c\":1}}}}"),
+        ("DELETE", "/api/projects/{name}", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/projects/{name}", Elevation::Elevated, "{\"overrides\":{\"plugin_settings\":{\"a.b\":{\"c\":1}}}}"),
+        ("POST", "/api/push/subscribe", Elevation::NotElevated, "{}"),
+        ("POST", "/api/push/test", Elevation::NotElevated, "{}"),
+        ("POST", "/api/push/unsubscribe", Elevation::NotElevated, "{}"),
+        ("POST", "/api/reorder", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sandbox/image-dismiss", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sandbox/image-pull", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sandbox/image-pull/cancel", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
+        ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),
+        ("POST", "/api/sandbox/login/{login_id}/code", Elevation::Elevated, "{\"code\":\"c\"}"),
+        ("POST", "/api/sessions", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/creation-trust", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/empty-trash", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/access", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}/acp", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/approvals/{nonce}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/cancel", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/cancel/{if_turn_seq}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/config-option", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/disable", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/enable", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/force_end_turn", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/install-agent", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/mode", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/prompt", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/prompt/diff-comments", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/restart", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/spawn", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/subagents/{child_id}/cancel", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/switch-agent", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/switch-provider", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/archive", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/auxiliary/stop", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/container-terminal", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/creation/cancel", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/diff-base", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/diff-base", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/ensure", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/sessions/{id}/file", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/ignored", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/notifications", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/paste-image", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/pin", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/projects", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/purge/abandon", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/reclaim-ownership", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/recreate-container", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/restart", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/restore", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/send", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/smart-rename", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/snooze", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/start", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/summarize", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/tools/ensure", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/trash", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/unread", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/worktree-name", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/settings", Elevation::Elevated, "{\"session\":{\"sidebar_position\":\"right\"}}"),
+        ("PATCH", "/api/setup", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sidebar-view", Elevation::NotElevated, "{}"),
+        ("POST", "/api/skills", Elevation::Elevated, "{}"),
+        ("POST", "/api/skills/sync", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/skills/{directory}", Elevation::Elevated, "{}"),
+        ("PUT", "/api/skills/{directory}", Elevation::Elevated, "{}"),
+        ("POST", "/api/skills/{source}/{directory}/adopt", Elevation::Elevated, "{}"),
+        ("PUT", "/api/suggestions/auto-start", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/checks/run", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/dismiss", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/fix", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/suggestions/mappings", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/suggestions/mappings", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/suggestions/prefs", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/prepare", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/suggestions/presets", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/suggestions/presets", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/push", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/refresh", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/suggestions/sources", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/start", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/start-batch", Elevation::NotElevated, "{}"),
+        ("POST", "/api/suggestions/undismiss", Elevation::NotElevated, "{}"),
+        ("POST", "/api/telemetry/consent", Elevation::NotElevated, "{}"),
+        ("POST", "/api/telemetry/feature-use", Elevation::NotElevated, "{}"),
+        ("POST", "/api/telemetry/reset-id", Elevation::NotElevated, "{}"),
+        ("POST", "/api/telemetry/seen", Elevation::NotElevated, "{}"),
+        ("POST", "/api/telemetry/structured-interaction", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/theme", Elevation::NotElevated, "{}"),
+        ("POST", "/api/tips/show", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/workspace-ordering", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/workspaces", Elevation::NotElevated, "{}"),
+    ];
+
+    #[test]
+    fn every_mutating_route_has_an_elevation_classification() {
+        let routed = router_mutating_routes();
+        let classified: std::collections::BTreeSet<(String, String)> = ELEVATION_ROUTES
+            .iter()
+            .map(|(m, p, ..)| ((*m).to_string(), (*p).to_string()))
+            .collect();
+        assert_eq!(
+            classified.len(),
+            ELEVATION_ROUTES.len(),
+            "duplicate elevation classification"
+        );
+        let mut failures = Vec::new();
+        for route in routed.difference(&classified) {
+            failures.push(format!(
+                "{} {} is a mutating route missing from ELEVATION_ROUTES; read its handler and \
+                 classify it.",
+                route.0, route.1
+            ));
+        }
+        for entry in classified.difference(&routed) {
+            failures.push(format!(
+                "{} {} is in ELEVATION_ROUTES but no router route matches it; remove the stale row.",
+                entry.0, entry.1
+            ));
+        }
+        assert!(
+            failures.is_empty(),
+            "elevation classification is not exhaustive:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn elevation_classification_holds_for_an_unelevated_session() {
+        use axum::http::Request;
+        use base64::Engine;
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let login_manager =
+            std::sync::Arc::new(crate::server::login::LoginManager::new(Some("test")));
+        let binding = [0x42; 32];
+        let session = login_manager
+            .create_session(&binding, "127.0.0.1", "elevation-table")
+            .await;
+        assert!(!login_manager.is_elevated(&session).await);
+        let binding_header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(binding);
+        let state = test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            vec!["http://localhost:8080".into()],
+            None,
+            |state| state.login_manager = login_manager.clone(),
+        );
+        let app = test_support::build_router_for_test(state);
+
+        let mut failures = Vec::new();
+        for (method, path, class, body) in ELEVATION_ROUTES {
+            if let Elevation::Unexercised(_) = class {
+                continue;
+            }
+            let uri = path
+                .replace("{login_id}", "0123456789abcdef")
+                .split('/')
+                .map(|segment| {
+                    if segment.starts_with('{') {
+                        "missing"
+                    } else {
+                        segment
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+                + if *path == "/api/projects/{name}" {
+                    // Project writes need an explicit scope before the elevation check.
+                    "?scope=global&profile=default"
+                } else {
+                    ""
+                };
+            let mut request = Request::builder()
+                .method(*method)
+                .uri(&uri)
+                .header("host", "localhost")
+                .header("origin", "http://localhost:8080")
+                .header("content-type", "application/json")
+                .header("cookie", format!("aoe_session={session}"))
+                .header("x-aoe-device-binding", &binding_header)
+                .body(axum::body::Body::from(*body))
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::Tcp(([127, 0, 0, 1], 12345).into()),
+            ));
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                app.clone().oneshot(request),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{method} {path} did not answer"))
+            .unwrap();
+            let header_refused = response.status() == axum::http::StatusCode::FORBIDDEN
+                && response.headers().get(crate::daemon::ERROR_CODE_HEADER)
+                    == Some(&axum::http::HeaderValue::from_static("elevation_required"));
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let refused_in_body = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|json| json["error"] == "elevation_required");
+            match class {
+                Elevation::Elevated => {
+                    // The settings PATCHes answer through `reject_response`, which sets no
+                    // `AoE-Error-Code` header, so only their body carries the code.
+                    let header_expected = !(*method == "PATCH"
+                        && matches!(*path, "/api/settings" | "/api/profiles/{name}/settings"));
+                    if status != axum::http::StatusCode::FORBIDDEN
+                        || !refused_in_body
+                        || header_refused != header_expected
+                    {
+                        failures.push(format!(
+                            "{method} {path} answered {status}, not elevation_required: {}",
+                            String::from_utf8_lossy(&bytes)
+                        ));
+                    }
+                }
+                _ => {
+                    if header_refused || refused_in_body {
+                        failures.push(format!(
+                            "{method} {path} demands elevation but is classified NotElevated"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "elevation table disagrees with the router:\n{}",
+            failures.join("\n")
+        );
     }
 }

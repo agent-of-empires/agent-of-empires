@@ -10,6 +10,8 @@ aoe
 
 `aoe` starts or reuses the local Daemon, which keeps running when you quit; `aoe serve --stop` stops it. If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, or a Daemon left over from an upgrade shows as **Outdated**, the TUI says why and `r` retries. Startup and recovery are covered in [Starting the server](guides/web-dashboard.md#starting-the-server).
 
+The first `aoe` opens a welcome screen that asks one thing: whether to work here or in the browser. Here, the new-session form opens next. The browser starts the dashboard and continues in its [setup](guides/web/dashboard.md#first-run-onboarding). Answering or skipping on either surface ends first run on both.
+
 | Key | Action |
 |-----|--------|
 | `n` | New session |
@@ -28,7 +30,7 @@ aoe
 | `q` | Quit |
 | `Ctrl+b d` | Detach from the tmux session |
 
-These are the welcome wizard's defaults. Choosing tmux there, or skipping that page, swaps `Enter` and `Tab`.
+These are the defaults. Setting **Open a Session with** to Tmux in Settings swaps `Enter` and `Tab`.
 
 ## Your first session
 
@@ -65,7 +67,7 @@ aoe serve                  # localhost only
 aoe serve --remote         # reachable from your phone over HTTPS
 ```
 
-Open the printed URL for the same sessions, live terminals and controls. See the [web dashboard guide](guides/web-dashboard.md).
+`aoe serve` opens the dashboard in your browser, with the same sessions, live terminals and controls; with `--remote`, open the printed URL on your other device. See the [web dashboard guide](guides/web-dashboard.md).
 
 ## Next steps
 

@@ -89,3 +89,40 @@ impl Lockfile {
         self.plugins.remove(id).is_some()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLUGIN: &str = r#"
+[plugins."acme.demo"]
+source = "github:acme/demo"
+version = "1.2.3"
+manifest_hash = "sha256:abc"
+trust = "community"
+"#;
+
+    fn load_text(text: &str) -> Result<Lockfile> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        std::fs::write(Lockfile::path()?, text)?;
+        Lockfile::load()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn lock_versions_parse_and_future_versions_ask_for_an_upgrade() {
+        let v1 = load_text(&format!("lock_version = 1\n{PLUGIN}")).unwrap();
+        assert_eq!(v1.lock_version, 1);
+        assert_eq!(v1.get("acme.demo").unwrap().tree_hash, "");
+
+        let v2 = load_text(&format!("lock_version = 2\n{PLUGIN}")).unwrap();
+        assert_eq!(v2.get("acme.demo").unwrap().tree_hash, "");
+
+        let with_tree = format!("lock_version = 2\n{PLUGIN}tree_hash = \"sha256:def\"\n");
+        let v2 = load_text(&with_tree).unwrap();
+        assert_eq!(v2.get("acme.demo").unwrap().tree_hash, "sha256:def");
+
+        let err = load_text(&format!("lock_version = 3\n{PLUGIN}")).unwrap_err();
+        assert!(err.to_string().contains("upgrade aoe"), "got: {err}");
+    }
+}

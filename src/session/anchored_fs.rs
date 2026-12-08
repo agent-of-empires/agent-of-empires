@@ -444,6 +444,11 @@ impl AnchoredDir {
         Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
     }
 
+    pub(crate) fn directory_identity(&self) -> Result<crate::session::DirectoryIdentity> {
+        let (dev, ino) = self.identity()?;
+        Ok(crate::session::DirectoryIdentity { dev, ino })
+    }
+
     pub(crate) fn open_lock(&self, name: &std::ffi::OsStr) -> Result<(File, PathBuf)> {
         if Path::new(name).file_name() != Some(name) {
             bail!("lock file needs a single leaf");

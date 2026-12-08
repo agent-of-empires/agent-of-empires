@@ -10,7 +10,7 @@ Both surfaces consume the same `aoe serve` daemon over the same HTTP and WebSock
 
 - Structured sessions show a `[structured]` badge in the TUI session list, and Enter opens the native view. `session.show_structured_badge = false` hides the badge and returns its width to the title and plugin row badges. The local TUI starts a same-host Daemon without a web listener at launch or on an explicit reconnect, unless `--no-autostart` or `AOE_NO_AUTOSTART=1` is set, and does not open without one. It reuses an existing daemon and never opens TCP. An explicit `AOE_DAEMON_URL` selects the remote daemon instead.
 - Terminal sessions work in both surfaces: the TUI attaches to the pane and the dashboard streams it (see [Terminal view](../guides/web/terminal.md)).
-- Switching views keeps the worktree, files, and commits. Claude can resume its native transcript in terminal view only when AoE can bind the ACP ID to a shared native store. An explicit [native-store assertion](../guides/session-resume.md#pinning-or-resetting-a-conversation) can name another store. An ACP ID alone is not store provenance: an unresolved or unshared store is refused before worker teardown. Switching back can reload the Claude transcript. Other agents start fresh under the new view.
+- Switching views keeps the worktree, files, and commits. Claude can resume its native transcript in terminal view only when AoE can bind the ACP ID to a shared native store. An explicit [native-store assertion](../guides/session-resume.md#pinning-or-resetting-a-conversation) can name another store. An ACP ID alone is not store provenance: an unresolved or unshared store is refused before worker teardown. A switch that explicitly chooses `conversation: fresh` starts a new conversation instead. Switching back can reload the Claude transcript. Other agents start fresh under the new view, except that a sandboxed session with a stopped container cannot switch to Terminal view (409 `sandboxed`): start the container first, then switch.
 - A healthy structured session shows Idle or Active in the session list, observed through the ACP event stream rather than tmux pane probing.
 - The local TUI and local `aoe acp` commands use the same-host daemon's owner-verified Unix socket, not TCP loopback. Kernel peer identity authorizes them without a bearer token or passphrase exchange, including with `--behind-proxy`. TCP loopback grants no local-owner exemption; see [dashboard authentication](../guides/web-dashboard.md#authentication). For explicitly configured TCP or remote endpoints, see [Cross-machine attach](../structured-view.md#cross-machine-attach).
 - Same-UID processes are trusted. Namespace, tmux, and protocol checks reject accidental mismatches, not a malicious process running as that user; see the [native transport trust model](../api.md#authentication).
@@ -101,7 +101,7 @@ The composer keeps messages the session cannot accept yet:
 
 The daemon owns the queue, so any client reads the same entries and they survive a page reload, a reconnect, and leaving the view. Queued attachment bytes become eligible for periodic cleanup 24 hours after queueing; a drain batch is dropped unsent only when it has neither text nor remaining attachments, otherwise it is sent without the cleaned-up ones.
 
-Click a queued row to edit it inline, or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
+Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓ to save), or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
 
 ## Stopping a turn
 
@@ -113,10 +113,10 @@ Force stop restarts the worker and kills the whole command tree. The agent resum
 
 Two kinds of runs fold into collapsible cards:
 
-- **Silent tool work**: three or more consecutive tool calls with no agent text between them collapse into an "actions" card of at most ten; a longer run splits into several cards.
-- **Consecutive TodoWrite updates**: three or more back-to-back todo updates fold into one card titled "updated N times", showing the latest list while collapsed.
+- **Silent tool work**: consecutive tool calls and thinking with no agent text between them collapse into one "actions" card, however long the stretch. It needs at least two calls and three items counting thoughts. The Thinking blocks stay inside the expanded card, in the order they happened.
+- **Consecutive TodoWrite updates**: three or more back-to-back todo updates fold into one card titled "updated N times", showing the latest list while collapsed. A thought between updates ends the fold, so it stays where it happened.
 
-Folding only fires on an unbroken run of the same shape, and the threshold is three, so a status update between two real actions stays inline as its own card.
+A todo update among real actions, or a sub-agent card, stays its own card and splits the stretch; the actions on each side fold on their own.
 
 In the dashboard, **Jump to latest** immediately moves to the newest output and keeps following through folds and streaming updates. Scroll away to read earlier content without being pulled back by streaming text; reopening the page keeps that reading position. Folding preserves an opened tool card's position; focus the transcript to scroll with the keyboard.
 

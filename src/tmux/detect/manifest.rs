@@ -125,7 +125,17 @@ struct RawManifest {
     /// The agent's input box geometry, for `Region::AboveInputBox` and `Region::PromptBoxBody`.
     #[serde(default)]
     input_box: Option<RawInputBox>,
+    /// The agent's mode line under its input box, for [`Manifest::mode_label`].
+    #[serde(default)]
+    mode: Option<RawMode>,
     rules: Vec<RawRule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMode {
+    /// Matched against each trimmed row below the input box; its `label` group is the mode.
+    line: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +200,7 @@ pub(super) struct Manifest {
     pub(super) rules: Vec<Rule>,
     pub(super) input_line: Option<regex::Regex>,
     pub(super) input_box: Option<InputBox>,
+    mode: Option<regex::Regex>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -522,12 +533,42 @@ impl Rule {
 }
 
 impl Manifest {
+    /// Whether a rule other than a hook or the title can report idle from the screen.
+    pub(super) fn screen_can_read_idle(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.state == Some(Status::Idle)
+                && !rule.skip_state_update
+                && !rule.is_hook
+                && !matches!(rule.region, Region::OscTitle)
+        })
+    }
+
     /// Ages at which a hook rule stops matching (`age < max`).
     pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
         self.rules
             .iter()
             .filter(|rule| rule.is_hook)
             .filter_map(|rule| rule.max_age)
+    }
+
+    /// The agent's mode, read below the live input box's closing rule. The box is the last line
+    /// matching its prompt, so a mode line in the scrollback is not read, and the rule bounds a
+    /// multiline draft, so a draft line is not read either. The rule starts at column 0, where
+    /// typed rows are indented.
+    pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
+        let mode = self.mode.as_ref()?;
+        let prompt = &self.input_box.as_ref()?.prompt;
+        let lines: Vec<&str> = screen.lines().collect();
+        let box_row = lines.iter().rposition(|line| prompt.is_match(line))?;
+        let rule_row = box_row
+            + 1
+            + lines[box_row + 1..]
+                .iter()
+                .position(|line| super::region::line_is_horizontal_rule(line.trim_end()))?;
+        lines[rule_row + 1..].iter().find_map(|line| {
+            let label = mode.captures(line.trim())?.name("label")?.as_str().trim();
+            (!label.is_empty()).then_some(label)
+        })
     }
 
     pub(super) fn parse(source: &str, evidence_names: &[&str]) -> anyhow::Result<Self> {
@@ -633,6 +674,23 @@ impl Manifest {
                 })
             })
             .transpose()?;
+        let mode = raw
+            .mode
+            .map(|mode| {
+                let re = regex::Regex::new(&mode.line).map_err(|e| {
+                    anyhow::anyhow!("mode line {:?} is not a valid regex: {e}", mode.line)
+                })?;
+                if !re.capture_names().any(|name| name == Some("label")) {
+                    anyhow::bail!("mode line {:?} has no `label` group", mode.line);
+                }
+                if input_box.is_none() {
+                    anyhow::bail!(
+                        "[mode] reads below the input box, but the manifest has no [input_box]"
+                    );
+                }
+                Ok(re)
+            })
+            .transpose()?;
         if input_box.is_none() {
             if let Some(rule) = rules.iter().find(|rule| rule.uses_input_box()) {
                 anyhow::bail!(
@@ -648,6 +706,7 @@ impl Manifest {
             rules,
             input_line,
             input_box,
+            mode,
         })
     }
 
@@ -853,6 +912,113 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
         ] {
             let got = input_box.chrome.iter().any(|re| re.is_match(line));
             assert_eq!(got, expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn claude_mode_is_read_from_the_footer_under_the_live_box() {
+        let manifest =
+            Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
+        let rule = "─".repeat(40);
+        let live = |footer: &str| format!("● done\n{rule}\n❯ \n{rule}\n  {footer}");
+        for (footer, expected) in [
+            (
+                "⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+                Some("auto mode on"),
+            ),
+            (
+                "⏵⏵ bypass permissions on · PR #444 · 1 monitor",
+                Some("bypass permissions on"),
+            ),
+            (
+                "⏵⏵ accept edits on (shift+tab to cycle)",
+                Some("accept edits on"),
+            ),
+            ("⏸ plan mode on", Some("plan mode on")),
+            (
+                "⏸ manual mode on · ? for shortcuts · ← for agents",
+                Some("manual mode on"),
+            ),
+            ("⏸ shift+tab to cycle", None),
+            ("? for shortcuts", None),
+        ] {
+            assert_eq!(manifest.mode_label(&live(footer)), expected, "{footer:?}");
+        }
+        // An earlier box's footer, scrolled up above the live box, is not the live mode.
+        let scrollback_only =
+            format!("❯ old\n{rule}\n  ⏵⏵ auto mode on\n● later output\n{rule}\n❯ \n{rule}");
+        assert_eq!(manifest.mode_label(&scrollback_only), None);
+        // Draft rows shaped like a rule and a footer sit inside the box, above its closing rule,
+        // which starts at column 0 where typed rows are indented.
+        let draft = format!(
+            "{rule}\n❯ Explain this footer:\n  ───────\n  ⏵⏵ bypass permissions on\n{rule}\n  ⏸ manual mode on"
+        );
+        assert_eq!(manifest.mode_label(&draft), Some("manual mode on"));
+        assert_eq!(
+            manifest.mode_label(&format!("{rule}\n❯ \n  ⏵⏵ auto mode on")),
+            None,
+            "no closing rule under the box"
+        );
+        assert_eq!(
+            manifest.mode_label("  ⏵⏵ auto mode on"),
+            None,
+            "no input box on screen"
+        );
+    }
+
+    #[test]
+    fn claude_mode_is_read_from_captured_panes() {
+        let manifest =
+            Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/input-line");
+        let manual = Some("manual mode on");
+        let bypass = Some("bypass permissions on");
+        for (fixture, want) in [
+            ("empty-0s", manual),
+            ("empty-repo-6", manual),
+            ("empty-after-clear", manual),
+            ("light-empty", manual),
+            ("draft-single", manual),
+            ("light-draft-single", manual),
+            ("draft-cursor-mid", manual),
+            ("draft-multi", manual),
+            ("draft-blank-first", manual),
+            ("draft-ends-bare-prompt", manual),
+            ("draft-rule-line", manual),
+            ("draft-wrapped", manual),
+            ("draft-cursor-start", bypass),
+            ("draft-cursor-start-2131", bypass),
+            ("ghost-postturn", bypass),
+            ("ghost-placeholder", bypass),
+            ("ghost-postturn-one-char", bypass),
+            ("ghost-placeholder-one-char", bypass),
+            // The exit hint takes the footer's row.
+            ("ghost-after-ctrl-c", None),
+        ] {
+            let capture = std::fs::read_to_string(format!("{fixtures}/claude-{fixture}.ans"))
+                .unwrap_or_else(|e| panic!("{fixture}: {e}"));
+            let screen = crate::tmux::utils::strip_ansi(&capture);
+            assert_eq!(manifest.mode_label(&screen), want, "{fixture}");
+        }
+    }
+
+    #[test]
+    fn a_mode_line_needs_a_valid_regex_a_label_group_and_an_input_box() {
+        let with = |mode: &str, input_box: bool| {
+            let input_box = if input_box {
+                "[input_box]\nprompt = '>'\n"
+            } else {
+                ""
+            };
+            format!("id = \"t\"\nrules = []\n{input_box}[mode]\nline = '{mode}'\n")
+        };
+        assert!(Manifest::parse(&with("(?P<label>on)", true), &[]).is_ok());
+        for (source, why) in [
+            (with("(?P<label>on", true), "invalid regex"),
+            (with("(on)", true), "no label group"),
+            (with("(?P<label>on)", false), "no input box"),
+        ] {
+            assert!(Manifest::parse(&source, &[]).is_err(), "{why}");
         }
     }
 }

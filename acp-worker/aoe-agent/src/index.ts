@@ -17,16 +17,13 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { Readable, Writable } from "node:stream";
 import { streamText, tool, stepCountIs, type ModelMessage } from "ai";
-import { anthropic } from "@ai-sdk/anthropic";
-import { openai } from "@ai-sdk/openai";
-import { google } from "@ai-sdk/google";
 import { z } from "zod";
 import { appendTurn, createTranscript, loadTranscript } from "./transcript.ts";
 import { toolCallMeta } from "./aoeMeta.ts";
 import { classifyKind } from "./toolKind.ts";
 import { createAgentStream } from "./transport.ts";
-
-const DEFAULT_MODEL = "claude-opus-4-7";
+import { DEFAULT_MODEL, pickModel } from "./model.ts";
+import { shellInvocation } from "./shell.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -218,19 +215,24 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
     }),
     Bash: tool({
       description:
-        "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported.",
+        "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported. Do not background work with `&`, which holds the output and stalls the call until the process exits.",
       inputSchema: z.object({
-        command: z.string().describe("Shell command to run."),
+        command: z
+          .string()
+          .describe(
+            "Shell line to run under `/bin/sh -c`, so pipes, `&&` and globs work. When `args` is present, this is instead the path of the program to run.",
+          ),
         args: z
           .array(z.string())
           .optional()
-          .describe("Arguments passed to the command."),
+          .describe(
+            "Arguments for the program in `command`, each passed as one word. Any `args`, even an empty array, runs `command` as a program path; omit `args` to run `command` as a shell line.",
+          ),
       }),
       execute: async ({ command, args }) => {
         const { terminalId } = await client.request("terminal/create", {
           sessionId,
-          command,
-          args: args ?? [],
+          ...shellInvocation(command, args),
         });
         try {
           const exit = await client.request("terminal/wait_for_exit", {
@@ -260,25 +262,6 @@ function serialiseToolOutput(output: unknown): Record<string, unknown> {
     return output as Record<string, unknown>;
   }
   return { value: output };
-}
-
-/**
- * Map an `AOE_AGENT_MODEL` id onto a provider by bare prefix or an explicit
- * `provider:` prefix. Anything else hits the Anthropic fallback, so
- * local-model ids are not a valid configuration until an openai-compatible
- * branch exists.
- */
-function pickModel(modelId: string) {
-  const providers = [
-    { bare: "claude-", tag: "anthropic:", make: anthropic },
-    { bare: "gpt-", tag: "openai:", make: openai },
-    { bare: "gemini-", tag: "google:", make: google },
-  ];
-  for (const { bare, tag, make } of providers) {
-    if (modelId.startsWith(tag)) return make(modelId.slice(tag.length));
-    if (modelId.startsWith(bare)) return make(modelId);
-  }
-  return anthropic(modelId);
 }
 
 function startSession(sessionId: string, messages: ModelMessage[]): void {

@@ -108,14 +108,17 @@ export function CheckboxRow({
   description,
   checked,
   onChange,
+  anchor,
 }: {
   title: string;
   description: string;
   checked: boolean;
   onChange: (v: boolean) => void;
+  /** Marks the row for a settings-search jump. */
+  anchor?: string;
 }) {
   return (
-    <div>
+    <div data-settings-anchor={anchor}>
       <label className="flex items-center justify-between gap-3 cursor-pointer">
         <div>
           <div className="text-[15px] md:text-sm text-text-primary">{title}</div>

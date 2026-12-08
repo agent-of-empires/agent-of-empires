@@ -350,8 +350,8 @@ impl DaemonControlClient {
         Ok(rx)
     }
 
-    pub(super) async fn cancel(&self) {
-        let _ = self.send(ControlBody::Cancel).await;
+    pub(super) async fn cancel(&self) -> Result<(), AcpError> {
+        self.send(ControlBody::Cancel).await
     }
 
     pub(super) async fn cancel_session(&self, session_id: String) -> bool {
@@ -1169,7 +1169,7 @@ mod tests {
             .await;
         assert!(duplicate.is_err());
         // Cancel arriving next proves the duplicate sent no Prompt frame.
-        peer.client.cancel().await;
+        peer.client.cancel().await.unwrap();
         assert!(matches!(
             control_protocol::read_frame(&mut peer.peer).await.unwrap(),
             Some(ControlBody::Cancel)
@@ -1230,6 +1230,14 @@ mod tests {
         peer.assert_local_terminal_ownership();
     }
 
+    #[tokio::test]
+    async fn cancel_reports_a_failed_runner_write() {
+        let mut peer = PromptControlPeer::new().await;
+        peer.client.cancel().await.unwrap();
+        peer.peer = UnixStream::pair().unwrap().0;
+        assert!(peer.client.cancel().await.is_err());
+    }
+
     /// The sender is settled before the marker is relayed, so a failed relay
     /// drops it and aborts the waiter while the client still commands the runner.
     #[tokio::test]
@@ -1246,7 +1254,7 @@ mod tests {
             .is_err());
         // The waiter aborted, not the handle: the client still commands the
         // runner.
-        peer.client.cancel().await;
+        peer.client.cancel().await.unwrap();
         assert!(matches!(
             control_protocol::read_frame(&mut peer.peer).await.unwrap(),
             Some(ControlBody::Cancel)
@@ -1619,6 +1627,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1797,6 +1806,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -1889,6 +1899,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -2015,6 +2026,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
             .await
             .expect("producer-admitted backlog must attach");

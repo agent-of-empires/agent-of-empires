@@ -32,6 +32,7 @@ import {
   emptyAcpState,
   type ActivityRow,
   type BackgroundAgent,
+  type BackgroundTask,
   type SubagentRecord,
   type ToolCall,
   type ToolOutputBlock,
@@ -1178,6 +1179,14 @@ describe("WorkflowToolCard", () => {
   const script = "export const meta = { name: 'drafts' }\nawait agent('x')";
   const tool = makeToolCall({ id: "toolu_wf", name: "Workflow", kind: "other", args_preview: args({ script }) });
   const launched = makeCompletion({ text: "Workflow launched in background. Task ID: wfx" });
+  const task = {
+    taskId: "wfx",
+    command: "issue-drafts",
+    status: "running",
+    exitCode: null,
+    startedAt: null,
+    endedAt: null,
+  } as const;
   const member = (agentId: string, phase: string, status: BackgroundAgent["status"]): BackgroundAgent => ({
     agentId,
     toolCallId: "toolu_wf",
@@ -1201,7 +1210,7 @@ describe("WorkflowToolCard", () => {
     const value = {
       agents: [member("d1", "Draft", "completed"), member("v1", "Verify", "running")],
       workflowRuns: { toolu_wf: { taskId: "wfx", name: "issue-drafts", summary: "Draft five issues" } },
-      backgroundTasks: ["wfx"],
+      backgroundTasks: [task],
       openPane,
     };
     const { container, getByText } = render(
@@ -1228,15 +1237,15 @@ describe("WorkflowToolCard", () => {
   });
 
   it.each([
-    ["before its first agent", [], ["wfx"], false, true],
-    ["between phases", [member("d1", "Draft", "completed")], ["wfx"], false, true],
-    ["once its task ends", [member("d1", "Draft", "completed")], [], false, false],
-    ["after it finished, while a later task reuses its id", [], ["wfx"], true, false],
+    ["before its first agent", [], [task], false, true],
+    ["between phases", [member("d1", "Draft", "completed")], [task], false, true],
+    ["once its task ends", [member("d1", "Draft", "completed")], [{ ...task, status: "completed" }], false, false],
+    ["after it finished, while a later task reuses its id", [], [task], true, false],
   ] as const)("follows the run's task %s", (_label, agents, backgroundTasks, finished, running) => {
     const value = {
       agents: [...agents],
       workflowRuns: { toolu_wf: { taskId: "wfx", name: "issue-drafts", summary: null, finished } },
-      backgroundTasks: [...backgroundTasks],
+      backgroundTasks: [...backgroundTasks] as BackgroundTask[],
     };
     const { container } = render(
       wrap(
@@ -1385,6 +1394,44 @@ describe("HighlightedBlock stale-content transitions (#3974)", () => {
       expect(container.textContent).toContain("theme B");
     });
     expect(container.textContent).not.toContain("theme A");
+  });
+
+  it("keeps the second cached highlight while a third theme is pending", async () => {
+    const code = "fn main() {}";
+    const highlighted = (theme: string) => `<pre class="shiki" data-theme="${theme}">${code}</pre>`;
+    const cached = new Map([
+      ["dark-plus", highlighted("dark-plus")],
+      ["light-plus", highlighted("light-plus")],
+    ]);
+    vi.mocked(peekHighlight).mockImplementation((_code, { theme }) => cached.get(theme));
+
+    const { container, rerender } = render(readCard("/tmp/a.rs", code));
+    fireEvent.click(container.querySelector("button")!);
+    const renderedTheme = () => container.querySelector("pre.shiki")?.getAttribute("data-theme");
+    expect(renderedTheme()).toBe("dark-plus");
+
+    shikiThemeRef.current = { theme: "light-plus", appearance: "light" };
+    rerender(readCard("/tmp/a.rs", code));
+    expect(renderedTheme()).toBe("light-plus");
+
+    const pending = Promise.withResolvers<string | null>();
+    const started = Promise.withResolvers<void>();
+    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    shikiThemeRef.current = { theme: "github-dark", appearance: "dark" };
+    rerender(readCard("/tmp/a.rs", code));
+    await started.promise;
+    expect(highlightSnippet).toHaveBeenLastCalledWith(code, {
+      langHint: "rs",
+      theme: "github-dark",
+      appearance: "dark",
+    });
+    expect(renderedTheme()).toBe("light-plus");
+
+    pending.resolve(highlighted("github-dark"));
+    await waitFor(() => expect(renderedTheme()).toBe("github-dark"));
   });
 
   it("clears highlighted output when a reused read card's file becomes extensionless", async () => {

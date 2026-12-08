@@ -10,6 +10,19 @@ export const DEFAULT_SIDEBAR_VIEW: SidebarView = { group_by: "project", sort: "c
 export const GROUP_BY_LABEL: Record<SidebarGroupBy, string> = { project: "Repository", group: "Groups" };
 export const SORT_LABEL: Record<SidebarSort, string> = { custom: "Custom", newest: "Newest first", name: "Name" };
 
+const GROUPING_PHRASE: Record<SidebarGroupBy, string> = { project: "by repository", group: "grouped" };
+const SORT_PHRASE: Record<SidebarSort, string> = {
+  custom: "in custom order",
+  newest: "newest first",
+  name: "sorted by name",
+};
+
+/** The list options button's name and tooltip, saying the view it shows; a plugin sort replaces the shared one. */
+export function listOptionsLabel(groupBy: SidebarGroupBy, sort: SidebarSort, pluginSortLabel?: string): string {
+  const order = pluginSortLabel ? `sorted by ${pluginSortLabel}` : SORT_PHRASE[sort];
+  return `List options: ${GROUPING_PHRASE[groupBy]}, ${order}`;
+}
+
 /** The view as this browser's own patch leaves it: a grouping or sort pick is the web's, and a sort pick also
  *  clears the plugin sort marker, as the Daemon does. */
 export function applyViewPatch(view: SidebarView, patch: SidebarViewPatch): SidebarView {

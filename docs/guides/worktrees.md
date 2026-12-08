@@ -38,7 +38,7 @@ Disable `session.tie_workdir_to_name` in settings or configuration to relabel ru
 
 ## Editing the Workdir Name After Creation
 
-With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify; refusal changes nothing. The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
+With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or discarded a stopped sandbox. The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
 
 | Surface | How |
 |---------|-----|
@@ -47,9 +47,11 @@ With `session.tie_workdir_to_name` off, `git worktree move` changes only the fin
 | Web | Right-click the row and choose **More > Rename workdir** |
 | REST | `PATCH /api/sessions/{id}/worktree-name` with `{ "name": "<new-name>", "rename_branch": false }` |
 
+Use `--profile` to select the session's profile. If omitted, the CLI uses the Daemon's default profile. You can omit `<session>` only from a local AoE agent pane; remote Daemons require a session ID or title.
+
 ### When the Directory Moves Outside aoe
 
-AoE records a worktree's path and reconciles it against `git worktree list` by branch. The Daemon owns canonical session rows; the TUI displays its snapshots rather than writing the session store. CLI workdir edits can also reconcile paths. Exactly one matching live worktree permits repair; multiple matches leave the recorded path unchanged rather than guessing. A snapshot may briefly retain the old path.
+AoE records a worktree's path and reconciles it against `git worktree list` by branch. The Daemon owns canonical session rows and can find a moved checkout during a workdir edit. Exactly one matching live worktree permits repair; multiple matches leave the recorded path unchanged rather than guessing. A snapshot may briefly retain the old path.
 
 - aoe locks the worktrees it creates, so an out-of-band `git worktree move` needs `git worktree unlock <path>` first.
 - A plain `mv` is not recoverable on its own. It leaves git's record naming the old path, which is indistinguishable from a deleted checkout, so aoe reports the worktree as missing and changes nothing. Run `git worktree repair <new-path>` from the repo to bring git's record up to date, and aoe will then find it.

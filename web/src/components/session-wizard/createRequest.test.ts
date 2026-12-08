@@ -28,7 +28,9 @@ describe("buildCreateRequest pull_latest_image", () => {
       [sandbox, false, true, undefined],
     ];
     for (const [over, acpCapable, pull, want] of cases) {
-      const body = buildCreateRequest({ ...initialData, ...over }, acpCapable, { pullLatest: pull });
+      const body = buildCreateRequest({ ...initialData, ...over }, acpCapable, {
+        pullLatest: pull,
+      });
       expect(body.pull_latest_image, JSON.stringify({ over, acpCapable, pull })).toBe(want);
     }
   });
@@ -46,5 +48,95 @@ describe("buildCreateRequest issue_text", () => {
       const body = buildCreateRequest({ ...initialData, includeIssueText: on }, false, { issueText: text });
       expect(body.issue_text, JSON.stringify({ on, text })).toBe(want);
     }
+  });
+});
+
+describe("buildCreateRequest body", () => {
+  const worktreeSandbox: Partial<WizardData> = {
+    path: "/repo",
+    title: "T",
+    group: "g",
+    yoloMode: true,
+    useWorktree: true,
+    worktreeBranch: " feat/x ",
+    worktreeBranchDirty: true,
+    baseBranch: " main ",
+    sandboxEnabled: true,
+    sandboxImage: "img:1",
+    extraEnv: ["A=1", ""],
+    hookEnv: ["", "H=2"],
+    extraRepoPaths: ["/a", "/b"],
+    repoBases: { "/a": " dev ", "/b": " " },
+    commandOverride: "cmd",
+    agentModel: "m",
+    agentEffort: "high",
+    profile: "p",
+  };
+
+  it("builds the full body for a structured new-worktree create", () => {
+    expect(
+      buildCreateRequest({ ...initialData, ...worktreeSandbox }, true, {
+        pullLatest: true,
+      }),
+    ).toEqual({
+      path: "/repo",
+      tool: "claude",
+      title: "T",
+      group: "g",
+      yolo_mode: true,
+      worktree_enabled: true,
+      worktree_branch: "feat/x",
+      create_new_branch: true,
+      workspace: undefined,
+      base_branch: "main",
+      sandbox: true,
+      sandbox_image: "img:1",
+      pull_latest_image: true,
+      extra_env: ["A=1"],
+      hook_env: ["H=2"],
+      extra_repo_paths: ["/a", "/b"],
+      repo_bases: [{ repo: "/a", base_branch: "dev" }],
+      extra_args: undefined,
+      command_override: "cmd",
+      custom_instruction: undefined,
+      initial_prompt: undefined,
+      issue_text: undefined,
+      profile: "p",
+      view: "structured",
+      agent_model: "m",
+      agent_effort: "high",
+      scratch: undefined,
+      skip_on_create: undefined,
+      import_acp_session_id: undefined,
+    });
+  });
+
+  it("omits fields the mode or inputs make meaningless", () => {
+    const base = { ...initialData, ...worktreeSandbox };
+    const cases: [string, Partial<WizardData>, boolean, (keyof ReturnType<typeof buildCreateRequest>)[]][] = [
+      [
+        "scratch drops path and extra repos",
+        { scratch: true },
+        true,
+        ["worktree_branch", "base_branch", "extra_repo_paths", "repo_bases"],
+      ],
+      [
+        "attach-existing drops worktree keys",
+        { attachExisting: true, useWorkspace: true },
+        true,
+        ["base_branch", "workspace", "repo_bases"],
+      ],
+      ["empty hook_env", { hookEnv: ["", ""] }, true, ["hook_env"]],
+      ["no sandbox drops sandbox keys", { sandboxEnabled: false }, true, ["sandbox_image", "extra_env", "hook_env"]],
+      ["agent model and effort need structured", {}, false, ["agent_model", "agent_effort"]],
+    ];
+    for (const [name, over, acp, omitted] of cases) {
+      const body = buildCreateRequest({ ...base, ...over }, acp);
+      for (const k of omitted) expect(body[k], `${name}: ${k}`).toBeUndefined();
+    }
+    expect(buildCreateRequest({ ...base, scratch: true }, true).path).toBe("");
+    expect(buildCreateRequest({ ...base, attachExisting: true }, true).create_new_branch).toBe(false);
+    expect(buildCreateRequest({ ...base, repoBases: { "/a": " ", "/b": "" } }, true).repo_bases).toEqual([]);
+    expect(buildCreateRequest({ ...base, hookEnv: [] }, false).view).toBe("terminal");
   });
 });

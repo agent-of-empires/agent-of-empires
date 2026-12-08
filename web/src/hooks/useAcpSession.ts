@@ -30,6 +30,7 @@ import { classifyResolveResponse, reducer, type Action } from "./acpSession/redu
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
 import { cacheGet, cacheSet, flushPersist, sweepExpiredStorage } from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
+import { newRandomId } from "../lib/randomId";
 import { useLatestRef } from "./useLatestRef";
 
 export { reducer, transcriptDeltaAction, type Action } from "./acpSession/reducer";
@@ -37,7 +38,6 @@ export {
   clearAcpCache,
   useActivity,
   useBackgroundAgents,
-  useBackgroundShells,
   useBackgroundTasks,
   useSubagents,
   useLifecycleRuns,
@@ -252,7 +252,7 @@ function markQueuedEdited(sessionId: string, id: string, text: string): void {
   queuePosts.get(sessionId)?.edited.set(id, text);
 }
 
-// Counts local queue edits and removals, bumped at issue and again when the server call settles.
+// Counts local queue edits, removals, and clears, bumped at issue and again when the server call settles.
 // One monotonic counter, not per session: another session's bump only costs a spare re-list.
 let queueMutations = 0;
 
@@ -260,7 +260,7 @@ function bumpQueueMutations(): void {
   queueMutations += 1;
 }
 
-// In-flight edit and removal requests per session; a list waits only for its own session's,
+// In-flight edit, removal, and clear requests per session; a list waits only for its own session's,
 // so it never snapshots uncommitted state and another session's write never delays it.
 const queueWrites = new Map<string, Set<Promise<unknown>>>();
 
@@ -278,18 +278,6 @@ function trackQueueWrite(sessionId: string, write: Promise<unknown>): void {
 
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
 const QUEUE_LIST_RETRY_MS = [2000, 5000, 15000];
-
-// A UUID v4 even on plain-HTTP LAN hosts, where `crypto.randomUUID` is unavailable.
-function optimisticPromptId(): string {
-  const c = globalThis.crypto;
-  if (c && typeof c.randomUUID === "function") return c.randomUUID();
-  if (c && typeof c.getRandomValues === "function") {
-    return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (digit) =>
-      (Number(digit) ^ (c.getRandomValues(new Uint8Array(1))[0]! & (15 >> (Number(digit) / 4)))).toString(16),
-    );
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
 
 export function useAcpSession(
   sessionId: string | null,
@@ -386,7 +374,7 @@ export function useAcpSession(
         size: Math.floor((a.dataB64.length * 3) / 4),
         url: `data:${a.mimeType};base64,${a.dataB64}`,
       }));
-      const promptId = optimisticPromptId();
+      const promptId = newRandomId();
       dispatch({ kind: "user_prompt", id: promptId, text, attachments: previews.length > 0 ? previews : undefined });
       lastActivityRef.current = Date.now();
       try {
@@ -644,7 +632,8 @@ export function useAcpSession(
       sessionId,
       queuedPromptsRef.current.map((q) => q.id),
     );
-    void clearServerQueue(sessionId);
+    bumpQueueMutations();
+    trackQueueWrite(sessionId, clearServerQueue(sessionId));
   }, [sessionId, queuedPromptsRef]);
 
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.
@@ -728,10 +717,9 @@ export function useAcpSession(
       dismissModeSwitchFailed: () => dispatch({ kind: "dismiss_mode_switch_failed" }),
       dismissSessionNotice: (id: string) => dispatch({ kind: "dismiss_session_notice", id }),
       dismissConfigOptionSwitchFailed: () => dispatch({ kind: "dismiss_config_option_switch_failed" }),
-      markRestartStarted: (epoch: number, stoppedSent: boolean, retriedError?: string) =>
-        dispatch({ kind: "restart_started", epoch, stoppedSent, retriedError }),
-      markRestartFailed: (epoch: number, message: string, stoppedSent: boolean) =>
-        dispatch({ kind: "restart_failed", epoch, message, stoppedSent }),
+      markRestartStarted: (epoch: number, retriedError?: string) =>
+        dispatch({ kind: "restart_started", epoch, retriedError }),
+      markRestartFailed: (epoch: number, message: string) => dispatch({ kind: "restart_failed", epoch, message }),
     }),
     [],
   );

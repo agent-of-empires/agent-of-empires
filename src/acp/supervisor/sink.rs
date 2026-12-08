@@ -48,6 +48,16 @@ pub trait BroadcastSink: Send + Sync + 'static {
     fn publish_from_worker(&self, session_id: &str, seq: u64, event: &Event, _generation: u64) {
         self.publish(session_id, seq, event);
     }
+    /// Like `publish_from_worker`, reporting whether the event reached the durable store.
+    fn queue_from_worker(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        _generation: u64,
+    ) -> Persisted {
+        self.queue_persisted(session_id, seq, event)
+    }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
     /// Nonces of approvals requested on disk but never resolved.
@@ -106,6 +116,12 @@ enum Receipt {
 }
 
 impl Persisted {
+    /// A publication whose outcome arrives later on `wait`, for test sinks.
+    #[cfg(test)]
+    pub(crate) fn pending(wait: std::sync::mpsc::Receiver<bool>) -> Self {
+        Self(Receipt::Pending(wait))
+    }
+
     pub fn wait(self) -> bool {
         match self.0 {
             Receipt::Ready(stored) => stored,
@@ -286,6 +302,25 @@ impl BroadcastSink for ChannelSink {
             worker_generation: Some(generation),
             persisted: None,
         })));
+    }
+
+    fn queue_from_worker(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        generation: u64,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Publish(Box::new(Publication {
+            session_id: session_id.to_string(),
+            seq,
+            event: event.clone(),
+            attachments: Vec::new(),
+            worker_generation: Some(generation),
+            persisted: Some(done),
+        })));
+        Persisted(Receipt::Pending(wait))
     }
 
     fn clear_session_events(&self, session_id: &str) {
@@ -642,7 +677,7 @@ mod tests {
             };
             let counter = super::super::session_seq(&sup.next_seqs, "stalled");
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !counter.try_lock().is_ok_and(|seq| *seq == 1) {
+            while !counter.next.try_lock().is_ok_and(|seq| *seq == 1) {
                 assert!(
                     Instant::now() < deadline,
                     "{name}: the seq lock stayed held while the publisher waited for the writer"

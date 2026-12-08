@@ -355,6 +355,9 @@ impl SettingsView {
         }
         push_tab(&mut rows, SettingsCategory::Diff);
         push_tab(&mut rows, SettingsCategory::Acp);
+        if scope == SettingsScope::Global {
+            push_tab(&mut rows, SettingsCategory::Mcp);
+        }
 
         push_section(&mut rows, "Hooks");
         push_tab(&mut rows, SettingsCategory::Hooks);
@@ -601,6 +604,7 @@ impl SettingsView {
     pub(super) fn switch_profile(&mut self, new_profile: &str) -> anyhow::Result<()> {
         self.profile = new_profile.to_string();
         self.profile_config = load_profile_config(new_profile)?;
+        self.baseline_profile = config_to_json(&self.profile_config);
         self.resolved_base = merge_configs(self.global_config.clone(), &self.profile_config);
         self.repo_as_profile = self
             .repo_config
@@ -1570,6 +1574,46 @@ mod dirty_tracking_tests {
         );
     }
 
+    /// Cycling to another profile adopts that profile as the baseline, so
+    /// loading its overrides is not an unsaved change and a save does not
+    /// diff against the previous profile.
+    #[test]
+    #[serial]
+    fn cycling_profiles_rebases_the_dirty_and_save_baseline() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (_home, _temp, mut view) = fresh_view();
+        let other: ProfileConfig = toml::from_str("description = \"other-desc\"\n").unwrap();
+        crate::session::create_profile("other").unwrap();
+        crate::session::save_profile_config("other", &other).unwrap();
+
+        view.scope = SettingsScope::Profile;
+        view.available_profiles = vec!["test".to_string(), "other".to_string()];
+        view.handle_key(KeyEvent::new(KeyCode::Char('}'), KeyModifiers::NONE));
+        assert_eq!(view.profile, "other");
+
+        view.recompute_dirty();
+        assert!(!view.has_changes, "a freshly cycled profile is clean");
+
+        view.profile_config.description = Some("edited".to_string());
+        view.recompute_dirty();
+        assert!(view.has_changes);
+        view.save().unwrap();
+        assert_eq!(
+            load_profile_config("other").unwrap().description.as_deref(),
+            Some("edited")
+        );
+
+        view.profile_config.description = Some("other-desc".to_string());
+        view.recompute_dirty();
+        view.save().unwrap();
+        view.profile_config.description = None;
+        view.recompute_dirty();
+        assert!(view.has_changes, "a clear is diffed against this profile");
+        view.save().unwrap();
+        assert_eq!(load_profile_config("other").unwrap().description, None);
+    }
+
     /// A global field written by another process while the pane sits open
     /// must survive the save, rather than being reverted by the open-time
     /// snapshot.
@@ -1633,6 +1677,7 @@ mod dirty_tracking_tests {
             a.grant = Some(crate::session::CapabilityGrant {
                 manifest_hash: "sha256:abc".into(),
                 capabilities: vec!["net".into()],
+                env_policy: None,
                 granted_at: crate::time::Timestamp::now(),
             });
         })

@@ -25,6 +25,101 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
     (key, config)
 }
 
+/// The bundled agent's built-in model is an Anthropic id an Otari key cannot
+/// authenticate, so its first Structured launch saves the gateway model `aoe setup`
+/// would. `config` gets it too, so this launch runs on it. The save goes to `profile`,
+/// whose credentials chose it, so another profile's launch detects its own. A host launch
+/// with a `before_session` hook is left on the adapter's default and saves nothing: the
+/// hook's env, which may carry the key, is not known yet.
+fn pin_bundled_gateway_model(
+    agent: &str,
+    profile: &str,
+    config: &mut crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) {
+    let hook_env_unknown = !sandbox.is_some_and(|sandbox| sandbox.enabled)
+        && !config.host_hooks.before_session.is_empty();
+    if hook_env_unknown {
+        return;
+    }
+    let Some(model) = launch_gateway_model_for(agent, config, sandbox) else {
+        return;
+    };
+    let profile = crate::session::config::effective_profile(profile);
+    if let Err(error) = save_profile_agent_model(&profile, agent, model) {
+        tracing::warn!(target: "session.spawn", agent = %agent, profile = %profile, error = %error, "could not save the gateway model");
+    }
+    config
+        .acp
+        .acp_defaults
+        .entry(agent.to_string())
+        .or_default()
+        .model = Some(model.to_string());
+}
+
+/// Sets `acp.acp_defaults.<agent>.model` in `profile`'s overrides, unless it has one.
+fn save_profile_agent_model(profile: &str, agent: &str, model: &str) -> anyhow::Result<()> {
+    use serde_json::{Map, Value};
+    fn table<'a>(
+        map: &'a mut Map<String, Value>,
+        key: &str,
+    ) -> anyhow::Result<&'a mut Map<String, Value>> {
+        map.entry(key)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .with_context(|| format!("`{key}` is not a table"))
+    }
+    crate::session::config::profile_config::update_profile_config(profile, |config| {
+        let defaults = table(
+            table(table(&mut config.overrides, "acp")?, "acp_defaults")?,
+            agent,
+        )?;
+        defaults
+            .entry("model")
+            .or_insert_with(|| Value::String(model.to_string()));
+        Ok(())
+    })
+}
+
+/// The env pairs a Structured launch hands the adapter, and whether the Daemon's own env
+/// reaches it underneath. A sandboxed adapter gets its sandbox environment plus the
+/// allowlisted Daemon variables the launch forwards, and nothing else of the Daemon's.
+fn adapter_launch_pairs(
+    agent: &str,
+    config: &crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) -> (Vec<(String, String)>, bool) {
+    let Some(sandbox) = sandbox.filter(|sandbox| sandbox.enabled) else {
+        let host = crate::session::environment::resolve_host_environment_pairs(&config.environment);
+        return (host, true);
+    };
+    let env = crate::session::environment::collect_environment(&config.sandbox, sandbox);
+    let env = crate::acp::sandbox::effective_launch_env(agent, &config.session, &env, &[]);
+    let pairs = env
+        .iter()
+        .map(|entry| (entry.key().to_string(), entry.value().to_string()))
+        .collect();
+    (pairs, false)
+}
+
+/// [`crate::acp::quickstart::launch_gateway_model`] over the env the adapter gets: the
+/// launch's env pairs, then the Daemon's own env where it reaches the adapter.
+fn launch_gateway_model_for(
+    agent: &str,
+    config: &crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) -> Option<&'static str> {
+    let (pairs, daemon_env) = adapter_launch_pairs(agent, config, sandbox);
+    let env = |name: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .or_else(|| daemon_env.then(|| std::env::var(name).ok()).flatten())
+    };
+    crate::acp::quickstart::launch_gateway_model(agent, &config.acp, &env)
+}
+
 /// Validated creation inputs shared by HTTP and plugin callers.
 pub(crate) struct StructuredSessionSpec {
     pub title: Option<String>,
@@ -90,6 +185,7 @@ pub(crate) struct StructuredSessionSpec {
     pub import_acp_session_id: Option<String>,
     pub import_binding: Option<crate::session::ConversationBinding>,
     pub fork_seed: Option<crate::session::ForkSeed>,
+    pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
     /// Id the new Session takes, when the caller named it before creating.
     pub session_id: Option<String>,
     /// Where the web wizard polls this create's stage and hook output.
@@ -271,6 +367,7 @@ pub(crate) async fn spawn_structured_session(
             import_acp_session_id,
             import_binding,
             fork_seed,
+            mcp_toggles,
             session_id,
             progress,
             cli,
@@ -397,6 +494,7 @@ pub(crate) async fn spawn_structured_session(
         instance.created_by_plugin = created_by_plugin;
         instance.plugin_create_idempotency = plugin_create_idempotency;
         instance.suggestion = suggestion;
+        instance.mcp_toggles = mcp_toggles;
         instance.pending_initial_turn =
             pending_initial_turn.map(|(text, origin)| crate::session::PendingInitialTurn {
                 text,
@@ -498,7 +596,24 @@ pub(crate) async fn spawn_structured_session(
         let created_workspace_worktrees = build_result.created_workspace_worktrees;
         let mut validation_error = None;
         let agent_effort = if provision_error.is_none() {
-            let (agent_key, resolved_config) = spawn_defaults_agent(&instance);
+            let (agent_key, mut resolved_config) = spawn_defaults_agent(&instance);
+            if instance.is_structured()
+                && agent_model.as_deref().is_none_or(|model| model.trim().is_empty())
+            {
+                // The launch claims the session's provider pick in the sandbox env.
+                let sandbox = instance.sandbox_info.as_ref().map(|sandbox| {
+                    crate::session::SandboxInfo {
+                        provider: instance.agent_provider.clone(),
+                        ..sandbox.clone()
+                    }
+                });
+                pin_bundled_gateway_model(
+                    &agent_key,
+                    &instance.source_profile,
+                    &mut resolved_config,
+                    sandbox.as_ref(),
+                );
+            }
             let acp_registry = crate::acp::AgentRegistry::with_defaults();
             let defaults = resolved_config.acp.acp_defaults_for(&agent_key);
             // Preserve the explicit request model separately (trimmed to match the
@@ -1259,6 +1374,122 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_launch_gateway_model_reads_the_configured_environment_too() {
+        use crate::acp::quickstart::{BUNDLED_AGENT, OTARI_MODEL_EXAMPLE};
+        let keys = [
+            "OTARI_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+        ];
+        let sandbox = crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test".to_string(),
+            container_name: "test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        };
+        let entry = |key: &str| vec![format!("{key}=k")];
+        // (Daemon env key, `environment`, `sandbox.environment`, sandboxed, model)
+        for (daemon, environment, sandbox_environment, sandboxed, model) in [
+            (None, entry("ANTHROPIC_API_KEY"), Vec::new(), false, None),
+            (
+                Some("OTARI_API_KEY"),
+                Vec::new(),
+                Vec::new(),
+                false,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (
+                None,
+                entry("OTARI_API_KEY"),
+                Vec::new(),
+                false,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (None, Vec::new(), entry("ANTHROPIC_API_KEY"), true, None),
+            (
+                None,
+                entry("ANTHROPIC_API_KEY"),
+                entry("OTARI_API_KEY"),
+                true,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+        ] {
+            let _guard = match daemon {
+                Some(key) => crate::session::test_support::EnvGuard::unset(&keys).and_set(key, "k"),
+                None => crate::session::test_support::EnvGuard::unset(&keys),
+            };
+            let mut config = crate::session::Config {
+                environment,
+                ..Default::default()
+            };
+            config.sandbox.environment = sandbox_environment;
+            let case = format!(
+                "{daemon:?} {:?} {:?}",
+                config.environment, config.sandbox.environment
+            );
+            assert_eq!(
+                launch_gateway_model_for(BUNDLED_AGENT, &config, sandboxed.then_some(&sandbox)),
+                model,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_gateway_model_is_saved_for_the_profile_that_chose_it() {
+        use crate::acp::quickstart::{BUNDLED_AGENT, OTARI_MODEL_EXAMPLE};
+        use crate::session::config::profile_config::{load_profile_config, resolve_config};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&[
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+        ])
+        .and_set("OTARI_API_KEY", "k");
+        let saved = |profile: &str| {
+            load_profile_config(profile)
+                .unwrap()
+                .overrides
+                .get("acp")
+                .and_then(|acp| acp.pointer(&format!("/acp_defaults/{BUNDLED_AGENT}/model")))
+                .cloned()
+        };
+        let model = |config: &crate::session::Config| {
+            config
+                .acp
+                .acp_defaults_for(BUNDLED_AGENT)
+                .and_then(|defaults| defaults.model.clone())
+        };
+
+        let mut config = resolve_config("otari").unwrap();
+        pin_bundled_gateway_model(BUNDLED_AGENT, "otari", &mut config, None);
+        assert_eq!(model(&config).as_deref(), Some(OTARI_MODEL_EXAMPLE));
+        assert_eq!(saved("otari"), Some(OTARI_MODEL_EXAMPLE.into()));
+        assert_eq!(
+            model(&resolve_config("otari").unwrap()).as_deref(),
+            Some(OTARI_MODEL_EXAMPLE)
+        );
+        // Another profile detects its own credentials instead of inheriting the choice.
+        assert_eq!(model(&resolve_config("other").unwrap()), None);
+
+        // The hook may supply the key, so its launch gets no guessed model, saved or not.
+        let mut hooked = resolve_config("hooked").unwrap();
+        hooked.host_hooks.before_session = vec!["print-keys".to_string()];
+        pin_bundled_gateway_model(BUNDLED_AGENT, "hooked", &mut hooked, None);
+        assert_eq!(model(&hooked), None);
+        assert_eq!(saved("hooked"), None);
+    }
+
+    #[test]
     fn a_pull_cancelled_for_everyone_fails_the_create_but_its_own_cancel_stops_it() {
         use crate::containers::error::DockerError;
         let own = create_pull_error(DockerError::Cancelled("pull of img".into()));
@@ -1398,6 +1629,7 @@ mod tests {
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,
+            mcp_toggles: Default::default(),
             session_id: None,
             progress: None,
             cli: None,
@@ -1553,6 +1785,7 @@ mod tests {
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
+                mcp_toggles: Default::default(),
                 progress: None,
                 cli: None,
             };
@@ -1633,6 +1866,17 @@ mod tests {
     async fn sandboxed_cli_create_runs_on_create_and_rolls_back_only_itself() {
         use crate::session::{LifecycleOperation, LifecycleReservationError, Storage};
         use std::os::unix::fs::PermissionsExt;
+        /// Waits for `marker` with no deadline: the create ending first fails instead.
+        async fn until_marked(
+            marker: &std::path::Path,
+            create: &tokio::task::JoinHandle<anyhow::Result<()>>,
+            what: &str,
+        ) {
+            while !marker.exists() {
+                assert!(!create.is_finished(), "{what}: the create ended first");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         // The fake runtime's answer to `pull`: None when the create asks for none.
         for (label, hook, skip, pull) in [
             ("no hook", None, false, None),
@@ -1703,15 +1947,17 @@ mod tests {
                 Some("finish") => {
                     nix::unistd::mkfifo(&pull_gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
                     format!(
-                        "echo $$ > '{}'; read _ < '{}'; touch '{}'; exit 0",
+                        "echo $$ > '{}'; read _ < '{}'; : > '{}'; exit 0",
                         pulling.display(),
                         pull_gate.display(),
                         pull_exited.display()
                     )
                 }
                 Some("block") => format!(
-                    "echo $$ > '{}'; i=0; until [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done",
-                    pulling.display()
+                    "echo $$ > '{}'; i=0; until [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done; \
+                     : > '{}'",
+                    pulling.display(),
+                    pull_exited.display()
                 ),
                 Some(answer) => answer.to_string(),
                 None => "exit 0".to_string(),
@@ -1771,6 +2017,7 @@ mod tests {
                         before_start_env: Vec::new(),
                         before_start_hook_env: Vec::new(),
                         container_workdir: None,
+                        workspace_root_identity: None,
                     });
                     peer
                 })
@@ -1821,6 +2068,7 @@ mod tests {
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
+                mcp_toggles: Default::default(),
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),
                 cli: Some(crate::daemon::CliCreationOptions {
@@ -1839,14 +2087,7 @@ mod tests {
                 async move { spawn_structured_session(&service, spec).await.map(|_| ()) }
             });
             if label == "slow hook" {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !started.exists() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the hook never started"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+                until_marked(&started, &create, "the hook never started").await;
                 let peer = Storage::open_unwatched(profile).unwrap().update(|rows, _| {
                     rows.iter_mut()
                         .find(|row| row.title == "hooked")
@@ -1867,14 +2108,7 @@ mod tests {
             }
             let mut pull_pid = None;
             if matches!(label, "cancelled pull" | "pull finishes as it is cancelled") {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !pulling.exists() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the pull never started"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+                until_marked(&pulling, &create, "the pull never started").await;
                 assert_eq!(
                     progress.stage(),
                     crate::server::create_progress::CreateStage::PullingImage
@@ -1889,6 +2123,7 @@ mod tests {
                     .id;
                 assert!(state.session_service.cancel_creation(&id));
                 if pull == Some("finish") {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     // A blocking open would hang forever if the grace kill already took the reader.
                     use std::io::Write as _;
                     use std::os::unix::fs::OpenOptionsExt as _;
@@ -1918,10 +2153,9 @@ mod tests {
                         .to_string(),
                 );
             }
-            let result = tokio::time::timeout(std::time::Duration::from_secs(30), create)
-                .await
-                .expect("a cancel stops the pull well before its own 60 s loop ends")
-                .unwrap();
+            // Unbounded: every fake command ends on its own, and an ignored cancel lets the
+            // blocking pull run out, which the cancelled case asserts against.
+            let result = create.await.unwrap();
             let log = std::fs::read_to_string(&calls).unwrap_or_default();
             let rows = Storage::open_unwatched(profile).unwrap().load().unwrap();
             for peer in &peers {
@@ -2002,6 +2236,10 @@ mod tests {
                             .unwrap()
                             .success();
                         assert!(!alive, "the cancelled pull is still running");
+                        assert!(
+                            !pull_exited.exists(),
+                            "the pull ran out its own loop: the cancel never stopped it"
+                        );
                     }
                 }
                 if label != "failing hook" {

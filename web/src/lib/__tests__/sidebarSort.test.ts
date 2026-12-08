@@ -20,6 +20,7 @@ import {
   workspaceIsSunk,
   workspaceLastActivityMs,
   workspaceTriageTier,
+  workspaceWaitingCount,
 } from "../sidebarSort";
 import type { PluginUiEntry } from "../api";
 import { pluginAttentionSessionIds } from "../pluginUi";
@@ -267,21 +268,19 @@ describe("attention badges and jump", () => {
     expect(sessionNeedsAttention(session({ status: "Idle", unread: true }))).toBe(false);
   });
 
-  it("workspaceAttentionCount counts only attention-needing sessions", () => {
+  it("workspaceAttentionCount counts only attention-needing sessions, and workspaceWaitingCount the Waiting ones", () => {
     const statuses: Partial<SessionResponse>[] = [
       { status: "Waiting" },
       { status: "Running" },
       { status: "Error" },
       { status: "Waiting", ...archived },
     ];
-    expect(
-      workspaceAttentionCount(
-        workspace(
-          "w",
-          statuses.map((s, i) => session({ id: `s${i}`, ...s })),
-        ),
-      ),
-    ).toBe(2);
+    const w = workspace(
+      "w",
+      statuses.map((s, i) => session({ id: `s${i}`, ...s })),
+    );
+    expect(workspaceAttentionCount(w)).toBe(2);
+    expect(workspaceWaitingCount(w)).toBe(1);
     expect(workspaceAttentionCount(ws1("w"))).toBe(0);
   });
 

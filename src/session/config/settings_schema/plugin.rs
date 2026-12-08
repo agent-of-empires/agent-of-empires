@@ -174,6 +174,7 @@ pub fn plugin_field_descriptors(
                 },
                 description: s.description.clone(),
                 summary: None,
+                web_tab: None,
                 widget,
                 // Plugin settings are not host-execution surfaces; the settings
                 // PATCH endpoint is already elevation-gated by the auth layer.

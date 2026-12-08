@@ -4808,6 +4808,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
 
         let config = crate::session::Config::load().unwrap();
@@ -5296,6 +5297,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             DeletionRequest {
                 session_id: instance.id.clone(),
@@ -6822,6 +6824,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
 
             (tmp, main_repo, worktree_path, instance)

@@ -369,6 +369,73 @@ fn clicking_the_pane_focuses_it_and_clicking_the_list_returns() {
     assert!(!env.view.suggestions_pane_shown());
 }
 
+/// The wheel over the shown pane reaches its view from Home: down then up move the
+/// selection, and over the detail it scrolls that text instead.
+#[test]
+#[serial]
+fn the_wheel_over_the_pane_moves_its_selection_and_scrolls_the_detail() {
+    let mut env = create_test_env_with_sessions(1);
+    let mut snap = snapshot(3, &[]);
+    snap["items"][0]["preview"] = (0..40)
+        .map(|i| format!("preview line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into();
+    env.view.suggestions_feed.set_snapshot_for_test(snap);
+    env.view.rebuild_flat_items();
+    select_suggested_row(&mut env);
+    render_home_to_string(&mut env.view, 140, 40);
+
+    let (list, detail, _, max) = {
+        let view = env.view.suggestions_view.as_ref().expect("the pane");
+        assert_eq!(view.selected_key(), Some(("gh".into(), "i0".into())));
+        view.wheel_state_for_test()
+    };
+    assert!(max > 0, "the detail is taller than its viewport");
+
+    let (list_x, list_y) = (list.x + 1, list.y + 1);
+    assert!(env.view.handle_scroll_down(list_x, list_y));
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i1".into())),
+        "down moves the pane's selection on"
+    );
+    assert!(env.view.handle_scroll_up(list_x, list_y));
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i0".into())),
+        "up moves it back"
+    );
+
+    assert!(env.view.handle_scroll_down(detail.x + 1, detail.y + 1));
+    assert_eq!(
+        env.view
+            .suggestions_view
+            .as_ref()
+            .unwrap()
+            .wheel_state_for_test()
+            .2,
+        3,
+        "down scrolls the detail"
+    );
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i0".into())),
+        "scrolling the detail leaves the selection"
+    );
+    assert!(env.view.handle_scroll_up(detail.x + 1, detail.y + 1));
+    assert_eq!(
+        env.view
+            .suggestions_view
+            .as_ref()
+            .unwrap()
+            .wheel_state_for_test()
+            .2,
+        0,
+        "up scrolls it back"
+    );
+}
+
 /// Moves the keys back to the list and the cursor onto the Session above the row.
 fn leave_the_pane(env: &mut TestEnv) {
     env.view.handle_key(key(KeyCode::Esc), None);
@@ -1747,6 +1814,7 @@ fn auto_start_asks_first_says_who_wrote_the_text_and_mentions_yolo() {
     assert!(text.contains("written"), "{text}");
     assert!(text.contains("by others (issue and PR content)"), "{text}");
     assert!(text.contains("no human"), "{text}");
+    assert!(text.contains("Right away"), "{text}");
     assert!(text.contains("YOLO mode"), "{text}");
     assert!(
         !requests.try_iter().any(|r| r.starts_with("auto-start")),
@@ -1754,6 +1822,28 @@ fn auto_start_asks_first_says_who_wrote_the_text_and_mentions_yolo() {
     );
     env.view.handle_key(key(KeyCode::Char('y')), None);
     assert_eq!(next_request(&requests), "auto-start gh/assigned true");
+}
+
+/// The confirm grows with its message but cannot grow past the screen, so the
+/// copy must stay no longer than the wording it replaced: 48x18 still shows the
+/// whole question, YOLO note included.
+#[test]
+#[serial]
+fn the_auto_start_confirmation_fits_a_small_terminal() {
+    for yolo in [false, true] {
+        let (mut env, _requests) = expanded_env(1);
+        let mut snap = auto_start_snapshot(serde_json::Value::Null);
+        if !yolo {
+            snap["items"][0]["start"]["yolo"] = false.into();
+        }
+        env.view.suggestions_feed.set_snapshot_for_test(snap);
+        with_authenticated_local_project_registry(&mut env.view, |view| {
+            view.handle_key(key(KeyCode::Char('a')), None);
+        });
+        let text = render_home_to_string(&mut env.view, 48, if yolo { 21 } else { 18 });
+        assert!(text.contains("Turn it on"), "yolo={yolo}: {text}");
+        assert_eq!(text.contains("YOLO mode"), yolo, "yolo={yolo}: {text}");
+    }
 }
 
 #[test]

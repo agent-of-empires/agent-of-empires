@@ -5,11 +5,12 @@ use super::prompt::{SelectProbe, SELECT_PROBE};
 use super::*;
 use crate::acp::acp_client::commands::PromptInput;
 use crate::acp::acp_client::reset::ResetSessionOutcome;
+use crate::acp::acp_client::CancelOutcome;
 use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
 use crate::acp::agent_compat::ProxyCompat;
 use crate::acp::approvals::ApprovalDecision;
 use crate::acp::fs_handler::FsPolicy;
-use crate::acp::state::{IntegrationLostReason, StartupErrorDetail, SubagentState};
+use crate::acp::state::{IntegrationLostReason, StartupErrorDetail, SubagentState, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
 use std::collections::HashMap;
@@ -17,6 +18,23 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 type SharedWrite = Arc<Mutex<tokio::io::DuplexStream>>;
+
+fn unconditional_cancel() -> (
+    ClientCmd,
+    oneshot::Receiver<Result<CancelOutcome, AcpError>>,
+) {
+    cancel_cmd(None)
+}
+
+fn cancel_cmd(
+    expect: Option<TurnIdentity>,
+) -> (
+    ClientCmd,
+    oneshot::Receiver<Result<CancelOutcome, AcpError>>,
+) {
+    let (respond_to, outcome) = oneshot::channel();
+    (ClientCmd::Cancel { expect, respond_to }, outcome)
+}
 
 async fn write_line(w: &SharedWrite, line: &str) {
     let mut guard = w.lock().await;
@@ -114,6 +132,8 @@ async fn cancel_under_flood() {
         winner: Some(winner_tx),
     });
     let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -132,6 +152,7 @@ async fn cancel_under_flood() {
         profile: &crate::acp::agent_profiles::GEMINI,
         expected_agent: ExpectedAgent::Gemini,
         proxy: None,
+        adapter_compat: None,
         source_profile: None,
         default_effort: None,
         default_model_config: Default::default(),
@@ -139,6 +160,7 @@ async fn cancel_under_flood() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let connection =
         tokio::spawn(SELECT_PROBE.scope(probe, run_connection_task(transport, params)));
@@ -183,7 +205,7 @@ async fn cancel_under_flood() {
     })
     .await
     .expect("connection reaches the selection barrier");
-    cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+    cmd_tx.send(unconditional_cancel().0).await.unwrap();
     resume_tx.send(()).unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -209,6 +231,286 @@ async fn cancel_under_flood() {
     agent.abort();
     connection.abort();
     let _ = tokio::join!(flood, agent, connection);
+}
+
+/// A reattach that adopts a turn already running on the runner settles it
+/// before the carried prompt behind it is sent, which would supersede it. A
+/// new prompt sent meanwhile queues behind the carried one.
+#[tokio::test]
+async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
+    adopted_turn_with_carried_prompt(Scenario::Settle).await;
+}
+
+/// A prompt queued behind the adopted turn lives on the shared carrier, so a
+/// second restart that takes it leaves nothing for this worker to send.
+#[tokio::test]
+async fn a_prompt_deferred_during_an_adopted_turn_is_taken_by_a_second_restart() {
+    adopted_turn_with_carried_prompt(Scenario::SecondRestart).await;
+}
+
+/// `send_prompt` puts a prompt behind the adopted turn on the carrier at
+/// acceptance, so a second restart that takes it before the command loop reads
+/// the channel still carries it.
+#[tokio::test]
+async fn a_prompt_accepted_during_an_adopted_turn_is_on_the_carrier_before_the_loop_runs() {
+    adopted_turn_with_carried_prompt(Scenario::AcceptedBeforeLoop).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Settle,
+    SecondRestart,
+    AcceptedBeforeLoop,
+}
+
+async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
+    let second_restart = scenario != Scenario::Settle;
+    use super::super::lifecycle::TerminalClaim;
+    use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = crate::process::worker::control_socket_sibling(&tmp.path().join("s.sock"));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let hello = ControlBody::Hello {
+        control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+        session_id: "s-adopted".into(),
+    };
+    let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let (peer_tx, peer_rx) = oneshot::channel();
+    let peer = tokio::spawn({
+        let log = Arc::clone(&log);
+        async move {
+            let (peer, _) = listener.accept().await.unwrap();
+            let (mut read, write) = tokio::io::split(peer);
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            control_protocol::write_frame(&mut *write.lock().await, &hello)
+                .await
+                .unwrap();
+            let _ = peer_tx.send(Arc::clone(&write));
+            let mut started = 0;
+            while let Some(frame) = control_protocol::read_frame(&mut read).await.unwrap() {
+                let reply = match frame {
+                    ControlBody::Initialize { .. } => ControlBody::Initialized {
+                        result: serde_json::json!({
+                            "protocolVersion": 1,
+                            "agentCapabilities": {},
+                            "_meta": {"aoe": {"proxy": {
+                                "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
+                            }}},
+                        }),
+                    },
+                    ControlBody::ResumeSession => ControlBody::SessionReady {
+                        acp_session_id: "native".into(),
+                        result: serde_json::json!({}),
+                        adapter_frames: 0,
+                    },
+                    ControlBody::Prompt { request } => {
+                        let text = request["prompt"][0]["text"].as_str().unwrap().to_owned();
+                        log.lock().unwrap().push(format!("{text} sent"));
+                        let _ = sent_tx.send(());
+                        started += 1;
+                        ControlBody::PromptStarted {
+                            prompt_req_id: started,
+                        }
+                    }
+                    _ => continue,
+                };
+                control_protocol::write_frame(&mut *write.lock().await, &reply)
+                    .await
+                    .unwrap();
+            }
+            let _ = done_rx.await;
+        }
+    });
+    // The runner is mid-turn on the adopted prompt.
+    let prompt_in_flight = Arc::new(AtomicBool::new(true));
+    let (control, crate_side) = super::super::control::connect_runner_control_v3(
+        &socket,
+        "s-adopted".into(),
+        Arc::new(TerminalClaim::new()),
+        prompt_in_flight.clone(),
+    )
+    .await
+    .unwrap();
+    let carried = CarriedPrompts::for_test(&["b"]);
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(4);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let cwd = tmp.path().to_path_buf();
+    let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(true)),
+        carried_prompts: carried.clone(),
+        claude_home: None,
+        state: Arc::default(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-adopted".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Resume {
+            acp_session_id: "native".into(),
+            in_flight_turn: true,
+            live_recovery: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: Some(proxy_spec(ProxyCompat::default())),
+        adapter_compat: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: Some(RunnerLink {
+            control,
+            prompt_in_flight,
+        }),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    };
+    let (read, write) = tokio::io::split(crate_side);
+    let transport = ByteStreams::new(write.compat_write(), read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    ready_rx.await.unwrap().expect("handshake ok");
+    let write = peer_rx.await.unwrap();
+    // The loop has parked on the adopted turn once it serves a command.
+    let (flushed_tx, flushed_rx) = oneshot::channel();
+    cmd_tx
+        .send(ClientCmd::FlushForTest(flushed_tx))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), flushed_rx)
+        .await
+        .expect("the loop waits for the adopted turn instead of sending the carried prompt")
+        .unwrap();
+    assert!(log.lock().unwrap().is_empty());
+    if scenario == Scenario::AcceptedBeforeLoop {
+        // No flush: the command loop has not seen the prompt.
+        let (mut client, _events) = crate::acp::acp_client::AcpClient::fake(
+            crate::acp::state::AcpSessionId("s-adopted".into()),
+            Some(cmd_tx.clone()),
+        );
+        client.carried_prompts = carried.clone();
+        client.send_prompt("c", &[]).await.unwrap();
+    } else {
+        let queued = CarriedPrompts::for_test(&["c"]);
+        let queued = queued.pop_front().unwrap();
+        cmd_tx.send(ClientCmd::Prompt(queued)).await.unwrap();
+        let (flushed_tx, flushed_rx) = oneshot::channel();
+        cmd_tx
+            .send(ClientCmd::FlushForTest(flushed_tx))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), flushed_rx)
+            .await
+            .expect("the loop keeps serving commands")
+            .unwrap();
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "a new prompt must not supersede the adopted turn"
+        );
+    }
+    let held = carried.take();
+    assert_eq!(
+        held.iter().map(PromptInput::text).collect::<Vec<_>>(),
+        ["b", "c"]
+    );
+    assert_eq!(held[1].token, 0);
+    if !second_restart {
+        carried.extend(held);
+    }
+    let complete = |id| ControlBody::PromptCompleted {
+        prompt_req_id: id,
+        outcome: PromptOutcome::Completed {
+            stop_reason: Some("end_turn".into()),
+        },
+    };
+    log.lock().unwrap().push("adopted turn completed".into());
+    control_protocol::write_frame(&mut *write.lock().await, &complete(7))
+        .await
+        .unwrap();
+    if second_restart {
+        let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::Stopped { .. } =
+                    event_rx.recv().await.expect("the connection is alive")
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        stopped.expect("the adopted turn ends");
+        let (flushed_tx, flushed_rx) = oneshot::channel();
+        cmd_tx
+            .send(ClientCmd::FlushForTest(flushed_tx))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), flushed_rx)
+            .await
+            .expect("the loop keeps serving commands")
+            .unwrap();
+        cmd_tx.send(ClientCmd::Shutdown).await.unwrap();
+        connection.await.unwrap();
+        let _ = done_tx.send(());
+        drop(write);
+        peer.abort();
+        assert_eq!(*log.lock().unwrap(), ["adopted turn completed"]);
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(10), sent_rx.recv())
+        .await
+        .expect("the carried prompt is sent once the adopted turn settles");
+    control_protocol::write_frame(&mut *write.lock().await, &complete(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), sent_rx.recv())
+        .await
+        .expect("the queued prompt is sent after the carried one");
+    control_protocol::write_frame(&mut *write.lock().await, &complete(2))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while events
+            .iter()
+            .filter(|event| matches!(event, Event::Stopped { .. }))
+            .count()
+            < 3
+        {
+            events.push(event_rx.recv().await.expect("the connection is alive"));
+        }
+    })
+    .await
+    .expect("all turns end");
+    cmd_tx.send(ClientCmd::Shutdown).await.unwrap();
+    connection.await.unwrap();
+    let _ = done_tx.send(());
+    drop(write);
+    peer.abort();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["adopted turn completed", "b sent", "c sent"]
+    );
+    let stopped: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Stopped { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped, ["prompt_complete"; 3], "{events:?}");
+    assert!(carried.is_empty());
 }
 
 /// A new adapter process clears the previous process's identity before it can
@@ -251,6 +553,8 @@ async fn auth_events(mode: ConnectMode, reports: bool) -> Vec<bool> {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -270,6 +574,7 @@ async fn auth_events(mode: ConnectMode, reports: bool) -> Vec<bool> {
         profile: &crate::acp::agent_profiles::GEMINI,
         expected_agent: ExpectedAgent::Gemini,
         proxy: None,
+        adapter_compat: None,
         source_profile: None,
         default_effort: None,
         default_model_config: Default::default(),
@@ -277,6 +582,7 @@ async fn auth_events(mode: ConnectMode, reports: bool) -> Vec<bool> {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
@@ -338,7 +644,10 @@ struct FakeConnection {
     agent: tokio::task::JoinHandle<()>,
     /// Values of each `session/set_config_option` the agent received.
     set_options: Arc<Mutex<Vec<String>>>,
+    /// `session/cancel` notifications the agent has read.
+    cancels: Arc<std::sync::atomic::AtomicUsize>,
     shutdown: tokio_util::sync::CancellationToken,
+    state: Arc<SessionState>,
     _cwd: tempfile::TempDir,
 }
 
@@ -414,7 +723,10 @@ async fn spawn_fake_connection_inner(
     let pending_responders: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
     let (response_tx, responses) = mpsc::unbounded_channel();
     let shutdown = tokio_util::sync::CancellationToken::new();
+    let state = Arc::<SessionState>::default();
     let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: Default::default(),
         claude_home: None,
         event_tx,
         cmd_rx,
@@ -436,6 +748,7 @@ async fn spawn_fake_connection_inner(
         ready_tx,
         profile: &crate::acp::agent_profiles::GEMINI,
         expected_agent: ExpectedAgent::Gemini,
+        adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
         proxy,
         source_profile: None,
         default_effort: None,
@@ -444,6 +757,7 @@ async fn spawn_fake_connection_inner(
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: state.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
         shutdown: shutdown.clone(),
     };
@@ -452,6 +766,8 @@ async fn spawn_fake_connection_inner(
     let reply_write = agent_write.clone();
     let set_options = Arc::new(Mutex::new(Vec::new()));
     let recorded = set_options.clone();
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancels_read = cancels.clone();
     let options_json = config_options.unwrap_or("[]");
     // (agent side, harness side) of the initialize-reply handshake.
     let (mut close_gate, harness_gate) = if close_after_init {
@@ -485,6 +801,10 @@ async fn spawn_fake_connection_inner(
                     )]
                 }
                 Some("session/prompt") => on_prompt(id),
+                Some("session/cancel") => {
+                    cancels_read.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
                 None => {
                     let _ = response_tx.send(msg);
                     continue;
@@ -535,7 +855,9 @@ async fn spawn_fake_connection_inner(
         connection,
         agent,
         set_options,
+        cancels,
         shutdown,
+        state,
         _cwd: temp,
     };
     (ready, fake)
@@ -958,6 +1280,313 @@ async fn rejected_prompt_keeps_the_connection_and_returns_the_text() {
     let _ = fake.agent.await;
 }
 
+/// Cancels the agent has read so far. The agent reads in order, so a config
+/// write sent after the cancels is read only once every earlier one is counted.
+async fn cancels_read(fake: &FakeConnection) -> usize {
+    let value = format!("probe-{}", fake.set_options.lock().await.len());
+    fake.cmd_tx
+        .send(ClientCmd::SetConfigOption {
+            config_id: "probe".into(),
+            value: value.clone(),
+            remember: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fake.set_options.lock().await.contains(&value) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the agent reads the probe");
+    fake.cancels.load(Ordering::SeqCst)
+}
+
+/// Sends a prompt and returns the identity its `TurnStarted` announced.
+async fn start_turn(fake: &mut FakeConnection) -> TurnIdentity {
+    fake.cmd_tx
+        .send(ClientCmd::Prompt(PromptInput::from(vec![
+            ContentBlock::Text(TextContent::new("work")),
+        ])))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::TurnStarted {
+                generation,
+                ordinal,
+            } = fake.event_rx.recv().await.expect("connection remains open")
+            {
+                return TurnIdentity {
+                    generation,
+                    ordinal,
+                };
+            }
+        }
+    })
+    .await
+    .expect("the turn announces itself")
+}
+
+async fn cancel_outcome(fake: &FakeConnection, expect: Option<TurnIdentity>) -> CancelOutcome {
+    let (cmd, outcome) = cancel_cmd(expect);
+    fake.cmd_tx.send(cmd).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), outcome)
+        .await
+        .expect("the cancel is answered")
+        .expect("the connection answers")
+        .expect("the cancel is not a write failure")
+}
+
+fn queued_events(fake: &mut FakeConnection) -> Vec<Event> {
+    std::iter::from_fn(|| fake.event_rx.try_recv().ok()).collect()
+}
+
+fn cancel_requests(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::CancelRequested { .. }))
+        .count()
+}
+
+/// Events a cancel leaves behind, whether it asked or ended the turn.
+fn cancel_traces(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::CancelRequested { .. } | Event::Stopped { .. }))
+        .count()
+}
+
+/// A cancel naming another turn is refused where it would execute: the agent
+/// hears nothing and the log gains nothing.
+#[tokio::test]
+async fn a_cancel_naming_another_turn_changes_nothing() {
+    let mut fake = spawn_fake_connection("s-stale", |_| Vec::new()).await;
+    let live = start_turn(&mut fake).await;
+    let other = TurnIdentity {
+        ordinal: live.ordinal + 1,
+        ..live
+    };
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(other)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// The first matching cancel acts; a repeat reports the cancel in progress
+/// without a second request or a second `session/cancel`. An unconditional
+/// cancel still resends.
+#[tokio::test]
+async fn a_repeated_matching_cancel_is_reported_and_not_resent() {
+    let mut fake = spawn_fake_connection("s-repeat", |_| Vec::new()).await;
+    let live = start_turn(&mut fake).await;
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Requested
+    );
+    assert_eq!(cancel_requests(&queued_events(&mut fake)), 1);
+    assert_eq!(cancels_read(&fake).await, 1);
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Cancelling
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 1);
+
+    assert_eq!(cancel_outcome(&fake, None).await, CancelOutcome::Requested);
+    assert_eq!(cancels_read(&fake).await, 2);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// With no turn, a conditional cancel is stale and emits nothing, where the
+/// unconditional one still ends the UI's turn with a synthetic `Stopped`.
+#[tokio::test]
+async fn an_idle_cancel_is_stale_only_when_conditional() {
+    let mut fake = spawn_fake_connection("s-idle", |_| Vec::new()).await;
+    let nobody = TurnIdentity {
+        generation: 0,
+        ordinal: 1,
+    };
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(nobody)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    assert_eq!(
+        cancel_outcome(&fake, None).await,
+        CancelOutcome::CancelledIdle
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            fake.event_rx.recv().await.expect("connection remains open"),
+            Event::Stopped { reason } if reason == "cancelled"
+        ) {}
+    })
+    .await
+    .expect("the idle cancel publishes a terminal");
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// A cancel naming a live agent-initiated turn after its terminal was claimed
+/// but before the tracker saw it end is stale: it neither reaches the agent nor
+/// adds a second terminal through the idle path.
+#[tokio::test]
+async fn a_cancel_after_the_terminal_was_claimed_is_stale() {
+    let mut fake = spawn_fake_connection("s-claimed", |_| Vec::new()).await;
+    write_line(
+        &fake.agent_write,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-claimed","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}}}"#,
+    )
+    .await;
+    let live = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::TurnStarted {
+                generation,
+                ordinal,
+            } = fake.event_rx.recv().await.expect("connection remains open")
+            {
+                return TurnIdentity {
+                    generation,
+                    ordinal,
+                };
+            }
+        }
+    })
+    .await
+    .expect("agent traffic opens a turn");
+    assert!(fake.state.terminal_claim.claim());
+    let _ = queued_events(&mut fake);
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// A terminal ends the turn that owned it, not whichever turn is live when it
+/// is published.
+#[tokio::test]
+async fn a_late_terminal_never_ends_a_newer_turn() {
+    let state = Arc::new(SessionState::default());
+    let (event_tx, _events) = mpsc::channel(16);
+    let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
+    let shared = Shared::new(
+        event_tx,
+        "late-terminal".into(),
+        &crate::acp::agent_profiles::CLAUDE,
+        lifecycle_tx,
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(
+            crate::acp::acp_client::session_identity::SessionIngress::new(Some(
+                "root".to_string().into(),
+            )),
+        ),
+        None,
+        Arc::new(PreAssignment::new(false)),
+    );
+    let old = shared.start_turn().await;
+    let newer = shared.start_turn().await;
+
+    shared
+        .publish_terminal(Some(old), "agent_idle".into(), Vec::new())
+        .await;
+    assert_eq!(state.turns.current(), Some(newer));
+
+    shared
+        .publish_terminal(Some(newer), "agent_idle".into(), Vec::new())
+        .await;
+    assert_eq!(state.turns.current(), None);
+}
+
+/// A turn adopted while a cancel grace is armed stays cancelling, so a repeat
+/// named cancel does not resend `session/cancel`.
+#[tokio::test]
+async fn an_adopted_turn_keeps_the_armed_cancel_grace() {
+    let (event_tx, _events) = tokio::sync::mpsc::channel(16);
+    let (lifecycle_tx, _lifecycle) = tokio::sync::mpsc::channel(16);
+    let state = Arc::<SessionState>::default();
+    let shared = Shared::new(
+        event_tx,
+        "adopted".into(),
+        &crate::acp::agent_profiles::CLAUDE,
+        lifecycle_tx,
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(
+            crate::acp::acp_client::session_identity::SessionIngress::new(Some(
+                "root".to_string().into(),
+            )),
+        ),
+        None,
+        Arc::new(PreAssignment::new(false)),
+    );
+    *shared.cancel_deadline.lock().unwrap() = Some(tokio::time::Instant::now());
+    let adopted = shared.start_turn().await;
+    assert_eq!(
+        state.turns.begin_cancel(Some(adopted)),
+        crate::acp::acp_client::CancelClaim::InProgress
+    );
+    *shared.cancel_deadline.lock().unwrap() = None;
+    let fresh = shared.start_turn().await;
+    assert_eq!(
+        state.turns.begin_cancel(Some(fresh)),
+        crate::acp::acp_client::CancelClaim::Proceed
+    );
+}
+
+/// A finished turn no longer answers to its identity.
+#[tokio::test]
+async fn a_finished_turn_is_stale() {
+    let mut fake = spawn_fake_connection("s-done", |id| {
+        vec![format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#
+        )]
+    })
+    .await;
+    let live = start_turn(&mut fake).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            fake.event_rx.recv().await.expect("connection remains open"),
+            Event::Stopped { .. }
+        ) {}
+    })
+    .await
+    .expect("the turn ends");
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
 /// A child cancel reaches the agent addressed to the child and only when the
 /// child announced `cancel`; the root turn's cancel stays a separate command.
 #[tokio::test]
@@ -1019,6 +1648,8 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -1043,6 +1674,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
         profile: &crate::acp::agent_profiles::CLAUDE,
         expected_agent: ExpectedAgent::Gemini,
         proxy: None,
+        adapter_compat: None,
         source_profile: None,
         default_effort: None,
         default_mode: None,
@@ -1050,6 +1682,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
@@ -1083,7 +1716,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
 
     // The root cancel is a sentinel: the agent reads in order, so everything
     // sent before it has been recorded once it shows up.
-    cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+    cmd_tx.send(unconditional_cancel().0).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while !cancels.lock().unwrap().contains(&"root".to_string()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1162,6 +1795,8 @@ async fn reset_waits_for_a_running_subagent() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -1186,6 +1821,7 @@ async fn reset_waits_for_a_running_subagent() {
         profile: &crate::acp::agent_profiles::CLAUDE,
         expected_agent: ExpectedAgent::Gemini,
         proxy: None,
+        adapter_compat: None,
         source_profile: None,
         default_effort: None,
         default_mode: None,
@@ -1193,6 +1829,7 @@ async fn reset_waits_for_a_running_subagent() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
@@ -1339,10 +1976,10 @@ async fn child_approval_wait_does_not_stall_other_sessions() {
     let _ = tokio::join!(agent, connection);
 }
 
-const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":2}}}"#;
-const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":2}}}"#;
+const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
+const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":3}}}"#;
 
-const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":2}}}"#;
+const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
 
 fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
     ProxySpec {
@@ -1352,6 +1989,7 @@ fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
         failure_policy: ProxyFailurePolicy::Refuse,
         display_name: "P".into(),
         compat,
+        adapter: Default::default(),
     }
 }
 
@@ -1360,10 +1998,10 @@ fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
 /// proxy a hello is accepted as announced.
 #[tokio::test]
 async fn launched_proxy_hello_is_held_to_its_spec() {
-    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":2}}}"#;
+    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":3}}}"#;
     let compat = |names: &[&str], req: Option<&str>| ProxyCompat {
         agent_names: names.iter().map(|n| n.to_string()).collect(),
-        version_req: req.map(|r| r.parse().unwrap()),
+        min_version: req.map(|r| r.parse().unwrap()),
     };
     let cases: [(&str, &str, Option<ProxySpec>, Option<&str>); 8] = [
         (
@@ -1387,7 +2025,7 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
         (
             "compat met",
             HELLO_WITH_INFO,
-            Some(proxy_spec(compat(&["claude-x"], Some(">=1.2")))),
+            Some(proxy_spec(compat(&["claude-x"], Some("1.2.0")))),
             None,
         ),
         (
@@ -1399,7 +2037,7 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
         (
             "version too old",
             HELLO_WITH_INFO,
-            Some(proxy_spec(compat(&[], Some(">=2")))),
+            Some(proxy_spec(compat(&[], Some("2.0.0")))),
             Some("does not satisfy"),
         ),
         (
@@ -1458,12 +2096,12 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
     let frames = [
         tool_call_frame("t1", ""),
         // Tailer-emitted: waits for adapter frame 3.
-        tool_call_frame("t2", r#"{"v":2,"key":"k2","after_adapter_sequence":3}"#),
-        tool_call_frame("t3", r#"{"v":2,"key":"k3","ephemeral":true}"#),
-        tool_call_frame("t4", r#"{"v":2,"key":"k4"}"#),
-        tool_call_frame("t4-again", r#"{"v":2,"key":"k4"}"#),
+        tool_call_frame("t2", r#"{"v":3,"key":"k2","after_adapter_sequence":3}"#),
+        tool_call_frame("t3", r#"{"v":3,"key":"k3","ephemeral":true}"#),
+        tool_call_frame("t4", r#"{"v":3,"key":"k4"}"#),
+        tool_call_frame("t4-again", r#"{"v":3,"key":"k4"}"#),
         tool_call_frame("t5", ""),
-        tool_call_frame("t6", r#"{"v":2}"#),
+        tool_call_frame("t6", r#"{"v":3}"#),
     ];
     for frame in &frames {
         write_line(&fake.agent_write, frame).await;
@@ -1499,8 +2137,8 @@ async fn shed_adapter_frames_credit_in_stream_order() {
     ready.expect("valid hello accepted");
     let shed = r#"{"jsonrpc":"2.0","method":"_aoe/adapter_frames_shed","params":{"count":1}}"#;
     let frames = [
-        tool_call_frame("h3", r#"{"v":2,"key":"k3","after_adapter_sequence":3}"#),
-        tool_call_frame("h2", r#"{"v":2,"key":"k2","after_adapter_sequence":2}"#),
+        tool_call_frame("h3", r#"{"v":3,"key":"k3","after_adapter_sequence":3}"#),
+        tool_call_frame("h2", r#"{"v":3,"key":"k2","after_adapter_sequence":2}"#),
         tool_call_frame("a1", ""),
         tool_call_frame("a2", ""),
         shed.to_string(),
@@ -1622,6 +2260,54 @@ async fn closing_the_transport_after_a_hello_loses_the_integration() {
     }
 }
 
+/// A proxy's `ended` outcome reaches the folded task record unchanged.
+#[tokio::test]
+async fn a_failed_task_outcome_flows_through_the_primitive_into_state() {
+    use crate::acp::state::{AcpState, BackgroundTaskStatus};
+    let (ready, mut fake) =
+        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
+    ready.expect("valid hello accepted");
+    let frames = [
+        tool_call_frame(
+            "t1",
+            r#"{"v":3,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":60000}}"#,
+        ),
+        tool_call_frame(
+            "t2",
+            r#"{"v":3,"key":"k2","background_task":{"id":"b1","state":"ended","status":"failed","exit_code":2}}"#,
+        ),
+    ];
+    for frame in &frames {
+        write_line(&fake.agent_write, frame).await;
+    }
+    let mut state = AcpState::default();
+    let mut seq = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = fake.event_rx.recv().await.expect("connection remains open");
+            let finished = matches!(event, Event::BackgroundTaskFinished { .. });
+            seq += 1;
+            state.apply_event(seq, event).unwrap();
+            if finished {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the task finishes");
+    let task = state
+        .background_tasks
+        .iter()
+        .find(|t| t.task_id == "b1")
+        .expect("task recorded");
+    assert_eq!(
+        (task.status, task.exit_code),
+        (BackgroundTaskStatus::Failed, Some(2))
+    );
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
 /// A task that never reports `ended` finishes when its lease lapses, from the
 /// idle tick alone with no further frames. The lease clock is wall time, so
 /// the ttl is real and the wait is a deadline-bounded event wait.
@@ -1630,7 +2316,7 @@ async fn an_idle_tick_finishes_a_lapsed_background_task() {
     let (ready, mut fake) =
         spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
     ready.expect("valid hello accepted");
-    let aoe = r#"{"v":2,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":50}}"#;
+    let aoe = r#"{"v":3,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":50}}"#;
     write_line(&fake.agent_write, &tool_call_frame("t1", aoe)).await;
 
     let mut order = Vec::new();
@@ -1648,4 +2334,934 @@ async fn an_idle_tick_finishes_a_lapsed_background_task() {
     assert_eq!(order, ["started", "finished"]);
     fake.agent.abort();
     fake.connection.abort();
+}
+
+/// A prompt a restart took must not run on the old worker, even when
+/// its session establishes after the take.
+#[tokio::test]
+async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later() {
+    let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
+    let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
+    let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(16);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+    let pre_assignment = Arc::new(PreAssignment::new(false));
+    let params = ConnectionParams {
+        pre_assignment: pre_assignment.clone(),
+        carried_prompts: Default::default(),
+        claude_home: None,
+        state: Arc::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-handoff".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            fork_from: None,
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        adapter_compat: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: None,
+    };
+    let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    // `session/new` is answered only once the test releases it.
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+    let agent = tokio::spawn(async move {
+        let mut release_rx = Some(release_rx);
+        let mut lines = BufReader::new(agent_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &msg["id"];
+            let reply = match msg["method"].as_str() {
+                Some("initialize") => format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}"#
+                ),
+                Some("session/new") => {
+                    if let Some(release) = release_rx.take() {
+                        let _ = release.await;
+                    }
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-handoff"}}}}"#)
+                }
+                Some("session/prompt") => {
+                    let text = msg["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let _ = prompt_tx.send(text.to_string());
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
+                }
+                _ => continue,
+            };
+            write_line(&agent_write, &reply).await;
+        }
+    });
+    ready_rx.await.unwrap().expect("handshake ok");
+
+    let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
+    let handed_off = pre_assignment.register(text("handed off"));
+    cmd_tx.send(ClientCmd::Prompt(handed_off)).await.unwrap();
+    assert_eq!(pre_assignment.take_for_handoff().0.len(), 1);
+    release_tx.send(()).unwrap();
+    cmd_tx
+        .send(ClientCmd::Prompt(text("sentinel")))
+        .await
+        .unwrap();
+
+    // The handed-off prompt queued first, so an unskipped one would arrive first.
+    let first = tokio::time::timeout(Duration::from_secs(10), prompt_rx.recv())
+        .await
+        .expect("the old worker runs its next prompt");
+    assert_eq!(first.as_deref(), Some("sentinel"));
+    while event_rx.try_recv().is_ok() {}
+    agent.abort();
+    connection.abort();
+    let _ = tokio::join!(agent, connection);
+}
+
+/// A prompt a force stop discarded must not run on the old worker, even
+/// when its session establishes after the stop.
+#[tokio::test]
+async fn a_discarded_prompt_is_skipped_when_the_session_establishes_later() {
+    let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
+    let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
+    let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(16);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+    let pre_assignment = Arc::new(PreAssignment::new(false));
+    let params = ConnectionParams {
+        pre_assignment: pre_assignment.clone(),
+        carried_prompts: Default::default(),
+        claude_home: None,
+        state: Arc::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-discarded".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            fork_from: None,
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        adapter_compat: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: None,
+    };
+    let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    // `session/new` is answered only once the test releases it.
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+    let agent = tokio::spawn(async move {
+        let mut release_rx = Some(release_rx);
+        let mut lines = BufReader::new(agent_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &msg["id"];
+            let reply = match msg["method"].as_str() {
+                Some("initialize") => format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}"#
+                ),
+                Some("session/new") => {
+                    if let Some(release) = release_rx.take() {
+                        let _ = release.await;
+                    }
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-discarded"}}}}"#
+                    )
+                }
+                Some("session/prompt") => {
+                    let text = msg["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let _ = prompt_tx.send(text.to_string());
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
+                }
+                _ => continue,
+            };
+            write_line(&agent_write, &reply).await;
+        }
+    });
+    ready_rx.await.unwrap().expect("handshake ok");
+
+    let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
+    let discarded = pre_assignment.register(text("discarded"));
+    cmd_tx.send(ClientCmd::Prompt(discarded)).await.unwrap();
+    pre_assignment.discard_unassigned();
+    release_tx.send(()).unwrap();
+    cmd_tx
+        .send(ClientCmd::Prompt(text("sentinel")))
+        .await
+        .unwrap();
+
+    // The discarded prompt queued first, so an unskipped one would arrive first.
+    let first = tokio::time::timeout(Duration::from_secs(10), prompt_rx.recv())
+        .await
+        .expect("the old worker runs its next prompt");
+    assert_eq!(first.as_deref(), Some("sentinel"));
+    while event_rx.try_recv().is_ok() {}
+    agent.abort();
+    connection.abort();
+    let _ = tokio::join!(agent, connection);
+}
+
+/// A prompt carried from the previous worker was accepted before any
+/// prompt queued on the new one, so it reaches the agent first.
+#[tokio::test]
+async fn a_carried_prompt_reaches_the_agent_before_a_newer_one() {
+    let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
+    let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
+    let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(16);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+    let pre_assignment = Arc::new(PreAssignment::new(false));
+    let params = ConnectionParams {
+        pre_assignment: pre_assignment.clone(),
+        carried_prompts: CarriedPrompts::for_test(&["carried"]),
+        claude_home: None,
+        state: Arc::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-carried".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            fork_from: None,
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        adapter_compat: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: None,
+    };
+    let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    // `session/new` is answered only once the test releases it.
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+    let agent = tokio::spawn(async move {
+        let mut release_rx = Some(release_rx);
+        let mut lines = BufReader::new(agent_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &msg["id"];
+            let reply = match msg["method"].as_str() {
+                Some("initialize") => format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}"#
+                ),
+                Some("session/new") => {
+                    if let Some(release) = release_rx.take() {
+                        let _ = release.await;
+                    }
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-carried"}}}}"#)
+                }
+                Some("session/prompt") => {
+                    let text = msg["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let _ = prompt_tx.send(text.to_string());
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
+                }
+                _ => continue,
+            };
+            write_line(&agent_write, &reply).await;
+        }
+    });
+    let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
+    cmd_tx.send(ClientCmd::Prompt(text("newer"))).await.unwrap();
+    release_tx.send(()).unwrap();
+    ready_rx.await.unwrap().expect("handshake ok");
+
+    let first = tokio::time::timeout(Duration::from_secs(10), prompt_rx.recv())
+        .await
+        .expect("the agent receives a prompt");
+    assert_eq!(first.as_deref(), Some("carried"));
+    // "newer" met a busy turn, so it is rejected, not run.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = event_rx.recv().await {
+            if matches!(&event, Event::PromptRejected { reason, text, .. }
+                if reason == "agent_busy" && text == "newer")
+            {
+                return;
+            }
+        }
+        panic!("event stream closed");
+    })
+    .await
+    .expect("newer is rejected as agent_busy");
+    agent.abort();
+    connection.abort();
+    let _ = tokio::join!(agent, connection);
+}
+
+const NEW_SESSION: &str = r#""result":{"sessionId":"s-owned"}"#;
+const END_TURN: &str = r#""result":{"stopReason":"end_turn"}"#;
+
+struct CarriedFixture {
+    carried: CarriedPrompts,
+    event_rx: mpsc::Receiver<Event>,
+    prompt_rx: mpsc::UnboundedReceiver<String>,
+    /// The `result` or `error` member that answers the turn the agent is holding.
+    answer_tx: mpsc::UnboundedSender<&'static str>,
+    agent: tokio::task::JoinHandle<()>,
+    connection: tokio::task::JoinHandle<()>,
+    cmd_tx: mpsc::Sender<ClientCmd>,
+}
+
+/// A connection whose agent holds each `session/prompt` until answered, so
+/// carried prompts behind the first stay unpopped.
+async fn carried_fixture(texts: &[&str], new_reply: &'static str) -> CarriedFixture {
+    carried_fixture_with(
+        CarriedPrompts::for_test(texts),
+        Arc::new(PreAssignment::new(false)),
+        new_reply,
+    )
+    .await
+}
+
+async fn carried_fixture_with(
+    carried: CarriedPrompts,
+    pre_assignment: Arc<PreAssignment>,
+    new_reply: &'static str,
+) -> CarriedFixture {
+    let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
+    let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
+    let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
+    let (event_tx, event_rx) = mpsc::channel(64);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(16);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+    let params = ConnectionParams {
+        pre_assignment,
+        carried_prompts: carried.clone(),
+        claude_home: None,
+        state: Arc::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-owned".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            fork_from: None,
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        adapter_compat: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: None,
+    };
+    let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel::<&'static str>();
+    let agent = tokio::spawn(async move {
+        let mut lines = BufReader::new(agent_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &msg["id"];
+            let reply = match msg["method"].as_str() {
+                Some("initialize") => format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}"#
+                ),
+                Some("session/new") => format!(r#"{{"jsonrpc":"2.0","id":{id},{new_reply}}}"#),
+                Some("session/prompt") => {
+                    let text = msg["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let _ = prompt_tx.send(text.to_string());
+                    let Some(answer) = answer_rx.recv().await else {
+                        break;
+                    };
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},{answer}}}"#)
+                }
+                _ => continue,
+            };
+            write_line(&agent_write, &reply).await;
+        }
+    });
+    ready_rx.await.unwrap().expect("handshake ok");
+    CarriedFixture {
+        carried,
+        event_rx,
+        prompt_rx,
+        answer_tx,
+        agent,
+        connection,
+        cmd_tx,
+    }
+}
+
+/// Tokens are per client: a handed-off prompt whose old token equals one the
+/// replacement dropped still runs there.
+#[tokio::test]
+async fn a_carried_prompt_runs_though_its_old_token_was_dropped_by_the_replacement() {
+    let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
+    let old = PreAssignment::new(false);
+    old.register(text("carried"));
+    let (taken, _) = old.take_for_handoff();
+    let carried = CarriedPrompts::default();
+    carried.extend(taken);
+
+    // The replacement's first prompt drew the same token and was force-stopped.
+    let replacement = Arc::new(PreAssignment::new(false));
+    replacement.register(text("dropped"));
+    replacement.discard_unassigned();
+
+    let mut fx = carried_fixture_with(carried, replacement, NEW_SESSION).await;
+    let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+        .await
+        .expect("the agent receives the carried prompt");
+    assert_eq!(first.as_deref(), Some("carried"));
+    fx.answer_tx.send(END_TURN).unwrap();
+    fx.agent.abort();
+    fx.connection.abort();
+}
+
+/// A carried prompt the worker has not yet run stays visible to a stop and
+/// to a second restart, which each take it before it can run.
+#[tokio::test]
+async fn unrun_carried_prompts_stay_owned_by_the_shared_list() {
+    for stop in [true, false] {
+        let mut fx = carried_fixture(&["first", "second"], NEW_SESSION).await;
+        let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+            .await
+            .expect("the agent receives the first prompt");
+        assert_eq!(first.as_deref(), Some("first"));
+        if stop {
+            assert!(fx.carried.close_and_clear(), "a stop owns the second");
+        } else {
+            assert_eq!(fx.carried.take_texts_for_test(), ["second"]);
+        }
+        let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
+        fx.answer_tx.send(END_TURN).unwrap();
+        // The turn ends; a prompt left in the list would run next.
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), fx.event_rx.recv())
+                .await
+                .expect("the first turn ends")
+                .expect("connection remains open");
+            if matches!(event, Event::Stopped { .. }) {
+                break;
+            }
+        }
+        // The next prompt the agent sees must be the sentinel, not "second".
+        fx.cmd_tx
+            .send(ClientCmd::Prompt(text("sentinel")))
+            .await
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+            .await
+            .expect("the agent receives the sentinel");
+        assert_eq!(next.as_deref(), Some("sentinel"), "stop: {stop}");
+        fx.agent.abort();
+        fx.connection.abort();
+        let _ = tokio::join!(fx.agent, fx.connection);
+    }
+}
+
+/// A connection that fails with prompts unrun ends their turn once.
+#[tokio::test]
+async fn a_failed_connection_ends_unrun_carried_prompts_with_one_stopped() {
+    let mut fx = carried_fixture(&["first", "second"], NEW_SESSION).await;
+    let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+        .await
+        .expect("the agent receives the first prompt");
+    assert_eq!(first.as_deref(), Some("first"));
+    fx.agent.abort();
+    let _ = fx.agent.await;
+    let mut reasons = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = fx.event_rx.recv().await {
+            if let Event::Stopped { reason } = event {
+                reasons.push(reason);
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        reasons
+            .iter()
+            .filter(|reason| *reason == "user_stopped")
+            .count(),
+        1,
+        "{reasons:?}"
+    );
+    assert!(fx.carried.is_empty());
+    fx.connection.abort();
+}
+
+/// The carried-prompt Stopped lands before the error's own, so a parked rate
+/// limit stays last and keeps its banner.
+#[tokio::test]
+async fn carried_prompt_stop_leaves_the_rate_limit_last() {
+    let mut fx = carried_fixture(
+        &["first"],
+        r#""error":{"code":-32603,"message":"limit hit","data":{"errorKind":"rate_limit"}}"#,
+    )
+    .await;
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = fx.event_rx.recv().await {
+            seen.push(event);
+        }
+    })
+    .await
+    .expect("the connection ends after the failed session");
+    let reasons: Vec<&str> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Stopped { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, ["user_stopped", "rate_limited"], "{seen:?}");
+    let mut state = crate::acp::state::AcpState::new(
+        crate::acp::state::AcpSessionId("s-owned".into()),
+        crate::acp::state::AgentName("gemini".into()),
+        None,
+    );
+    for (seq, event) in seen.into_iter().enumerate() {
+        state.apply_event(seq as u64 + 1, event).unwrap();
+    }
+    assert!(state.rate_limit.is_some());
+    fx.agent.abort();
+    fx.connection.abort();
+}
+
+/// Every prompt accepted behind a non-empty carrier queues behind it, so a
+/// newer prompt never overtakes a carried one while an earlier carried turn
+/// runs. With an empty carrier it takes the command channel.
+#[tokio::test]
+async fn a_prompt_accepted_behind_a_carrier_never_overtakes_it() {
+    let client_for = |fx: &CarriedFixture| {
+        let (mut client, _events) = crate::acp::acp_client::AcpClient::fake(
+            crate::acp::state::AcpSessionId("s-owned".into()),
+            Some(fx.cmd_tx.clone()),
+        );
+        client.carried_prompts = fx.carried.clone();
+        client
+    };
+
+    // Empty carrier: the prompt reaches the loop, which refuses it as busy.
+    let mut fx = carried_fixture(&["a"], NEW_SESSION).await;
+    let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+        .await
+        .expect("the agent receives a");
+    assert_eq!(first.as_deref(), Some("a"));
+    assert!(fx.carried.is_empty());
+    client_for(&fx).send_prompt("x", &[]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = fx.event_rx.recv().await {
+            if matches!(&event, Event::PromptRejected { text, .. } if text == "x") {
+                return;
+            }
+        }
+        panic!("event stream closed");
+    })
+    .await
+    .expect("x went through the command channel");
+    fx.agent.abort();
+    fx.connection.abort();
+    let _ = tokio::join!(fx.agent, fx.connection);
+
+    // Carried a runs, b is still queued: c lands behind b.
+    let mut fx = carried_fixture(&["a", "b"], NEW_SESSION).await;
+    let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+        .await
+        .expect("the agent receives a");
+    assert_eq!(first.as_deref(), Some("a"));
+    client_for(&fx).send_prompt("c", &[]).await.unwrap();
+    let held = fx.carried.take();
+    assert_eq!(
+        held.iter().map(PromptInput::text).collect::<Vec<_>>(),
+        ["b", "c"]
+    );
+    assert!(held.iter().all(|prompt| prompt.token == 0));
+    fx.carried.extend(held);
+    for expected in ["b", "c"] {
+        fx.answer_tx.send(END_TURN).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+            .await
+            .expect("the next carried prompt runs");
+        assert_eq!(next.as_deref(), Some(expected));
+    }
+    fx.agent.abort();
+    fx.connection.abort();
+    let _ = tokio::join!(fx.agent, fx.connection);
+}
+
+/// A prompt on the carrier is not also an unassigned one, or a second restart
+/// would take it twice.
+#[tokio::test]
+async fn a_carried_behind_prompt_is_not_also_unassigned() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel::<ClientCmd>(1);
+    let (client, _events) = crate::acp::acp_client::AcpClient::fake(
+        crate::acp::state::AcpSessionId("s-owned".into()),
+        Some(cmd_tx),
+    );
+    let mut client = client.unassigned_for_test();
+    client.carried_prompts = CarriedPrompts::for_test(&["b"]);
+    client.send_prompt("c", &[]).await.unwrap();
+    assert!(client.take_unassigned_prompts().0.is_empty());
+    assert_eq!(client.carried_prompts.take_texts_for_test(), ["b", "c"]);
+}
+
+/// A lost control channel leaves the carried prompts alone, acked or not: the
+/// supervisor may reattach, and a reattached client runs them from the lease.
+#[tokio::test]
+async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
+    use super::super::lifecycle::TerminalClaim;
+    use crate::acp::control_protocol::{self, ControlBody};
+    for (name, ack_ready) in [("ready acked", true), ("spawn pending", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = crate::process::worker::control_socket_sibling(&tmp.path().join("s.sock"));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let hello = ControlBody::Hello {
+            control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+            session_id: "s-lost".into(),
+        };
+        let peer = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            control_protocol::write_frame(&mut peer, &hello)
+                .await
+                .unwrap();
+            while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
+                if matches!(frame, ControlBody::Initialize { .. }) {
+                    if !ack_ready {
+                        // Closes before the handshake answers: ready stays pending.
+                        return;
+                    }
+                    let result = serde_json::json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {},
+                        "_meta": {"aoe": {"proxy": {
+                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
+                        }}},
+                    });
+                    control_protocol::write_frame(&mut peer, &ControlBody::Initialized { result })
+                        .await
+                        .unwrap();
+                    return;
+                }
+            }
+        });
+        let state = Arc::new(SessionState::default());
+        let prompt_in_flight = Arc::new(AtomicBool::new(false));
+        let (control, crate_side) = super::super::control::connect_runner_control_v3(
+            &socket,
+            "s-lost".into(),
+            Arc::new(TerminalClaim::new()),
+            prompt_in_flight.clone(),
+        )
+        .await
+        .unwrap();
+        let carried = CarriedPrompts::for_test(&["first"]);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(1);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+        let cwd = tmp.path().to_path_buf();
+        let params = ConnectionParams {
+            pre_assignment: Arc::new(PreAssignment::new(false)),
+            carried_prompts: carried.clone(),
+            claude_home: None,
+            state: state.clone(),
+            event_tx,
+            cmd_rx,
+            child: None,
+            pending_responders: Arc::new(Mutex::new(HashMap::new())),
+            resources: SessionResources {
+                fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+                terminals: TerminalManager::new(),
+                cwd,
+                label: "s-lost".to_string(),
+                sandbox: None,
+            },
+            mode: ConnectMode::Fresh {
+                stored_acp_session_id: None,
+                seed_history_replay: false,
+                prior_conversation: false,
+                fork_from: None,
+            },
+            ready_tx,
+            profile: &crate::acp::agent_profiles::GEMINI,
+            expected_agent: ExpectedAgent::Gemini,
+            proxy: Some(proxy_spec(ProxyCompat::default())),
+            adapter_compat: None,
+            source_profile: None,
+            default_effort: None,
+            default_model_config: Default::default(),
+            default_mode: None,
+            default_model: None,
+            mcp_servers: Vec::new(),
+            runner: Some(RunnerLink {
+                control,
+                prompt_in_flight,
+            }),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        };
+        let (read, write) = tokio::io::split(crate_side);
+        let transport = ByteStreams::new(write.compat_write(), read.compat());
+        let connection = tokio::spawn(run_connection_task(transport, params));
+        let ready = ready_rx.await.unwrap();
+        assert_eq!(ready.is_ok(), ack_ready, "{name}: {ready:?}");
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = event_rx.recv().await {
+                events.push(event);
+            }
+        })
+        .await
+        .expect("the connection ends once the control channel closes");
+        connection.await.unwrap();
+        peer.await.unwrap();
+        let user_stopped = events
+            .iter()
+            .filter(|e| matches!(e, Event::Stopped { reason } if reason == "user_stopped"))
+            .count();
+        assert_eq!(user_stopped, 0, "{name}: {events:?}");
+        assert!(!carried.is_empty(), "{name}");
+    }
+}
+
+/// A reattached worker that was established and then fails with a non-control
+/// error settles the carried prompts it never ran, once: no drain recovery
+/// follows to do it.
+#[tokio::test]
+async fn an_established_reattach_ending_in_a_non_control_error_settles_the_carrier() {
+    use super::super::lifecycle::TerminalClaim;
+    use crate::acp::control_protocol::{self, ControlBody};
+    use std::future::Future;
+
+    /// Reads until `kill` fires, then fails like a broken transport.
+    struct FailableRead {
+        inner: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        kill: oneshot::Receiver<()>,
+    }
+    impl tokio::io::AsyncRead for FailableRead {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if std::pin::Pin::new(&mut self.kill).poll(cx).is_ready() {
+                return std::task::Poll::Ready(Err(std::io::Error::other("transport failed")));
+            }
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = crate::process::worker::control_socket_sibling(&tmp.path().join("s.sock"));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let hello = ControlBody::Hello {
+        control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+        session_id: "s-reattached".into(),
+    };
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        control_protocol::write_frame(&mut peer, &hello)
+            .await
+            .unwrap();
+        let mut started_tx = Some(started_tx);
+        while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
+            let reply = match frame {
+                ControlBody::Initialize { .. } => ControlBody::Initialized {
+                    result: serde_json::json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {},
+                        "_meta": {"aoe": {"proxy": {
+                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
+                        }}},
+                    }),
+                },
+                ControlBody::ResumeSession => ControlBody::SessionReady {
+                    acp_session_id: "native".into(),
+                    result: serde_json::json!({}),
+                    adapter_frames: 0,
+                },
+                ControlBody::Prompt { .. } => {
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    ControlBody::PromptStarted { prompt_req_id: 1 }
+                }
+                _ => continue,
+            };
+            control_protocol::write_frame(&mut peer, &reply)
+                .await
+                .unwrap();
+        }
+        // Held open: the control channel never closes before the connection ends.
+        let _ = done_rx.await;
+    });
+    let prompt_in_flight = Arc::new(AtomicBool::new(false));
+    let (control, crate_side) = super::super::control::connect_runner_control_v3(
+        &socket,
+        "s-reattached".into(),
+        Arc::new(TerminalClaim::new()),
+        prompt_in_flight.clone(),
+    )
+    .await
+    .unwrap();
+    let carried = CarriedPrompts::for_test(&["a", "b"]);
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (_cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(4);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let cwd = tmp.path().to_path_buf();
+    let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: carried.clone(),
+        claude_home: None,
+        state: Arc::default(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-reattached".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Resume {
+            acp_session_id: "native".into(),
+            in_flight_turn: false,
+            live_recovery: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: Some(proxy_spec(ProxyCompat::default())),
+        adapter_compat: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: Some(RunnerLink {
+            control,
+            prompt_in_flight,
+        }),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    };
+    let (kill_tx, kill) = oneshot::channel();
+    let (read, write) = tokio::io::split(crate_side);
+    let read = FailableRead { inner: read, kill };
+    let transport = ByteStreams::new(write.compat_write(), read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    ready_rx.await.unwrap().expect("handshake ok");
+    // The first carried prompt is popped and running; the second waits.
+    tokio::time::timeout(Duration::from_secs(10), started_rx)
+        .await
+        .expect("the reattached worker runs the first carried prompt")
+        .unwrap();
+    kill_tx.send(()).unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = event_rx.recv().await {
+            events.push(event);
+        }
+    })
+    .await
+    .expect("the connection ends on the transport failure");
+    connection.await.unwrap();
+    let _ = done_tx.send(());
+    peer.await.unwrap();
+    let user_stopped = events
+        .iter()
+        .filter(|e| matches!(e, Event::Stopped { reason } if reason == "user_stopped"))
+        .count();
+    assert_eq!(user_stopped, 1, "{events:?}");
+    assert!(carried.is_empty());
 }

@@ -50,7 +50,7 @@ if [ -n "${BENCH_RULES:-}" ]; then
   done
 fi
 "$AOE" hooks approve >/dev/null  # the Daemon refuses host sessions until approved
-PATH="$B/bin:$PATH" "$AOE" serve --host 127.0.0.1 --port "$PORT" --no-autostart \
+PATH="$B/bin:$PATH" "$AOE" serve --foreground --no-open --host 127.0.0.1 --port "$PORT" --no-autostart \
   >"$B/serve.log" 2>&1 &
 SERVE_PID=$!
 for _ in $(seq 1 60); do

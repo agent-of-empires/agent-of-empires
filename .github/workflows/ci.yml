@@ -8,6 +8,8 @@ on:
   # checks at all.
   pull_request:
   merge_group:
+  # Lets the release gate re-run this workflow on a tagged commit.
+  workflow_dispatch:
 
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
@@ -42,7 +44,7 @@ jobs:
       pull-requests: read
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -54,7 +56,7 @@ jobs:
           python3 scripts/check-no-nul-in-source.py --self-test
           python3 scripts/check-no-nul-in-source.py
       # Self-tests for scripts other workflows rely on.
-      - run: node --test .github/scripts/cancel-obsolete-queue-runs.test.cjs .github/scripts/macos-gate.test.cjs .github/scripts/macos-runner.test.cjs .github/scripts/change-gate.test.cjs
+      - run: node --test .github/scripts/cancel-obsolete-queue-runs.test.cjs .github/scripts/macos-gate.test.cjs .github/scripts/macos-runner.test.cjs .github/scripts/change-gate.test.cjs .github/scripts/self-merge-guard.test.cjs
       - run: scripts/verify-shared-target.sh --self-test
       - run: python3 .github/scripts/select-internal-pr.py --self-test
       - run: python3 .github/scripts/check-dependabot-pr.py --self-test
@@ -62,6 +64,11 @@ jobs:
       - run: python3 .github/scripts/nightly-notes.py --self-test
       - run: .github/scripts/release-pr-fresh.sh --self-test
       - run: python3 scripts/check-no-claude-in-core.py --self-test
+      # #6339: shipped migrations stay an exact prefix of the table. Lists tags with
+      # ls-remote and fetches only the newest stable and nightly tag (depth 1).
+      - run: python3 scripts/check-migration-prefix.py --self-test
+      - name: Check shipped migrations are unchanged
+        run: python3 scripts/check-migration-prefix.py --fetch-tags
       # Disabled until C25 to C29 remove Claude from core on
       # integration/claude-removal; enable there by dropping the `if`.
       - name: Check core has no Claude references
@@ -93,13 +100,40 @@ jobs:
         with:
           path: target/x86_64-pc-windows-msvc
           key: daemon-client-msvc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - run: cargo check --locked -p aoe-daemon-client --target x86_64-pc-windows-msvc
+      - run: cargo check --locked --tests -p aoe-daemon-client --target x86_64-pc-windows-msvc
+
+  changes:
+    # Path-gates Clippy and MSRV on pull requests with the same script as
+    # tests.yml; push and merge_group skip it and its dependents run in full.
+    name: Change gate
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-changes-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.decide.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: decide
+        uses: actions/github-script@v9.0.0
+        env:
+          RELEASE: ${{ github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-plz-') }}
+        with:
+          script: |
+            const gate = require('./.github/scripts/change-gate.cjs');
+            await gate({ github, context, core, release: process.env.RELEASE === 'true' });
 
   clippy:
     name: Clippy
-    needs: daemon-client-windows
+    needs: [daemon-client-windows, changes]
     # Clippy is required on main. A failed Windows check must fail it, not skip it.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) }}
+    # A job skipped by this `if` still reports the `Clippy` context as skipped, which
+    # satisfies the required check, so a failed Windows check must keep Clippy running.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true' || needs.daemon-client-windows.result != 'success') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-clippy-{1}/runner=4cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     permissions:
@@ -111,7 +145,7 @@ jobs:
           WINDOWS_CHECK: ${{ needs.daemon-client-windows.result }}
         run: test "$WINDOWS_CHECK" = success
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/rust-toolchain
         with:
@@ -157,7 +191,8 @@ jobs:
 
   msrv:
     name: MSRV
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-msrv-{1}/runner=4cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     permissions:
@@ -165,7 +200,7 @@ jobs:
       id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - name: Read rust-version
         id: msrv
@@ -197,7 +232,7 @@ jobs:
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-web-lint-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -230,7 +265,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/toolchain-editor"
           "$RUNNER_TEMP/toolchain-editor/bin/python" -m pip install --require-hashes -r .github/scripts/requirements-toolchain.txt
           "$RUNNER_TEMP/toolchain-editor/bin/python" .github/scripts/update-rust-toolchain.py --self-test
-      - uses: EmbarkStudios/cargo-deny-action@v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.3
 
   docs:
     # Also the skill check: both build xtask.
@@ -243,7 +278,7 @@ jobs:
       id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
@@ -386,7 +421,12 @@ jobs:
             fi
           fi
           # A git failure fails this job, which makes the builds run.
-          files=$(git diff --name-only "$BASE"...HEAD)
+          # The empty tree is not a commit, so `...` needs a merge base it lacks.
+          if [ "$BASE" = "$(git hash-object -t tree /dev/null)" ]; then
+            files=$(git diff --name-only "$BASE" HEAD)
+          else
+            files=$(git diff --name-only "$BASE"...HEAD)
+          fi
           changed() {
             if grep -qE "$1" <<<"$files"; then
               echo true
@@ -422,13 +462,15 @@ jobs:
     # (see its `paths:` list), so wider breakage still surfaces there.
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: $/.github/actions/install-nix
       - name: Build default package
         run: nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default
+      - name: Run built binary
+        run: nix run .#packages.x86_64-linux.default -- --version
 
   nix-build-web:
     name: Nix Build Web
@@ -440,7 +482,7 @@ jobs:
     # is offline. Path-gated so Rust-only PRs keep fast feedback.
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -460,7 +502,7 @@ jobs:
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-website-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
         with:

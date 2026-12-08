@@ -37,6 +37,10 @@ enum ClaimOutcome {
     Conflict,
 }
 
+/// A shared prompt submission guard: released once every holder is done,
+/// so an owned task can keep admission order after its caller is dropped.
+pub(crate) type SubmissionHold = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 /// Marker error for a plugin create that reused an idempotency key with a
 /// different request payload. Callers downcast it the same way the HTTP
 /// handler downcasts `SessionBuildPanicked` / `HooksNeedTrust`.
@@ -81,7 +85,7 @@ enum IdempotentMatch {
     None,
 }
 
-/// Restores an instance when its mutation did not reach disk.
+/// Runs when a mutation did not reach disk: restores the instance, or records a retry.
 type Undo = Box<dyn FnOnce(&mut crate::session::Instance) + Send>;
 
 /// The `Instance` fields `mutate_instance_persisted` copies from memory to
@@ -96,6 +100,8 @@ struct MirroredFields {
     queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
     queued_prompt_next_seq: u64,
     idle_dormant_since: Option<crate::time::Timestamp>,
+    /// Mirrored as `disk || memory`: the flag only ever turns on.
+    default_instructions_sent: bool,
     /// Mirrored as `disk = max(disk, memory)`, not copied, because the field is
     /// documented monotone non-decreasing and disk can legitimately lead memory
     /// when a peer process touched the row.
@@ -327,6 +333,8 @@ pub struct SessionService {
     /// fast path and the reconciler tick cannot queue duplicate drains.
     /// Sync mutex: critical sections are tiny and never span an `await`.
     pending_drains: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Sessions whose consumed `default_instructions_sent` is not on disk yet.
+    unpersisted_instruction_claims: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `(session id, PendingInitialTurn::key)` of consumed initial turns whose clear never
     /// reached disk; a reload that restores the row must not type them again.
     unpersisted_clears: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
@@ -564,6 +572,7 @@ impl SessionService {
             sandbox_login: Arc::default(),
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
+            unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
             unpersisted_clears: std::sync::Mutex::new(std::collections::HashSet::new()),
             persist_locks: RwLock::new(HashMap::new()),
             reload_gate: Arc::new(RwLock::new(())),
@@ -1206,14 +1215,17 @@ impl SessionService {
 
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
     /// intent the caller decided on), so a newer stop is refused instead of cleared.
+    /// `submission` is the caller's submission guard, held through the default
+    /// instructions claim even if the caller is dropped.
     pub(crate) async fn send_turn_observing(
         self: &Arc<Self>,
         caller: &SessionCaller,
         id: &str,
         turn: SendTurnRequest<'_>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
+        submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, None, observed_stop)
+        self.send_turn_inner(caller, id, turn, None, observed_stop, submission)
             .await
     }
 
@@ -1226,7 +1238,7 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, classified_as, None)
+        self.send_turn_inner(caller, id, turn, classified_as, None, None)
             .await
     }
 
@@ -1237,6 +1249,7 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
+        submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
         let SendTurnRequest {
             resume_authority,
@@ -1441,24 +1454,59 @@ impl SessionService {
                 },
             )
             .await;
-        let receiver_ready = match &receiver {
-            Some((_, _, epoch)) => {
-                self.acp_supervisor
-                    .classified_receiver_is_ready(id, *epoch)
-                    .await
+        let journaled = published.seq.is_some();
+        // Spawned before any await, so a dropped request cannot skip the claim.
+        let claim = tokio::spawn({
+            let service = Arc::clone(self);
+            let (id, text) = (id.to_string(), text.to_string());
+            let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
+            let forward = matches!(
+                published.disposition,
+                crate::acp::supervisor::PromptDisposition::Forward
+            );
+            let submission = submission.clone();
+            async move {
+                let _submission = submission;
+                let receiver_ready = match epoch {
+                    Some(epoch) => {
+                        service
+                            .acp_supervisor
+                            .classified_receiver_is_ready(&id, epoch)
+                            .await
+                    }
+                    None => true,
+                };
+                // A journaled prompt claims even when its receiver rotated; an
+                // unjournaled one claims only once the worker accepts it.
+                if !journaled {
+                    return (receiver_ready, text);
+                }
+                let eligible = receiver_ready
+                    && forward
+                    && takes_default_instructions(&text, synthesized, origin);
+                let forwarded = service
+                    .with_default_instructions(&id, &text, eligible)
+                    .await;
+                (receiver_ready, forwarded)
             }
-            None => true,
-        };
+        });
+        // Only a panic in the claim task fails the join; deliver nothing.
+        let (receiver_ready, forwarded) = claim.await.unwrap_or_else(|_| (false, text.to_string()));
+        let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
                     Some((client, _, _)) => client
-                        .send_prompt(text, attachments)
+                        .send_prompt_as(forwarded, text, attachments)
                         .await
                         .map_err(Into::into),
-                    None => self.acp_supervisor.send_prompt(id, text, attachments).await,
+                    None => {
+                        self.acp_supervisor
+                            .send_prompt(id, forwarded, text, attachments)
+                            .await
+                    }
                 },
                 crate::acp::supervisor::PromptDisposition::ResetContext => match &receiver {
                     Some((client, agent, _)) => {
@@ -1481,6 +1529,10 @@ impl SessionService {
                 },
             }
         };
+        if !journaled && outcome.is_ok() {
+            self.consume_default_instructions_after_acceptance(id, submission)
+                .await;
+        }
         if receiver.is_some() && outcome.is_err() {
             if let Some(seq) = published.last_seq {
                 self.acp_supervisor
@@ -1495,6 +1547,117 @@ impl SessionService {
             }
             Err(e) => Err(SendTurnError::Send(e)),
         }
+    }
+
+    /// `text` with the configured default instructions prepended when it is the
+    /// session's first prompt and `eligible`; `text` unchanged otherwise.
+    ///
+    /// The first prompt of any kind consumes `default_instructions_sent`, set or
+    /// not, so a later setting or retention pruning never reaches a running
+    /// session, and only the claim's winner prepends. A
+    /// failed claim write keeps the flag consumed in memory rather than undoing
+    /// it and retries the write on later prompts until it lands. A daemon restart
+    /// after a failed write and before a retry lands loses the claim, so the
+    /// next prompt can take the instructions once. Migration v072 sets the flag on
+    /// sessions that predate it.
+    pub(crate) async fn with_default_instructions(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        eligible: bool,
+    ) -> String {
+        if self.persist_unpersisted_claim(id).await {
+            return text.to_string();
+        }
+        let (profile, project_path) = {
+            let instances = self.instances.read().await;
+            let Some(inst) = instances.iter().find(|i| i.id == id) else {
+                return text.to_string();
+            };
+            if inst.default_instructions_sent {
+                return text.to_string();
+            }
+            (
+                inst.source_profile.clone(),
+                std::path::PathBuf::from(&inst.project_path),
+            )
+        };
+        // The failure hook records the pending claim inside the write's
+        // transaction, so a caller dropped mid-write cannot skip it.
+        let (service, pending) = (Arc::clone(self), id.to_string());
+        let record_pending: Undo = Box::new(move |_| {
+            service
+                .unpersisted_instruction_claims
+                .lock()
+                .expect("unpersisted_instruction_claims mutex poisoned")
+                .insert(pending);
+        });
+        let claim = self
+            .mutate_instance_persisted_with(id, false, |inst| {
+                (
+                    !std::mem::replace(&mut inst.default_instructions_sent, true),
+                    Some(record_pending),
+                )
+            })
+            .await;
+        if !(eligible && matches!(claim, Some((true, true)))) {
+            return text.to_string();
+        }
+        let loaded = tokio::task::spawn_blocking(move || {
+            crate::session::resolve_config_with_repo_or_warn(&profile, &project_path)
+                .session
+                .default_instructions
+        })
+        .await;
+        match loaded {
+            Ok(instructions) => prepend_instructions(instructions.as_deref(), text),
+            Err(e) => {
+                tracing::warn!(target: "server.session_service", session = %id, error = %e, "default instructions skipped: config load failed");
+                text.to_string()
+            }
+        }
+    }
+
+    /// Consumes `default_instructions_sent` for an unjournaled prompt the worker
+    /// accepted; owned, so a dropped request cannot skip it. A request dropped
+    /// during the send itself can leave the flag for one later prompt.
+    pub(crate) async fn consume_default_instructions_after_acceptance(
+        self: &Arc<Self>,
+        id: &str,
+        submission: Option<SubmissionHold>,
+    ) {
+        let (service, id) = (Arc::clone(self), id.to_string());
+        let consumed = tokio::spawn(async move {
+            let _submission = submission;
+            service.with_default_instructions(&id, "", false).await
+        });
+        let _ = consumed.await;
+    }
+
+    /// Whether `id` has a claim write pending; if so, re-sets the consumed flag
+    /// (a reload may have restored the old one) and retries the write.
+    async fn persist_unpersisted_claim(self: &Arc<Self>, id: &str) -> bool {
+        let pending = self
+            .unpersisted_instruction_claims
+            .lock()
+            .expect("unpersisted_instruction_claims mutex poisoned")
+            .contains(id);
+        if pending
+            && matches!(
+                self.mutate_instance_persisted_with(id, false, |inst| {
+                    inst.default_instructions_sent = true;
+                    ((), None)
+                })
+                .await,
+                Some(((), true))
+            )
+        {
+            self.unpersisted_instruction_claims
+                .lock()
+                .expect("unpersisted_instruction_claims mutex poisoned")
+                .remove(id);
+        }
+        pending
     }
 
     fn claim_pending_drain(self: &Arc<Self>, id: &str) -> Option<PendingDrainGuard> {
@@ -2047,7 +2210,8 @@ impl SessionService {
 
     /// [`Self::mutate_instance_persisted`] for a mutation that can be undone. Also reports
     /// whether the write reached disk. When it did not, the `Undo` the closure returned
-    /// runs before the persist lock is released, so memory matches the durable state.
+    /// runs before the persist lock is released, so memory matches the durable state (or the
+    /// hook records why it does not).
     /// `clear_pending_turn_on_disk` drops `pending_initial_turn` from the disk row in the
     /// same write, regardless of what memory held.
     async fn mutate_instance_persisted_with<T, F>(
@@ -2091,6 +2255,7 @@ impl SessionService {
                     queued_prompts: inst.queued_prompts.clone(),
                     queued_prompt_next_seq: inst.queued_prompt_next_seq,
                     idle_dormant_since: inst.idle_dormant_since,
+                    default_instructions_sent: inst.default_instructions_sent,
                     last_accessed_at: inst.last_accessed_at,
                 },
                 transaction,
@@ -2125,6 +2290,7 @@ impl SessionService {
                             inst.queued_prompts = mirrored.queued_prompts;
                             inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
                             inst.idle_dormant_since = mirrored.idle_dormant_since;
+                            inst.default_instructions_sent |= mirrored.default_instructions_sent;
                             // Monotone max, never `touch_last_accessed()`.
                             inst.last_accessed_at =
                                 inst.last_accessed_at.max(mirrored.last_accessed_at);
@@ -2486,6 +2652,37 @@ impl SessionService {
         })
     }
 
+    /// Whether an event that bears a status (`status_policy`, as the live listener filters) has
+    /// a seq in `(after, upto]`, where `upto` is the `last_seq` of the fold being judged: a later
+    /// event isn't in that fold's projection. A read that fails answers false, so a Retry's
+    /// Starting holds until a status-bearing frame, its rollback, or the next recovery moves it.
+    pub(crate) async fn reports_status_after(&self, id: &str, after: u64, upto: u64) -> bool {
+        const PAGE: usize = 256;
+        let store = Arc::clone(&self.acp_event_store);
+        let sid = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut since = after;
+            while since < upto {
+                let page = store.replay_page(&sid, since, Some(PAGE));
+                if page
+                    .events
+                    .iter()
+                    .take_while(|(seq, _)| *seq <= upto)
+                    .any(|(_, event)| crate::server::acp_events::status_policy(event).is_some())
+                {
+                    return true;
+                }
+                match page.last_scanned_seq {
+                    Some(last) if page.has_more && last > since => since = last,
+                    _ => return false,
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// The sidebar status projected at `seq`, for a frame published while the
     /// control cache was cold or behind, so no status rode with it.
     ///
@@ -2790,7 +2987,7 @@ impl SessionService {
     }
 
     /// Per-session ordering for mirrored queue writes.
-    async fn persist_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) async fn persist_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         {
             let guard = self.persist_locks.read().await;
             if let Some(lock) = guard.get(id) {
@@ -3148,6 +3345,9 @@ pub(crate) enum TerminalPromptBlocker {
     AgentWaiting,
     /// A person's unsent text is in the input box.
     InputLineBusy,
+    /// The agent drew a dialog of its own over the input box; the declaration's
+    /// `blocked_markers` name it.
+    DeclaredBlock,
 }
 
 impl TerminalPromptBlocker {
@@ -3166,12 +3366,25 @@ impl TerminalPromptBlocker {
         }
     }
 
+    /// A blocked marker the tool's own declaration supplies. Ready markers can
+    /// only say the input box exists, so the plugin that knows the agent's
+    /// chrome also names the screens where that box is not the thing taking
+    /// input.
+    pub(crate) fn declared(markers: &[String], screen: &str) -> Option<Self> {
+        let screen = screen.to_lowercase();
+        markers
+            .iter()
+            .any(|marker| screen.contains(marker))
+            .then_some(Self::DeclaredBlock)
+    }
+
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::FolderNotTrusted => "agent_folder_not_trusted",
             Self::BypassNotAccepted => "agent_bypass_not_accepted",
             Self::AgentWaiting => "agent_waiting",
             Self::InputLineBusy => crate::daemon::ApiErrorCode::InputLineBusy.as_str(),
+            Self::DeclaredBlock => crate::daemon::ApiErrorCode::AgentBlocked.as_str(),
         }
     }
 }
@@ -3197,6 +3410,10 @@ impl std::fmt::Display for TerminalPromptBlocker {
                 "The agent's input box holds text someone typed and has not sent, so the prompt \
                  was not typed. Send it yourself once the box is clear.",
             ),
+            Self::DeclaredBlock => f.write_str(
+                "The agent is showing a dialog of its own, so the prompt was not typed. Answer it \
+                 in the terminal and send the task yourself once the input box is back.",
+            ),
         }
     }
 }
@@ -3216,6 +3433,9 @@ fn pane_accepts_automatic_input(
     crate::tmux::test_helpers::after_screen_captured(pane);
     let screen = crate::tmux::utils::strip_ansi(&capture);
     if let Some(blocker) = TerminalPromptBlocker::detect(&instance.tool, &screen) {
+        return Err(blocker.into());
+    }
+    if let Some(blocker) = TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen) {
         return Err(blocker.into());
     }
     if instance.input_line_of(&capture) == crate::tmux::InputLine::Draft {
@@ -3257,6 +3477,7 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         "initial prompts are only typed into a known agent"
     );
     let markers = instance.ready_markers();
+    let blocked = instance.blocked_markers();
     let deadline = std::time::Instant::now() + budget;
     if markers.is_empty() {
         let grace = budget.min(MARKERLESS_READY_WAIT);
@@ -3292,6 +3513,7 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         let ready = tmux
             .wait_until_ready_unless(remaining, &markers, |screen| {
                 TerminalPromptBlocker::detect(&instance.tool, screen)
+                    .or_else(|| TerminalPromptBlocker::declared(&blocked, screen))
             })
             .map_err(anyhow::Error::from)?;
         anyhow::ensure!(
@@ -3306,8 +3528,21 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         crate::server::api::sessions::ready_agent_pane_for_automatic_input(instance)?
     {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if !instance.wait_for_input_line(&tmux, &pane, remaining) {
-            return Err(TerminalPromptBlocker::InputLineBusy.into());
+        // The wait reads the pane until the box clears, so a declared dialog that appears
+        // during it is refused on that same read instead of after the box is already clear.
+        let declarations = (!blocked.is_empty())
+            .then_some(|screen: &str| TerminalPromptBlocker::declared(&blocked, screen).is_some());
+        match instance.wait_for_input_line_unless(&tmux, &pane, remaining, declarations) {
+            crate::tmux::InputLineWait::Cleared => {}
+            crate::tmux::InputLineWait::Busy => {
+                return Err(TerminalPromptBlocker::InputLineBusy.into())
+            }
+            crate::tmux::InputLineWait::Blocked => {
+                return Err(TerminalPromptBlocker::DeclaredBlock.into())
+            }
+            crate::tmux::InputLineWait::Unreadable => {
+                anyhow::bail!("the agent's pane could not be read, so the prompt was not typed")
+            }
         }
     }
     Ok(())
@@ -3750,10 +3985,575 @@ pub(crate) fn apply_prompt_persist_to_disk(disk: &mut crate::session::Instance, 
     }
 }
 
+/// Slash commands (a first token like `/compact`, not a path) and daemon-generated
+/// turns never carry the default instructions.
+pub(crate) fn takes_default_instructions(
+    text: &str,
+    synthesized: bool,
+    origin: crate::daemon::PromptOrigin,
+) -> bool {
+    !synthesized && origin != crate::daemon::PromptOrigin::Aoe && !is_slash_command(text)
+}
+
+fn is_slash_command(text: &str) -> bool {
+    text.split_whitespace().next().is_some_and(|token| {
+        token.strip_prefix('/').is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'))
+        })
+    })
+}
+
+/// `instructions` and a blank line before `text`, when the instructions are
+/// non-blank.
+fn prepend_instructions(instructions: Option<&str>, text: &str) -> String {
+    match instructions.map(str::trim) {
+        Some(i) if !i.is_empty() => format!("{i}\n\n{text}"),
+        _ => text.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::acp::supervisor::test_support::save_agent_record;
+
+    #[test]
+    fn default_instructions_prepend_cases() {
+        use crate::daemon::PromptOrigin::{Aoe, Dashboard};
+        // (text, synthesized, origin, takes)
+        let skip_cases = [
+            ("hi", false, Dashboard, true),
+            ("/clear", false, Dashboard, false),
+            ("  /compact", false, Dashboard, false),
+            ("/review foo", false, Dashboard, false),
+            ("/home/me/x.rs panics", false, Dashboard, true),
+            ("/tmp/a b", false, Dashboard, true),
+            ("hi", true, Dashboard, false),
+            ("hi", false, Aoe, false),
+        ];
+        for (text, synthesized, origin, takes) in skip_cases {
+            assert_eq!(
+                takes_default_instructions(text, synthesized, origin),
+                takes,
+                "{text} synthesized={synthesized} {origin:?}"
+            );
+        }
+
+        // (instructions, text, expected)
+        let cases = [
+            (Some("Be terse."), "hi", "Be terse.\n\nhi"),
+            (Some("  Be terse.\n"), "hi", "Be terse.\n\nhi"),
+            (Some("  \n"), "hi", "hi"),
+            (None, "hi", "hi"),
+        ];
+        for (instructions, text, expected) in cases {
+            assert_eq!(
+                prepend_instructions(instructions, text),
+                expected,
+                "{instructions:?}"
+            );
+        }
+    }
+
+    /// The default instructions decision is durable: once the first
+    /// `UserPromptSent` is pruned, a later prompt is not prefixed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_apply_once_across_event_retention() {
+        // (first text, session id, expected payloads)
+        let cases: [(&str, &str, bool, &[&str]); 4] = [
+            ("one", "retained", false, &["Be terse.\n\none", "two"]),
+            ("/compact", "retained-cmd", false, &["/compact", "two"]),
+            // A driven reset forwards no prompt, but still consumes the flag.
+            ("/clear", "retained-clear", false, &["two"]),
+            // A session that predates the setting arrives with the flag set (v072).
+            ("one", "retained-legacy", true, &["one", "two"]),
+        ];
+        for (first, id, sent, expected) in cases {
+            default_instructions_once_after_retention(first, id, sent, expected).await;
+        }
+    }
+
+    struct InstructionsFixture {
+        _home: crate::session::test_support::AppDirGuard,
+        _live: Option<std::os::unix::net::UnixListener>,
+        storage: crate::session::Storage,
+        store: Arc<crate::acp::event_store::EventStore>,
+        service: Arc<SessionService>,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        state: Arc<crate::server::state::AppState>,
+    }
+
+    async fn instructions_fixture(id: &str, sent_at_creation: bool) -> InstructionsFixture {
+        let home = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "[session]\ndefault_instructions = \"Be terse.\"\n").unwrap();
+        let mut row = structured_idle_row(id, "claude");
+        row.default_instructions_sent = sent_at_creation;
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|instances, _| {
+                instances.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(3).unwrap());
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            vec![row],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::clone(&store)),
+            |_| {},
+            |supervisor| supervisor,
+        );
+        let service = state.session_service.clone();
+        let prompts = service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        let live = save_agent_record(id, "claude", true);
+        InstructionsFixture {
+            _home: home,
+            _live: live,
+            storage,
+            store,
+            service,
+            prompts,
+            state,
+        }
+    }
+
+    /// Makes `sessions.json` a directory so store writes fail; dropping it
+    /// restores the file.
+    struct FailingStore {
+        path: std::path::PathBuf,
+        aside: std::path::PathBuf,
+    }
+
+    impl Drop for FailingStore {
+        fn drop(&mut self) {
+            std::fs::remove_dir(&self.path).unwrap();
+            std::fs::rename(&self.aside, &self.path).unwrap();
+        }
+    }
+
+    fn fail_store_writes(storage: &crate::session::Storage) -> FailingStore {
+        let path = storage.sessions_path().to_path_buf();
+        let aside = path.with_extension("json.aside");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        FailingStore { path, aside }
+    }
+
+    /// Delivers `text`; the prompt's journal seq, `None` when the append failed.
+    async fn send_text(service: &Arc<SessionService>, id: &str, text: &str) -> Option<u64> {
+        service
+            .send_classified_turn(
+                &SessionCaller::User,
+                id,
+                SendTurnRequest {
+                    resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+                    text,
+                    attachments: &[],
+                    woke_idle_dormant: false,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    no_revive: false,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                    origin_session: None,
+                },
+                None,
+            )
+            .await
+            .ok()
+            .expect("the turn is delivered")
+    }
+
+    async fn default_instructions_once_after_retention(
+        first: &'static str,
+        id: &'static str,
+        sent_at_creation: bool,
+        expected: &[&str],
+    ) {
+        let InstructionsFixture {
+            _home,
+            _live,
+            storage,
+            store,
+            service,
+            prompts,
+            ..
+        } = instructions_fixture(id, sent_at_creation).await;
+        let send = |text: &'static str| {
+            let service = Arc::clone(&service);
+            async move {
+                send_text(&service, id, text)
+                    .await
+                    .expect("the prompt is persisted")
+            }
+        };
+
+        send(first).await;
+        assert_eq!(store.first_user_prompt(id).as_deref(), Some(first));
+        assert!(storage
+            .load()
+            .unwrap()
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
+
+        // Retention pruning the first prompt, with the next prompt still retained.
+        store
+            .hold_writer()
+            .execute(
+                "DELETE FROM acp_events WHERE session_id = ?1 AND discriminant = 'UserPromptSent'",
+                [id],
+            )
+            .unwrap();
+
+        send("two").await;
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert_eq!(*prompts.lock().unwrap(), expected);
+
+        let on_disk = storage.load().unwrap();
+        assert!(on_disk
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A prompt whose journal append fails still reaches the worker raw and
+    /// consumes the flag once accepted, so the next prompt is not prefixed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_consumed_when_the_journal_append_fails() {
+        let id = "unjournaled";
+        let fx = instructions_fixture(id, false).await;
+        fx.store
+            .hold_writer()
+            .execute_batch(
+                "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                 BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+            )
+            .unwrap();
+        assert_eq!(send_text(&fx.service, id, "one").await, None);
+        assert!(fx
+            .service
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
+
+        fx.store
+            .hold_writer()
+            .execute_batch("DROP TRIGGER refuse_prompts")
+            .unwrap();
+        assert!(send_text(&fx.service, id, "two").await.is_some());
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A first prompt journaled before its classified receiver goes away
+    /// consumes the claim, so the retry reaches the next worker raw; one
+    /// neither journaled nor delivered leaves it for the retry.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_when_the_receiver_goes_after_publish() {
+        // (session id, journaled, classified, retry payload)
+        let cases = [
+            ("receiver-lost", true, true, "one"),
+            ("receiver-lost-unjournaled", false, true, "Be terse.\n\none"),
+            ("worker-lost-unjournaled", false, false, "Be terse.\n\none"),
+        ];
+        for (id, journaled, classified, expected) in cases {
+            default_instructions_after_the_receiver_goes(id, journaled, classified, expected).await;
+        }
+    }
+
+    async fn default_instructions_after_the_receiver_goes(
+        id: &'static str,
+        journaled: bool,
+        classified: bool,
+        expected: &str,
+    ) {
+        use std::time::Duration;
+        let fx = instructions_fixture(id, false).await;
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                     BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+                )
+                .unwrap();
+        }
+        let published = Arc::new(tokio::sync::Barrier::new(2));
+        fx.service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published));
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move {
+                service
+                    .send_classified_turn(
+                        &SessionCaller::User,
+                        id,
+                        SendTurnRequest {
+                            resume_authority:
+                                crate::process::worker_registry::ResumeAuthority::Automatic,
+                            text: "one",
+                            attachments: &[],
+                            woke_idle_dormant: false,
+                            prompt_ids: Vec::new(),
+                            synthesized: false,
+                            no_revive: false,
+                            origin: crate::daemon::PromptOrigin::Unknown,
+                            origin_session: None,
+                        },
+                        classified.then(|| crate::acp::supervisor::Classified {
+                            agent: "claude".into(),
+                            profile: &crate::acp::agent_profiles::CLAUDE,
+                        }),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        fx.service.acp_supervisor.test_remove_worker(id).await;
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Err(ref e) if e.published()));
+        assert!(fx.prompts.lock().unwrap().is_empty());
+
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch("DROP TRIGGER refuse_prompts")
+                .unwrap();
+        }
+        let prompts = fx
+            .service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        send_text(&fx.service, id, "one").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*prompts.lock().unwrap(), [expected], "{id}");
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A failed claim write is retried by a later prompt, so a restart after
+    /// the retry lands does not see the session as fresh.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_claim_persists_after_a_failed_write() {
+        let id = "claim-retry";
+        let fx = instructions_fixture(id, false).await;
+        let failing = fail_store_writes(&fx.storage);
+        send_text(&fx.service, id, "one").await;
+        drop(failing);
+        assert!(!fx.storage.load().unwrap()[0].default_instructions_sent);
+
+        send_text(&fx.service, id, "two").await;
+        let restarted = fx.storage.load().unwrap();
+        assert!(restarted[0].default_instructions_sent);
+        *fx.service.instances.write().await = restarted;
+        send_text(&fx.service, id, "three").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two", "three"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// An ordinary disk reload after a failed claim write restores the old
+    /// flag in memory; the pending claim still keeps the next prompt raw.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_across_a_reload_after_a_failed_write() {
+        let id = "claim-reload";
+        let fx = instructions_fixture(id, false).await;
+        let failing = fail_store_writes(&fx.storage);
+        send_text(&fx.service, id, "one").await;
+        drop(failing);
+
+        reload_restores_the_unclaimed_flag(&fx).await;
+
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        assert!(fx.storage.load().unwrap()[0].default_instructions_sent);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A send dropped while its failed claim write is in flight still leaves
+    /// the claim pending, so a reload cannot give the next prompt the
+    /// instructions.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_when_the_send_drops_mid_claim() {
+        let id = "claim-cancel";
+        let fx = instructions_fixture(id, false).await;
+        let failing = fail_store_writes(&fx.storage);
+        // Holding the storage transition lock parks the claim write before it starts.
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let writes_parked = crate::session::StorageTransition::acquire_exclusive(&app_dir).unwrap();
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move { send_text(&service, id, "one").await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !fx.service.instances.read().await[0].default_instructions_sent {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim reaches its write");
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+
+        drop(writes_parked);
+        // The write's transaction holds the reload gate until it finishes.
+        drop(fx.service.disk_reload_guard().await);
+        drop(failing);
+        reload_restores_the_unclaimed_flag(&fx).await;
+
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["two"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A send dropped while its claim is parked still claims, so the next
+    /// prompt stays raw. An unjournaled prompt claims only after the worker
+    /// accepted it, so the claim cannot land without a delivery.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_when_the_send_drops_mid_claim_wait() {
+        // (session id, journaled, delivered prompts)
+        let cases: [(&str, bool, &[&str]); 2] = [
+            ("claim-cancel-early", true, &["two"]),
+            ("claim-cancel-unjournaled", false, &["one", "two"]),
+        ];
+        for (id, journaled, expected) in cases {
+            default_instructions_when_the_send_drops(id, journaled, expected).await;
+        }
+    }
+
+    async fn default_instructions_when_the_send_drops(
+        id: &'static str,
+        journaled: bool,
+        expected: &[&str],
+    ) {
+        use std::time::Duration;
+        let fx = instructions_fixture(id, false).await;
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                     BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+                )
+                .unwrap();
+        }
+        let published = Arc::new(tokio::sync::Barrier::new(2));
+        fx.service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published));
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move { send_text(&service, id, "one").await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        // Holding the persist lock parks the claim before its write starts.
+        let persist_lock = fx.service.persist_lock(id).await;
+        let held = Arc::clone(&persist_lock).lock_owned().await;
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        // The map, `persist_lock` and `held`, plus the parked claim's clone.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&persist_lock) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim waits on the persist lock");
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fx.storage.load().unwrap()[0].default_instructions_sent {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim lands on disk");
+        *fx.service.instances.write().await = fx.storage.load().unwrap();
+
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch("DROP TRIGGER refuse_prompts")
+                .unwrap();
+        }
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), expected, "{id}");
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// Reloads instances from disk, where the claim write never landed.
+    async fn reload_restores_the_unclaimed_flag(fx: &InstructionsFixture) {
+        let disk = fx.storage.load().unwrap();
+        assert!(!disk[0].default_instructions_sent);
+        let metadata = fx.state.canonical_metadata.read().await.clone();
+        crate::server::reload::reload_state_instances_from_disk(
+            &fx.state,
+            disk.into(),
+            Vec::new(),
+            crate::server::state::StatusSource::DiskOnly,
+            fx.state
+                .mutation_epoch
+                .load(std::sync::atomic::Ordering::SeqCst),
+            Ok(metadata),
+            Default::default(),
+        )
+        .await;
+        assert!(!fx.service.instances.read().await[0].default_instructions_sent);
+    }
 
     fn plugin_instance(plugin_id: &str, key: &str, payload_hash: &str) -> Instance {
         let mut inst = Instance::new("scheduled", "/tmp/aoe-2897-project");
@@ -3819,6 +4619,7 @@ mod tests {
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,
+            mcp_toggles: Default::default(),
             session_id: None,
             progress: None,
             cli: None,
@@ -3957,6 +4758,15 @@ mod tests {
         let created =
             crate::server::session_spawn::spawn_structured_session(&state.session_service, spec)
                 .await;
+        // Kills the launched pane before `home` drops, even on a failed assertion; otherwise its
+        // tmux server outlives the test process.
+        let _sessions: Vec<_> = storage
+            .load()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| row.tmux_session().ok())
+            .map(|session| crate::tmux::test_helpers::TmuxTestSession::from_name(session.name()))
+            .collect();
         assert!(
             launched.exists(),
             "on_launch did not run: {:?}",
@@ -4764,7 +5574,7 @@ mod tests {
                         },
                         Some(crate::acp::supervisor::Classified {
                             agent: "opencode".into(),
-                            profile: &crate::acp::agent_profiles::OPENCODE,
+                            profile: crate::acp::agent_profiles::resolve("opencode"),
                         }),
                     )
                     .await
@@ -4845,7 +5655,7 @@ mod tests {
         let _live = save_agent_record(id, "claude", true);
         let cut_for_bridge = crate::acp::supervisor::Classified {
             agent: "bridge".into(),
-            profile: &crate::acp::agent_profiles::CUSTOM_NEW,
+            profile: crate::acp::agent_profiles::alias_profile("/new").unwrap(),
         };
         let outcome = service
             .send_classified_turn(
@@ -5507,6 +6317,11 @@ mod tests {
         if remain_on_exit {
             crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
         }
+        let _diag = crate::test_diag::on_panic(
+            "start_terminal_pane",
+            crate::tmux::test_helpers::server_state,
+        );
+        crate::tmux::test_helpers::settle_server();
         let status = crate::tmux::tmux_command()
             .args(args)
             .status()
@@ -5594,6 +6409,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_stops_at_once_on_a_claude_dialog() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -5646,6 +6462,7 @@ mod tests {
     #[serial_test::serial]
     fn the_automatic_input_check_reads_its_draft_from_its_one_capture() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -5677,6 +6494,7 @@ mod tests {
     #[serial_test::serial]
     fn the_final_send_rechecks_the_visible_pane() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -5766,6 +6584,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_terminal_send_checks_and_types_into_the_pinned_pane() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -5856,9 +6675,17 @@ mod tests {
     #[serial_test::serial]
     fn a_seen_draft_blocks_until_a_clear_read_within_the_budget() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
+        // Each case kills its only session; without this one the server exits mid-case and the
+        // next `new-session` can reach it while it is dying.
+        let _keepalive = start_terminal_pane(
+            &terminal_turn_instance("sess-wait-keepalive", "keepalive", "unused"),
+            "exec cat",
+            false,
+        );
         enum Then {
             KillFirst,
             KillOnDraft,
@@ -5900,6 +6727,8 @@ mod tests {
             ("unknown-first", "claude", 3_000, Then::KillFirst, true),
             ("initial-empty", "claude", 0, Then::ClearFirst, true),
             ("initial-unknown", "claude", 0, Then::KillFirst, true),
+            // A zero budget still reads once, so a draft refuses rather than reading as unknown.
+            ("zero-budget-draft", "claude", 0, Then::Leave, false),
         ] {
             let mut inst = terminal_turn_instance(&format!("sess-wait-{name}"), name, "unused");
             inst.tool = tool.into();
@@ -5962,13 +6791,16 @@ mod tests {
                 }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
-            let _ = inst.input_line_in(&session, &pane_id);
-            let got = inst.wait_for_input_line(
+            let _ =
+                inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
+            let no_blockers: Option<fn(&str) -> bool> = None;
+            let got = inst.wait_for_input_line_unless(
                 &session,
                 &pane_id,
                 std::time::Duration::from_millis(budget_ms),
+                no_blockers,
             );
-            assert_eq!(got, want, "{name}");
+            assert_eq!(got == crate::tmux::InputLineWait::Cleared, want, "{name}");
             let waited = drafts.try_recv().is_ok();
             assert_eq!(
                 waited,
@@ -5984,6 +6816,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_terminal_send_waits_out_a_draft_and_refuses_one_that_stays() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6044,6 +6877,7 @@ mod tests {
     #[serial_test::serial]
     async fn an_initial_prompt_that_meets_a_draft_fails_busy() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6090,6 +6924,7 @@ mod tests {
     #[serial_test::serial]
     fn the_final_send_never_retargets_another_pane() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6249,6 +7084,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_typed_into_claude_once_its_input_box_is_up() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6279,6 +7115,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_typed_once_when_the_agent_is_ready() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6321,6 +7158,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_not_typed_into_a_shell_or_dead_pane() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6380,6 +7218,7 @@ mod tests {
     #[serial_test::serial(hook_base)]
     async fn terminal_initial_turn_is_not_typed_into_a_shell_with_a_stale_hook_status() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6412,6 +7251,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_revalidates_the_row_after_the_readiness_wait() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6429,11 +7269,23 @@ mod tests {
                 .session_service
                 .clone();
             let budget = std::time::Duration::from_secs(10);
-            // The mutation lands while the drain polls for the missing pane; the
-            // pane comes up after it, so the wait succeeds against a changed row.
-            let (retry, pane) = tokio::join!(
+            // The pane is up before the drain but shows no ready marker until
+            // the gate exists, which is created only after the mutation.
+            let gate_dir = tempfile::tempdir().unwrap();
+            let gate = gate_dir.path().join("go");
+            let pane = start_terminal_pane(
+                &inst,
+                &format!(
+                    "until [ -f '{}' ]; do sleep 0.02; done; {READY_AGENT_SCRIPT}",
+                    gate.display()
+                ),
+                false,
+            );
+            let (retry, ()) = tokio::join!(
                 service.drain_terminal_initial_turn_once(&id, budget),
                 async {
+                    // Polled first, the drain has claimed and read the row.
+                    assert!(service.pending_drains.lock().unwrap().contains(&id));
                     change(
                         service
                             .instances
@@ -6443,10 +7295,10 @@ mod tests {
                             .find(|i| i.id == id)
                             .expect("row"),
                     );
-                    start_terminal_pane(&inst, READY_AGENT_SCRIPT, false)
+                    std::fs::write(&gate, "").unwrap();
                 },
             );
-            assert!(!retry, "{case}");
+            assert!(!retry, "{case}: the wait failed:\n{}", pane_text(&pane));
             assert!(!pane_text(&pane).contains("must-not-be-typed"), "{case}");
             let turn = pending_turn(&service, &id).await.expect("turn is kept");
             assert!(turn.error.is_none(), "{case}");
@@ -6502,6 +7354,7 @@ mod tests {
     async fn a_consumed_turn_is_not_retyped_after_a_failed_clear_write_and_reload() {
         use std::os::unix::fs::PermissionsExt;
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6541,6 +7394,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_typed_for_an_agent_without_a_ready_marker() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6570,6 +7424,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_markerless_turn_holds_its_startup_grace_before_typing() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6621,6 +7476,7 @@ mod tests {
     #[serial_test::serial]
     async fn terminal_initial_turn_is_refused_at_a_markerless_agents_dialog() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6653,6 +7509,7 @@ mod tests {
     #[serial_test::serial]
     fn a_plugin_launch_in_a_shell_pane_is_not_an_agent() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -6700,6 +7557,289 @@ ready_markers = ["ask anything"]
                 .unwrap()
                 .is_none(),
             "a shell is not the agent, even with its marker on screen"
+        );
+    }
+
+    #[test]
+    fn a_blocked_marker_matches_case_insensitively_and_blocks_nothing_when_empty() {
+        assert_eq!(
+            TerminalPromptBlocker::declared(
+                &["reached the limit".into()],
+                "You HAVE Reached The Limit."
+            ),
+            Some(TerminalPromptBlocker::DeclaredBlock)
+        );
+        assert_eq!(
+            TerminalPromptBlocker::declared(&[], "reached the limit"),
+            None
+        );
+        assert_eq!(
+            TerminalPromptBlocker::declared(&["other".into()], "reached the limit"),
+            None
+        );
+    }
+
+    /// A plugin agent with a ready marker and a limit dialog it can draw over
+    /// that input box.
+    fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.blocked"
+name = "Blocked"
+version = "1.0.0"
+api_version = 36
+[[agent_integrations]]
+tool = "blocked-helper"
+command = "blocked-helper"
+
+[agent_integrations.launch]
+ready_markers = ["ask anything"]
+blocked_markers = ["reached the concurrent session limit"]
+"#,
+        )
+        .unwrap();
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }])
+    }
+
+    /// A ready marker says the input box is drawn, not that the box takes
+    /// input: a blocked marker on the same screen refuses the prompt with
+    /// `agent_blocked` instead.
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_blocked_marker_refuses_automatic_input() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _registry = install_blocked_marker_plugin();
+
+        let mut inst = terminal_turn_instance("sess-blocked", "term-blocked", "unused");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "blocked-helper".into();
+        inst.command = "blocked-helper".into();
+        assert_eq!(
+            inst.blocked_markers(),
+            ["reached the concurrent session limit"]
+        );
+
+        // Both captions are on screen, so only the blocked marker can refuse
+        // this pane; waiting for them keeps the one-shot capture from reading a
+        // pane whose shell has not printed its fixture yet.
+        let pane = start_terminal_pane(
+            &inst,
+            "echo 'ask anything'; \
+             echo 'You have reached the concurrent session limit.'; exec cat",
+            false,
+        );
+        wait_for_pane(&pane, |screen| {
+            screen.contains("ask anything")
+                && screen.contains("reached the concurrent session limit")
+        });
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        let pane_id = tmux
+            .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            .unwrap();
+        let error = pane_accepts_automatic_input(&inst, &tmux, &pane_id)
+            .expect_err("the agent's own dialog refuses the pane");
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::DeclaredBlock)
+        );
+        assert_eq!(TerminalPromptBlocker::DeclaredBlock.code(), "agent_blocked");
+    }
+
+    /// The same declaration refuses a live send, not only a first prompt: the
+    /// message route waits on the ready marker, which the dialog does not hide.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_declared_blocked_marker_refuses_a_live_send() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _registry = install_blocked_marker_plugin();
+
+        let mut inst = terminal_turn_instance("sess-blocked-send", "term-blocked-send", "unused");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "blocked-helper".into();
+        inst.command = "blocked-helper".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        // Both captions are on screen before the send reads the pane, so only the
+        // blocked marker can refuse it.
+        let pane = start_terminal_pane(
+            &inst,
+            "echo 'ask anything'; \
+             echo 'You have reached the concurrent session limit.'; exec cat",
+            false,
+        );
+        wait_for_pane(&pane, |screen| {
+            screen.contains("ask anything")
+                && screen.contains("reached the concurrent session limit")
+        });
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = state.session_service.clone();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let refused = crate::server::api::sessions::send_terminal_message(
+            &service,
+            "sess-blocked-send",
+            "hello".to_string(),
+            false,
+            false,
+            crate::server::api::sessions::SendPane::LIVE,
+        )
+        .await
+        .err()
+        .map(|error| error.error);
+        assert!(
+            matches!(
+                refused,
+                Some(crate::server::api::sessions::SendKeysError::AgentBlocked)
+            ),
+            "{}",
+            pane_text(&pane)
+        );
+        assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
+    }
+
+    /// A modal can replace the ready caption a live send waits for. The declaration is
+    /// checked during that wait, so the refusal arrives at once instead of at its budget.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_declared_blocked_marker_refuses_a_live_send_without_a_ready_caption() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _registry = install_blocked_marker_plugin();
+
+        let mut inst = terminal_turn_instance("sess-blocked-modal", "term-blocked-modal", "unused");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "blocked-helper".into();
+        inst.command = "blocked-helper".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        // Only the dialog is on screen, so the readiness wait has no caption to stop on and
+        // only the declared marker can end it.
+        let pane = start_terminal_pane(
+            &inst,
+            "echo 'You have reached the concurrent session limit.'; exec cat",
+            false,
+        );
+        wait_for_pane(&pane, |screen| {
+            screen.contains("reached the concurrent session limit")
+        });
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = state.session_service.clone();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let started = std::time::Instant::now();
+        let refused = crate::server::api::sessions::send_terminal_message(
+            &service,
+            "sess-blocked-modal",
+            "hello".to_string(),
+            false,
+            false,
+            crate::server::api::sessions::SendPane::LIVE,
+        )
+        .await
+        .err()
+        .map(|error| error.error);
+        assert!(
+            matches!(
+                refused,
+                Some(crate::server::api::sessions::SendKeysError::AgentBlocked)
+            ),
+            "{}",
+            pane_text(&pane)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "the declared dialog has to end the readiness wait, not its 5 s budget: {:?}",
+            started.elapsed()
+        );
+        assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
+    }
+
+    /// A dialog that appears after the draft was first read still refuses: every
+    /// read in the wait checks the declarations before it lets the box's state
+    /// through, so the wait cannot hand a dialog the keys.
+    #[test]
+    #[serial_test::serial]
+    fn a_dialog_during_the_draft_wait_ends_it_blocked() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-wait-blocked", "term-wait-blocked", "unused");
+        inst.tool = "claude".into();
+        let pane = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
+        let pane_id = type_draft(&pane, "half typed");
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        // The first read sees the draft alone, as it would while the dialog is
+        // still being drawn.
+        let mut reads = 0;
+        let waited = inst.wait_for_input_line_unless(
+            &tmux,
+            &pane_id,
+            std::time::Duration::from_secs(10),
+            Some(|_: &str| {
+                reads += 1;
+                reads > 1
+            }),
+        );
+        assert_eq!(waited, crate::tmux::InputLineWait::Blocked);
+    }
+
+    /// A pane nobody can read proves nothing about a dialog, so a caller
+    /// looking for one is told the screen was unseen; a caller with nothing to
+    /// match reads the box as clear.
+    #[test]
+    #[serial_test::serial]
+    fn an_unreadable_pane_is_unseen_only_for_a_dialog_caller() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-wait-gone", "term-wait-gone", "unused");
+        inst.tool = "claude".into();
+        let tmux = crate::tmux::Session::from_name("sess-wait-gone");
+        let gone = "%999999";
+        assert_eq!(
+            inst.wait_for_input_line_unless(
+                &tmux,
+                gone,
+                std::time::Duration::from_secs(1),
+                Some(|_: &str| false),
+            ),
+            crate::tmux::InputLineWait::Unreadable
+        );
+        let nothing_to_match: Option<fn(&str) -> bool> = None;
+        assert_eq!(
+            inst.wait_for_input_line_unless(
+                &tmux,
+                gone,
+                std::time::Duration::from_secs(1),
+                nothing_to_match,
+            ),
+            crate::tmux::InputLineWait::Cleared
         );
     }
 
@@ -6833,6 +7973,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn a_terminal_send_supersedes_the_pending_initial_turn() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6875,6 +8016,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     fn a_terminal_send_clears_the_pending_turn_with_one_blocking_slot() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -6919,6 +8061,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn a_cancelled_terminal_send_keeps_the_profile_namespace_until_it_finishes() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -6974,6 +8117,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn the_terminal_drain_holds_the_profile_namespace_through_delivery() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7044,6 +8188,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn terminal_initial_turn_honors_a_disk_only_archive() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7084,6 +8229,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn terminal_initial_turn_waits_out_trash_and_is_delivered_after_restore() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -7126,6 +8272,7 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn terminal_initial_turn_is_not_typed_after_a_disk_only_relaunch() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();

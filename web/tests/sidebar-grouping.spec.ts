@@ -106,7 +106,7 @@ test.describe("sidebar repo groups (#1220)", () => {
     await expect(page.locator(HEADER)).toHaveCount(2);
 
     await filter.fill("nonexistent-repo-xyz");
-    await expect(page.getByText(/No matches for/)).toBeVisible();
+    await expect(page.getByText("No Sessions match")).toBeVisible();
     await expect(page.locator(ROW)).toHaveCount(0);
   });
 
@@ -310,7 +310,7 @@ test.describe("sidebar view menu and Groups slices (#5896)", () => {
     await expect(item("sidebar-view-group-project")).toBeFocused();
     await expect(item("sidebar-view-group-project")).toHaveAttribute("tabindex", "-1");
 
-    // One View options menu holds grouping, sorting and the filter; the arrows walk all of it.
+    // One List options menu holds grouping, sorting and the filter; the arrows walk all of it.
     await page.keyboard.press("ArrowDown");
     await expect(item("sidebar-view-group-group")).toBeFocused();
     await page.keyboard.press("End");

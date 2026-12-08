@@ -43,10 +43,18 @@ pub struct HostApiState {
     publishes: Mutex<HashMap<String, u64>>,
     /// Wakes the auto start sweep; a permit is kept when nothing waits, so publishes coalesce.
     published: tokio::sync::Notify,
+    /// Criteria whose switch was just turned on, each for a sweep of that kind
+    /// alone. A publish sweeps every kind, so a wake lost to a slow receiver
+    /// only delays one kind to the next publish.
+    auto_start_wakes: tokio::sync::broadcast::Sender<(String, String)>,
 }
 
 /// A worker that never answers stops counting as refreshing after this long.
 const REFRESH_TTL: Duration = Duration::from_secs(120);
+
+/// Switch-ons buffered for the sweep; a batch larger than this only costs one
+/// kind a wait until the next publish.
+const AUTO_START_WAKES: usize = 32;
 
 impl HostApiState {
     pub fn open(
@@ -77,6 +85,7 @@ impl HostApiState {
             refreshing: Mutex::new(HashMap::new()),
             publishes: Mutex::new(HashMap::new()),
             published: tokio::sync::Notify::new(),
+            auto_start_wakes: tokio::sync::broadcast::channel(AUTO_START_WAKES).0,
         })
     }
 
@@ -108,6 +117,16 @@ impl HostApiState {
 
     pub(crate) fn notify_published(&self) {
         self.published.notify_one();
+    }
+
+    /// Wakes the sweep for the criterion whose switch was just turned on, so it
+    /// starts what it can before the next publish.
+    pub(crate) fn wake_auto_start(&self, provider_id: String, criterion: String) {
+        let _ = self.auto_start_wakes.send((provider_id, criterion));
+    }
+
+    pub(crate) fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
+        self.auto_start_wakes.subscribe()
     }
 
     pub(crate) async fn wait_published(&self) {
@@ -2103,6 +2122,7 @@ method = "{tool}.session_id"
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["runtime.worker".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

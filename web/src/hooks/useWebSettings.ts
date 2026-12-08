@@ -10,7 +10,13 @@ import { DEFAULT_PERSISTENT_TERMINALS, normalizePersistentTerminalLimit } from "
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import { normalizeStructuredHistoryWindow } from "../lib/structuredHistoryWindow";
 import { DEFAULT_TERMINAL_FONT, normalizeTerminalFontFamily } from "../lib/terminalFonts";
-import { DEFAULT_TOOLBAR_KEYS, normalizeToolbarKeys, type ToolbarKeyId } from "../lib/terminalToolbarKeys";
+import {
+  DEFAULT_TOOLBAR_KEYS,
+  normalizeToolbarKeys,
+  TOOLBAR_KEYS_REVISION,
+  upgradeToolbarKeys,
+  type ToolbarKeyId,
+} from "../lib/terminalToolbarKeys";
 
 const STORAGE_KEY = "aoe-web-settings";
 
@@ -36,6 +42,8 @@ export interface WebSettings {
   sidebarCompact: boolean;
   /** Ordered key row above the soft keyboard in the live terminal. */
   mobileToolbarKeys: ToolbarKeyId[];
+  /** The default-row revision `mobileToolbarKeys` was stored under. */
+  mobileToolbarKeysRevision: number;
   showArrowJoystick: boolean;
   /** Scroll control beside a full-screen mouse app, which has no scrollbar of its own. */
   showForwardScrollbar: boolean;
@@ -61,6 +69,7 @@ function getDefaults(): WebSettings {
     collapsedDiffDirs: [],
     sidebarCompact: false,
     mobileToolbarKeys: [...DEFAULT_TOOLBAR_KEYS],
+    mobileToolbarKeysRevision: TOOLBAR_KEYS_REVISION,
     showArrowJoystick: true,
     showForwardScrollbar: false,
   };
@@ -84,7 +93,10 @@ function normalizeSnapshot(settings: WebSettings): WebSettings {
     terminalFontFamily: normalizeTerminalFontFamily(settings.terminalFontFamily),
     fileEditing: normalizeBool(settings.fileEditing, defaults.fileEditing),
     sidebarCompact: normalizeBool(settings.sidebarCompact, defaults.sidebarCompact),
-    mobileToolbarKeys: normalizeToolbarKeys(settings.mobileToolbarKeys),
+    mobileToolbarKeys: normalizeToolbarKeys(
+      upgradeToolbarKeys(settings.mobileToolbarKeys, settings.mobileToolbarKeysRevision),
+    ),
+    mobileToolbarKeysRevision: TOOLBAR_KEYS_REVISION,
     showArrowJoystick: normalizeBool(settings.showArrowJoystick, defaults.showArrowJoystick),
     showForwardScrollbar: normalizeBool(settings.showForwardScrollbar, defaults.showForwardScrollbar),
     markdownPreview:
@@ -98,7 +110,8 @@ function getSnapshot(): WebSettings {
   const raw = safeGetItem(STORAGE_KEY);
   if (raw) {
     try {
-      return normalizeSnapshot({ ...getDefaults(), ...JSON.parse(raw) });
+      // A stored row without a revision predates revisions.
+      return normalizeSnapshot({ ...getDefaults(), mobileToolbarKeysRevision: 0, ...JSON.parse(raw) });
     } catch {
       // Malformed JSON; use defaults.
     }

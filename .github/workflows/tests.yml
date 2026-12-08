@@ -6,6 +6,8 @@ on:
   # No branch filter: stacked PRs also need checks.
   pull_request:
   merge_group:
+  # Lets the release gate re-run this workflow on a tagged commit.
+  workflow_dispatch:
 
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
@@ -71,13 +73,19 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim)
+      # fails its test instead of skipping it. Every leg installs or provides
+      # the first four below; the ACP shim deps are only probed by the
+      # integration tests that core-rest runs.
+      AOE_REQUIRE_TOOLS: '1'
     strategy:
       fail-fast: false
       matrix:
         leg: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.legs || '["web-e2e","core-rest","bare-core"]') }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -101,12 +109,13 @@ jobs:
       - uses: $/.github/actions/kache
         with:
           manifest-key: test-${{ matrix.leg }}
-      - uses: taiki-e/install-action@v2.88.0
-        if: matrix.leg == 'core-rest'
+      - uses: taiki-e/install-action@v2.90.8
         with:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux jq python3
+      - name: Check tmux
+        run: tmux -V
       - name: Install isolated namespace test prerequisites
         if: matrix.leg == 'core-rest' || matrix.leg == 'web-e2e'
         run: sudo apt-get install -y bubblewrap iproute2 apparmor
@@ -170,7 +179,7 @@ jobs:
         if: matrix.leg == 'web-e2e'
         run: cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
       - name: Cargo test (web, e2e only)
-        if: matrix.leg == 'web-e2e'
+        if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         env:
           AOE_REQUIRE_LOCAL_NETWORK_TESTS: '1'
           E2E_THREADS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
@@ -178,25 +187,39 @@ jobs:
           cargo test --features web,e2e-tests --test e2e -- \
             --test-threads="$E2E_THREADS" --skip live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect
       - name: Test VT revocation with tmux 3.8
-        if: matrix.leg == 'web-e2e'
+        if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
           export PATH="$RUNNER_TEMP/tmux-vt/bin:$PATH"
           test "$(tmux -V)" = 'tmux 3.8'
-          cargo test --features web,e2e-tests --test e2e -- \
-            live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect --exact
+          cargo nextest run --features web,e2e-tests --test e2e --no-tests=fail \
+            -E 'test(=live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect)'
       # Run Web-only regressions omitted by core-rest. Keep e2e-tests to reuse
-      # this leg's artifacts, and filter library tests instead of rerunning
-      # the full suite.
-      - name: Cargo test (web-gated test blocks)
-        if: matrix.leg == 'web-e2e'
+      # this leg's artifacts. Each term runs alone: no-tests=fail only trips on
+      # an empty union, so a renamed term in an `|` filter would pass silently.
+      - name: Cargo test (web-gated integration blocks)
+        if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
-          cargo test --features web,e2e-tests \
-            --test integration -- daemon_core_web_optional plugin_install
-          cargo test --features web,e2e-tests --lib -- \
-            server::assets:: tui::dialogs::serve::tests::held_work_leaves_keys_clicks_ticks_and_render_usable \
-            session::config::tests::web_plugin_changes_do_not_cross_lifecycle_transactions \
-            tui::dialogs::serve::render::tests::a_withdrawn_funnel_shows_why_instead_of_a_qr_code \
-            tui::dialogs::serve::render::tests::a_half_published_read_opens_active_with_the_unknown_notice
+          for term in daemon_core_web_optional plugin_install; do
+            cargo nextest run --features web,e2e-tests --test integration --no-tests=fail \
+              -E "test($term)"
+          done
+      # Pull requests run the web-gated lib tests that core-rest cannot build.
+      # Each term runs alone so a renamed one fails instead of being masked.
+      - name: Cargo test (web-gated lib blocks)
+        if: matrix.leg == 'web-e2e' && github.event_name == 'pull_request'
+        run: |
+          for term in 'server::assets::' \
+            '=tui::dialogs::serve::tests::held_work_leaves_keys_clicks_ticks_and_render_usable' \
+            '=session::config::tests::web_plugin_changes_do_not_cross_lifecycle_transactions' \
+            '=tui::dialogs::serve::render::tests::a_withdrawn_funnel_shows_why_instead_of_a_qr_code' \
+            '=tui::dialogs::serve::render::tests::a_half_published_read_opens_active_with_the_unknown_notice'; do
+            cargo nextest run --features web,e2e-tests --lib --no-tests=fail -E "test($term)"
+          done
+      # The merge queue runs the whole web-featured lib suite, so a test gated
+      # behind `web` cannot be dropped by a stale hand-written list.
+      - name: Cargo test (web lib, full suite)
+        if: matrix.leg == 'web-e2e' && github.event_name == 'merge_group'
+        run: cargo nextest run --features web,e2e-tests --lib --no-tests=fail --no-fail-fast
       # macOS reaches its per-user temp root through a symlink, so a test that
       # compares `TempDir::path()` against a path that has been through
       # `canonicalize()` or a reported cwd passes on Linux and fails there.
@@ -223,21 +246,61 @@ jobs:
       # skipped here while every non-e2e test binary stays auto-discovered.
       # nextest runs one process per test and the test binaries concurrently,
       # so no test can pass on state an earlier one left behind.
-      - name: Build tests (default features)
+      # A default build must ship the daemon without invoking Node (#3619).
+      # Failing node/npm/npx stubs on PATH for this step only (the ACP shim
+      # needs real node at test time) make a `web`-gate regression in build.rs
+      # fail here instead of silently reintroducing the toolchain requirement.
+      - name: Build tests (default features, without a Node toolchain)
         if: matrix.leg == 'core-rest'
-        run: cargo nextest run --no-run
+        run: |
+          mkdir -p "$RUNNER_TEMP/no-node"
+          for stub in node npm npx; do
+            printf '#!/bin/sh\necho "$0 must not be invoked by a default cargo build" >&2\nexit 1\n' \
+              > "$RUNNER_TEMP/no-node/$stub"
+            chmod +x "$RUNNER_TEMP/no-node/$stub"
+          done
+          PATH="$RUNNER_TEMP/no-node:$PATH" cargo nextest run --no-run
       - name: Cargo test (default features, everything except e2e)
-        if: matrix.leg == 'core-rest'
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
         # Echo the temp root so a silently-dropped TMPDIR is visible in the log
         # rather than passing as a green run with the guard gone.
         run: |
           echo "TMPDIR=${TMPDIR:-unset}"
           cargo nextest run --no-fail-fast
       - name: Exercise bounded plugin staging
-        if: matrix.leg == 'core-rest'
-        run: cargo nextest run --run-ignored only --no-tests=fail -E 'test(staging_volume_) | test(startup_reclaims)'
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The TUI inspection test needs this leg's user, mount and PID
+          # namespace setup, like the sandbox tests.
+          filter='(test(staging_volume_) | test(startup_reclaims) | test(real_) | test(=cli::serve::tests::tui_control_inspection_keeps_the_async_executor_reactive)) & !test(journal_cleanup_refuses)'
+          # A rename must fail here rather than drop a test from the run.
+          for term in staging_volume_ startup_reclaims real_ journal_cleanup_refuses \
+            =cli::serve::tests::tui_control_inspection_keeps_the_async_executor_reactive; do
+            [ -n "$(cargo nextest list --run-ignored only -E "test($term)" --message-format oneline)" ] \
+              || { echo "no ignored test matches: $term"; exit 1; }
+          done
+          listed="$(cargo nextest list --run-ignored only -E "$filter" --message-format oneline)"
+          for name in real_git_smudge_cannot_write_host_or_exceed_volume \
+            real_sandbox_denies_host_unix_socket \
+            real_sandbox_keeps_core_limit_below_minimum \
+            tui_control_inspection_keeps_the_async_executor_reactive; do
+            grep -q "$name" <<<"$listed" || { echo "missing ignored test: $name"; exit 1; }
+          done
+          cargo nextest run --run-ignored only --no-tests=fail -E "$filter"
+      - name: Exercise journal cleanup bind mount refusal
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest list --run-ignored only -E 'test(journal_cleanup_refuses_same_device_bind_mount)' --message-format oneline \
+            | grep -q journal_cleanup_refuses_same_device_bind_mount \
+            || { echo "missing ignored test: journal_cleanup_refuses_same_device_bind_mount"; exit 1; }
+          unshare --user --map-root-user --mount --propagation private -- \
+            cargo nextest run --run-ignored only --no-tests=fail -E 'test(journal_cleanup_refuses)'
       - name: Require scoped cancellation coverage
-        if: matrix.leg == 'core-rest'
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
         env:
           AOE_REQUIRE_SCOPED_TESTS: '1'
         run: |
@@ -269,25 +332,19 @@ jobs:
       - name: Build tests (bare core)
         if: matrix.leg == 'bare-core'
         run: cargo test --no-default-features --features vendored,e2e-tests --test e2e --no-run
+      # nextest runs one process per test, and the e2e harness only de-duplicates
+      # ports within one process, so this stays on `cargo test`. The list check
+      # fails a renamed term instead of letting it run zero tests.
       - name: Cargo test (bare core, selected e2e)
-        if: matrix.leg == 'bare-core'
+        if: matrix.leg == 'bare-core' && github.event_name != 'push'
         run: |
-          cargo test --no-default-features --features vendored,e2e-tests --test e2e -- \
-            --test-threads=3 cli:: new_session::
-      # A default `cargo build` must ship the daemon without invoking Node
-      # (#3619). Shadow node and npm with failing stubs so a `web`-gate
-      # regression in build.rs fails here rather than silently reintroducing
-      # the toolchain requirement for every source build.
-      - name: Cargo build without a Node toolchain
-        if: matrix.leg == 'bare-core'
-        run: |
-          mkdir -p "$RUNNER_TEMP/no-node"
-          for stub in node npm npx; do
-            printf '#!/bin/sh\necho "$0 must not be invoked by a default cargo build" >&2\nexit 1\n' \
-              > "$RUNNER_TEMP/no-node/$stub"
-            chmod +x "$RUNNER_TEMP/no-node/$stub"
+          set -euo pipefail
+          e2e=(cargo test --no-default-features --features 'vendored,e2e-tests' --test e2e)
+          for term in 'cli::' 'new_session::'; do
+            "${e2e[@]}" -- --list "$term" | grep ': test$' >/dev/null \
+              || { echo "no e2e tests match '$term'"; exit 1; }
           done
-          PATH="$RUNNER_TEMP/no-node:$PATH" cargo build
+          "${e2e[@]}" -- --test-threads=3 cli:: new_session::
       # Folded in from a former standalone `hook-privdrop` job. That job existed
       # only to build a lib test binary it could re-run under sudo, which meant a
       # third full compile of the crate at a third feature set (~1.7 min) plus
@@ -298,7 +355,7 @@ jobs:
       # The privileged step is safe only on a disposable runner (GitHub-hosted
       # or single-job RunsOn). Do not move this leg to a persistent machine.
       - name: Exercise alien uid guards (privdrop)
-        if: matrix.leg == 'core-rest'
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
         shell: bash
         run: |
           set -euo pipefail
@@ -415,6 +472,9 @@ jobs:
     # Allow cold compilation and both test stages within a bounded job.
     timeout-minutes: 90
     env:
+      # A missing required tool (tmux, node, jq, python3, curl, perl) fails its
+      # test instead of skipping it.
+      AOE_REQUIRE_TOOLS: '1'
       # The crate compiles twice (lib and lib tests); skipping debug info
       # shrinks both. Backtraces lose file and line numbers.
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -439,7 +499,13 @@ jobs:
           manifest-key: test-macos
       - name: Install tmux
         run: command -v tmux >/dev/null || brew install tmux
-      - uses: taiki-e/install-action@v2.88.0
+      - name: Install jq and check python3
+        run: |
+          command -v jq >/dev/null || brew install jq
+          python3 --version
+      - name: Check tmux
+        run: tmux -V
+      - uses: taiki-e/install-action@v2.90.8
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7.1.0
@@ -457,10 +523,10 @@ jobs:
         run: cargo nextest run --features e2e-tests --lib --bins --no-fail-fast
       - name: Cargo test (macOS, Daemon client)
         run: cargo test --locked -p aoe-daemon-client
-      - name: Cargo test (macOS, daemon-only CLI reads)
-        run: cargo nextest run --features e2e-tests --test integration -E 'test(cli_read_daemon::)' --no-fail-fast
+      - name: Cargo test (macOS, daemon reads, storage locks, plugin install, migrations)
+        run: cargo nextest run --features e2e-tests --test integration -E 'test(cli_read_daemon::) | test(storage_concurrency::) | test(plugin_install::) | test(migration_pipeline::) | test(update_command::)' --no-fail-fast
       - name: Cargo test (macOS, acp live-daemon e2e)
-        run: cargo test --features e2e-tests --test e2e -- acp_ --test-threads=1 --nocapture
+        run: cargo nextest run --features e2e-tests --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
 
   vitest:
     name: Vitest
@@ -470,7 +536,7 @@ jobs:
     timeout-minutes: 15
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -557,7 +623,7 @@ jobs:
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-bundle-analysis-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -593,7 +659,7 @@ jobs:
     timeout-minutes: 20
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -693,7 +759,7 @@ jobs:
       id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout

@@ -58,6 +58,7 @@ pub(crate) fn register_provider() -> crate::plugin::ReloadRegistryOnDrop {
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(MANIFEST.as_bytes()),
                     capabilities: vec!["runtime.worker".to_string()],
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()
@@ -375,6 +376,7 @@ async fn dismiss_and_undismiss() {
     assert_eq!((status, body), (StatusCode::OK, json!({ "ok": true })));
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert_eq!(snapshot["items"][0]["dismissed"], true);
+    assert_eq!(snapshot["items"][0]["dismissal"], "item", "the default");
 
     let (status, _, _) = f
         .call(
@@ -386,6 +388,63 @@ async fn dismiss_and_undismiss() {
     assert_eq!(status, StatusCode::OK);
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert_eq!(snapshot["items"][0]["dismissed"], false);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    assert_eq!(snapshot["items"][0]["dismissal"], "trigger");
+    assert_eq!(snapshot["items"][0]["dismissed"], true);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/undismiss",
+            item(PROVIDER, "a"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let occurrence = snapshot["items"][0]["trigger"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A client that rendered an older occurrence must not hide the newer one.
+    let (status, code, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger", "trigger": "the replaced one" }),
+        )
+        .await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "stale_suggestion")
+    );
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    assert_eq!(snapshot["items"][0]["dismissed"], false);
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger", "trigger": occurrence }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "bogus" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "unknown scope");
 
     for uri in ["/api/suggestions/dismiss", "/api/suggestions/undismiss"] {
         let (status, code, _) = f.call(Method::POST, uri, item(PROVIDER, "gone")).await;
@@ -1378,7 +1437,7 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
         .unwrap()
         .to_string();
     assert!(
-        note.starts_with("Not auto started: ") && note.contains("not linked"),
+        note.starts_with("Not auto started: ") && note.contains("no Project is linked"),
         "{note}"
     );
 
@@ -1418,6 +1477,45 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
     put(json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": false })).await;
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert!(items_by_id(&snapshot)["a"].get("auto_note").is_none());
+}
+
+/// Turning the switch on wakes the sweep for that kind, so it starts what it can
+/// now rather than waiting for the next provider publish. A cap change on a kind
+/// already on is not a new refresh and must not wake it again.
+#[tokio::test]
+#[serial_test::serial]
+async fn turning_auto_start_on_wakes_the_sweep() {
+    let f = fixture();
+    let mut wakes = f.host.auto_start_wakes();
+    let put = |cap: Option<u32>| {
+        f.call(
+            Method::PUT,
+            "/api/suggestions/auto-start",
+            json!({
+                "provider_id": PROVIDER,
+                "criterion": "assigned",
+                "enabled": true,
+                "cap": cap,
+            }),
+        )
+    };
+
+    let (status, _, _) = put(None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        wakes
+            .try_recv()
+            .expect("turning the switch on wakes the sweep"),
+        (PROVIDER.to_string(), "assigned".to_string())
+    );
+
+    // The wake is sent before the response, so an empty queue here is settled.
+    let (status, _, _) = put(Some(5)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        wakes.try_recv().is_err(),
+        "a cap change is not a new refresh and must not wake the sweep"
+    );
 }
 
 #[tokio::test]

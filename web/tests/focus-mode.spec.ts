@@ -263,6 +263,11 @@ test("Open in its own window pops the session out and leaves this tab as it was"
   await installSidebarMocks(page, { sessions: SESSIONS });
   await page.goto("/session/s-1");
 
+  // Serve the popup an empty document so it never boots the app, which would call unmocked /api.
+  await page.context().route(
+    (url) => url.pathname === "/session/s-2",
+    (r) => r.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+  );
   await page.locator(SIDEBAR).getByTestId("sidebar-session-row").filter({ hasText: "Goths" }).click({
     button: "right",
   });

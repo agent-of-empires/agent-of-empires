@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import type { RefObject } from "react";
+import type { Ref, RefObject } from "react";
 import { useHoldRepeat } from "../hooks/useHoldRepeat";
 import { readClipboardText } from "../lib/clipboard";
 import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
@@ -22,6 +22,10 @@ interface Props {
   captureWriteAdmission: () => () => boolean;
   /** Opens the compose sheet, also the fallback when the clipboard cannot be read. */
   onCompose: () => void;
+  /** This terminal has a Compose draft: the Compose key carries a dot and says so. */
+  hasDraft?: boolean;
+  /** At a password prompt the Compose key is disabled: the sheet would show and learn the secret. */
+  secretPrompt?: boolean;
   keyboardOpen: boolean;
   /** No soft keyboard: sit lower, smaller, inset from the rounded screen corners, and end with Enter if it fits. */
   compact: boolean;
@@ -30,6 +34,10 @@ interface Props {
   onCtrlClear: () => void;
   /** The live view's hidden input element, which owns keyboard focus. */
   inputElRef: RefObject<HTMLTextAreaElement | null>;
+  /** The row's element, for a parent that measures it. */
+  rowRef?: Ref<HTMLDivElement>;
+  /** Before the socket opens: the row holds its height, and no key acts. */
+  disabled?: boolean;
 }
 
 // Uniform floating key pills, matching the header's controls; one height, label size and icon weight keep the row calm.
@@ -77,10 +85,18 @@ function KeyFace({ spec }: { spec: ToolbarKeySpec }) {
   }
 }
 
-function RepeatKey({ spec, onSend }: { spec: ToolbarKeySpec; onSend: (data: string) => void }) {
-  const handlers = useHoldRepeat(() => onSend(spec.data!));
+function RepeatKey({
+  spec,
+  onSend,
+  disabled,
+}: {
+  spec: ToolbarKeySpec;
+  onSend: (data: string) => void;
+  disabled: boolean;
+}) {
+  const handlers = useHoldRepeat(() => onSend(spec.data!), disabled);
   return (
-    <button type="button" aria-label={spec.name} className={KEY_CLASS} {...handlers}>
+    <button type="button" aria-label={spec.name} className={KEY_CLASS} disabled={disabled} {...handlers}>
       <KeyFace spec={spec} />
     </button>
   );
@@ -93,12 +109,16 @@ export function MobileTerminalToolbar({
   sendPaste,
   captureWriteAdmission,
   onCompose,
+  hasDraft = false,
+  secretPrompt = false,
   keyboardOpen,
   compact,
   ctrlActive,
   onCtrlToggle,
   onCtrlClear,
   inputElRef,
+  rowRef,
+  disabled = false,
 }: Props) {
   const haptic = useCallback(() => {
     navigator.vibrate?.(10);
@@ -154,6 +174,7 @@ export function MobileTerminalToolbar({
             type="button"
             aria-label={spec.name}
             aria-pressed={ctrlActive}
+            disabled={disabled}
             className={ctrlActive ? LATCHED_KEY_CLASS : KEY_CLASS}
             onClick={() => {
               haptic();
@@ -165,7 +186,14 @@ export function MobileTerminalToolbar({
         );
       case "paste":
         return (
-          <button key={spec.id} type="button" aria-label={spec.name} className={KEY_CLASS} onClick={paste}>
+          <button
+            key={spec.id}
+            type="button"
+            aria-label={spec.name}
+            className={KEY_CLASS}
+            disabled={disabled}
+            onClick={paste}
+          >
             <StrokeIcon size={18} strokeWidth="1.75" hidden>
               <rect x="9" y="2" width="6" height="4" rx="1" />
               <path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2" />
@@ -177,8 +205,9 @@ export function MobileTerminalToolbar({
           <button
             key={spec.id}
             type="button"
-            aria-label={spec.name}
-            className={COMPOSE_KEY_CLASS}
+            aria-label={hasDraft ? "Compose, draft saved. Tap to continue" : spec.name}
+            disabled={disabled || secretPrompt}
+            className={`${COMPOSE_KEY_CLASS} relative disabled:opacity-40`}
             onClick={() => {
               haptic();
               onCompose();
@@ -188,6 +217,12 @@ export function MobileTerminalToolbar({
               <path d="M12 20h9" />
               <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
             </StrokeIcon>
+            {hasDraft && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-[calc(50%-14px)] size-[7px] rounded-full bg-status-waiting"
+              />
+            )}
           </button>
         );
       case "ctrl-c":
@@ -197,6 +232,7 @@ export function MobileTerminalToolbar({
             type="button"
             aria-label={spec.name}
             className={KEY_CLASS}
+            disabled={disabled}
             onClick={() => send(spec.data!)}
           >
             <KeyFace spec={spec} />
@@ -204,13 +240,14 @@ export function MobileTerminalToolbar({
         );
       default:
         return spec.repeat ? (
-          <RepeatKey key={spec.id} spec={spec} onSend={send} />
+          <RepeatKey key={spec.id} spec={spec} onSend={send} disabled={disabled} />
         ) : (
           <button
             key={spec.id}
             type="button"
             aria-label={spec.name}
             className={KEY_CLASS}
+            disabled={disabled}
             onClick={() => send(spec.data!)}
           >
             <KeyFace spec={spec} />
@@ -227,9 +264,10 @@ export function MobileTerminalToolbar({
       // The parent drops its home-indicator padding for this bar (index.css .home-indicator-clearance), so the bar
       // runs to the screen edge and owns the clearance. With the keyboard up iOS may still report the inset, so the
       // keys keep all of it. Without, they drop to 8px less than the inset and move in from the rounded corners.
+      ref={rowRef}
       data-terminal-toolbar
       data-compact={compact || undefined}
-      className={`shrink-0 sticky bottom-0 flex items-center gap-1.5 pt-1.5 bg-surface-900 ${
+      className={`shrink-0 sticky bottom-0 flex items-center gap-1.5 pt-1.5 bg-surface-900 ${disabled ? "opacity-60" : ""} ${
         compact
           ? "px-[max(0.5rem,calc(env(safe-area-inset-bottom)*0.7))] pb-[max(0.375rem,calc(env(safe-area-inset-bottom)-0.5rem))] [&_button]:h-9 [&_svg]:size-4 [&_span]:text-[11px]"
           : "px-2 pb-[calc(env(safe-area-inset-bottom)+0.375rem)]"

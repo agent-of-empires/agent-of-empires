@@ -26,6 +26,8 @@ const SANDBOX_PRIVATE_SUBDIR: &str = "sandbox-v2";
 /// The home directory every sandbox runs under.
 pub(crate) const CONTAINER_HOME: &str = "/root";
 pub(crate) const CURRENT_SANDBOX_STORE_GENERATION: u8 = 2;
+/// Names the bind-mounted hook directory a plugin provider writes into.
+pub(crate) const INTEGRATION_DIR_ENV: &str = "AOE_INTEGRATION_DIR";
 
 /// Content seeded into the Claude sandbox `.sandbox-gitconfig`. Scoped to github.com;
 /// the helper emits credentials only on `get` and only when GH_TOKEN is non-empty, so
@@ -1972,32 +1974,23 @@ pub(crate) struct LoginTarget {
     pub credential_in_container: String,
 }
 
-/// The sandbox login of the agent `tool` resolves to under `profile` for `command`, or
+/// The sandbox login of the agent `tool` resolves to under `session` for `command`, or
 /// `None` when that agent declares none. The identity is resolved from the profile's
 /// settings alone, as the container mount resolves the agent it mounts
 /// ([`build_container_config`]): a target the mount would not honour must not be gated on.
-pub(crate) fn login_target_for(
-    profile: &str,
-    tool: &str,
-    command: Option<&str>,
-) -> Option<LoginTarget> {
-    login_target_in(AGENT_CONFIG_MOUNTS, profile, tool, command)
-}
-
 fn login_target_in(
     mounts: &[AgentConfigMount],
-    profile: &str,
+    session: &super::SessionConfig,
     tool: &str,
     command: Option<&str>,
 ) -> Option<LoginTarget> {
     let home = dirs::home_dir()?;
-    let config = super::profile_config::resolve_config_or_warn(profile);
-    let agent = resolve_active_agent(tool, command, &config.session)?;
+    let agent = resolve_active_agent(tool, command, session)?;
     let mount = mounts
         .iter()
         .find(|m| m.tool_name == agent.name && m.login.is_some())?;
     let name = mount.shared_credential_files.first()?;
-    let declared = config.session.agent_config_dir_for(tool, &home);
+    let declared = session.agent_config_dir_for(tool, &home);
     let root = sandbox_store_roots(agent.name, &home, declared.as_deref())
         .into_iter()
         .next()?;
@@ -2020,30 +2013,33 @@ pub(crate) fn login_target(profile: &str, tool: &str) -> Option<LoginTarget> {
 
 /// The login target of a launch of `tool` under `profile`. `command` is the session's own
 /// command for the tool, a per-session override; `None` or empty leaves the launch command
-/// to [`effective_launch_command`]. The gate and every login surface resolve through this
+/// to the profile's settings for the tool. The gate and every login surface resolve through this
 /// one function.
 pub(crate) fn login_target_with_command(
     profile: &str,
     tool: &str,
     command: Option<&str>,
 ) -> Option<LoginTarget> {
-    let command = effective_launch_command(profile, tool, command.unwrap_or(""));
-    login_target_for(
-        profile,
+    let session = super::profile_config::resolve_config_or_warn(profile).session;
+    login_target_with_session(&session, tool, command)
+}
+
+/// [`login_target_with_command`] on the profile's `session` settings already resolved, for a
+/// caller that resolved them once for many sessions.
+pub(crate) fn login_target_with_session(
+    session: &super::SessionConfig,
+    tool: &str,
+    command: Option<&str>,
+) -> Option<LoginTarget> {
+    let command = command
+        .filter(|c| !c.is_empty())
+        .map_or_else(|| session.launch_command_for(tool), str::to_string);
+    login_target_in(
+        AGENT_CONFIG_MOUNTS,
+        session,
         tool,
         Some(command.as_str()).filter(|c| !c.is_empty()),
     )
-}
-
-/// The command a launch of `tool` runs: the session's own command when it has one, else
-/// the one the profile's settings give the tool.
-pub(crate) fn effective_launch_command(profile: &str, tool: &str, session_command: &str) -> String {
-    if !session_command.is_empty() {
-        return session_command.to_string();
-    }
-    super::profile_config::resolve_config_or_warn(profile)
-        .session
-        .launch_command_for(tool)
 }
 
 /// The refusal of a launch of `tool` under `profile` that waits on `target`, and so the
@@ -3253,6 +3249,47 @@ pub(crate) struct SandboxYolo {
     pub(crate) enabled: bool,
 }
 
+/// `host:container[:ro]`, or `None` when malformed.
+fn parse_extra_volume(entry: &str) -> Option<VolumeMount> {
+    let parts: Vec<&str> = entry.splitn(3, ':').collect();
+    (parts.len() >= 2).then(|| VolumeMount {
+        host_path: parts[0].to_string(),
+        container_path: parts[1].to_string(),
+        read_only: parts.get(2) == Some(&"ro"),
+    })
+}
+
+/// The project mounts and the `extra_volumes` that override them, with the working
+/// directory a create would use. Reads configuration only: no credentials, agent
+/// content or launch state is prepared.
+pub(crate) fn planned_workspace_mounts(
+    project_path_str: &str,
+    workspace_info: Option<&crate::session::WorkspaceInfo>,
+    extra_volumes: &[String],
+) -> Result<(Vec<VolumeMount>, String)> {
+    let project_path = Path::new(project_path_str);
+    let (mut volumes, working_dir) = if let Some(ws_info) = workspace_info {
+        compute_workspace_volume_paths(project_path, ws_info)?
+    } else {
+        let (volumes, path, _) = compute_volume_paths_with_resolve(project_path, project_path_str)?;
+        (volumes, path)
+    };
+    volumes.extend(
+        extra_volumes
+            .iter()
+            .filter_map(|entry| parse_extra_volume(entry)),
+    );
+    // Last writer wins, as in the launch's own deduplication.
+    let mut seen = std::collections::HashSet::new();
+    let mut planned: Vec<VolumeMount> = volumes
+        .into_iter()
+        .rev()
+        .filter(|volume| seen.insert(volume.container_path.clone()))
+        .collect();
+    planned.reverse();
+    Ok((planned, working_dir))
+}
+
 /// Build a sandboxed container config with the selected profile's overrides.
 /// An empty profile uses the configured default.
 pub(crate) fn build_container_config(
@@ -3449,6 +3486,7 @@ pub(crate) fn build_container_config(
     let mut identity_publisher_installed = false;
     let mut identity_publisher_path: Option<(PathBuf, String)> = None;
     let mut identity_output_path: Option<(PathBuf, String)> = None;
+    let mut plugin_sidecar_publisher = false;
     let content_roots = sandbox_content_roots(
         agent_selection.tool,
         agent_selection.command,
@@ -3535,6 +3573,55 @@ pub(crate) fn build_container_config(
                     container_path: format!("{}/{}", CONTAINER_HOME, filename),
                     read_only: false,
                 });
+            }
+        }
+    }
+
+    // A plugin-owned tool reports status or session identity into the hook
+    // directory, and its provider runs inside the container. Mount only this
+    // session's directory so the host reads what the container writes, and name
+    // it so a provider need not infer the path from its own uid. A launch-only
+    // declaration can neither report status nor publish an id, so it gets no
+    // host-backed writable directory.
+    if plugin_agent
+        .as_ref()
+        .is_some_and(|agent| agent.writes_session_hook_dir())
+    {
+        crate::session::validate_instance_id(instance_id).map_err(|e| {
+            anyhow::anyhow!(
+                "refusing to mount hook directory: AOE_INSTANCE_ID failed validation: {e}"
+            )
+        })?;
+        match crate::hooks::ensure_instance_dir_path(instance_id) {
+            Ok(hook_dir) => {
+                let container_hook_path = format!(
+                    "{}/{instance_id}",
+                    crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER
+                );
+                volumes.push(VolumeMount {
+                    host_path: hook_dir.to_string_lossy().to_string(),
+                    container_path: container_hook_path.clone(),
+                    read_only: false,
+                });
+                environment.push(EnvEntry::Literal {
+                    key: INTEGRATION_DIR_ENV.to_string(),
+                    value: container_hook_path.clone(),
+                });
+                // The plugin's extension ships with the plugin, so core installs
+                // no hook file to prove it publishes identity; the mounted
+                // directory it writes into is the evidence.
+                if plugin_agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.publishes_sandbox_sidecar())
+                {
+                    plugin_sidecar_publisher = true;
+                    identity_output_path = Some((hook_dir.clone(), container_hook_path));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "session.profile",
+                    "Hook directory unavailable, skipping bind-mount; \
+                     provider status stays with pane detection: {e:#}");
             }
         }
     }
@@ -3783,20 +3870,15 @@ pub(crate) fn build_container_config(
     let mut extra_volume_container_paths: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     for entry in &sandbox_config.extra_volumes {
-        let parts: Vec<&str> = entry.splitn(3, ':').collect();
-        if parts.len() >= 2 {
+        if let Some(volume) = parse_extra_volume(entry) {
             tracing::info!(target: "session.profile",
                 "Mounting extra volume: {} -> {} (ro: {})",
-                parts[0],
-                parts[1],
-                parts.get(2) == Some(&"ro")
+                volume.host_path,
+                volume.container_path,
+                volume.read_only
             );
-            extra_volume_container_paths.insert(parts[1].to_string());
-            volumes.push(VolumeMount {
-                host_path: parts[0].to_string(),
-                container_path: parts[1].to_string(),
-                read_only: parts.get(2) == Some(&"ro"),
-            });
+            extra_volume_container_paths.insert(volume.container_path.clone());
+            volumes.push(volume);
         } else {
             tracing::warn!(target: "session.profile", "Ignoring malformed extra_volume entry: {}", entry);
         }
@@ -3883,7 +3965,19 @@ pub(crate) fn build_container_config(
     }
     deduped.reverse();
 
-    if identity_publisher_installed {
+    if plugin_sidecar_publisher {
+        let candidate = ContainerConfig {
+            volumes: deduped.clone(),
+            environment: environment.clone(),
+            ..ContainerConfig::default()
+        };
+        identity_publisher_installed = candidate.uses_default_container_home()
+            && identity_output_path
+                .as_ref()
+                .is_some_and(|(host, container)| {
+                    candidate.path_is_mounted(host, Path::new(container), true)
+                });
+    } else if identity_publisher_installed {
         let candidate = ContainerConfig {
             volumes: deduped.clone(),
             environment: environment.clone(),
@@ -3934,6 +4028,7 @@ pub(crate) fn build_container_config(
         identity_publisher_installed,
         shared_credential_mounts,
         agent_tool: agent_identity(agent_selection.tool, config_tool),
+        workspace_root_identity: None,
         run_policy: RunPolicy {
             privileged: sandbox_config.privileged,
             cap_add: sandbox_config.cap_add.clone(),
@@ -4933,6 +5028,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         }
     }
 
@@ -6057,6 +6153,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "separate-login-a";
         let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
@@ -6124,6 +6221,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let shared = host.join(SANDBOX_PRIVATE_SUBDIR).join(".credentials.json");
         // A store the v027 move left a copy in, and a fresh one with none: both
@@ -6243,6 +6341,43 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn login_target_with_session_matches_the_resolving_form() {
+        let (_hg, _, _base) = BaseGuard::ready();
+        let home = TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(home.path());
+        let profile = crate::session::config::effective_profile("");
+        let session =
+            crate::session::config::profile_config::resolve_config_or_warn(&profile).session;
+        for (tool, command) in [
+            ("claude", None),
+            ("claude", Some("")),
+            ("claude", Some("claude --flag")),
+            ("claude", Some("codex")),
+            ("codex", None),
+            ("unknown", None),
+        ] {
+            let paths =
+                |t: Option<LoginTarget>| t.map(|t| (t.credential, t.credential_in_container));
+            assert_eq!(
+                paths(login_target_with_session(&session, tool, command)),
+                paths(login_target_with_command(&profile, tool, command)),
+                "{tool} {command:?}"
+            );
+        }
+
+        let mut overridden = session.clone();
+        overridden
+            .agent_execution_as
+            .insert("claude".into(), "codex".into());
+        assert!(login_target_with_session(&session, "claude", None).is_some());
+        assert!(
+            login_target_with_session(&overridden, "claude", None).is_none(),
+            "the passed session decides the agent"
+        );
+    }
+
     /// A second integration, with another credential file, format, command and auth route,
     /// runs through target resolution, the gate and the seeding fold without any Claude code.
     #[test]
@@ -6264,7 +6399,9 @@ mod tests {
         };
         let mounts = [mount];
 
-        let target = login_target_in(&mounts, &profile, "codex", None).unwrap();
+        let session =
+            crate::session::config::profile_config::resolve_config_or_warn(&profile).session;
+        let target = login_target_in(&mounts, &session, "codex", None).unwrap();
         assert_eq!(
             target.credential,
             home.path()
@@ -6272,8 +6409,8 @@ mod tests {
                 .join(fake::CREDENTIAL_FILE)
         );
         assert_eq!(target.credential_in_container, "/root/.codex/auth.token");
-        assert!(login_target_in(&mounts, &profile, "claude", None).is_none());
-        assert!(login_target_in(&[], &profile, "codex", None).is_none());
+        assert!(login_target_in(&mounts, &session, "claude", None).is_none());
+        assert!(login_target_in(&[], &session, "codex", None).is_none());
 
         let keyed = LaunchAuth::from_env(&[EnvEntry::Literal {
             key: "FAKE_AGENT_API_KEY".to_string(),
@@ -6368,11 +6505,11 @@ mod tests {
             .join(SANDBOX_PRIVATE_SUBDIR)
             .join(".credentials.json");
         assert_eq!(
-            login_target_for(&profile, "claude", None).map(|t| t.credential),
+            login_target_with_command(&profile, "claude", None).map(|t| t.credential),
             Some(shared.clone())
         );
         assert_eq!(
-            login_target_for(&profile, "codex", None).map(|t| t.credential),
+            login_target_with_command(&profile, "codex", None).map(|t| t.credential),
             None
         );
         assert_eq!(
@@ -6455,7 +6592,7 @@ mod tests {
             .join(SANDBOX_PRIVATE_SUBDIR)
             .join(".credentials.json");
         assert_eq!(
-            login_target_for(&profile, "claude", None).map(|t| t.credential),
+            login_target_with_command(&profile, "claude", None).map(|t| t.credential),
             Some(declared.clone())
         );
         assert_eq!(
@@ -6613,6 +6750,7 @@ mount_ssh = true
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = project_dir.path().to_str().unwrap();
@@ -6738,6 +6876,7 @@ extra_run_args = ["--privileged"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = project_dir.path().to_str().unwrap();
@@ -6797,6 +6936,7 @@ extra_run_args = ["--privileged"]
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             };
 
             let config = build_container_config(
@@ -6855,6 +6995,7 @@ port_mappings = ["3000:3000", "0.0.0.0:22:22"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let config = build_container_config(
@@ -6934,6 +7075,7 @@ volume_ignores = ["**/bin", "**/obj", "target"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = project_dir.path().to_str().unwrap();
@@ -7026,6 +7168,7 @@ volume_ignores_strategy = "named"
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             };
             build_container_config(
                 project.to_str().unwrap(),
@@ -7161,6 +7304,7 @@ volume_ignores = ["node_modules"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let config = build_container_config(
@@ -7213,6 +7357,7 @@ volume_ignores = ["node_modules"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "codex-sandbox-hooks-test";
         let config = build_container_config(
@@ -7506,6 +7651,7 @@ volume_ignores = ["node_modules"]
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             };
             let instance_id = format!("claude-trust-test-{is_yolo}");
             let config = build_container_config(
@@ -7587,6 +7733,7 @@ claude-personal = "~/.claude-personal"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "declared-config-dir-test";
         let config = build_container_config(
@@ -7681,6 +7828,7 @@ codex-work = "{}"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "declared-codex-dir-test";
         let config = build_container_config(
@@ -7774,6 +7922,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let launch = |instance: &str, yolo: bool| {
             build_container_config(
@@ -8694,6 +8843,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let config = build_container_config(
@@ -8797,6 +8947,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         for agent in crate::agents::native_agents().filter(|agent| !agent.host_only) {
             let mounts: Vec<_> = AGENT_CONFIG_MOUNTS
@@ -8884,6 +9035,7 @@ sandbox = "SANDBOX"
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             };
             let instance_id = format!("{}-sidecar-sandbox-test", agent.name);
             let config = build_container_config(
@@ -8978,6 +9130,7 @@ sandbox = "SANDBOX"
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             },
             ContainerAgentSelection::new("cursor", None),
             SandboxYolo::default(),
@@ -9048,6 +9201,7 @@ sandbox = "SANDBOX"
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             },
             ContainerAgentSelection::new("kiro", None).with_selected_agent(Some("custom-agent")),
             SandboxYolo::default(),
@@ -9124,6 +9278,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let result = build_container_config(
@@ -9144,6 +9299,290 @@ sandbox = "SANDBOX"
         assert!(
             msg.contains("AOE_INSTANCE_ID"),
             "error must surface validator failure, got: {msg}"
+        );
+    }
+
+    /// A tool a plugin declares gets this session's hook directory mounted, so
+    /// the provider inside the container publishes reports and identity where
+    /// the host reads them. The mount is named so a provider never infers it
+    /// from its own uid.
+    #[test]
+    #[serial_test::serial]
+    fn a_plugin_owned_tool_mounts_its_hook_directory_and_names_it() {
+        let (_hg, _base_path, hook_tmp) = BaseGuard::ready();
+        let temporary = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let manifest = r#"
+id = "aoe.status-provider"
+name = "Status provider"
+version = "1.0.0"
+api_version = 34
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "statusario"
+command = "statusario"
+provider_versions = [">=0.1.0"]
+
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#;
+        let dir = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.status-provider");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "aoe.status-provider".into(),
+                crate::session::PluginConfig {
+                    dev: true,
+                    source: Some("local".to_owned()),
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: vec!["session.integration".into()],
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..crate::session::PluginConfig::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+
+        let project_dir = TempDir::new().unwrap();
+        git2::Repository::init(project_dir.path()).unwrap();
+        let sandbox_info = SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "test-container".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        };
+        let instance_id = "plugin-hook-mount";
+        let config = build_container_config(
+            project_dir.path().to_str().unwrap(),
+            &sandbox_info,
+            ContainerAgentSelection::new("statusario", Some("statusario")),
+            SandboxYolo::default(),
+            instance_id,
+            None,
+            "",
+        )
+        .unwrap();
+
+        let container_path = format!(
+            "{}/{instance_id}",
+            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER
+        );
+        let host =
+            std::fs::canonicalize(hook_tmp.path().join("aoe-hooks").join(instance_id)).unwrap();
+        assert!(
+            config.volumes.iter().any(|volume| {
+                std::fs::canonicalize(&volume.host_path).ok().as_deref() == Some(host.as_path())
+                    && volume.container_path == container_path
+                    && !volume.read_only
+            }),
+            "the session hook directory must be mounted: {:?}",
+            config.volumes
+        );
+        assert!(
+            config.environment.iter().any(|entry| matches!(
+                entry,
+                EnvEntry::Literal { key, value }
+                    if key == INTEGRATION_DIR_ENV && *value == container_path
+            )),
+            "the mount must be named for the provider: {:?}",
+            config.environment
+        );
+    }
+
+    /// A sidecar-publishing declaration is what proves the container holds the
+    /// directory its extension writes the conversation id into.
+    #[test]
+    #[serial_test::serial]
+    fn a_sidecar_declaration_reports_a_container_identity_publisher() {
+        let (_hg, _base_path, _hook_tmp) = BaseGuard::ready();
+        let temporary = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+
+        let manifest = r#"
+id = "acme.sidecar"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+
+[[agent_integrations]]
+tool = "sidecario"
+command = "sidecario"
+
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#;
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.sidecar");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "acme.sidecar".into(),
+                crate::session::PluginConfig {
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: Vec::new(),
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..crate::session::PluginConfig::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+
+        let project_dir = TempDir::new().unwrap();
+        git2::Repository::init(project_dir.path()).unwrap();
+        let sandbox_info = SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "test-container".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        };
+        let config = build_container_config(
+            project_dir.path().to_str().unwrap(),
+            &sandbox_info,
+            ContainerAgentSelection::new("sidecario", Some("sidecario")),
+            SandboxYolo::default(),
+            "sidecar-publisher-test",
+            None,
+            "",
+        )
+        .unwrap();
+        assert!(
+            config.identity_publisher_installed,
+            "the mounted hook directory is the proof: {:?}",
+            config.volumes
+        );
+    }
+
+    /// A launch-only declaration neither reports status nor publishes an id, so
+    /// it gets no writable host-backed hook directory to leave unused.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_only_declaration_mounts_no_hook_directory() {
+        let (_hg, _base_path, _hook_tmp) = BaseGuard::ready();
+        let temporary = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.launch-only",
+            r#"
+id = "aoe.launch-only"
+name = "Launch only"
+version = "1.0.0"
+api_version = 34
+
+[[agent_integrations]]
+tool = "launchario"
+command = "launchario"
+
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        );
+        assert!(
+            crate::plugin::registry()
+                .all()
+                .iter()
+                .any(|plugin| plugin.id() == "aoe.launch-only" && plugin.active()),
+            "the declaration must load, so absence of a mount proves the gate"
+        );
+
+        let project_dir = TempDir::new().unwrap();
+        git2::Repository::init(project_dir.path()).unwrap();
+        let sandbox_info = SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "test-container".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        };
+        let config = build_container_config(
+            project_dir.path().to_str().unwrap(),
+            &sandbox_info,
+            ContainerAgentSelection::new("launchario", Some("launchario")),
+            SandboxYolo::default(),
+            "launch-only-declaration",
+            None,
+            "",
+        )
+        .unwrap();
+
+        assert!(
+            !config.volumes.iter().any(|volume| volume.container_path
+                == format!(
+                    "{}/launch-only-declaration",
+                    crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER
+                )),
+            "a declaration that cannot report gets no hook mount: {:?}",
+            config.volumes
+        );
+        assert!(
+            !config
+                .environment
+                .iter()
+                .any(|entry| entry.key() == INTEGRATION_DIR_ENV),
+            "a declaration that cannot report gets no hook directory name: {:?}",
+            config.environment
         );
     }
 
@@ -9382,6 +9821,7 @@ sandbox = "SANDBOX"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instance_id = "codex-sandbox-refresh-hooks-test";
         build_container_config(
@@ -9488,6 +9928,7 @@ trusted_hash = "keep"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let build = |instance_id: &str| {
             build_container_config(
@@ -9581,6 +10022,7 @@ trusted_hash = "keep"
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         let instances = [
             ("codex-work-status-map-refresh-test", "work", "waiting"),
@@ -9866,6 +10308,7 @@ volume_ignores = ["target", "node_modules"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = worktree_path.to_str().unwrap();
@@ -9961,6 +10404,7 @@ volume_ignores = ["target"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         let project_path_str = worktree_path.to_str().unwrap();
@@ -10011,6 +10455,7 @@ volume_ignores = ["target"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
 
         for (name, expect_err) in [("wt:x", true), ("wt", false)] {
@@ -10470,6 +10915,7 @@ volume_ignores = ["target"]
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         };
         build_container_config(
             project_dir.path().to_str().unwrap(),

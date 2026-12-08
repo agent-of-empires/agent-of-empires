@@ -341,9 +341,13 @@ pub async fn list_agents(
             // registered even while a declaration provides the tool, so the row
             // keeps the adapter fields the builtin row would report. Selection
             // stays keyed on the bundled identity, not the plugin-chosen name.
-            let adapter = crate::plugin::bundled_agents::contains(integration.tool)
-                .then(|| acp_registry.get(integration.tool))
-                .flatten();
+            // A plugin's ACP agent reports its adapter, never its proxy.
+            let paired = acp_registry.paired_agent(integration.tool);
+            let adapter = paired.map(|agent| &agent.spec).or_else(|| {
+                crate::plugin::bundled_agents::contains(integration.tool)
+                    .then(|| acp_registry.get(integration.tool))
+                    .flatten()
+            });
             let (acp_command, acp_args) = acp_command_fields(adapter, data_dir.as_deref());
             let acp_capable = adapter.is_some();
             let launch = registry
@@ -2505,11 +2509,11 @@ pub struct UpdateStatusResponse {
     /// dismissal sticks across devices and matches the TUI (#release-notes
     /// should only be acknowledged once, not per browser).
     pub dismissed_version: Option<String>,
-    /// How the Daemon's own binary was installed, so the banner can say how to update it;
-    /// `unknown` while update checks are off, since nothing is offered then.
+    /// How the Daemon's own binary was installed, so the banner can say how to update it.
     pub install_method: crate::update::install::InstallKind,
-    /// What to run on the Daemon's machine to update.
-    pub update_command: &'static str,
+    /// What to run on the Daemon's machine to update; with checks off, a command that does not
+    /// rely on them.
+    pub update_command: String,
 }
 
 pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<UpdateStatusResponse> {
@@ -2521,8 +2525,9 @@ pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<Updat
     let mode = cfg.updates.update_check_mode;
 
     if !mode.is_enabled() {
-        // No banner shows, so don't shell out to `brew` to detect the install method.
-        let install_method = crate::update::install::InstallKind::Unknown;
+        let install = crate::update::install::detected_install().await;
+        let update_command = install.update_command_without_checks(&current);
+        let install_method = install.kind;
         return Json(UpdateStatusResponse {
             update_check_mode: mode,
             current_version: current,
@@ -2532,12 +2537,12 @@ pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<Updat
             error: None,
             dismissed_version: cfg.app_state.dismissed_update_version.clone(),
             install_method,
-            update_command: install_method.update_command(),
+            update_command,
         });
     }
 
     let install_method = crate::update::install::install_kind().await;
-    let update_command = install_method.update_command();
+    let update_command = install_method.update_command().to_string();
 
     match crate::update::check_for_update(&current, false).await {
         Ok(info) => {
@@ -4280,6 +4285,32 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn update_status_with_checks_off_reports_a_command_that_updates() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|c| {
+            c.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Json(status) = get_update_status(State(state)).await;
+        assert!(!status.update_available);
+        let exe_dir = std::env::current_exe().unwrap();
+        let exe_dir =
+            shell_words::quote(&exe_dir.parent().unwrap().display().to_string()).into_owned();
+        assert_eq!(
+            status.install_method,
+            crate::update::install::InstallKind::Unknown
+        );
+        assert_eq!(
+            status.update_command,
+            format!(
+                "curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | INSTALL_DIR={exe_dir} bash"
+            )
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn agents_resolve_the_requested_profile() {
         let _home = crate::session::test_support::isolate_app_dir();
         for (profile, base) in [("alpha", "pi"), ("beta", "claude")] {
@@ -4331,7 +4362,8 @@ mod tests {
 id = "aoe.takeover"
 name = "Takeover"
 version = "1.0.0"
-api_version = 33
+api_version = 37
+capabilities = ["acp.agent.provide"]
 
 [[agent_integrations]]
 tool = "omp"
@@ -4349,9 +4381,22 @@ command = "zzzeta"
 [[agent_integrations]]
 tool = "zzplain"
 command = "zzplain"
+
+[[agent_integrations]]
+tool = "zzacp"
+command = "zzacp"
+[agent_integrations.acp]
+id = "zzacp-agent"
+display_name = "Zacp"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 1
+primitive_schema_version = 3
 "#;
         let dir = crate::plugin::plugins_dir().unwrap().join("aoe.takeover");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/proxy"), "").unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         crate::session::update_config(|config| {
             config.plugins.insert(
@@ -4363,7 +4408,8 @@ command = "zzplain"
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: Vec::new(),
+                        capabilities: vec!["acp.agent.provide".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4380,6 +4426,15 @@ command = "zzplain"
         else {
             panic!("list_agents failed");
         };
+
+        let acp_row = agents
+            .iter()
+            .find(|agent| agent.name == "zzacp")
+            .expect("the plugin row is listed");
+        assert!(acp_row.acp_capable, "a paired plugin ACP agent is capable");
+        // The adapter the proxy wraps, not the proxy itself.
+        assert_eq!(acp_row.acp_command.as_deref(), Some("zzacp"));
+        assert!(acp_row.acp_args.is_empty());
 
         let takeover = agents
             .iter()
@@ -4627,6 +4682,7 @@ command = "zzplain"
             args: vec![],
             description: "custom".into(),
             env_allowlist: None,
+            plugin_env: None,
         };
         let (cmd, _) = acp_command_fields(Some(&spec), Some(dir));
         let cmd = cmd.expect("spec has a command");

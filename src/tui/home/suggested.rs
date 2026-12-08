@@ -34,6 +34,14 @@ impl HomeView {
             .position(|item| matches!(item, Item::Suggested { .. }))
     }
 
+    /// The suggestions list lost the keys, so a half-done permanent dismissal ends.
+    pub(super) fn unfocus_suggestions(&mut self) {
+        self.suggestions_focused = false;
+        if let Some(view) = &mut self.suggestions_view {
+            view.clear_forever_pending();
+        }
+    }
+
     /// Creates the list the preview pane shows, keeping one that exists so its
     /// selection survives the cursor leaving the row.
     pub(super) fn ensure_suggestions_view(&mut self) {

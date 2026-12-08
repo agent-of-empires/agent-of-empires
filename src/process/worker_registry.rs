@@ -59,6 +59,9 @@ pub struct WorkerRecord {
     /// Display name of the proxy a `neutral_boot` fallback dropped; the adapter runs raw.
     #[serde(default)]
     pub degraded: Option<String>,
+    /// The compat the adapter was launched under, which a reattach judges it by again.
+    #[serde(default)]
+    pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     pub scope: ScopeOwnership,
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
@@ -99,6 +102,7 @@ impl WorkerRecord {
             generation: 0,
             proxy: None,
             degraded: None,
+            adapter_compat: None,
             scope: ScopeOwnership::Unscoped,
             started_at: now_secs(),
             last_attached_at: None,
@@ -110,6 +114,48 @@ impl WorkerRecord {
         self.generation = generation;
         self
     }
+}
+
+#[cfg(test)]
+pub(crate) fn persisted_sample() -> serde_json::Value {
+    let declared = serde_json::json!({
+        "expected_agent_name": "claude",
+        "min_version": "1.0.0",
+        "steering_min_version": "2.0.0",
+    });
+    crate::session::test_support::round_trip_sample::<WorkerRecord>(serde_json::json!({
+        "runner_version": RUNNER_VERSION,
+        "build_version": "1.2.3",
+        "session_id": "abcd1234",
+        "pid": 4_000_000_000_u32,
+        "runner_identity": {"boot_id": "boot", "start_id": "start"},
+        "socket_path": "/run/worker.sock",
+        "agent_name": "Claude",
+        "agent_key": "claude",
+        "cwd": "/work",
+        "model": "opus",
+        "additional_dirs": ["/extra"],
+        "provider_env_keys": ["ANTHROPIC_API_KEY"],
+        "stored_acp_session_id": "acp",
+        "source_profile": "default",
+        "prime_runtime": crate::process::prime::persisted_sample(),
+        "generation": 5_000_000_000_u64,
+        "proxy": {
+            "plugin_id": "aoe.proxy",
+            "command": "proxy",
+            "args": ["--x"],
+            "failure_policy": "neutral_boot",
+            "display_name": "Proxy",
+            "compat": {"agent_names": ["claude"], "min_version": "1.0.0"},
+            "adapter": declared.clone(),
+        },
+        "adapter_compat": declared,
+        "degraded": "Proxy",
+        "scope": {"state": "owned", "unit": "u"},
+        "started_at": 5_000_000_000_u64,
+        "last_attached_at": 5_000_000_001_u64,
+        "detached_at": 5_000_000_002_u64,
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

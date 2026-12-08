@@ -393,7 +393,7 @@ test.describe("structured view conversation font size (coarse pointer)", () => {
 
     await page.setViewportSize({ width: 900, height: 800 });
     await expect.poll(() => fontSizeOf(body)).toBe("20px");
-    expect(await fontSizeOf(heading)).toBe("28.6px");
+    await expect.poll(() => fontSizeOf(heading)).toBe("28.6px");
   });
 });
 
@@ -752,9 +752,9 @@ test.describe("tool run folding", () => {
       .toBeLessThanOrEqual(1);
   });
 
-  // 13 calls fold into chunks of 10 and 3. The first visible card is a header the
-  // fold swallows; the reader's open card sits in the other chunk and must hold.
-  test("an opened card holds its place when a run spanning two chunks folds", async ({ page }) => {
+  // 13 calls fold into one group. The first visible card is swallowed by the
+  // fold; the reader's open card sits further down the run and must hold.
+  test("an opened card holds its place when a long run folds", async ({ page }) => {
     const output = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
     const calls = Array.from({ length: 13 }, (_, i) => i + 1);
     const mock = await mockAcpSession(page, {
@@ -789,8 +789,7 @@ test.describe("tool run folding", () => {
 
     // Enough text that the transcript can still scroll after the fold.
     mock.pushEvents([agentMessageChunk(Array.from({ length: 60 }, (_, i) => `After ${i + 1}.`).join("\n\n"))]);
-    await expect(page.getByText("10 actions")).toBeVisible();
-    await expect(page.getByText("3 actions")).toBeVisible();
+    await expect(page.getByText("13 actions")).toBeVisible();
 
     await expect(opened).toContainText("line 1");
     const after = await settledY(opened);

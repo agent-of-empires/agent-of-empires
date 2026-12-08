@@ -29,7 +29,6 @@ import { SchemaSection } from "./settings/SchemaSection";
 import { SelectField } from "./settings/FormFields";
 import { DiffSettings } from "./settings/DiffSettings";
 import { PanelsSettings } from "./settings/PanelsSettings";
-import { PANEL_SETTING_FIELDS } from "../lib/panelDefaults";
 import { TelemetrySettings } from "./settings/TelemetrySettings";
 import { CityHallSettings } from "./settings/CityHallSettings";
 import { PluginsSettings } from "./settings/PluginsSettings";
@@ -53,35 +52,57 @@ import { StructuredViewDisplaySettings } from "./settings/StructuredViewDisplayS
 import { ProfilesSection } from "./profiles/ProfilesSection";
 import { ProfileSelector } from "./settings/ProfileSelector";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
-import { tabOf, type SettingsSearchHit } from "./settings/settingsSearchIndex";
+import { tabOf, fieldsOnTab, type SettingsSearchHit } from "./settings/settingsSearchIndex";
+import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
+import { revealSettingsAnchor } from "./settings/settingsSearchRows";
+import { isTabId, type TabId } from "./settings/settingsTabs";
 
-export type TabId =
-  | "profiles"
-  | "session"
-  | "sandbox"
-  | "worktree"
-  | "theme"
-  | "diff"
-  | "sound"
-  | "tmux"
-  | "systemd"
-  | "updates"
-  | "telemetry"
-  | "notifications"
-  | "panels"
-  | "terminal"
-  | "security"
-  | "devices"
-  | "structured-view"
-  | "mcp"
-  | "skills"
-  | "suggestions"
-  | "logging"
-  | "logs"
-  | "plugins"
-  | "cityhall";
+// What search shows and matches for each page, besides its label. Both sidebars read it through `page`.
+const PAGE_SEARCH: Partial<Record<TabId, { blurb: string; keywords?: readonly string[] }>> = {
+  theme: {
+    blurb: "Colors for the Web dashboard and the terminal app.",
+    keywords: ["dark mode", "light mode", "colour", "appearance"],
+  },
+  notifications: {
+    blurb: "Which Session events alert you in this browser.",
+    keywords: ["mute", "silence", "push", "alerts"],
+  },
+  terminal: { blurb: "How the terminal in the Web dashboard looks and types.", keywords: ["font", "web terminal"] },
+  panels: { blurb: "Which side panels show next to a Session.", keywords: ["side panel"] },
+  diff: { blurb: "How changes are shown in the diff panel.", keywords: ["changes"] },
+  devices: {
+    blurb: "Browsers and phones signed in to the Web dashboard.",
+    keywords: ["phone", "browser", "sign out", "passkey"],
+  },
+  security: {
+    blurb: "How you sign in to the Web dashboard, and what it lets you do.",
+    keywords: ["remote", "tunnel", "password", "passphrase", "token", "auth"],
+  },
+  profiles: { blurb: "Separate sets of Sessions, Projects and settings." },
+  session: { blurb: "How Sessions start, behave and get cleaned up.", keywords: ["trash", "idle"] },
+  "structured-view": { blurb: "How Structured view Sessions start and behave.", keywords: ["acp"] },
+  mcp: { blurb: "Extra tools your Agents can use.", keywords: ["tools"] },
+  skills: { blurb: "Reusable instructions shared with your Agents." },
+  suggestions: { blurb: "Sessions your suggestion plugins propose." },
+  sandbox: {
+    blurb: "Run Agents inside a container, away from your files.",
+    keywords: ["container", "docker", "podman", "isolation"],
+  },
+  worktree: { blurb: "Give each Session its own copy of the branch.", keywords: ["git", "branch"] },
+  tmux: { blurb: "How tmux behaves when you attach to a Session in a terminal." },
+  systemd: { blurb: "Keep Sessions running across Daemon restarts on Linux.", keywords: ["linux", "service"] },
+  sound: { blurb: "Sounds when a Session changes status.", keywords: ["mute", "audio"] },
+  updates: { blurb: "When AoE checks for and installs updates.", keywords: ["version", "upgrade"] },
+  telemetry: { blurb: "Share anonymous usage data, or don't.", keywords: ["usage data", "analytics", "privacy"] },
+  logging: { blurb: "How much AoE writes to its log files.", keywords: ["log level", "debug"] },
+  logs: { blurb: "Read recent log output." },
+  plugins: { blurb: "Add features to AoE.", keywords: ["extensions", "marketplace"] },
+  cityhall: { blurb: "Export your setup as one file that CityHall sets up each workspace from." },
+};
 
-type SidebarItem = { kind: "tab"; id: TabId; label: string; icon?: ReactNode } | { kind: "divider"; label: string };
+function page(id: TabId, label: string, icon?: ReactNode): SidebarTab {
+  return { kind: "tab", id, label, icon, ...PAGE_SEARCH[id] };
+}
 
 // ID-card / badge glyph for the Profiles tab, the only tab with an icon.
 const PROFILES_ICON = (
@@ -111,33 +132,33 @@ const PROFILES_ICON = (
 export function buildSidebar(readOnly = false, suggestions = false): SidebarItem[] {
   const items: SidebarItem[] = [
     { kind: "divider", label: "Dashboard" },
-    { kind: "tab", id: "theme", label: "Theme" },
-    { kind: "tab", id: "notifications", label: "Notifications" },
-    { kind: "tab", id: "terminal", label: "Terminal" },
-    { kind: "tab", id: "panels", label: "Panels" },
-    { kind: "tab", id: "diff", label: "Diff" },
-    { kind: "tab", id: "devices", label: "Devices" },
-    { kind: "tab", id: "security", label: "Security" },
+    page("theme", "Theme"),
+    page("notifications", "Notifications"),
+    page("terminal", "Terminal"),
+    page("panels", "Panels"),
+    page("diff", "Diff"),
+    page("devices", "Devices"),
+    page("security", "Security"),
     { kind: "divider", label: "Sessions" },
-    { kind: "tab", id: "profiles", label: "Profiles", icon: PROFILES_ICON },
-    { kind: "tab", id: "session", label: "Session" },
-    { kind: "tab", id: "structured-view", label: "Structured view" },
-    { kind: "tab", id: "mcp", label: "MCP servers" },
-    { kind: "tab", id: "skills", label: "Skills" },
-    ...(suggestions ? [{ kind: "tab" as const, id: "suggestions" as const, label: "Suggestions" }] : []),
+    page("profiles", "Profiles", PROFILES_ICON),
+    page("session", "Session"),
+    page("structured-view", "Structured view"),
+    page("mcp", "MCP servers"),
+    page("skills", "Skills"),
+    ...(suggestions ? [page("suggestions", "Suggestions")] : []),
     { kind: "divider", label: "Environment" },
-    { kind: "tab", id: "sandbox", label: "Sandbox" },
-    { kind: "tab", id: "worktree", label: "Worktree" },
-    { kind: "tab", id: "tmux", label: "Tmux" },
-    { kind: "tab", id: "systemd", label: "Systemd" },
-    { kind: "tab", id: "sound", label: "Sound" },
+    page("sandbox", "Sandbox"),
+    page("worktree", "Worktree"),
+    page("tmux", "Tmux"),
+    page("systemd", "Systemd"),
+    page("sound", "Sound"),
     { kind: "divider", label: "System" },
-    { kind: "tab", id: "updates", label: "Updates" },
-    { kind: "tab", id: "telemetry", label: "Telemetry" },
-    { kind: "tab", id: "logging", label: "Logging" },
-    ...(readOnly ? [] : [{ kind: "tab" as const, id: "logs" as const, label: "Logs" }]),
-    { kind: "tab", id: "plugins", label: "Plugins" },
-    { kind: "tab", id: "cityhall", label: "CityHall" },
+    page("updates", "Updates"),
+    page("telemetry", "Telemetry"),
+    page("logging", "Logging"),
+    ...(readOnly ? [] : [page("logs", "Logs")]),
+    page("plugins", "Plugins"),
+    page("cityhall", "CityHall"),
   ];
   return items;
 }
@@ -147,11 +168,11 @@ export function buildSidebar(readOnly = false, suggestions = false): SidebarItem
 // the trash toggle, plus the display-only / consent tabs (MCP servers,
 // Telemetry, Plugins). No Profiles, no advanced config.
 const CITYHALL_SIDEBAR: SidebarItem[] = [
-  { kind: "tab", id: "theme", label: "Theme" },
-  { kind: "tab", id: "session", label: "Sessions" },
-  { kind: "tab", id: "mcp", label: "MCP servers" },
-  { kind: "tab", id: "telemetry", label: "Telemetry" },
-  { kind: "tab", id: "plugins", label: "Plugins" },
+  page("theme", "Theme"),
+  page("session", "Sessions"),
+  page("mcp", "MCP servers"),
+  page("telemetry", "Telemetry"),
+  page("plugins", "Plugins"),
 ];
 const CITYHALL_TAB_IDS = new Set<TabId>(["theme", "session", "mcp", "telemetry", "plugins"]);
 // The only `session` fields the curated Sessions tab renders, and the `theme`
@@ -165,12 +186,14 @@ const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
 // actually render. Without this, search lists every advanced field (type "yolo"
 // and the field appears with a badge naming a tab that is not in the sidebar),
 // and jumping to a hit lands on Theme because `activeTab` silently clamps. #7.
-function curateCityhallSchema(schema: SettingsFieldDescriptor[]): SettingsFieldDescriptor[] {
+export function curateCityhallSchema(schema: SettingsFieldDescriptor[]): SettingsFieldDescriptor[] {
   return schema.filter((d) => {
     const tab = tabOf(d);
     if (!tab || !CITYHALL_TAB_IDS.has(tab)) return false;
     if (d.section === "theme") return !CITYHALL_THEME_HIDDEN.includes(d.field);
     if (d.section === "session") return CITYHALL_SESSION_FIELDS.includes(d.field);
+    // CityHall mounts no PluginSettingsSections, so a plugin field has no control to land on.
+    if (d.section === "mcp" || d.section.startsWith("plugin:")) return false;
     return true;
   });
 }
@@ -205,40 +228,11 @@ interface Props {
   onOpenSuggestions?: (dismissed: boolean) => void;
   /** Opens Settings > Suggestions on one kind's preset editor. */
   presetFocus?: PresetFocus;
+  /** The history entry shown (the router location's key). A row hit's reveal belongs to the entry its jump opened. */
+  historyKey?: string;
 }
 
 const LAST_TAB_KEY = "aoe-settings-last-tab";
-
-const ALL_TAB_IDS = new Set<TabId>([
-  "profiles",
-  "session",
-  "sandbox",
-  "worktree",
-  "theme",
-  "diff",
-  "sound",
-  "tmux",
-  "systemd",
-  "updates",
-  "telemetry",
-  "notifications",
-  "panels",
-  "terminal",
-  "security",
-  "devices",
-  "structured-view",
-  "mcp",
-  "skills",
-  "suggestions",
-  "logging",
-  "logs",
-  "plugins",
-  "cityhall",
-]);
-
-function isTabId(value: unknown): value is TabId {
-  return typeof value === "string" && ALL_TAB_IDS.has(value as TabId);
-}
 
 // Tabs whose body is rendered (wholly or partly) by the schema-driven
 // SchemaSection. They share one loading/error guard so a slow or failed
@@ -287,6 +281,7 @@ export function SettingsView({
   cityhall = false,
   onOpenSuggestions,
   presetFocus,
+  historyKey,
 }: Props) {
   const offline = useServerDown();
   const suggestions = useSuggestionsSnapshot();
@@ -324,21 +319,44 @@ export function SettingsView({
     },
     [onSelectProfile],
   );
-  const sidebar: SidebarItem[] = cityhall ? CITYHALL_SIDEBAR : buildSidebar(readOnly, hasSuggestionProviders);
-  const tabs = sidebar.filter((s): s is { kind: "tab"; id: TabId; label: string } => s.kind === "tab");
+  const sidebar = useMemo(
+    () => (cityhall ? CITYHALL_SIDEBAR : buildSidebar(readOnly, hasSuggestionProviders)),
+    [cityhall, readOnly, hasSuggestionProviders],
+  );
+  const tabs = sidebar.filter((s): s is SidebarTab => s.kind === "tab");
   const allowedTab = (t: unknown): t is TabId =>
     isTabId(t) && (cityhall ? CITYHALL_TAB_IDS.has(t) : sidebar.some((s) => s.kind === "tab" && s.id === t));
   // No tab in the URL: mobile shows the section list, desktop reopens the last visited tab.
   const lastTab = safeGetItem(LAST_TAB_KEY);
   const activeTab: TabId = allowedTab(tab) ? tab : allowedTab(lastTab) ? lastTab : "theme";
   const showList = !allowedTab(tab);
+  // A hand-written row hit, revealed once its tab shows the row. Any later navigation drops it, so a row that renders
+  // after its fetch can't be revealed over a newer choice.
+  const [anchorRequest, setAnchorRequest] = useState<{ id: string; tab: TabId } | null>(null);
+  // Whether the jump's own history entry has opened; any entry after it, Back to the same tab included, drops it.
+  const [anchorEntryOpened, setAnchorEntryOpened] = useState(false);
+  const [seenHistoryKey, setSeenHistoryKey] = useState(historyKey);
+  if (seenHistoryKey !== historyKey) {
+    setSeenHistoryKey(historyKey);
+    if (anchorRequest && !anchorEntryOpened) setAnchorEntryOpened(true);
+    else if (anchorRequest) setAnchorRequest(null);
+  }
   const onSelectTab = useCallback(
     (next: TabId) => {
+      setAnchorRequest(null);
       safeSetItem(LAST_TAB_KEY, next);
       selectTabRoute(next);
     },
     [selectTabRoute],
   );
+  // A change of what's shown that bypasses onSelectTab (browser Back, a phone's back to the section list) drops a
+  // request for another page. The list is its own view: under it the last tab still renders, hidden.
+  const shownView = showList ? null : activeTab;
+  const [revealView, setRevealView] = useState(shownView);
+  if (revealView !== shownView) {
+    setRevealView(shownView);
+    if (anchorRequest && anchorRequest.tab !== shownView) setAnchorRequest(null);
+  }
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   // Settings schema (single source of truth, #1692). The generic SchemaSection
   // renderer builds sandbox/worktree from this; empty until the one-shot fetch
@@ -368,10 +386,20 @@ export function SettingsView({
   const [focusRequest, setFocusRequest] = useState<{ section: string; field: string; nonce: number } | null>(null);
   const handleSearchJump = useCallback(
     (hit: SettingsSearchHit) => {
-      setFocusRequest((prev) => ({ section: hit.section, field: hit.field, nonce: (prev?.nonce ?? 0) + 1 }));
       onSelectTab(hit.tab);
+      if (hit.kind === "setting") {
+        setFocusRequest((prev) => ({ section: hit.section, field: hit.field, nonce: (prev?.nonce ?? 0) + 1 }));
+      } else if (hit.kind === "row") {
+        setAnchorRequest({ id: hit.anchor, tab: hit.tab });
+        setAnchorEntryOpened(false);
+      }
     },
     [onSelectTab],
+  );
+  // Only on the displayed page: a phone's section list can sit over the tab while its anchor is already mounted.
+  useEffect(
+    () => (anchorRequest && anchorRequest.tab === shownView ? revealSettingsAnchor(anchorRequest.id) : undefined),
+    [anchorRequest, shownView],
   );
 
   // Deep link: once the schema loads, focus the `?field=` row if it is on the open tab.
@@ -704,7 +732,7 @@ export function SettingsView({
                   focusRequest={focusRequest}
                   values={web}
                   onSaveField={sendSave}
-                  onlyFields={PANEL_SETTING_FIELDS}
+                  onlyFields={fieldsOnTab(schema, "web", "panels")}
                 />
               ))}
             <PanelsSettings />
@@ -793,7 +821,14 @@ export function SettingsView({
               }
             />
             {!cityhall &&
-              (schemaGuard() ?? <PluginSettingsSections schema={schema} settings={settings} onSaveField={sendSave} />)}
+              (schemaGuard() ?? (
+                <PluginSettingsSections
+                  schema={schema}
+                  settings={settings}
+                  onSaveField={sendSave}
+                  focusRequest={focusRequest}
+                />
+              ))}
           </div>
         );
 
@@ -817,7 +852,7 @@ export function SettingsView({
                     focusRequest={focusRequest}
                     values={web}
                     onSaveField={sendSave}
-                    hideFields={PANEL_SETTING_FIELDS}
+                    hideFields={[...fieldsOnTab(schema, "web", "panels"), ...fieldsOnTab(schema, "web", "terminal")]}
                   />
                 ))}
             </div>
@@ -825,7 +860,30 @@ export function SettingsView({
         );
 
       case "terminal":
-        return <TerminalSettings />;
+        return (
+          <div className="space-y-6">
+            <TerminalSettings />
+            <div className="space-y-4">
+              <div>
+                <h3 className={CAPTION}>Every browser</h3>
+                <p className="px-1 -mt-1 text-[13px] text-text-dim">
+                  Saved by AoE, so each browser you use shows the same.
+                </p>
+              </div>
+              {schemaGuard() ??
+                (settings && (
+                  <SchemaSection
+                    section="web"
+                    schema={schema}
+                    focusRequest={focusRequest}
+                    values={web}
+                    onSaveField={sendSave}
+                    onlyFields={fieldsOnTab(schema, "web", "terminal")}
+                  />
+                ))}
+            </div>
+          </div>
+        );
       case "security":
         return <SecuritySettings />;
       case "devices":
@@ -836,7 +894,24 @@ export function SettingsView({
           </>
         );
       case "mcp":
-        return <McpServers readOnly={cityhall} />;
+        return (
+          <div className="space-y-6">
+            {!cityhall &&
+              (schemaGuard() ??
+                (settings ? (
+                  <SchemaSection
+                    section="mcp"
+                    schema={schema}
+                    focusRequest={focusRequest}
+                    values={settings.mcp ?? {}}
+                    onSaveField={sendSave}
+                  />
+                ) : (
+                  <div className="text-sm text-text-dim">Loading settings...</div>
+                )))}
+            <McpServers readOnly={cityhall} />
+          </div>
+        );
       case "skills":
         return <SkillsManager readOnly={readOnly || cityhall} />;
       case "suggestions":
@@ -895,6 +970,7 @@ export function SettingsView({
         saving={saving}
         saveError={saveError}
         schema={searchSchema}
+        sidebar={sidebar}
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         onBackToList={showList ? undefined : onShowList}
@@ -1025,17 +1101,4 @@ export function SettingsView({
       </div>
     </div>
   );
-}
-
-/** Splits the sidebar at its dividers for the mobile section list. */
-function groupSidebar(items: SidebarItem[]) {
-  const groups: { label: string | null; tabs: Extract<SidebarItem, { kind: "tab" }>[] }[] = [];
-  for (const item of items) {
-    if (item.kind === "divider") groups.push({ label: item.label, tabs: [] });
-    else {
-      if (groups.length === 0) groups.push({ label: null, tabs: [] });
-      groups[groups.length - 1]!.tabs.push(item);
-    }
-  }
-  return groups;
 }

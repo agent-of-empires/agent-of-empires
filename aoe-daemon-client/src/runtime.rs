@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SessionResponse, SidebarView};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 5;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 6;
 pub const RUNTIME_EPOCH_HEADER: &str = "aoe-runtime-epoch";
 pub const RUNTIME_REVISION_HEADER: &str = "aoe-runtime-revision";
 
@@ -138,6 +138,12 @@ pub struct RuntimeInfo {
     /// Supports CLI selection intent and deferred terminal creation.
     #[serde(default)]
     pub cli_creation: bool,
+    /// Supports strict, epoch-fenced CLI diff-base writes with selector revalidation.
+    #[serde(default)]
+    pub cli_set_base_selection: bool,
+    /// Supports profile-fenced worktree name edits with a committed outcome.
+    #[serde(default)]
+    pub cli_set_worktree_name: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

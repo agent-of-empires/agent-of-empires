@@ -20,7 +20,7 @@ export interface HiddenInputStep {
 }
 
 /** Offsets where a user-perceived character starts, plus the end; code points without Intl.Segmenter. */
-function characterBoundaries(text: string): Set<number> {
+export function characterBoundaries(text: string): Set<number> {
   const bounds = new Set<number>([text.length]);
   if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
     for (const { index } of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)) bounds.add(index);

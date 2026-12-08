@@ -1,0 +1,20 @@
+name: Self-merge guard relay
+
+# Review events run the workflow files of the PR's test merge commit, so this
+# job does nothing. Its completion wakes self-merge-guard-rerun.yml on the
+# default branch. A merge commit older than this file fires no relay; the
+# rerun workflow's sweep covers that.
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  relay:
+    name: Self-merge guard relay
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "Review changed; the rerun workflow re-evaluates the guard."

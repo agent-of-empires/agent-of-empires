@@ -1232,11 +1232,21 @@ pub async fn preview_plugin_install(
 }
 
 fn preview_failure(error: anyhow::Error) -> Response {
+    use plugin::install::ReservedNamespaceRefusal as Refusal;
     let already_installed = error.is::<plugin::install::PluginAlreadyInstalled>();
     let code = if already_installed {
         crate::daemon::ApiErrorCode::PluginAlreadyInstalled
     } else {
-        crate::daemon::ApiErrorCode::PluginPreviewFailed
+        match error.downcast_ref::<Refusal>() {
+            Some(Refusal::Unlisted { .. }) => crate::daemon::ApiErrorCode::PluginReservedNamespace,
+            Some(Refusal::UnpinnedVersion { .. }) => {
+                crate::daemon::ApiErrorCode::PluginVersionUnpinned
+            }
+            Some(Refusal::TreeHashMismatch { .. }) => {
+                crate::daemon::ApiErrorCode::PluginTreeHashMismatch
+            }
+            None => crate::daemon::ApiErrorCode::PluginPreviewFailed,
+        }
     };
     let cause = crate::logging::redact(&format!("{error:#}"));
     if already_installed {
@@ -1561,6 +1571,60 @@ mod tests {
                 before
             );
             state.runtime.work.drain().await;
+        }
+    }
+
+    /// A reserved-namespace candidate the featured index will not vouch for is
+    /// refused with its own code, so a Client can name the reason instead of
+    /// reporting a generic preview failure.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reserved_namespace_refusals_name_their_reason() {
+        use crate::daemon::ApiErrorCode;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let id = "agent-of-empires.refused";
+        let peer = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
+        for (pin, expected) in [
+            (None, ApiErrorCode::PluginReservedNamespace),
+            (Some("0.9.0"), ApiErrorCode::PluginVersionUnpinned),
+            (Some("1.0.0"), ApiErrorCode::PluginTreeHashMismatch),
+        ] {
+            let source = tempfile::tempdir().unwrap();
+            std::fs::write(
+                source.path().join("aoe-plugin.toml"),
+                format!(
+                    "id = \"{id}\"\nname = \"Refused\"\nversion = \"1.0.0\"\napi_version = 2\n"
+                ),
+            )
+            .unwrap();
+            let index = source.path().join("featured.toml");
+            let entry = pin.map_or_else(String::new, |version| {
+                format!(
+                    "[plugins.\"{id}\"]\nsource = \"{}\"\nversions = {{ \"{version}\" = \"sha256:0000\" }}\n",
+                    source.path().display()
+                )
+            });
+            std::fs::write(&index, entry).unwrap();
+            let _featured = crate::session::test_support::EnvGuard::set(&[(
+                "AOE_FEATURED_INDEX_PATH",
+                index.to_str().unwrap(),
+            )]);
+            let response = preview_plugin_install(
+                State(state.clone()),
+                peer,
+                Json(InstallPreviewBody {
+                    source: source.path().display().to_string(),
+                    dev: false,
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{pin:?}");
+            assert_eq!(
+                ApiErrorCode::from_headers(response.status(), response.headers(), false),
+                Some(expected),
+                "{pin:?}"
+            );
         }
     }
 
@@ -2609,6 +2673,7 @@ id = "voice"
                         grant: Some(CapabilityGrant {
                             manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                             capabilities: Vec::new(),
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -2760,6 +2825,7 @@ id = "voice"
                     grant: Some(CapabilityGrant {
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3152,6 +3218,7 @@ id = "voice"
                 grant: Some(CapabilityGrant {
                     manifest_hash: reader_hash,
                     capabilities: reader_caps.iter().map(|cap| cap.to_string()).collect(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -3163,6 +3230,7 @@ id = "voice"
                 grant: Some(CapabilityGrant {
                     manifest_hash: plain_hash,
                     capabilities: plain_caps.iter().map(|cap| cap.to_string()).collect(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -3206,6 +3274,7 @@ id = "voice"
                     grant: Some(CapabilityGrant {
                         manifest_hash: hash,
                         capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()

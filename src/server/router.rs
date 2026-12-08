@@ -23,6 +23,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/runtime/snapshot",
             get(super::runtime::get_runtime_snapshot),
         )
+        .route(
+            "/api/runtime/set-base-selection",
+            get(api::select_session_diff_base),
+        )
         .route("/api/runtime/ws", get(super::runtime::runtime_ws))
         // Explicit browser visibility heartbeat. Ordinary API requests do not
         // imply the dashboard is foregrounded, so they must not suppress push.
@@ -83,6 +87,31 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/mcp/servers/{name}/drop",
             post(api::drop_mcp_server).layer(read_only.clone()),
+        )
+        .route("/api/mcp/toggles", get(api::get_mcp_toggles))
+        .route(
+            "/api/mcp/toggles/{layer}",
+            put(api::put_mcp_toggle).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth", get(api::list_mcp_logins))
+        .route(
+            "/api/mcp/auth/start",
+            post(api::start_mcp_login).layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/complete",
+            post(api::complete_mcp_login).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth/callback", get(api::mcp_login_callback))
+        .route(
+            "/api/mcp/auth/attempts/{attempt_id}",
+            get(api::mcp_login_attempt)
+                .delete(api::cancel_mcp_login_attempt)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/{id}",
+            delete(api::delete_mcp_login).layer(read_only.clone()),
         )
         // Unified skills management surface (#3050).
         .route("/api/skills", get(api::list_skills).post(api::create_skill))
@@ -158,7 +187,9 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/sessions/{id}/diff-base",
-            patch(api::update_session_diff_base).layer(read_only.clone()),
+            patch(api::update_session_diff_base)
+                .post(api::set_session_diff_base)
+                .layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/worktree-name",
@@ -205,7 +236,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/unread",
             patch(api::update_session_unread).layer(read_only.clone()),
         )
-        .route("/api/sessions/{id}/stop", post(api::stop_session))
+        .route(
+            "/api/sessions/{id}/stop",
+            post(api::stop_session).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/smart-rename",
             post(api::force_smart_rename),
@@ -682,7 +716,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/acp/prompt/diff-comments",
             post(api::acp_prompt_diff_comments).layer(read_only.clone()),
         )
-        .route("/api/sessions/{id}/acp/cancel", post(api::acp_cancel))
+        .route(
+            "/api/sessions/{id}/acp/cancel",
+            post(api::acp_cancel).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/acp/cancel/{if_turn_seq}",
+            post(api::acp_cancel_turn).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/acp/tasks/{task_id}/output",
             get(api::acp_task_output),
@@ -746,20 +787,32 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/acp/agents", get(api::list_acp_agents))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
         .route(
+            "/api/acp/quickstart",
+            post(api::apply_quickstart).layer(read_only.clone()),
+        )
+        .route(
             "/api/importable-sessions",
             get(api::list_importable_sessions),
         );
 
-    let app = if state.web_config.mcp_enabled {
+    let app = if state.mcp_config.enabled {
         app.route_service("/mcp", super::mcp::service(state.clone()))
     } else {
         app
     };
     // Served without `/mcp` whenever the secret exists, which a serving plugin implies.
-    let app = if state.web_config.mcp_enabled || state.mcp_session_secret.is_some() {
+    let app = if state.mcp_config.enabled || state.mcp_session_secret.is_some() {
         app.route_service(
             "/mcp/plugins/{plugin}/{server}",
             super::mcp_plugins::service(state.clone()),
+        )
+    } else {
+        app
+    };
+    let app = if state.mcp_oauth_proxy_secret.is_some() {
+        app.route_service(
+            "/mcp/oauth/{key_id}",
+            super::mcp_oauth_proxy::service(state.clone()),
         )
     } else {
         app

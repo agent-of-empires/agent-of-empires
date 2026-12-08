@@ -58,6 +58,7 @@ pub(crate) async fn project_sessions(
         .collect();
     let mut resume_configs: std::collections::HashMap<String, crate::session::ResumeProfileConfig> =
         std::collections::HashMap::new();
+    let acp_registry = crate::acp::AgentRegistry::with_defaults();
     let mut sessions: Vec<SessionResponse> = scoped_instances
         .iter()
         .copied()
@@ -93,12 +94,12 @@ pub(crate) async fn project_sessions(
                 .cloned()
                 .unwrap_or((crate::daemon::AcpWorkerState::Absent, None));
             let mut session = session_response_from_instance_with_plan(
+                &acp_registry,
                 inst,
                 &probes,
                 plan_summary,
                 acp_worker_state,
-                next_wakeup_at,
-                next_wakeup_reason,
+                (next_wakeup_at, next_wakeup_reason),
                 active_monitor,
             );
             session.acp_worker_start = acp_worker_start;
@@ -142,7 +143,6 @@ pub(crate) async fn project_sessions(
     let mut session_cfg_cache =
         SessionCfgCache::new(&mut session_cfg_store, &state.list_sessions_resolver_misses);
     let mut project_override_cache = ProjectRegistryCache::new();
-    let acp_registry = crate::acp::AgentRegistry::with_defaults();
     let worker_agent_keys = state
         .acp_supervisor
         .worker_agent_keys(
@@ -158,6 +158,12 @@ pub(crate) async fn project_sessions(
     // the constructor. Distinct `(profile, project_path)` pairs resolve once via
     // the shared cache.
     for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter().copied()) {
+        // The key the constructor resolved built-ins with: `agent_name`, else `tool`.
+        let agent_key = inst
+            .agent_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&inst.tool);
         let needs_identity = inst.tool != "claude"
             && matches!(resp.acp_agent.as_deref(), Some("claude" | "claude-code"));
         if !resp.acp_capable || needs_identity {
@@ -166,13 +172,7 @@ pub(crate) async fn project_sessions(
                 &inst.repo_config_path().to_string_lossy(),
             );
             if !resp.acp_capable {
-                // The key the constructor resolved built-ins with: `agent_name`, else `tool`.
-                let agent_key = inst
-                    .agent_name
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(&inst.tool);
-                resp.acp_capable = custom_agent_acp_capable(cfg, agent_key);
+                resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
                 resp.acp_can_fork = inst.is_structured()
                     && crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
             }
@@ -190,18 +190,41 @@ pub(crate) async fn project_sessions(
                     explicit: inst.agent_name.clone(),
                 },
             };
-            let profile = match &agent {
+            let undeclared = match &agent {
                 SessionAgent::Worker(key) if crate::acp::agent_profiles::is_builtin(key) => {
-                    crate::acp::agent_profiles::resolve(key)
+                    crate::acp::agent_profiles::resolve_undeclared(key)
                 }
-                _ => {
+                _ => None,
+            };
+            let profile = match undeclared {
+                Some(profile) => profile,
+                None => {
                     let (session_cfg, default_agent) =
                         session_cfg_cache.profile_config(&inst.source_profile, &inst.project_path);
-                    agent.profile_with(&acp_registry, session_cfg, default_agent)
+                    let key = agent
+                        .classify_with(&acp_registry, session_cfg, default_agent)
+                        .agent;
+                    crate::acp::agent_profiles::client_profile(
+                        crate::plugin::registry(),
+                        &key,
+                        session_cfg,
+                    )
                 }
             };
             resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(profile, profile.probe_fullscreen(&probes));
+                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+            resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
+        } else if crate::acp::agent_profiles::resolve_undeclared(agent_key).is_none() {
+            // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
+            let (session_cfg, _) =
+                session_cfg_cache.profile_config(&inst.source_profile, &inst.project_path);
+            let profile = crate::acp::agent_profiles::client_profile(
+                crate::plugin::registry(),
+                agent_key,
+                session_cfg,
+            );
+            resp.agent_profile =
+                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
             resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         }
         // Only a terminal session that could switch needs the setting resolved.
@@ -563,6 +586,16 @@ impl serde::Serialize for GroupOrder<'_> {
 pub(crate) struct SessionsView {
     snapshot: Arc<crate::server::runtime::PublishedSnapshot>,
     filter: SessionFilter,
+    confined: bool,
+}
+
+impl SessionsView {
+    /// Drops everything in the envelope that describes sessions beyond the filtered rows: the
+    /// workspace, repository and group orders and the trashed count cover every session.
+    pub(crate) fn confined(mut self) -> Self {
+        self.confined = true;
+        self
+    }
 }
 
 impl serde::Serialize for SessionsView {
@@ -577,16 +610,31 @@ impl serde::Serialize for SessionsView {
             trashed_count: usize,
         }
         let rows = &self.snapshot.value.contents.sessions;
+        let contents = &self.snapshot.value.contents;
+        let (workspace_ordering, repository_order, profiles): (&[String], &[String], &[_]) =
+            if self.confined {
+                (&[], &[], &[])
+            } else {
+                (
+                    &contents.workspace_ordering,
+                    &contents.repository_order,
+                    &contents.profiles,
+                )
+            };
         Envelope {
             sessions: ScopedSessions {
                 rows,
                 filter: &self.filter,
             },
-            workspace_ordering: &self.snapshot.value.contents.workspace_ordering,
-            repository_order: &self.snapshot.value.contents.repository_order,
+            workspace_ordering,
+            repository_order,
             sidebar_view: &self.snapshot.value.contents.sidebar_view,
-            group_order: GroupOrder(&self.snapshot.value.contents.profiles),
-            trashed_count: rows.iter().filter(|row| row.trashed_at.is_some()).count(),
+            group_order: GroupOrder(profiles),
+            trashed_count: if self.confined {
+                0
+            } else {
+                rows.iter().filter(|row| row.trashed_at.is_some()).count()
+            },
         }
         .serialize(serializer)
     }
@@ -609,6 +657,7 @@ pub(crate) async fn list_sessions_envelope(
     Ok(SessionsView {
         snapshot: state.runtime.snapshot(state).await?,
         filter,
+        confined: false,
     })
 }
 
@@ -1496,6 +1545,7 @@ mod workspace_ordering_tests {
             group_path: String::new(),
             tool: "claude".to_string(),
             detect_as: String::new(),
+            agent_mode: None,
             command: String::new(),
             extra_args: String::new(),
             status: "Idle".to_string(),
@@ -1525,6 +1575,7 @@ mod workspace_ordering_tests {
             created_without_setup: false,
             has_managed_worktree: false,
             has_cleanable_worktree: false,
+            has_worktree: false,
             tie_workdir_to_name: false,
             smart_rename: crate::session::smart_rename::SmartRenameState::Inactive,
             default_name: false,

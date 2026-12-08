@@ -1,4 +1,4 @@
-//! Remote access view: a controller for the `aoe serve --daemon` lifecycle, which outlives the TUI.
+//! Remote access view: a controller for the background `aoe serve` lifecycle, which outlives the TUI.
 
 mod daemon;
 mod jobs;
@@ -223,7 +223,7 @@ impl ServeLaunchRequest {
         let port = std::env::var_os("AOE_SERVE_PORT")
             .is_none_or(|value| value.is_empty())
             .then(|| crate::acp::client::autostart::load_or_generate_port().to_string());
-        let mut argv = vec!["aoe", "serve", "--daemon"];
+        let mut argv = vec!["aoe", "serve"];
         if let Some(port) = port.as_deref() {
             argv.extend(["--port", port]);
         }
@@ -2060,11 +2060,9 @@ impl ServeView {
                 } else if !observation.running {
                     let headline = match mode {
                         ServeMode::Tunnel => {
-                            "`aoe serve --remote --daemon` exited before the tunnel came up."
+                            "`aoe serve --remote` exited before the tunnel came up."
                         }
-                        ServeMode::Local => {
-                            "`aoe serve --daemon` exited before the server started."
-                        }
+                        ServeMode::Local => "`aoe serve` exited before the server started.",
                     };
                     self.state = ServeViewState::start_failed_with(
                         *mode,

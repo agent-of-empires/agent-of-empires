@@ -41,6 +41,7 @@ use super::errors::{acp_internal_error, AcpError};
 use super::fs_handlers::{handle_read_text_file, handle_write_text_file};
 use super::pending::PendingResponders;
 use super::permission_handlers::{handle_elicitation_request, handle_permission_request};
+use super::pre_assignment::{CarriedPrompts, PreAssignment};
 use super::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, classify_rate_limit_from_message,
 };
@@ -64,7 +65,6 @@ pub(super) type ReadyTx = Mutex<Option<oneshot::Sender<Result<(), AcpError>>>>;
 
 pub(super) struct RunnerLink {
     pub(super) control: Arc<DaemonControlClient>,
-    pub(super) state: Arc<SessionState>,
     pub(super) prompt_in_flight: Arc<AtomicBool>,
 }
 
@@ -81,6 +81,7 @@ pub(super) struct ConnectionParams {
     pub(super) profile: &'static AgentProfile,
     pub(super) expected_agent: ExpectedAgent,
     pub(super) proxy: Option<ProxySpec>,
+    pub(super) adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     pub(super) source_profile: Option<String>,
     pub(super) default_effort: Option<String>,
     pub(super) default_model_config: std::collections::BTreeMap<String, String>,
@@ -89,8 +90,11 @@ pub(super) struct ConnectionParams {
     pub(super) mcp_servers: Vec<McpServer>,
     pub(super) claude_home: Option<PathBuf>,
     pub(super) runner: Option<RunnerLink>,
+    pub(super) state: Arc<SessionState>,
     pub(super) cancellation: tokio_util::sync::CancellationToken,
     pub(super) shutdown: tokio_util::sync::CancellationToken,
+    pub(super) pre_assignment: Arc<PreAssignment>,
+    pub(super) carried_prompts: CarriedPrompts,
 }
 
 /// Handlers compute an answer without knowing whether the request arrived over
@@ -152,6 +156,7 @@ pub(super) async fn run_connection_task<W, R>(
         profile,
         expected_agent,
         proxy,
+        adapter_compat,
         source_profile,
         default_effort,
         default_model_config,
@@ -160,14 +165,17 @@ pub(super) async fn run_connection_task<W, R>(
         mcp_servers,
         claude_home,
         runner,
+        state,
         cancellation,
         shutdown,
+        pre_assignment,
+        carried_prompts,
     } = params;
     let label = resources.label.clone();
     let (lifecycle_tx, lifecycle_rx) = mpsc::channel(128);
-    let (control, state, prompt_in_flight) = match runner {
-        Some(r) => (Some(r.control), r.state, r.prompt_in_flight),
-        None => (None, Arc::default(), Arc::new(AtomicBool::new(false))),
+    let (control, prompt_in_flight) = match runner {
+        Some(r) => (Some(r.control), r.prompt_in_flight),
+        None => (None, Arc::new(AtomicBool::new(false))),
     };
     let _control_shutdown = super::control::ShutdownControlOnDrop(control.clone());
     // A runner owns identity across daemons, so its ingress is the one that
@@ -197,6 +205,7 @@ pub(super) async fn run_connection_task<W, R>(
         resources.sandbox.as_ref(),
         ingress.clone(),
         claude_home,
+        pre_assignment,
     ));
     let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
 
@@ -417,6 +426,13 @@ pub(super) async fn run_connection_task<W, R>(
     );
 
     let control_for_report = control.clone();
+    let reattaching = matches!(
+        &mode,
+        ConnectMode::Resume {
+            live_recovery: Some(_),
+            ..
+        }
+    );
     let establish_ctx = establish::EstablishCtx {
         shared: shared.clone(),
         control: control.clone(),
@@ -424,6 +440,7 @@ pub(super) async fn run_connection_task<W, R>(
         mode,
         expected_agent,
         proxy,
+        adapter_compat,
         mcp_servers,
         default_effort,
         default_model_config,
@@ -433,6 +450,7 @@ pub(super) async fn run_connection_task<W, R>(
         agent_cwd: resources.agent_cwd(),
         cmd_rx,
         lifecycle_rx,
+        carried_prompts: carried_prompts.clone(),
     };
     let result = builder
         .connect_with(
@@ -458,8 +476,26 @@ pub(super) async fn run_connection_task<W, R>(
         )
         .await;
 
-    let control_lost = control_for_report.is_some_and(|control| control.lost());
+    let control_lost = control_for_report
+        .as_ref()
+        .is_some_and(|control| control.lost());
+    // The drain retries a reattach attempt that never established, so the
+    // shared prompts stay for it; once established, nothing else settles them.
+    let reattach_retried = reattaching && shared.ingress.current().is_none();
     if let Err(e) = &result {
+        let spawn_pending = ready_tx.lock().await.is_some();
+        // A failed spawn is the restart handler's to report, and an
+        // unestablished reattach attempt leaves the shared prompts to the
+        // drain. Otherwise the prompts this worker never ran end their turn
+        // here, once, before the error's own Stopped so that one stays last.
+        if !spawn_pending && !control_lost && !reattach_retried && carried_prompts.clear() {
+            let _ = shared
+                .event_tx
+                .send(Event::Stopped {
+                    reason: "user_stopped".into(),
+                })
+                .await;
+        }
         report_connection_error(e, &shared, &ready_tx, control_lost).await;
     } else {
         info!(target: "acp.protocol", session = %label, "ACP connection task ended cleanly");

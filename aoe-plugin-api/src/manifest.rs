@@ -920,6 +920,307 @@ fn validate_config_dir_var(
     );
 }
 
+fn profile_list_ok(values: &[String], text_ok: impl Fn(&str) -> bool) -> bool {
+    values.len() <= crate::agent_integration::AGENT_PROFILE_LIST_MAX
+        && values.iter().all(|value| {
+            !value.is_empty()
+                && value.len() <= crate::agent_integration::AGENT_PROFILE_STRING_MAX
+                && value.chars().all(declaration_character_ok)
+                && text_ok(value)
+        })
+        && values
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == values.len()
+}
+
+/// End index of a `{n}`, `{n,}` or `{n,m}` repeat starting at `chars[i] == '{'`.
+fn brace_quantifier(chars: &[char], i: usize) -> Option<usize> {
+    let close = chars[i..].iter().position(|&c| c == '}')? + i;
+    let body: String = chars[i + 1..close].iter().collect();
+    let (lo, hi) = body.split_once(',').unwrap_or((&body, &body));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    (!lo.is_empty() && digits(lo) && digits(hi)).then_some(close)
+}
+
+/// True when any repeat (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) applies to a group that holds
+/// a quantifier or an alternation: such patterns backtrack catastrophically in the browser's
+/// regex engine.
+fn has_nested_quantifier(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut groups: Vec<bool> = Vec::new();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            _ if in_class => in_class = chars[i] != ']',
+            '[' => in_class = true,
+            '(' => {
+                groups.push(false);
+                if chars.get(i + 1) == Some(&'?') {
+                    i += 1;
+                }
+            }
+            ')' => {
+                let inner = groups.pop().unwrap_or(false);
+                let repeated = match chars.get(i + 1) {
+                    Some('*' | '+' | '?') => true,
+                    Some('{') => brace_quantifier(&chars, i + 1).is_some(),
+                    _ => false,
+                };
+                if inner && repeated {
+                    return true;
+                }
+                if let Some(parent) = groups.last_mut() {
+                    *parent |= inner;
+                }
+            }
+            '*' | '+' | '?' | '|' => {
+                if let Some(group) = groups.last_mut() {
+                    *group = true;
+                }
+            }
+            '{' => {
+                if let Some(end) = brace_quantifier(&chars, i) {
+                    if let Some(group) = groups.last_mut() {
+                        *group = true;
+                    }
+                    i = end;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Number of quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) in the pattern, and whether
+/// any atom carries a second one (`a+*`, `a{2}+`). A `?` that makes a quantifier lazy, and the
+/// `?` of `(?:`, do not count. Sequential overlapping quantifiers backtrack polynomially in
+/// the browser's regex engine, and a browser rejects a stacked quantifier.
+fn quantifier_stats(pattern: &str) -> (usize, bool) {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut count = 0;
+    let mut stacked = false;
+    let mut in_class = false;
+    let mut after_quantifier = false;
+    let mut after_lazy = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let mut quantifier = false;
+        let mut lazy = false;
+        match chars[i] {
+            '\\' => i += 1,
+            _ if in_class => in_class = chars[i] != ']',
+            '[' => in_class = true,
+            '(' => i += usize::from(chars.get(i + 1) == Some(&'?')),
+            '?' if after_quantifier => lazy = true,
+            '*' | '+' | '?' => {
+                count += 1;
+                stacked |= after_lazy;
+                quantifier = true;
+            }
+            '{' => {
+                if let Some(end) = brace_quantifier(&chars, i) {
+                    count += 1;
+                    stacked |= after_lazy;
+                    quantifier = true;
+                    i = end;
+                }
+            }
+            _ => {}
+        }
+        if quantifier && after_quantifier {
+            stacked = true;
+        }
+        after_quantifier = quantifier;
+        after_lazy = lazy;
+        i += 1;
+    }
+    (count, stacked)
+}
+
+/// True when the pattern uses syntax the Rust `regex` crate accepts but a browser's
+/// `RegExp` rejects or reads differently: every `(?` group but `(?:`, and the escapes `\A`,
+/// `\z`, `\Z`, `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{`, `\u{` and `\b{`, the Unicode-aware
+/// `\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\b` and `\B` (browsers match ASCII only or a
+/// narrower set), and inside a bracket class a nested `[` (POSIX classes), the set operators
+/// `&&`, `--` and `~~`, or a leading `]` (a literal in Rust, an empty class in a browser).
+fn has_rust_only_regex_syntax(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                let next = chars.get(i + 1);
+                let braced = chars.get(i + 2) == Some(&'{');
+                if matches!(
+                    next,
+                    Some(
+                        'A' | 'z'
+                            | 'Z'
+                            | 'p'
+                            | 'P'
+                            | 'U'
+                            | 'a'
+                            | '<'
+                            | '>'
+                            | 'd'
+                            | 'D'
+                            | 's'
+                            | 'S'
+                            | 'w'
+                            | 'W'
+                            | 'b'
+                            | 'B'
+                    )
+                ) || (matches!(next, Some('x' | 'u' | 'b')) && braced)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            _ if in_class => {
+                let c = chars[i];
+                if c == '[' || (matches!(c, '&' | '-' | '~') && chars.get(i + 1) == Some(&c)) {
+                    return true;
+                }
+                in_class = c != ']';
+            }
+            '[' => {
+                in_class = true;
+                let first = i + 1 + usize::from(chars.get(i + 1) == Some(&'^'));
+                if chars.get(first) == Some(&']') {
+                    return true;
+                }
+            }
+            '(' if chars.get(i + 1) == Some(&'?') && chars.get(i + 2) != Some(&':') => {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn validate_agent_profile(
+    i: usize,
+    profile: &crate::agent_integration::AgentProfileDeclaration,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_PROFILE_LIST_MAX,
+        AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+    };
+    const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
+    let cards = &profile.card_aliases;
+    let titles = &profile.special_titles;
+    let lists: [(&str, &[String]); 14] = [
+        ("parent_meta_namespaces", &profile.parent_meta_namespaces),
+        ("subagent_tool_names", &profile.subagent_tool_names),
+        ("mcp_prefixes", &profile.mcp_prefixes),
+        ("card_aliases.execute", &cards.execute),
+        ("card_aliases.read", &cards.read),
+        ("card_aliases.edit", &cards.edit),
+        ("card_aliases.delete", &cards.delete),
+        ("card_aliases.search", &cards.search),
+        ("card_aliases.fetch", &cards.fetch),
+        ("card_aliases.think", &cards.think),
+        ("special_titles.skill_names", &titles.skill_names),
+        ("special_titles.schedule_names", &titles.schedule_names),
+        ("special_titles.harness_names", &titles.harness_names),
+        ("special_titles.workflow_names", &titles.workflow_names),
+    ];
+    for (field, values) in lists {
+        check(
+            profile_list_ok(values, |_| true),
+            format!(
+                "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_LIST_MAX} \
+                 unique, nonempty printable strings of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    if let Some(options) = &profile.free_text_options {
+        let selected = options.selected.chars().count();
+        check(
+            (1..=AGENT_FREE_TEXT_SELECTED_MAX).contains(&selected)
+                && options
+                    .selected
+                    .chars()
+                    .all(|c| declaration_character_ok(c) && !c.is_whitespace()),
+            format!(
+                "agent_integrations[{i}].profile.free_text_options.selected must be \
+                 1..={AGENT_FREE_TEXT_SELECTED_MAX} printable characters without whitespace"
+            ),
+        );
+        check(
+            !options.labels.is_empty()
+                && options.labels.len() <= AGENT_FREE_TEXT_LABELS_MAX
+                && profile_list_ok(&options.labels, |label| label.trim() == label),
+            format!(
+                "agent_integrations[{i}].profile.free_text_options.labels must hold \
+                 1..={AGENT_FREE_TEXT_LABELS_MAX} unique, nonempty printable strings without leading \
+                 or trailing whitespace, of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    if let Some(pattern) = &profile.memory_path_regex {
+        let ok = !pattern.is_empty()
+            && pattern.len() <= AGENT_PROFILE_REGEX_MAX
+            && pattern.is_ascii()
+            && pattern.chars().all(declaration_character_ok)
+            && regex::RegexBuilder::new(pattern)
+                .size_limit(1 << 20)
+                .build()
+                .is_ok();
+        check(
+            ok,
+            format!(
+                "agent_integrations[{i}].profile.memory_path_regex must be a printable ASCII regex of \
+                 1..={AGENT_PROFILE_REGEX_MAX} bytes that compiles"
+            ),
+        );
+        if pattern.len() <= AGENT_PROFILE_REGEX_MAX {
+            check(
+                !has_nested_quantifier(pattern),
+                format!(
+                    "agent_integrations[{i}].profile.memory_path_regex must not repeat a group that \
+                     holds a quantifier or an alternation"
+                ),
+            );
+            let (quantifiers, stacked) = quantifier_stats(pattern);
+            check(
+                !stacked,
+                format!(
+                    "agent_integrations[{i}].profile.memory_path_regex must not stack a second \
+                     quantifier on one atom (`a+*`, `a{{2}}+`)"
+                ),
+            );
+            check(
+                quantifiers <= AGENT_PROFILE_REGEX_QUANTIFIER_MAX,
+                format!(
+                    "agent_integrations[{i}].profile.memory_path_regex must have at most \
+                     {AGENT_PROFILE_REGEX_QUANTIFIER_MAX} quantifiers (`*`, `+`, `?`, `{{n}}`, `{{n,}}`, \
+                     `{{n,m}}`)"
+                ),
+            );
+            check(
+                !has_rust_only_regex_syntax(pattern),
+                format!(
+                    "agent_integrations[{i}].profile.memory_path_regex must not use `(?` groups other \
+                     than `(?:`, or Rust-only escapes (`\\A`, `\\z`, `\\Z`, `\\p`, `\\P`, `\\x{{`, \
+                     `\\u{{`), the Unicode-aware `\\d`, `\\s`, `\\w` and `\\b`, or a `]` first in a bracket class, which browsers do not read the same"
+                ),
+            );
+        }
+    }
+}
+
 fn declaration_text_ok(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= crate::agent_integration::AGENT_HOOK_STRING_MAX
@@ -1039,6 +1340,184 @@ fn validate_agent_trust(
     }
 }
 
+const ACP_ID_MAX: usize = 64;
+const ACP_NAME_LIST_MAX: usize = 64;
+
+fn acp_id_ok(id: &str) -> bool {
+    (1..=ACP_ID_MAX).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+}
+
+fn acp_env_name_ok(name: &str) -> bool {
+    name.len() <= 128
+        && crate::agent_integration::valid_env_key(name)
+        && !crate::agent_integration::acp_env_denied(name)
+}
+
+/// An npm package name: an optional `@scope/` then a name, each made of URL-safe characters
+/// and not starting with `.` or `_`.
+fn acp_package_name_ok(package: &str) -> bool {
+    let segment_ok = |segment: &str| {
+        !segment.starts_with(['.', '_'])
+            && !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+    };
+    match package.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, name)| segment_ok(scope) && segment_ok(name)),
+        None => segment_ok(package),
+    }
+}
+
+/// A release asset or target name: one nonblank segment of printable characters.
+fn acp_asset_name_ok(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.contains(['/', '\\'])
+        && name
+            .chars()
+            .all(|c| !c.is_whitespace() && declaration_character_ok(c))
+}
+
+fn validate_acp_declaration(
+    i: usize,
+    acp: &crate::agent_integration::AcpDeclaration,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        ACP_PRIMITIVE_SCHEMA_VERSION, ACP_PROXY_PROTOCOL_VERSION, ACP_STEERING_CAPABILITY,
+        AGENT_DISPLAY_NAME_MAX,
+    };
+    let at = format!("agent_integrations[{i}].acp");
+    check(
+        acp_id_ok(&acp.id),
+        format!("{at}.id must be 1..={ACP_ID_MAX} lowercase letters, digits, `-` or `_`"),
+    );
+    let mut seen = std::collections::HashSet::new();
+    for alias in &acp.aliases {
+        check(
+            acp_id_ok(alias) && *alias != acp.id && seen.insert(alias.as_str()),
+            format!("{at}.aliases entry {alias:?} must be a valid id that is unique and differs from id"),
+        );
+    }
+    check(
+        acp.aliases.len() <= ACP_NAME_LIST_MAX,
+        format!("{at}.aliases must have at most {ACP_NAME_LIST_MAX} entries"),
+    );
+    let name = &acp.display_name;
+    check(
+        !name.is_empty()
+            && name.chars().count() <= AGENT_DISPLAY_NAME_MAX
+            && name.trim() == name
+            && name.chars().all(declaration_character_ok),
+        format!(
+            "{at}.display_name must be 1..={AGENT_DISPLAY_NAME_MAX} printable characters without surrounding whitespace"
+        ),
+    );
+    check(
+        declaration_rel_path_ok(&acp.proxy.command),
+        format!("{at}.proxy.command must be a plugin-relative path without `..`"),
+    );
+    check(
+        acp.proxy.protocol_version == ACP_PROXY_PROTOCOL_VERSION,
+        format!("{at}.proxy.protocol_version must be {ACP_PROXY_PROTOCOL_VERSION}"),
+    );
+    check(
+        acp.proxy.primitive_schema_version == ACP_PRIMITIVE_SCHEMA_VERSION,
+        format!("{at}.proxy.primitive_schema_version must be {ACP_PRIMITIVE_SCHEMA_VERSION}"),
+    );
+    if let Some(adapter) = &acp.adapter {
+        check(
+            acp_package_name_ok(&adapter.upstream_package)
+                && adapter.upstream_package.len() <= 214
+                && adapter
+                    .upstream_package
+                    .chars()
+                    .all(declaration_character_ok),
+            format!(
+                "{at}.adapter.upstream_package must be a package name like `name` or `@scope/name`"
+            ),
+        );
+        check(
+            semver::Version::parse(&adapter.upstream_pin).is_ok(),
+            format!("{at}.adapter.upstream_pin must be an exact semver version, not a range"),
+        );
+        check(
+            declaration_rel_path_ok(&adapter.package_dir),
+            format!("{at}.adapter.package_dir must be a plugin-relative path without `..`"),
+        );
+        if let Some(binary) = &adapter.binary {
+            check(
+                !binary.assets.is_empty()
+                    && binary.assets.iter().all(|(target, asset)| {
+                        acp_asset_name_ok(target) && acp_asset_name_ok(asset)
+                    }),
+                format!(
+                    "{at}.adapter.binary.assets must map target triples to nonblank asset names"
+                ),
+            );
+        }
+    }
+    let allowlist = &acp.env.allowlist;
+    check(
+        allowlist.len() <= ACP_NAME_LIST_MAX && allowlist.iter().all(|n| acp_env_name_ok(n)),
+        format!(
+            "{at}.env.allowlist must hold at most {ACP_NAME_LIST_MAX} exact variable names like EXAMPLE_API_KEY, none that the host reserves"
+        ),
+    );
+    check(
+        acp.env.host_only.iter().all(|n| allowlist.contains(n)),
+        format!("{at}.env.host_only must be a subset of env.allowlist"),
+    );
+    check(
+        acp.env.defaults.len() <= ACP_NAME_LIST_MAX
+            && acp
+                .env
+                .defaults
+                .iter()
+                .all(|(k, v)| acp_env_name_ok(k) && declaration_value_ok(v)),
+        format!("{at}.env.defaults must map valid variable names to printable values"),
+    );
+    if let Some(compat) = &acp.compat {
+        check(
+            compat.expected_agent_name.as_deref().is_none_or(|n| {
+                !n.trim().is_empty() && n.len() <= 128 && n.chars().all(declaration_character_ok)
+            }),
+            format!("{at}.compat.expected_agent_name must be nonblank"),
+        );
+        let versions = compat
+            .min_version
+            .iter()
+            .chain(compat.capability_min_versions.values());
+        check(
+            versions
+                .into_iter()
+                .all(|v| semver::Version::parse(v).is_ok())
+                && compat.capability_min_versions.keys().all(|k| k == ACP_STEERING_CAPABILITY),
+            format!(
+                "{at}.compat versions must be semver versions and the only capability_min_versions key is `{ACP_STEERING_CAPABILITY}`"
+            ),
+        );
+    }
+    let mut modes = std::collections::HashSet::new();
+    for mode in &acp.profile.modes {
+        check(
+            !mode.id.is_empty()
+                && mode.id.len() <= 128
+                && mode.id.chars().all(declaration_character_ok)
+                && modes.insert(mode.id.as_str()),
+            format!(
+                "{at}.profile.modes id {:?} must be nonempty and unique",
+                mode.id
+            ),
+        );
+    }
+}
+
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
@@ -1047,8 +1526,8 @@ fn validate_agent_declaration(
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::{
-        AgentCaptureBackend, AgentCaptureContext, AgentKeyDeclaration, AgentResumeDeclaration,
-        AgentYoloDeclaration, SESSION_ID_TIMEOUT_MS_MAX, SESSION_ID_TIMEOUT_MS_MIN,
+        AgentCaptureContext, AgentKeyDeclaration, AgentResumeDeclaration, AgentYoloDeclaration,
+        SESSION_ID_TIMEOUT_MS_MAX, SESSION_ID_TIMEOUT_MS_MIN,
     };
     if let Some(session_id) = &integration.session_id {
         check(
@@ -1160,19 +1639,27 @@ fn validate_agent_declaration(
                 format!("agent_integrations[{i}].launch.container_env[{key:?}] is invalid"),
             );
         }
-        check(
-            launch.ready_markers.len() <= 16,
-            format!("agent_integrations[{i}].launch.ready_markers must declare at most 16 markers"),
-        );
-        for (j, marker) in launch.ready_markers.iter().enumerate() {
+        // Ready and blocked markers are the same kind of value: on-screen text
+        // compared case-insensitively against a capture. Both hold to one set
+        // of rules.
+        for (field, markers) in [
+            ("ready_markers", &launch.ready_markers),
+            ("blocked_markers", &launch.blocked_markers),
+        ] {
             check(
-                !marker.trim().is_empty()
-                    && marker.chars().count() <= 128
-                    && marker.chars().all(declaration_character_ok),
-                format!(
-                    "agent_integrations[{i}].launch.ready_markers[{j}] must be a nonempty on-screen string of at most 128 characters"
-                ),
+                markers.len() <= 16,
+                format!("agent_integrations[{i}].launch.{field} must declare at most 16 markers"),
             );
+            for (j, marker) in markers.iter().enumerate() {
+                check(
+                    !marker.trim().is_empty()
+                        && marker.chars().count() <= 128
+                        && marker.chars().all(declaration_character_ok),
+                    format!(
+                        "agent_integrations[{i}].launch.{field}[{j}] must be a nonempty on-screen string of at most 128 characters"
+                    ),
+                );
+            }
         }
         if let Some(hint) = &launch.install_hint {
             check(
@@ -1204,11 +1691,11 @@ fn validate_agent_declaration(
             );
             check(
                 launch.capture.as_ref().is_some_and(|capture| {
-                    capture.backend == AgentCaptureBackend::Omp
+                    capture.backend.captures_pane()
                         && (capture.host == AgentCaptureContext::PaneScoped
                             || capture.sandbox == AgentCaptureContext::PaneScoped)
                 }),
-                format!("agent_integrations[{i}].launch.resume requires OMP capture in a pane-scoped context"),
+                format!("agent_integrations[{i}].launch.resume requires pane-scoped capture"),
             );
         }
         if let Some(capture) = &launch.capture {
@@ -1217,7 +1704,7 @@ fn validate_agent_declaration(
                 format!("agent_integrations[{i}].launch.capture requires resume"),
             );
             check(
-                capture.backend == AgentCaptureBackend::Omp
+                capture.backend.captures_pane()
                     && matches!(
                         capture.host,
                         AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
@@ -1702,6 +2189,52 @@ impl PluginManifest {
                     format!("agent_integrations[{i}].{field} requires api_version >= 33"),
                 );
             }
+            check(
+                self.api_version >= 34
+                    || integration
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.capture.as_ref())
+                        .is_none_or(|capture| {
+                            capture.backend
+                                != crate::agent_integration::AgentCaptureBackend::ExtensionSidecar
+                        }),
+                format!(
+                    "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 34"
+                ),
+            );
+            if let Some(profile) = &integration.profile {
+                check(
+                    integration.command.is_some(),
+                    format!("agent_integrations[{i}].profile requires command"),
+                );
+                check(
+                    self.api_version >= 35,
+                    format!("agent_integrations[{i}].profile requires api_version >= 35"),
+                );
+                check(
+                    self.api_version >= 38 || profile.free_text_options.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.free_text_options requires api_version >= 38"
+                    ),
+                );
+                validate_agent_profile(i, profile, &mut check);
+            }
+            if let Some(acp) = &integration.acp {
+                check(
+                    self.api_version >= 37,
+                    format!("agent_integrations[{i}].acp requires api_version >= 37"),
+                );
+                check(
+                    self.capabilities
+                        .iter()
+                        .any(|capability| capability.as_str() == "acp.agent.provide"),
+                    format!(
+                        "agent_integrations[{i}].acp requires the acp.agent.provide capability"
+                    ),
+                );
+                validate_acp_declaration(i, acp, &mut check);
+            }
             for (table, declared) in [
                 ("hooks", integration.hooks.is_some()),
                 ("trust", integration.trust.is_some()),
@@ -1729,15 +2262,17 @@ impl PluginManifest {
                     ),
                 );
             }
-            if integration
-                .launch
-                .as_ref()
-                .is_some_and(|launch| !launch.ready_markers.is_empty())
-            {
+            if let Some(launch) = integration.launch.as_ref() {
                 check(
-                    self.api_version >= 31,
+                    launch.ready_markers.is_empty() || self.api_version >= 31,
                     format!(
                         "agent_integrations[{i}].launch.ready_markers requires api_version >= 31"
+                    ),
+                );
+                check(
+                    launch.blocked_markers.is_empty() || self.api_version >= 36,
+                    format!(
+                        "agent_integrations[{i}].launch.blocked_markers requires api_version >= 36"
                     ),
                 );
             }
@@ -2192,6 +2727,29 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
+
+    #[test]
+    fn extension_sidecar_capture_requires_api_34() {
+        let manifest = |api_version: u32| {
+            format!(
+                "id = \"acme.sidecar\"\nname = \"Sidecar\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+                 [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+                 [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--continue\"\n\
+                 [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n"
+            )
+        };
+        // Hooks and trust took 28, lazy panes 29, provider calls 30, ready
+        // markers 31, the transcript capability 32, agent display names 33 and
+        // agent profiles 35 in their own PRs, so this backend takes the unused
+        // 34 rather than a version a host may already decode for something else.
+        for version in [26, 27, 28, 29, 30, 31, 32, 33] {
+            let error = PluginManifest::from_toml_str(&manifest(version))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("requires api_version >= 34"), "{error}");
+        }
+        assert!(PluginManifest::from_toml_str(&manifest(34)).is_ok());
+    }
 
     fn object_list_toml(api_version: u32) -> String {
         format!(

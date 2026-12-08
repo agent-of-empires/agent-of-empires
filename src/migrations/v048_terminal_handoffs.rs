@@ -140,6 +140,8 @@ mod tests {
             let damaged = crate::session::Storage::new_unwatched("damaged")?;
             let mut row = serde_json::to_value(crate::session::Instance::new("old", "/tmp/repo"))?;
             row["terminal_scopes"] = Value::Null;
+            // Already marked, so the newest migration leaves the row's bytes alone.
+            row["default_instructions_sent"] = json!(true);
             row["opaque"] = json!({"keep":17});
             let original = serde_json::to_vec(&json!([row]))?;
             std::fs::write(healthy.sessions_path(), &original)?;

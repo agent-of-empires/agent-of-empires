@@ -56,8 +56,11 @@
                 ./assets
                 ./bundled_sounds
                 ./docker
+                ./tests/fixtures/acp-events.jsonl
+                ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read
                 ./tests/fixtures/input-line
+                ./tests/fixtures/persisted-shapes.json
                 ./tests/fixtures/pull-progress
                 ./tests/fixtures/pull-stderr
                 ./web/tests/helpers/fakeAcpAgent.mjs

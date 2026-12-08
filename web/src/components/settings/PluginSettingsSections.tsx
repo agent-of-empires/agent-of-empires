@@ -1,8 +1,10 @@
-import { useMemo } from "react";
+import { useMemo, type ComponentProps } from "react";
 import { CAPTION } from "../../lib/surfaces";
 
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import { SchemaSection } from "./SchemaSection";
+
+type FocusRequest = ComponentProps<typeof SchemaSection>["focusRequest"];
 import { SectionHeader } from "./suggestionsShared";
 
 const PLUGIN_PREFIX = "plugin:";
@@ -15,6 +17,8 @@ interface Props {
   settings: Record<string, unknown> | null;
   /** Saves through the settings store, which keeps edits across remounts and retries uncertain ones. */
   onSaveField: (section: string, field: string, value: unknown) => Promise<boolean>;
+  /** A settings-search jump to a plugin field. */
+  focusRequest?: FocusRequest;
 }
 
 /** Manifest defaults overlaid with the stored plugin settings. */
@@ -32,7 +36,7 @@ function pluginValues(
 }
 
 /** One SchemaSection per active plugin; plugin settings are global, saved via `PATCH /api/settings`. */
-export function PluginSettingsSections({ schema, settings, onSaveField }: Props) {
+export function PluginSettingsSections({ schema, settings, onSaveField, focusRequest }: Props) {
   const sections = useMemo(() => {
     const seen = new Set<string>();
     const ordered: string[] = [];
@@ -56,7 +60,13 @@ export function PluginSettingsSections({ schema, settings, onSaveField }: Props)
         return (
           <div key={section} className="space-y-3">
             <h5 className="text-xs font-mono text-text-secondary">{id}</h5>
-            <SchemaSection section={section} schema={schema} values={values} onSaveField={onSaveField} />
+            <SchemaSection
+              section={section}
+              schema={schema}
+              values={values}
+              onSaveField={onSaveField}
+              focusRequest={focusRequest}
+            />
           </div>
         );
       })}

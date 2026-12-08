@@ -5,7 +5,7 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 
-const KEYS = ["theme_telemetry", "agents", "project", "worktrees", "sandbox", "notifications"];
+const KEYS = ["theme_telemetry", "agents", "project", "worktrees", "sandbox", "notifications", "first_session"];
 
 interface Handle {
   finished: boolean;
@@ -55,6 +55,8 @@ async function installSetupMocks(page: Page, opts: { finished?: boolean; readOnl
           tmux: true,
           git: true,
           access: { serve_mode: "local" },
+          agent_hooks_acknowledged: true,
+          project_path: "/src/app",
           steps: KEYS.map((key) => ({
             key,
             required: key === "agents",
@@ -86,6 +88,20 @@ async function installSetupMocks(page: Page, opts: { finished?: boolean; readOnl
           { name: "empire", label: "empire" },
           { name: "dracula", label: "dracula" },
         ],
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/themes/dracula",
+    (r) =>
+      r.fulfill({
+        json: {
+          name: "dracula",
+          source: "builtin",
+          appearance: "dark",
+          web: { cssVars: {} },
+          terminal: { cssVars: {} },
+          syntax: { shikiTheme: "dracula" },
+        },
       }),
   );
   await page.route(
@@ -136,7 +152,7 @@ test("a finished setup shows the leftover steps on the dashboard, and the banner
   const banner = page.getByRole("region", { name: "Finish setting up AoE" });
   await expect(banner).toBeVisible();
   await expect(page).toHaveURL(/\/$/);
-  await expect(banner.getByText("1 of 6 done. Nothing here blocks you.")).toBeVisible();
+  await expect(banner.getByText("1 of 7 done. Nothing here blocks you.")).toBeVisible();
   await expect(banner.getByRole("link", { name: "Settings › Sandbox" })).toBeVisible();
   await banner.getByRole("button", { name: "Dismiss setup checklist" }).click();
   await expect.poll(() => handle.patches).toEqual([{ banner_dismissed: true }]);
@@ -155,7 +171,7 @@ test("on a phone the rail folds into a step sheet", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await installSetupMocks(page);
   await page.goto("/setup");
-  await expect(page.getByText("Step 1 of 6", { exact: true })).toBeVisible();
+  await expect(page.getByText("Step 1 of 7", { exact: true })).toBeVisible();
   const stepsButton = page.getByRole("button", { name: "Steps" });
   const sheet = page.getByRole("dialog", { name: "Setup steps" });
   // Escape closes the sheet and focus returns to its opener.
@@ -170,4 +186,17 @@ test("on a phone the rail folds into a step sheet", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Worktrees" })).toBeVisible();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflow).toBe(false);
+});
+
+test("Start session finishes setup and opens the new-session form", async ({ page }) => {
+  const handle = await installSetupMocks(page);
+  await page.goto("/setup?step=first_session");
+  await page.getByRole("button", { name: "Start session" }).click();
+  await expect.poll(() => handle.patches).toEqual([{ finished: true }]);
+  await expect(page).toHaveURL(/\/$/);
+  const form = page.getByTestId("session-wizard");
+  await expect(form).toBeVisible();
+  // The form opens on the first session's folder from the setup record, not on its picker.
+  await expect(form.getByTestId("wizard-project-row")).toContainText("/src/app");
+  await expect(form.getByLabel("Prompt", { exact: true })).toHaveValue("");
 });

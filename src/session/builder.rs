@@ -1147,6 +1147,7 @@ pub(crate) fn plan_instance(
             before_start_hook_env: params.before_start_hook_env.clone(),
             provider: None,
             container_workdir: None,
+            workspace_root_identity: None,
         });
     }
 
@@ -1341,7 +1342,7 @@ pub mod structured {
     /// would make every tool look capable.
     pub fn tool_acp_capable(tool: &str, config: &crate::session::Config) -> bool {
         crate::acp::agent_registry::AgentRegistry::with_defaults()
-            .get(tool)
+            .for_tool(tool)
             .is_some()
             || config
                 .session
@@ -1453,30 +1454,28 @@ pub mod structured {
         if choice.sandboxed {
             return Ok(());
         }
+        // Check the adapter a spawn runs: the picker's key, which `agent_acp_cmd` and
+        // `agent_detect_as` can resolve to a different row than the tool's own name.
         let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
-        let (mut spec, spec_from_registry) = match registry.get(agent) {
-            Some(spec) => (spec.clone(), true),
-            None => match config.session.agent_acp_cmd.get(agent) {
-                Some(cmd) => (
-                    crate::acp::AgentSpec::from_acp_cmd(agent, cmd).map_err(|e| {
-                        StructuredChoiceError::NotCapable(format!(
-                            "invalid [session.agent_acp_cmd] for `{agent}`: {e}"
-                        ))
-                    })?,
-                    false,
-                ),
-                // A custom agent that inherits a registry-backed base runs the
-                // base agent's adapter, so the check targets that.
-                None => {
-                    match crate::acp::inherited_acp_base(agent, &config.session.agent_detect_as)
-                        .and_then(|base| registry.get(&base).cloned())
-                    {
-                        Some(spec) => (spec, true),
-                        None => unreachable!("tool_acp_capable implies a resolvable spec"),
-                    }
-                }
-            },
-        };
+        let picked = crate::acp::pick_acp_agent_name(
+            &registry,
+            &config.session,
+            &config.acp,
+            choice.tool,
+            choice.agent_name,
+        );
+        let resolved = registry
+            .resolve_spec(&picked, &config.session)
+            .map_err(|e| {
+                StructuredChoiceError::NotCapable(format!("cannot start `{picked}`: {e}"))
+            })?
+            .ok_or_else(|| {
+                StructuredChoiceError::NotCapable(format!(
+                    "tool `{agent}` is not ACP-capable: its agent registry entry changed while \
+                     it was checked. Try again."
+                ))
+            })?;
+        let (mut spec, spec_from_registry) = (resolved.spec, resolved.from_registry);
         // The spawn runs the session's command in place of an adapter that is the
         // agent's own CLI, so check what it will launch.
         let command = match choice.command_override.trim() {
@@ -1486,7 +1485,7 @@ pub mod structured {
         if let Some(ovr) = crate::acp::supervisor::command_override_for_spawn(choice.tool, &command)
         {
             crate::acp::supervisor::apply_agent_command_override(
-                agent,
+                &picked,
                 spec_from_registry,
                 &ovr,
                 &mut spec,

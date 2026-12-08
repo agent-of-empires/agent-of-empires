@@ -130,33 +130,78 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
   // #3517: the configured view seeds past other dirty fields; a hand-set view survives mount-time
   // seeding but not a confirmed profile change; an import stays structured.
   it.each([
-    ["clean", {}, [], defaults({ useStructuredView: false }), false],
-    ["dirty yoloMode", {}, [set("yoloMode", true)], defaults({ useStructuredView: false }), false],
-    ["hand-set view", {}, [set("useStructuredView", true)], defaults({ useStructuredView: false }), true],
+    ["clean", {}, [], defaults({ profileStructuredDefault: false }), false],
+    ["dirty yoloMode", {}, [set("yoloMode", true)], defaults({ profileStructuredDefault: false }), false],
+    ["hand-set view", {}, [set("useStructuredView", true)], defaults({ profileStructuredDefault: false }), true],
     [
       "confirmed profile change",
       {},
       [set("useStructuredView", true), { type: "RESET_STRUCTURED_VIEW_DIRTY" }],
-      defaults({ useStructuredView: false, skipIfDirty: undefined }),
+      defaults({ profileStructuredDefault: false, skipIfDirty: undefined }),
       false,
     ],
     [
       "view edited after confirmed profile selection",
       {},
       [set("useStructuredView", false), { type: "RESET_STRUCTURED_VIEW_DIRTY" }, set("useStructuredView", true)],
-      defaults({ useStructuredView: false, skipIfDirty: undefined }),
+      defaults({ profileStructuredDefault: false, skipIfDirty: undefined }),
       true,
     ],
-    ["import", { importAcpSessionId: "abc" }, [], defaults({ useStructuredView: false }), true],
+    ["import", { importAcpSessionId: "abc" }, [], defaults({ profileStructuredDefault: false }), true],
     [
       "off outranks a hand-set view",
       {},
       [set("useStructuredView", true)],
-      defaults({ useStructuredView: false, structuredViewOffered: false }),
+      defaults({ profileStructuredDefault: false, structuredViewOffered: false }),
       false,
     ],
   ] as const)("seeds the configured view: %s", (_, data, edits, seed, view) => {
     expect(run(makeState(data), ...edits, seed).data.useStructuredView).toBe(view);
+  });
+});
+
+describe("acp.structured_view_agents", () => {
+  const seeded = (over: Partial<Extract<Action, { type: "APPLY_PROFILE_DEFAULTS" }>> = {}) =>
+    defaults({ profileStructuredDefault: false, structuredViewAgents: ["codex"], tool: "claude", ...over });
+
+  it("opens a listed Agent structured and leaves the others at the profile default", () => {
+    const initial = reducer(makeState(), seeded());
+    expect(initial.data.useStructuredView).toBe(false);
+    expect(reducer(initial, set("tool", "codex")).data.useStructuredView).toBe(true);
+    expect(reducer(reducer(initial, set("tool", "codex")), set("tool", "claude")).data.useStructuredView).toBe(false);
+  });
+
+  it("keeps the profile-wide default for an Agent the list does not name", () => {
+    const initial = reducer(makeState(), seeded({ profileStructuredDefault: true }));
+    expect(reducer(initial, set("tool", "claude")).data.useStructuredView).toBe(true);
+    // `off` still hides Structured view, and the list cannot bring it back.
+    const off = reducer(initial, defaults({ profileStructuredDefault: false, structuredViewOffered: false }));
+    expect(reducer(off, set("tool", "codex")).data.useStructuredView).toBe(false);
+  });
+
+  it("leaves a hand-set view alone when the Agent changes", () => {
+    const initial = reducer(reducer(makeState(), seeded()), set("useStructuredView", true));
+    expect(reducer(initial, set("tool", "claude")).data.useStructuredView).toBe(true);
+  });
+
+  it("matches a listed Agent whose name the config padded", () => {
+    const initial = reducer(makeState(), seeded({ structuredViewAgents: [" codex "] }));
+    expect(reducer(initial, set("tool", "codex")).data.useStructuredView).toBe(true);
+  });
+
+  it("seeds the view for the Agent the wizard keeps, not the one the settings name", () => {
+    const dirty = reducer(makeState({ tool: "claude" }), set("yoloMode", true));
+    const late = reducer(dirty, seeded({ tool: "codex" }));
+    expect(late.data.tool).toBe("claude");
+    expect(late.data.useStructuredView).toBe(false);
+  });
+
+  it("follows the project's Agent, which outranks the profile default one", () => {
+    const withProject = reducer(makeState({ path: "/repo" }), {
+      type: "SEED_PROJECT_OVERRIDES",
+      overrides: { default_tool: "codex" },
+    });
+    expect(reducer(withProject, seeded()).data.useStructuredView).toBe(true);
   });
 });
 

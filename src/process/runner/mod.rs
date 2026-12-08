@@ -116,6 +116,9 @@ pub struct AcpRunnerArgs {
     /// Display name of the proxy a `neutral_boot` fallback dropped.
     #[arg(long)]
     pub degraded: Option<String>,
+    /// JSON `DeclaredCompat` the adapter is judged by.
+    #[arg(long)]
+    pub adapter_compat: Option<String>,
     /// Launch config the daemon wrote for the proxy; the runner removes it at exit.
     #[arg(long)]
     pub proxy_launch_config: Option<PathBuf>,
@@ -159,19 +162,16 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
     init_runner_logging(&args.session_id)?;
 
-    if let Ok(app_dir) = crate::session::get_app_dir() {
-        match crate::file_watch::FileWatchService::new() {
-            Ok(svc) => {
-                tokio::spawn(crate::logging::watch_runtime_filter(svc, app_dir));
+    if let Ok(dir) = crate::session::get_app_dir() {
+        let mut poll =
+            crate::logging::RuntimeFilterPoll::new(crate::logging::runtime_filter_path(&dir));
+        poll.apply_if_changed();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(watchdog_poll_interval()).await;
+                poll.apply_if_changed();
             }
-            Err(e) => {
-                tracing::warn!(
-                    target: "acp.runner",
-                    error = %e,
-                    "FileWatchService init failed; runtime filter live propagation disabled"
-                );
-            }
-        }
+        });
     }
 
     info!(
@@ -226,6 +226,12 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         .transpose()
         .context("parsing proxy spec")?;
     record.degraded = args.degraded.clone();
+    record.adapter_compat = args
+        .adapter_compat
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("parsing adapter compat")?;
     let (control_listener, mut agent_child, agent_stdin, agent_stdout, agent_stderr) =
         register_and_spawn_agent(&args, &record)?;
     let agent_started_at = std::time::Instant::now();
@@ -758,6 +764,7 @@ mod tests {
             prime_runtime: None,
             proxy: None,
             degraded: None,
+            adapter_compat: None,
             proxy_launch_config: None,
             agent_argv: vec!["sh".into(), "-c".into(), "printf born > agent-born".into()],
         };

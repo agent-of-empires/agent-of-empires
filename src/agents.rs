@@ -113,6 +113,9 @@ pub enum SessionCaptureBackend {
     OpenCode,
     Codex,
     Gemini,
+    /// The agent's own plugin-installed extension publishes the conversation
+    /// id into the hook sidecar; no core provider adapter is involved.
+    ExtensionSidecar,
     HookSidecar,
     Pi,
     Hermes,
@@ -129,7 +132,7 @@ pub(crate) enum SessionIdentityPublisher {
 impl SessionCaptureBackend {
     pub(crate) const fn identity_publisher(self) -> Option<SessionIdentityPublisher> {
         match self {
-            Self::Pi => Some(SessionIdentityPublisher::Extension),
+            Self::Pi | Self::ExtensionSidecar => Some(SessionIdentityPublisher::Extension),
             _ => None,
         }
     }
@@ -169,7 +172,9 @@ impl SessionCaptureSpec {
     /// managed-store scan, so they read the sidecar only when `PaneScoped`.
     pub(crate) fn reads_hook_sidecar(&self, context: SessionCaptureContext) -> bool {
         match self.backend {
-            SessionCaptureBackend::Claude | SessionCaptureBackend::HookSidecar => true,
+            SessionCaptureBackend::Claude
+            | SessionCaptureBackend::HookSidecar
+            | SessionCaptureBackend::ExtensionSidecar => true,
             SessionCaptureBackend::Codex | SessionCaptureBackend::Hermes => {
                 context == SessionCaptureContext::PaneScoped
             }
@@ -996,6 +1001,12 @@ impl AgentDef<'_> {
         if !matches!(self.fork_strategy, ForkStrategy::ValueFlag(_)) {
             return true;
         }
+        self.captures_minted_child_in(sandboxed)
+    }
+
+    /// Whether a child id this agent mints after launch can be captured in
+    /// this context.
+    pub fn captures_minted_child_in(&self, sandboxed: bool) -> bool {
         self.session_support
             .and_then(|support| support.capture)
             .is_some_and(|capture| {

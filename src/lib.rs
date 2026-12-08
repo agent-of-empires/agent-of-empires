@@ -16,6 +16,7 @@ pub mod github;
 pub mod hooks;
 pub mod json_probe;
 pub mod logging;
+pub mod mcp_oauth;
 pub mod migrations;
 pub mod plugin;
 pub mod process;
@@ -32,6 +33,8 @@ pub(crate) mod test_diag;
 /// Shared exclusion for the participating server/session environment guards.
 #[cfg(any(test, debug_assertions))]
 pub(crate) mod test_env_lock;
+#[doc(hidden)]
+pub mod test_require;
 pub use aoe_daemon_client::time;
 pub mod tips;
 pub mod tmux;

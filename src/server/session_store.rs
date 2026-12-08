@@ -2588,6 +2588,7 @@ mod tests {
                     before_start_env: Vec::new(),
                     before_start_hook_env: Vec::new(),
                     container_workdir: None,
+                    workspace_root_identity: None,
                 });
                 let mut raw = serde_json::to_value(&row)?;
                 raw["future_field"] = serde_json::json!({"preserved": true});
@@ -2862,6 +2863,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             owner.update(|rows, _| {
                 rows.push(current.clone());

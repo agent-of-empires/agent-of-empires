@@ -107,6 +107,13 @@ pub(crate) struct SandboxPin {
     pub(crate) container_id: String,
 }
 
+/// A directory's device and inode, so a path later pointing at another directory is detectable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryIdentity {
+    pub dev: libc::dev_t,
+    pub ino: libc::ino_t,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SandboxInfo {
     pub enabled: bool,
@@ -150,6 +157,11 @@ pub struct SandboxInfo {
     /// built before the pick existed, so it matches no explicit pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// The project root's identity when the container was created. ACP refuses
+    /// the root if its path later opens a different directory. `None` is a
+    /// container built before this field, which is not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root_identity: Option<DirectoryIdentity>,
 }
 
 /// Never prints the `before_start` environment: it holds tokens a host hook minted, and a
@@ -173,6 +185,7 @@ impl std::fmt::Debug for SandboxInfo {
                 &format_args!("<{} redacted>", self.before_start_hook_env.len()),
             )
             .field("provider", &self.provider)
+            .field("workspace_root_identity", &self.workspace_root_identity)
             .finish()
     }
 }
@@ -369,6 +382,17 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_info_without_a_root_identity_loads_unchecked() {
+        let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "img", "container_name": "ctr",
+        }))
+        .unwrap();
+        assert_eq!(info.workspace_root_identity, None);
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json.get("workspace_root_identity").is_none());
+    }
+
+    #[test]
     fn blank_agent_session_id_deserializes_to_none() {
         for (raw, expected) in [("", None), ("   ", None), ("abc-123", Some("abc-123"))] {
             let inst: Instance = serde_json::from_value(serde_json::json!({
@@ -379,6 +403,25 @@ mod tests {
             .unwrap();
             assert_eq!(inst.agent_session_id.as_deref(), expected, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn instance_mcp_toggles_default_empty_and_round_trip() {
+        let mut inst: Instance = serde_json::from_value(serde_json::json!({
+            "id": "old-row", "title": "old", "project_path": "/repo",
+            "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(inst.mcp_toggles.is_empty());
+        assert!(serde_json::to_value(&inst)
+            .unwrap()
+            .get("mcp_toggles")
+            .is_none());
+
+        inst.mcp_toggles
+            .insert("plugin:acme.tools/docs".into(), false);
+        let back: Instance = serde_json::from_value(serde_json::to_value(&inst).unwrap()).unwrap();
+        assert_eq!(back.mcp_toggles, inst.mcp_toggles);
     }
 
     #[test]

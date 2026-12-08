@@ -183,6 +183,13 @@ pub enum AcpCommands {
     Cancel {
         /// Acp session id.
         session: String,
+        /// Cancel only if the turn that began at this event seq is still
+        /// running (the `turn_seq` of the session state); otherwise exit
+        /// nonzero and change nothing. The Daemon checks the turn before
+        /// it forwards the cancel, so a turn that ends and is replaced
+        /// during that write can still receive it.
+        #[arg(long, value_name = "SEQ")]
+        if_turn_seq: Option<u64>,
     },
     /// Stream the agent broadcast for a session to stdout as JSON
     /// lines (one frame per line). Press Ctrl-C to stop.
@@ -297,7 +304,10 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             deny,
             option,
         } => approve(&session, &nonce, always, deny, option).await,
-        AcpCommands::Cancel { session } => cancel(&session).await,
+        AcpCommands::Cancel {
+            session,
+            if_turn_seq,
+        } => cancel(&session, if_turn_seq).await,
         AcpCommands::Tail { session, since } => tail(&session, since).await,
         AcpCommands::Attach { session } => attach(&session).await,
         AcpCommands::SwitchAgent {
@@ -542,69 +552,74 @@ fn adapters_to_install(requested: &[String], all: bool) -> Result<Vec<&'static s
         .collect())
 }
 
+/// Resolve the Node an in-tree adapter runs on, downloading the pinned runtime
+/// when none qualifies, then install each named adapter into `app_dir`. Shared
+/// by `doctor --fix` and `aoe setup` so the two cannot drift. Returns whether
+/// every install succeeded.
+pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'static str]) -> bool {
+    let needs_sources = wanted
+        .iter()
+        .any(|binary| crate::acp::adapters::ships_sources(binary));
+    let node = match node::resolve_for("", app_dir, needs_sources) {
+        Ok(node) => {
+            println!("Node available: {} ({})", node.path.display(), node.version);
+            Some(node)
+        }
+        Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
+            println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
+            match node::download(app_dir).await {
+                Ok(node) => {
+                    println!("Installed Node {} at {}", node.version, node.path.display());
+                    Some(node)
+                }
+                Err(e) => {
+                    println!("Node download failed: {e}");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            println!("Cannot probe Node: {e}");
+            None
+        }
+    };
+    let Some(node) = node else {
+        return false;
+    };
+    let mut all_installed = true;
+    for binary in wanted {
+        println!("Installing bundled ACP adapter {binary}...");
+        match crate::acp::adapters::install(app_dir, &node, binary) {
+            Ok(()) => println!("{binary} ready."),
+            Err(e) => {
+                println!("{binary} install failed: {e}");
+                all_installed = false;
+            }
+        }
+    }
+    all_installed
+}
+
 async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool) -> Result<()> {
     if fix {
         match crate::session::get_app_dir() {
             Err(e) => println!(
                 "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
             ),
-            Ok(app_dir) => {
-                let needs_sources =
-                    adapters_to_install(&adapter, all_adapters).is_ok_and(|wanted| {
-                        wanted
-                            .iter()
-                            .any(|b| crate::acp::adapters::ships_sources(b))
-                    });
-                let node = match node::resolve_for("", &app_dir, needs_sources) {
-                    Ok(node) => {
-                        println!("Node available: {} ({})", node.path.display(), node.version);
-                        Some(node)
-                    }
-                    Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
-                        println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
-                        match node::download(&app_dir).await {
-                            Ok(node) => {
-                                println!(
-                                    "Installed Node {} at {}",
-                                    node.version,
-                                    node.path.display()
-                                );
-                                Some(node)
-                            }
-                            Err(e) => {
-                                println!("Node download failed: {e}");
-                                None
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        println!("Cannot probe Node: {e}");
-                        None
-                    }
-                };
-                if let Some(node) = node {
-                    match adapters_to_install(&adapter, all_adapters) {
-                        Err(unknown) => println!(
-                            "Unknown adapter(s): {}. Valid values: {}.",
-                            unknown.join(", "),
-                            crate::acp::adapters::BUNDLED_ADAPTERS
-                                .iter()
-                                .map(|a| a.binary)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                        Ok(wanted) => {
-                            for binary in wanted {
-                                println!("Installing bundled ACP adapter {binary}...");
-                                match crate::acp::adapters::install(&app_dir, &node, binary) {
-                                    Ok(()) => println!("{binary} ready."),
-                                    Err(e) => println!("{binary} install failed: {e}"),
-                                }
-                            }
-                        }
-                    }
+            Ok(app_dir) => match adapters_to_install(&adapter, all_adapters) {
+                Err(unknown) => println!(
+                    "Unknown adapter(s): {}. Valid values: {}.",
+                    unknown.join(", "),
+                    crate::acp::adapters::BUNDLED_ADAPTERS
+                        .iter()
+                        .map(|a| a.binary)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Ok(wanted) => {
+                    install_adapters(&app_dir, &wanted).await;
                 }
-            }
+            },
         }
         for gate in crate::acp::agent_compat::version_gates() {
             if skip_gate_check(gate.binary, find_in_path(gate.binary).is_some()) {
@@ -1176,7 +1191,6 @@ async fn status(session: &str, json: bool) -> Result<()> {
             "session_id": session,
             "highest_seq": probe.highest_seq,
             "lowest_seq": probe.lowest_seq,
-            "lost": probe.lost,
             "daemon_source": format!("{:?}", endpoint.source),
         });
         println!("{}", serde_json::to_string_pretty(&blob)?);
@@ -1247,10 +1261,17 @@ async fn approve(
     Ok(())
 }
 
-async fn cancel(session: &str) -> Result<()> {
+async fn cancel(session: &str, if_turn_seq: Option<u64>) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    client.cancel(session).await.map_err(map_http)?;
+    let disposition = client
+        .cancel(session, if_turn_seq)
+        .await
+        .map_err(map_http)?;
+    if disposition == "cancelling" {
+        println!("cancel already in progress; nothing more was sent.");
+        return Ok(());
+    }
     println!(
         "{}",
         cancel_confirmation_message(crate::acp::acp_client::CANCEL_ESCALATION_GRACE.as_secs())
@@ -1324,6 +1345,9 @@ async fn tail(session: &str, since: u64) -> Result<()> {
             }
             Ok(WsMessage::Lagged) => {
                 eprintln!("warning: ring buffer lagged; some events lost. Refetch with `aoe acp history <session>`.");
+            }
+            Ok(WsMessage::CursorOutsideRetainedHistory) => {
+                eprintln!("warning: cursor outside retained history; some events lost.");
             }
             Ok(WsMessage::TranscriptSnapshot(_))
             | Ok(WsMessage::TranscriptDelta { .. })

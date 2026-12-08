@@ -4,12 +4,14 @@ import { useHeaderPageSlot } from "../../lib/headerSlot";
 import { SettingsSearch } from "./SettingsSearch";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
+import type { SidebarItem } from "./settingsSidebar";
 
 interface Props {
   onClose: () => void;
   saving: boolean;
   saveError: string | null;
   schema: SettingsFieldDescriptor[];
+  sidebar: readonly SidebarItem[];
   schemaLoading: boolean;
   onSearchJump: (hit: SettingsSearchHit) => void;
   /** Set on a tab page: a phone's back returns to the section list instead of closing. */
@@ -41,6 +43,7 @@ export function SettingsHeader({
   saving,
   saveError,
   schema,
+  sidebar,
   schemaLoading,
   onSearchJump,
   onBackToList,
@@ -52,7 +55,7 @@ export function SettingsHeader({
       <>
         <SaveState saving={saving} saveError={saveError} />
         <div className="flex-1 min-w-0 max-w-sm">
-          <SettingsSearch schema={schema} loading={schemaLoading} onJump={onSearchJump} />
+          <SettingsSearch schema={schema} sidebar={sidebar} loading={schemaLoading} onJump={onSearchJump} />
         </div>
       </>,
       slot,
@@ -77,7 +80,7 @@ export function SettingsHeader({
       <SaveState saving={saving} saveError={saveError} />
       {/* The list's search takes its own row under the title; a section page drops it. */}
       <div className={`basis-full ${onBackToList ? "hidden" : ""}`}>
-        <SettingsSearch schema={schema} loading={schemaLoading} onJump={onSearchJump} />
+        <SettingsSearch schema={schema} sidebar={sidebar} loading={schemaLoading} onJump={onSearchJump} />
       </div>
     </div>
   );

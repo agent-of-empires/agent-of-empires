@@ -356,6 +356,13 @@ pub enum WorktreeEditError {
 pub fn edit_worktree_workdir(
     req: WorktreeEditRequest,
 ) -> Result<WorktreeEditOutcome, WorktreeEditError> {
+    edit_worktree_workdir_in(req, None)
+}
+
+pub(crate) fn edit_worktree_workdir_in(
+    req: WorktreeEditRequest,
+    verified_repo: Option<&GitWorktree>,
+) -> Result<WorktreeEditOutcome, WorktreeEditError> {
     if !req.worktree_info.managed_by_aoe {
         return Err(WorktreeEditError::NotManaged);
     }
@@ -378,21 +385,20 @@ pub fn edit_worktree_workdir(
         return Err(WorktreeEditError::Unchanged);
     }
 
-    let git = GitWorktree::new(PathBuf::from(&req.worktree_info.main_repo_path))?;
-
-    if !req.current_path.exists() {
-        return Err(WorktreeEditError::SourceMissing(
-            req.current_path.to_path_buf(),
-        ));
-    }
-    // fail-closed gate: swallowing `Err` as "absent" would clobber a branch that actually existed
-    // or explode inside `rename_branch`.
-    if branch_changes && git.branch_exists(&new_branch)? {
-        return Err(WorktreeEditError::BranchExists(new_branch));
-    }
-    if path_changes && new_path.exists() {
-        return Err(WorktreeEditError::TargetExists(new_path));
-    }
+    let recorded_repo;
+    let git = match verified_repo {
+        Some(git) => git,
+        None => {
+            recorded_repo = GitWorktree::new(PathBuf::from(&req.worktree_info.main_repo_path))?;
+            &recorded_repo
+        }
+    };
+    check_worktree_edit_target(
+        git,
+        req.current_path,
+        &new_path,
+        branch_changes.then_some(new_branch.as_str()),
+    )?;
 
     // Branch first: a ref rename is cheap to undo if the directory move
     // (the riskier step) then fails.
@@ -439,6 +445,26 @@ pub fn edit_worktree_workdir(
         new_branch: renamed_branch.then_some(new_branch),
         warning,
     })
+}
+
+pub(crate) fn check_worktree_edit_target(
+    git: &GitWorktree,
+    current: &Path,
+    target: &Path,
+    new_branch: Option<&str>,
+) -> Result<(), WorktreeEditError> {
+    if !current.exists() {
+        return Err(WorktreeEditError::SourceMissing(current.to_owned()));
+    }
+    if let Some(branch) = new_branch {
+        if git.branch_exists(branch)? {
+            return Err(WorktreeEditError::BranchExists(branch.to_owned()));
+        }
+    }
+    if target != current && target.exists() {
+        return Err(WorktreeEditError::TargetExists(target.to_owned()));
+    }
+    Ok(())
 }
 
 /// Rename a managed branch without moving its directory or touching its files.
@@ -568,6 +594,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             row.sandbox_pin = pinned.map(|_| pin);
             let result = stop_pinned_sandbox_container(&row);

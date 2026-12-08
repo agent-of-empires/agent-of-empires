@@ -303,11 +303,22 @@ describe("SuggestionsSettings", () => {
       expect(api.putSuggestionAutoStart).not.toHaveBeenCalled();
       expect(dialog.textContent).toContain("launches an agent on text written by others (issue and PR content)");
       expect(dialog.textContent).toContain("no human check");
+      expect(dialog.textContent).toContain("right away");
       expect(/YOLO mode/.test(dialog.textContent ?? "")).toBe(yolo);
       fireEvent.change(within(dialog).getByLabelText("Auto start limit per refresh"), { target: { value: "5" } });
       fireEvent.click(within(dialog).getByRole("button", { name: "Turn on auto start" }));
       await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5));
     }
+  });
+
+  it("a kind with auto start on says so on its row", async () => {
+    const snap = snapshot();
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3 };
+    api.fetchSuggestions.mockResolvedValue(snap);
+    api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
+    api.fetchAgents.mockResolvedValue([]);
+    render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
+    expect(await screen.findByText("Auto start · up to 3 per refresh")).toBeTruthy();
   });
 
   it("the Agent kind has no auto start switch", async () => {

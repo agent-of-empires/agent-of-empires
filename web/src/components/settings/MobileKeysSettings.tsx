@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { useWebSettings } from "../../hooks/useWebSettings";
+import { MOBILE_KEYS_ROW } from "./settingsSearchRows";
 import {
   DEFAULT_TOOLBAR_KEYS,
   MAX_TOOLBAR_KEYS,
@@ -52,7 +53,9 @@ export function MobileKeysSettings() {
     <div className="space-y-3">
       <div>
         <div className="flex items-center justify-between gap-3">
-          <div className={FIELD_LABEL}>Mobile key row</div>
+          <div className={FIELD_LABEL} data-settings-anchor={MOBILE_KEYS_ROW.id}>
+            {MOBILE_KEYS_ROW.label}
+          </div>
           <button type="button" onClick={() => setKeys([...DEFAULT_TOOLBAR_KEYS])} className={BUTTON_GHOST_SM}>
             Reset to default
           </button>
@@ -106,7 +109,7 @@ export function MobileKeysSettings() {
         <div>
           <div className="text-[15px] md:text-sm text-text-primary">Arrow joystick on mobile</div>
           <p className="text-[13px] leading-normal text-text-secondary mt-0.5">
-            Drag the pad above the keyboard button to send arrow keys; drag further to repeat faster.
+            Drag the pad to send arrow keys; drag further to repeat faster.
           </p>
         </div>
         <input

@@ -1,9 +1,12 @@
-//! Auto start: after a publish, starts the items of opted-in criteria through
-//! `start_suggestion`, the same path a click takes.
+//! Auto start: after a publish, or for a kind whose switch was just turned on,
+//! starts the items of opted-in criteria through `start_suggestion`, the same
+//! path a click takes.
 //!
 //! An item is started only when the Start button would need nothing from the
 //! user: one linked project, no hooks review, no YOLO preset. Anything else stays a suggestion
 //! with a note. Each item is attempted at most once; see `plugin::suggestions::auto`.
+use std::collections::HashMap;
+
 use super::*;
 
 /// How the sweep logs and the note it saves begin.
@@ -20,13 +23,46 @@ pub(crate) fn spawn(state: &Arc<AppState>) {
         .runtime
         .work
         .spawn("server.suggestions_auto_start", async move {
+            // A publish starts a new refresh and refills every allowance; a
+            // switch turned on sweeps its kind from what that refresh has left.
+            let mut allowance = Allowance::default();
+            let mut wakes = host.auto_start_wakes();
             loop {
                 tokio::select! {
-                    () = host.wait_suggestions_published() => sweep(&state).await,
+                    () = host.wait_suggestions_published() => {
+                        sweep(&state, &mut allowance).await;
+                    }
+                    wake = wakes.recv() => match wake {
+                        Ok((provider_id, criterion)) => {
+                            sweep_pass(
+                                &state,
+                                &mut allowance,
+                                Some((provider_id, criterion)),
+                            )
+                            .await;
+                        }
+                        // A dropped wake costs a delay, not a start: the next
+                        // publish sweeps every kind.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    },
                     () = shutdown.cancelled() => return,
                 }
             }
         });
+}
+
+/// Sessions each criterion may still start in the current refresh, by
+/// `(provider, criterion)`. A pass for one switch spends from it, so turning a
+/// switch on never refills what a publish already spent.
+#[derive(Default)]
+pub(crate) struct Allowance(HashMap<(String, String), u32>);
+
+impl Allowance {
+    /// Left for `key`, `cap` until this refresh spends from it.
+    fn left(&mut self, key: (String, String), cap: u32) -> &mut u32 {
+        self.0.entry(key).or_insert(cap)
+    }
 }
 
 /// What Start would need from the user, as the note saying so; `Ok` when nothing.
@@ -53,7 +89,7 @@ fn needs_nothing(
         Err(error) => return Err(error.to_string()),
     };
     let Some(path) = prefill["project"]["path"].as_str() else {
-        return Err("its repo is not linked to a project".into());
+        return Err("no Project is linked to it".into());
     };
     if prefill["yolo"].as_bool().unwrap_or(false) {
         return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
@@ -62,7 +98,7 @@ fn needs_nothing(
         .as_array()
         .is_some_and(|extras| !extras.is_empty())
     {
-        return Err("more than one project is linked to its repo".into());
+        return Err("more than one Project is linked to it".into());
     }
     let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(path))
         .map_err(|error| error.to_string())?;
@@ -98,8 +134,20 @@ async fn run<T: Send + 'static>(
     }
 }
 
-/// One pass over every provider with a criterion on auto start.
-pub(crate) async fn sweep(state: &Arc<AppState>) {
+/// One pass over every provider with a criterion on auto start, as after a
+/// publish, which starts a new refresh and so refills every allowance.
+pub(crate) async fn sweep(state: &Arc<AppState>, allowance: &mut Allowance) {
+    *allowance = Allowance::default();
+    sweep_pass(state, allowance, None).await;
+}
+
+/// One pass over every criterion, or over `only` alone when a switch was just
+/// turned on.
+async fn sweep_pass(
+    state: &Arc<AppState>,
+    allowance: &mut Allowance,
+    only: Option<(String, String)>,
+) {
     // CityHall refuses `/api/suggestions/start`, so the sweep must not start what that route would refuse.
     if state.read_only || state.cityhall_mode {
         return;
@@ -115,6 +163,12 @@ pub(crate) async fn sweep(state: &Arc<AppState>) {
         return;
     };
     for provider in suggestions::providers() {
+        if only
+            .as_ref()
+            .is_some_and(|(only_provider, _)| *only_provider != provider.id)
+        {
+            continue;
+        }
         if !switched_on.contains(&provider.id) {
             tracing::debug!(
                 target: "plugin.suggestions",
@@ -130,23 +184,32 @@ pub(crate) async fn sweep(state: &Arc<AppState>) {
             .iter()
             .filter(|((provider_id, _), _)| *provider_id == provider.id)
             .map(|((_, criterion), cap)| (criterion.clone(), *cap))
+            .filter(|(criterion, _)| {
+                only.as_ref()
+                    .is_none_or(|(_, only_criterion)| only_criterion == criterion)
+            })
             .collect();
         criteria.sort();
+        if criteria.is_empty() {
+            continue;
+        }
         let mut skips: Vec<(String, String)> = Vec::new();
-        for (criterion, cap) in criteria {
+        for (criterion, cap) in &criteria {
             sweep_criterion(
                 state,
                 &host,
                 &provider,
                 &profile,
-                (&criterion, cap),
+                (criterion, *cap),
+                allowance,
                 &mut skips,
             )
             .await;
         }
-        let (provider_id, skips) = (provider.id.clone(), skips);
+        // A pass for one kind leaves the notes the other kinds' last pass wrote.
+        let (provider_id, prune) = (provider.id.clone(), only.is_none());
         run(&host, move |conn, profile| {
-            suggestions::set_auto_skips(conn, profile, &provider_id, &skips)
+            suggestions::set_auto_skips(conn, profile, &provider_id, &skips, prune)
         })
         .await;
     }
@@ -158,6 +221,7 @@ async fn sweep_criterion(
     provider: &Provider,
     profile: &str,
     (criterion, cap): (&str, u32),
+    allowance: &mut Allowance,
     skips: &mut Vec<(String, String)>,
 ) {
     let candidates = {
@@ -170,7 +234,7 @@ async fn sweep_criterion(
         .flatten()
         .unwrap_or_default()
     };
-    let mut attempts = 0;
+    let remaining = allowance.left((provider.id.clone(), criterion.to_string()), cap);
     for item in candidates {
         let checked = {
             let (host, provider, id, profile) = (
@@ -186,7 +250,7 @@ async fn sweep_criterion(
             .await
         };
         let skip = match checked {
-            Ok(Ok(())) if attempts >= cap => {
+            Ok(Ok(())) if *remaining == 0 => {
                 Some(format!("the limit of {cap} per refresh was reached"))
             }
             Ok(Ok(())) => None,
@@ -211,7 +275,7 @@ async fn sweep_criterion(
         if !claimed {
             continue;
         }
-        attempts += 1;
+        *remaining -= 1;
         let response = start_suggestion(
             State(state.clone()),
             Ok(Json(StartBody {
@@ -246,5 +310,31 @@ async fn sweep_criterion(
             suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A switch turned on mid-refresh spends what the last publish left; it does
+    /// not hand the kind its cap again. Only a publish refills.
+    #[test]
+    fn an_allowance_last_a_refresh_and_a_publish_refills_it() {
+        let key = (String::from("acme.github"), String::from("assigned"));
+        let mut allowance = Allowance::default();
+        *allowance.left(key.clone(), 3) -= 2;
+        assert_eq!(
+            *allowance.left(key.clone(), 3),
+            1,
+            "a second pass keeps the rest"
+        );
+        assert_eq!(
+            *allowance.left(key.clone(), 5),
+            1,
+            "a cap change does not refill"
+        );
+        allowance = Allowance::default();
+        assert_eq!(*allowance.left(key.clone(), 3), 3, "a publish refills");
     }
 }

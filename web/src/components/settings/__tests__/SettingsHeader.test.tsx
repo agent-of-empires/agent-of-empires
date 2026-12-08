@@ -16,6 +16,7 @@ describe("SettingsHeader", () => {
     saving: false,
     saveError: null as string | null,
     schema: [],
+    sidebar: [],
     schemaLoading: false,
     onSearchJump: () => {},
     sectionLabel: "Theme",

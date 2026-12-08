@@ -111,6 +111,7 @@ fn degraded_snapshot_closes_live_send_without_disconnecting_sidebar() {
 fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     use crate::tui::home::live_send::{LiveSendWorker, LiveTakeover, TakenLive};
     let mut env = create_test_env_with_sessions(2);
+    pin_tmux_attach();
     let _native_driver = env.view.session_feed.terminal_driver_for_test();
     let id = install_live_for_first_session(&mut env);
     let tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
@@ -450,6 +451,7 @@ fn tab_enters_live_send_only_for_a_selected_session() {
     drop(empty);
 
     let mut env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
     env.view.cursor = 0;
     env.view.update_selected();
     let id = env
@@ -1339,6 +1341,7 @@ fn tool_admission_rejects_reserved_rows_and_uses_fresh_configuration() {
             .status()
             .is_ok_and(|status| status.success())
         {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let home = TempDir::new().unwrap();
@@ -1468,12 +1471,58 @@ fn tab_on_a_structured_row_dismisses_the_system_health_panel() {
     );
 }
 
-/// A send refused before or at delivery keeps its text: once the refusal is dismissed, the send
-/// dialog reopens for the same session with that text, and Enter sends it again.
+/// A session with a send preparing for its agent: the Daemon's snapshot applied, native
+/// interaction held open by the returned driver, and `message` submitted to `ids[0]`.
+fn a_pending_send(
+    sessions: usize,
+    message: &str,
+) -> (
+    TestEnv,
+    impl FnMut(
+        Result<crate::daemon::RuntimeCursor, String>,
+        Option<crate::daemon::TerminalTarget>,
+    ) -> Option<crate::tui::session_feed::SessionRequest>,
+    Vec<String>,
+) {
+    use crate::tui::home::live_send::LiveSendTarget;
+    let mut env = create_test_env_with_sessions(sessions);
+    let native = env.view.session_feed.engagement_native_driver_for_test();
+    let ids: Vec<String> = (0..sessions)
+        .map(|i| env.view.instance_at(i).id.clone())
+        .collect();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &ids[0], "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    env.view.select_session_by_id(&ids[0]);
+    assert!(env.view.send_drafts.is_empty());
+    env.view
+        .prepare_send_target(&ids[0], LiveSendTarget::Agent, message.into(), None)
+        .expect("the send prepares");
+    assert!(env.view.info_dialog.is_none());
+    (env, native, ids)
+}
+
+/// Opens the send dialog for `id` as m does, adds `typed`, and returns what Enter sends.
+fn send_from_dialog(env: &mut TestEnv, id: &str, typed: &str) -> Option<Action> {
+    use crate::tui::home::live_send::LiveSendTarget;
+    env.view
+        .open_send_dialog_for(id.to_owned(), id, LiveSendTarget::Agent, None);
+    env.view
+        .send_message_dialog
+        .as_mut()
+        .expect("the send dialog opens")
+        .handle_paste(typed);
+    env.view.handle_key(key(KeyCode::Enter), None)
+}
+
+/// A send refused before or at delivery, or dropped by something the person didn't do, keeps
+/// its text: once the refusal is dismissed, the send dialog reopens for the same session with
+/// that text, and Enter sends it again. A trashed row's refusal is the end instead.
 #[test]
 #[serial]
 fn a_refused_send_keeps_its_text() {
     use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::home::send::{NATIVE_UNAVAILABLE, SESSION_GONE, TRASH_READ_ONLY};
     #[derive(Clone, Copy)]
     enum Refused {
         /// `deliver_to_live_pane` refused, such as for a person's draft.
@@ -1488,6 +1537,39 @@ fn a_refused_send_keeps_its_text() {
         Prepare,
         /// The Daemon refuses the agent preparation for an archived row.
         Daemon,
+        /// The command channel closed before the receipt was handled.
+        NativeAtReceipt,
+        /// The receipt's lease was issued under a native grant that has since changed.
+        RevokedAtReceipt,
+        /// Native interaction ends while the pane is still preparing.
+        NativeWhilePreparing,
+        /// The native grant changes while the pane is still preparing.
+        RevokedWhilePreparing,
+        /// The Daemon disconnects while the pane is still preparing.
+        DisconnectedWhilePreparing,
+        /// The row is trashed while the pane is still preparing.
+        TrashedWhilePreparing,
+        /// The selected row is trashed while preparing, through the read-only enforcement.
+        SelectedTrashedWhilePreparing,
+        /// The row is gone while the pane is still preparing.
+        GoneWhilePreparing,
+        /// A dialog the person didn't open is on screen while the pane is still preparing.
+        InfoDialogShowing,
+        /// "Reload Failed" is on screen when the send is refused, then clears itself on
+        /// recovery; another session's send is refused meanwhile.
+        ReloadFailedShowing,
+        /// A paste opens this session's send dialog behind the refusal.
+        SendDialogOpenedBehind,
+        /// Another session's send dialog is opened behind the refusal.
+        OtherSendDialogOpenedBehind,
+        /// A paste opens this session's send dialog while the pane prepares, and the native
+        /// grant changes before the next reconcile, so the send is refused under that dialog.
+        SendDialogOpenedBefore,
+        /// "Reload Failed" is on screen when a trashed row's send is refused, so no draft holds
+        /// its text when the dialog clears on recovery.
+        ReloadFailedShowingTrashed,
+        /// The row is trashed and restored while the refusal is on screen.
+        TrashedAndRestoredUnderTheRefusal,
     }
     for (case, refused, refusal) in [
         (
@@ -1500,19 +1582,303 @@ fn a_refused_send_keeps_its_text() {
             Refused::StartBlocked,
             &*crate::session::StartBlocked::Archived.to_string(),
         ),
-        (
-            "session-gone",
-            Refused::SessionGone,
-            "Session disappeared before the message could be sent.",
-        ),
+        ("session-gone", Refused::SessionGone, SESSION_GONE),
         ("input-lock", Refused::InputLock, "session no longer exists"),
-        ("prepare", Refused::Prepare, "Trash sessions are read-only"),
+        ("prepare", Refused::Prepare, TRASH_READ_ONLY),
         (
             "daemon",
             Refused::Daemon,
             &*crate::session::StartBlocked::Archived.to_string(),
         ),
+        (
+            "native-unavailable-at-receipt",
+            Refused::NativeAtReceipt,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "revoked-at-receipt",
+            Refused::RevokedAtReceipt,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "native-drops-while-preparing",
+            Refused::NativeWhilePreparing,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "revoked-while-preparing",
+            Refused::RevokedWhilePreparing,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "daemon-disconnects-while-preparing",
+            Refused::DisconnectedWhilePreparing,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "row-trashed-while-preparing",
+            Refused::TrashedWhilePreparing,
+            TRASH_READ_ONLY,
+        ),
+        (
+            "selected-row-trashed-while-preparing",
+            Refused::SelectedTrashedWhilePreparing,
+            TRASH_READ_ONLY,
+        ),
+        (
+            "row-gone-while-preparing",
+            Refused::GoneWhilePreparing,
+            SESSION_GONE,
+        ),
+        (
+            "info-dialog-already-showing",
+            Refused::InfoDialogShowing,
+            "An unrelated error",
+        ),
+        (
+            "reload-failed-showing",
+            Refused::ReloadFailedShowing,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "send-dialog-opened-behind-the-refusal",
+            Refused::SendDialogOpenedBehind,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "other-send-dialog-opened-behind-the-refusal",
+            Refused::OtherSendDialogOpenedBehind,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "send-dialog-opened-before-the-refusal",
+            Refused::SendDialogOpenedBefore,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "reload-failed-showing-trashed",
+            Refused::ReloadFailedShowingTrashed,
+            TRASH_READ_ONLY,
+        ),
+        (
+            "trashed-and-restored-under-the-refusal",
+            Refused::TrashedAndRestoredUnderTheRefusal,
+            NATIVE_UNAVAILABLE,
+        ),
     ] {
+        let preparing = matches!(
+            refused,
+            Refused::NativeWhilePreparing
+                | Refused::RevokedWhilePreparing
+                | Refused::DisconnectedWhilePreparing
+                | Refused::TrashedWhilePreparing
+                | Refused::SelectedTrashedWhilePreparing
+                | Refused::GoneWhilePreparing
+                | Refused::InfoDialogShowing
+                | Refused::ReloadFailedShowing
+                | Refused::SendDialogOpenedBehind
+                | Refused::OtherSendDialogOpenedBehind
+                | Refused::SendDialogOpenedBefore
+                | Refused::ReloadFailedShowingTrashed
+                | Refused::TrashedAndRestoredUnderTheRefusal
+        );
+        if preparing {
+            let sessions = if matches!(
+                refused,
+                Refused::ReloadFailedShowing | Refused::OtherSendDialogOpenedBehind
+            ) {
+                2
+            } else {
+                1
+            };
+            let (mut env, native, ids) = a_pending_send(sessions, "hello");
+            let id = ids[0].clone();
+            let trashed = |row: &mut Instance| row.trashed_at = Some(crate::time::Timestamp::now());
+            match refused {
+                Refused::NativeWhilePreparing => {
+                    drop(native);
+                    env.view.apply_session_feed();
+                }
+                Refused::RevokedWhilePreparing => {
+                    env.view.session_feed.suspend_for_dashboard();
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                }
+                Refused::DisconnectedWhilePreparing => {
+                    env.view.set_sidebar_source(
+                        crate::tui::session_feed::SidebarSource::Disconnected,
+                        Some("connect ECONNREFUSED"),
+                    );
+                }
+                Refused::TrashedWhilePreparing => {
+                    env.view.mutate_instance(&id, trashed);
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                }
+                Refused::SelectedTrashedWhilePreparing => {
+                    env.view.mutate_instance(&id, trashed);
+                    env.view.enforce_trash_read_only();
+                }
+                Refused::GoneWhilePreparing => {
+                    env.view.instances.shift_remove(&id);
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                }
+                Refused::InfoDialogShowing => {
+                    env.view.info_dialog = Some(InfoDialog::new("Error", refusal));
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                }
+                Refused::SendDialogOpenedBehind
+                | Refused::OtherSendDialogOpenedBehind
+                | Refused::SendDialogOpenedBefore => {
+                    // handle_paste isn't gated on the info dialog and doesn't reconcile; its
+                    // Agent route needs a live pane, so open the dialog the way it would.
+                    let (owner, paste) = match refused {
+                        Refused::OtherSendDialogOpenedBehind => (ids[1].clone(), "x"),
+                        _ => (id.clone(), "more"),
+                    };
+                    let open = |env: &mut TestEnv| {
+                        env.view.open_send_dialog_for(
+                            owner.clone(),
+                            &owner,
+                            LiveSendTarget::Agent,
+                            Some(paste),
+                        )
+                    };
+                    let before = matches!(refused, Refused::SendDialogOpenedBefore);
+                    if before {
+                        open(&mut env);
+                    }
+                    // The revoke is checked before the open dialog would supersede the send.
+                    env.view.session_feed.suspend_for_dashboard();
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                    assert!(env.view.info_dialog.is_some(), "{case}: the refusal shows");
+                    if !before {
+                        open(&mut env);
+                    }
+                    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+                    assert!(
+                        env.view.info_dialog.is_none(),
+                        "{case}: the refusal is dismissed"
+                    );
+                    let expected = if owner == id { "hello\nmore" } else { "x" };
+                    assert_eq!(
+                        env.view.handle_key(key(KeyCode::Enter), None),
+                        Some(Action::SendMessage(owner.clone(), expected.into())),
+                        "{case}: the open dialog kept its text, once"
+                    );
+                    if owner != id {
+                        assert_eq!(
+                            send_from_dialog(&mut env, &id, ""),
+                            Some(Action::SendMessage(id.clone(), "hello".into())),
+                            "{case}: the refused text is its session's draft"
+                        );
+                    }
+                    continue;
+                }
+                Refused::ReloadFailedShowing => {
+                    let other = ids[1].clone();
+                    env.view.info_dialog = Some(InfoDialog::new(
+                        super::super::watchers::RELOAD_FAILED_TITLE,
+                        "x",
+                    ));
+                    env.view.session_feed.suspend_for_dashboard();
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                    // A second refusal replaces the first one waiting under the dialog.
+                    env.view
+                        .refuse_send(&other, LiveSendTarget::Agent, "two", "second", refusal);
+                    assert!(env.view.try_clear_recovered_reload_dialog(), "{case}");
+                    assert!(env.view.info_dialog.is_none(), "{case}");
+                    assert!(env.view.send_message_dialog.is_none(), "{case}");
+                    assert!(
+                        env.view.refused_send.is_none(),
+                        "{case}: nothing waits to reopen later"
+                    );
+                    assert!(
+                        env.view
+                            .status_flash_text()
+                            .is_some_and(|text| text.contains("wasn't sent")),
+                        "{case}: the flash says the send failed"
+                    );
+                    for (session, text) in [(&id, "hello"), (&other, "second")] {
+                        assert_eq!(
+                            send_from_dialog(&mut env, session, ""),
+                            Some(Action::SendMessage(session.clone(), text.into())),
+                            "{case}: both refused texts are their sessions' drafts"
+                        );
+                    }
+                    continue;
+                }
+                Refused::ReloadFailedShowingTrashed => {
+                    env.view.info_dialog = Some(InfoDialog::new(
+                        super::super::watchers::RELOAD_FAILED_TITLE,
+                        "x",
+                    ));
+                    env.view.mutate_instance(&id, trashed);
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                    assert!(
+                        env.view.send_drafts.is_empty(),
+                        "{case}: a trashed row keeps no draft"
+                    );
+                    assert!(env.view.try_clear_recovered_reload_dialog(), "{case}");
+                    assert!(
+                        !env.view
+                            .status_flash_text()
+                            .is_some_and(|text| text.contains("draft")),
+                        "{case}: nothing claims a draft"
+                    );
+                    assert_refusal_is_the_end(&mut env, case, refusal);
+                    continue;
+                }
+                Refused::TrashedAndRestoredUnderTheRefusal => {
+                    use crate::tui::session_feed::SessionFeedResult;
+                    env.view.session_feed.suspend_for_dashboard();
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                    assert!(env.view.info_dialog.is_some(), "{case}: the refusal shows");
+                    for trash in [true, false] {
+                        let SessionFeedResult::Snapshot(mut snapshot) =
+                            super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle")
+                        else {
+                            unreachable!()
+                        };
+                        let next = std::sync::Arc::make_mut(&mut snapshot);
+                        next.contents.sessions[0].trashed_at =
+                            trash.then(|| crate::time::Timestamp::now().to_rfc3339());
+                        next.contents.sessions[0].lifecycle_generation += 1;
+                        env.view
+                            .session_feed
+                            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+                        env.view.apply_session_feed();
+                    }
+                    assert!(
+                        env.view
+                            .get_instance(&id)
+                            .is_some_and(|row| !row.is_trashed()),
+                        "{case}: the row is restored"
+                    );
+                    assert!(
+                        env.view.send_drafts.is_empty(),
+                        "{case}: trash took the draft"
+                    );
+                    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+                    assert!(env.view.info_dialog.is_none(), "{case}");
+                    assert!(
+                        env.view.send_message_dialog.is_none(),
+                        "{case}: the trashed text doesn't come back"
+                    );
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            // Dropping the driver drops the queued preparation unanswered, so its outcome is unknown.
+            let unknown = matches!(refused, Refused::NativeWhilePreparing);
+            if matches!(
+                refused,
+                Refused::TrashedWhilePreparing | Refused::SelectedTrashedWhilePreparing
+            ) {
+                assert_refusal_is_the_end(&mut env, case, refusal);
+            } else {
+                assert_reopens_with_hello(&mut env, &id, case, refusal, unknown);
+            }
+            continue;
+        }
         // The Daemon's refusal needs a stored row its snapshot can carry.
         let mut env = match refused {
             Refused::Daemon => create_test_env_with_sessions(1),
@@ -1533,7 +1899,15 @@ fn a_refused_send_keeps_its_text() {
         if !matches!(refused, Refused::SessionGone | Refused::Daemon) {
             env.view.add_instance(inst);
         }
-        let lease = crate::tui::session_feed::NativeLease::valid_for_test();
+        let lease = match refused {
+            Refused::RevokedAtReceipt => {
+                let lease = env.view.session_feed.native_lease_for_test();
+                env.view.session_feed.suspend_for_dashboard();
+                assert!(lease.revoked(), "{case}");
+                lease
+            }
+            _ => crate::tui::session_feed::NativeLease::valid_for_test(),
+        };
         match refused {
             Refused::AtDelivery => {
                 env.view
@@ -1573,30 +1947,435 @@ fn a_refused_send_keeps_its_text() {
                 env.view.apply_session_feed();
                 assert!(env.view.take_native_attachment().is_none(), "{case}");
             }
+            Refused::NativeAtReceipt => {
+                drop(native);
+                env.view
+                    .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease);
+            }
             _ => env
                 .view
                 .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
         }
-        assert_eq!(
-            env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
-            Some(refusal),
-            "{case}: the refusal shows"
-        );
-        assert!(
-            env.view.send_message_dialog.is_none(),
-            "{case}: the send dialog waits under the refusal"
-        );
+        if matches!(refused, Refused::SessionGone) {
+            assert!(
+                env.view.send_drafts.is_empty(),
+                "{case}: a row that is gone keeps no draft"
+            );
+        }
+        if matches!(refused, Refused::Prepare) {
+            assert_refusal_is_the_end(&mut env, case, refusal);
+        } else {
+            assert_reopens_with_hello(&mut env, &id, case, refusal, false);
+        }
+    }
+}
 
-        let _ = env.view.handle_key(key(KeyCode::Enter), None);
-        assert!(env.view.info_dialog.is_none(), "{case}");
-        assert!(
-            env.view.send_message_dialog.is_some(),
-            "{case}: the send dialog reopens"
+/// A trashed row is read-only, so its refusal is the end: dismissing it reopens no send dialog.
+fn assert_refusal_is_the_end(env: &mut TestEnv, case: &str, refusal: &str) {
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
+        Some(refusal),
+        "{case}: the refusal shows"
+    );
+    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.info_dialog.is_none(), "{case}");
+    assert!(
+        env.view.send_message_dialog.is_none(),
+        "{case}: no send dialog reopens for a read-only row"
+    );
+    assert!(env.view.refused_send.is_none(), "{case}");
+    assert!(
+        env.view.send_drafts.is_empty(),
+        "{case}: a read-only row keeps no draft"
+    );
+}
+
+/// The refusal shows over a waiting send dialog, and dismissing it reopens the dialog with
+/// "hello" for `id`, which Enter sends again. With `unknown`, the send's preparation has an
+/// unknown outcome, whose confirmation takes the first Enter; unlocking it leaves the dialog.
+fn assert_reopens_with_hello(
+    env: &mut TestEnv,
+    id: &str,
+    case: &str,
+    refusal: &str,
+    unknown: bool,
+) {
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
+        Some(refusal),
+        "{case}: the refusal shows"
+    );
+    assert!(
+        env.view.send_message_dialog.is_none(),
+        "{case}: the send dialog waits under the refusal"
+    );
+    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.info_dialog.is_none(), "{case}");
+    assert!(
+        env.view.send_message_dialog.is_some(),
+        "{case}: the send dialog reopens"
+    );
+    let confirm = |env: &TestEnv| {
+        env.view
+            .confirm_dialog
+            .as_ref()
+            .map(|dialog| dialog.action().to_owned())
+    };
+    if unknown {
+        assert_eq!(
+            confirm(env).as_deref(),
+            Some("resolve_indeterminate"),
+            "{case}: the preparation's unknown outcome asks to be resolved"
         );
-        let resent = env.view.handle_key(key(KeyCode::Enter), None);
-        assert!(
-            matches!(&resent, Some(Action::SendMessage(session, message)) if *session == id && message == "hello"),
-            "{case}: {resent:?}"
+        assert_eq!(
+            env.view.pending_indeterminate_resolution.as_deref(),
+            Some(id),
+            "{case}"
         );
+        assert!(
+            env.view.handle_key(key(KeyCode::Enter), None).is_none(),
+            "{case}: Unlock"
+        );
+        assert!(
+            env.view.pending_indeterminate_resolution.is_none(),
+            "{case}: unlocked"
+        );
+        assert!(
+            env.view
+                .send_message_dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.is_empty()),
+            "{case}: the send dialog keeps its text"
+        );
+    }
+    assert_eq!(confirm(env), None, "{case}");
+    let resent = env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(
+        matches!(&resent, Some(Action::SendMessage(session, message)) if session == id && message == "hello"),
+        "{case}: {resent:?}"
+    );
+}
+
+/// A send the person's own action supersedes keeps its text without a dialog: the next send
+/// dialog for that session opens with it, and one already open for it receives it too.
+#[test]
+#[serial]
+fn a_superseded_send_keeps_its_text_as_a_draft() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    #[derive(Clone, Copy)]
+    enum By {
+        SelectingAnotherRow,
+        Esc,
+        TogglingTheView,
+        TogglingTheTerminalMode,
+        SwitchingTheProfile,
+        StartingAnotherPreparation,
+        OpeningTheSendDialogAgain,
+        TypingInTheSendDialogAgain,
+        TypingAfterAMultiLineSend,
+        TypingThenMovingTheCursor,
+    }
+    for (case, by, sent_text) in [
+        ("select-another-row", By::SelectingAnotherRow, "hello"),
+        ("esc", By::Esc, "hello"),
+        ("toggle-view", By::TogglingTheView, "hello"),
+        ("toggle-terminal-mode", By::TogglingTheTerminalMode, "hello"),
+        ("switch-profile", By::SwitchingTheProfile, "hello"),
+        (
+            "another-preparation",
+            By::StartingAnotherPreparation,
+            "hello",
+        ),
+        ("send-dialog-again", By::OpeningTheSendDialogAgain, "hello"),
+        // The old text goes on the line above what was typed, and the cursor stays at the end
+        // of the typing, so the next keystroke ("!") lands there.
+        (
+            "send-dialog-again-after-typing",
+            By::TypingInTheSendDialogAgain,
+            "hello\nmore!",
+        ),
+        // The cursor moves down by every line the old text adds, not by one.
+        (
+            "send-dialog-again-after-typing-multi-line",
+            By::TypingAfterAMultiLineSend,
+            "hello\nworld\nmore!",
+        ),
+        // The cursor stays inside the typing, not just at its end.
+        (
+            "send-dialog-again-cursor-inside-typing",
+            By::TypingThenMovingTheCursor,
+            "hello\nmo!re",
+        ),
+    ] {
+        let typed = matches!(
+            by,
+            By::TypingInTheSendDialogAgain
+                | By::TypingAfterAMultiLineSend
+                | By::TypingThenMovingTheCursor
+        );
+        let old = if matches!(by, By::TypingAfterAMultiLineSend) {
+            "hello\nworld"
+        } else {
+            "hello"
+        };
+        let (mut env, _native, ids) = a_pending_send(2, old);
+        let id = ids[0].clone();
+        match by {
+            By::SelectingAnotherRow => env.view.select_session_by_id(&ids[1]),
+            By::Esc => {
+                let _ = env.view.handle_key(key(KeyCode::Esc), None);
+            }
+            By::TogglingTheView => env.view.view_mode = ViewMode::Terminal,
+            By::TogglingTheTerminalMode => env.view.toggle_terminal_mode(&id),
+            By::SwitchingTheProfile => {
+                let _ = env.view.switch_profile(Some("other".into()));
+            }
+            By::StartingAnotherPreparation => {
+                let _ = env
+                    .view
+                    .prepare_live_send_target(&id, LiveSendTarget::Agent, None);
+            }
+            By::OpeningTheSendDialogAgain
+            | By::TypingInTheSendDialogAgain
+            | By::TypingAfterAMultiLineSend
+            | By::TypingThenMovingTheCursor => {
+                env.view
+                    .open_send_dialog_for(id.clone(), &id, LiveSendTarget::Agent, None);
+                if typed {
+                    let dialog = env.view.send_message_dialog.as_mut().expect("open");
+                    dialog.handle_paste("more");
+                    if matches!(by, By::TypingThenMovingTheCursor) {
+                        for _ in 0..2 {
+                            let _ = dialog.handle_key(key(KeyCode::Left));
+                        }
+                    }
+                }
+            }
+        }
+        env.view.reconcile_native_attachment();
+        assert!(
+            env.view.info_dialog.is_none(),
+            "{case}: a superseded send shows nothing"
+        );
+        let sent = if typed || matches!(by, By::OpeningTheSendDialogAgain) {
+            assert_eq!(
+                env.view
+                    .send_drafts
+                    .get(&(id.clone(), LiveSendTarget::Agent))
+                    .map(String::as_str),
+                Some(old),
+                "{case}: the open dialog took the text, and it is the draft too"
+            );
+            if typed {
+                let dialog = env.view.send_message_dialog.as_mut().expect("open");
+                dialog.handle_paste("!");
+            } else {
+                assert!(
+                    env.view
+                        .send_message_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| !dialog.is_empty()),
+                    "{case}: the open dialog holds the text"
+                );
+                // Esc closes the dialog; the draft brings the text back.
+                let _ = env.view.handle_key(key(KeyCode::Esc), None);
+                assert!(env.view.send_message_dialog.is_none(), "{case}");
+                env.view
+                    .open_send_dialog_for(id.clone(), &id, LiveSendTarget::Agent, None);
+            }
+            env.view.handle_key(key(KeyCode::Enter), None)
+        } else {
+            assert_eq!(
+                env.view
+                    .send_drafts
+                    .get(&(id.clone(), LiveSendTarget::Agent))
+                    .map(String::as_str),
+                Some("hello"),
+                "{case}: the text is the session's draft"
+            );
+            send_from_dialog(&mut env, &id, "")
+        };
+        assert!(
+            matches!(&sent, Some(Action::SendMessage(session, message)) if *session == id && message == sent_text),
+            "{case}: {sent:?}"
+        );
+    }
+}
+
+/// A session's send draft is its own: another session's dialog opens without it, a submitted
+/// send takes it (so a delivered one leaves none, and a superseded one puts it back once), and
+/// it goes when the row is trashed or purged, not when another profile is shown. A paste that
+/// opens the dialog goes on the line after the draft.
+#[test]
+#[serial]
+fn a_send_draft_belongs_to_its_session_until_sent() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::session_feed::SessionFeedResult;
+    for case in [
+        "another-session",
+        "submitted",
+        "paste-opener",
+        "row-trashed",
+        "row-purged",
+        "row-in-another-profile",
+    ] {
+        let (mut env, mut native, ids) = a_pending_send(2, "hello");
+        let (id, other) = (ids[0].clone(), ids[1].clone());
+        env.view.select_session_by_id(&other);
+        env.view.reconcile_native_attachment();
+        let draft_key = (id.clone(), LiveSendTarget::Agent);
+        assert!(env.view.send_drafts.contains_key(&draft_key), "{case}");
+        let typed_only = |sent: &Option<Action>, to: &str| matches!(sent, Some(Action::SendMessage(session, message)) if session == to && message == "x");
+        match case {
+            "another-session" => {
+                let sent = send_from_dialog(&mut env, &other, "x");
+                assert!(typed_only(&sent, &other), "{case}: {sent:?}");
+                let sent = send_from_dialog(&mut env, &id, "");
+                assert!(
+                    matches!(&sent, Some(Action::SendMessage(session, message)) if *session == id && message == "hello"),
+                    "{case}: {sent:?}"
+                );
+            }
+            "submitted" => {
+                let sent = send_from_dialog(&mut env, &id, "");
+                let Some(Action::SendMessage(_, message)) = sent else {
+                    panic!("{case}: {sent:?}");
+                };
+                // The superseded preparation stays pending until the runtime answers it and a
+                // snapshot at that cursor applies; a resend before then is refused, text kept.
+                let SessionFeedResult::Snapshot(snapshot) =
+                    super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle")
+                else {
+                    unreachable!()
+                };
+                let target = crate::daemon::TerminalTarget {
+                    tmux_session: "unused".into(),
+                    status: crate::daemon::TerminalTargetStatus::Alive,
+                    lifecycle_generation: 0,
+                    profile: "test".into(),
+                };
+                assert!(
+                    native(Ok(snapshot.cursor.clone()), Some(target)).is_some(),
+                    "{case}: the first preparation was pending"
+                );
+                env.view
+                    .session_feed
+                    .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+                env.view.apply_session_feed();
+                assert!(
+                    !env.view.session_feed.any_pending(),
+                    "{case}: answered and settled"
+                );
+                env.view.select_session_by_id(&id);
+                env.view
+                    .prepare_send_target(&id, LiveSendTarget::Agent, message, None)
+                    .expect("the resend prepares");
+                assert!(
+                    env.view.send_drafts.is_empty(),
+                    "{case}: the submitted send took the draft"
+                );
+                env.view.select_session_by_id(&other);
+                env.view.reconcile_native_attachment();
+                assert_eq!(
+                    env.view.send_drafts.get(&draft_key).map(String::as_str),
+                    Some("hello"),
+                    "{case}: superseded again, the text comes back once"
+                );
+            }
+            "paste-opener" => {
+                // Terminal view: an Agent paste needs a live tmux pane to resolve a target,
+                // and unit tests have none. The draft is the terminal pane's.
+                env.view.view_mode = ViewMode::Terminal;
+                env.view.select_session_by_id(&id);
+                env.view
+                    .send_drafts
+                    .insert((id.clone(), LiveSendTarget::Terminal), "term".into());
+                env.view.handle_paste("status?");
+                assert_eq!(
+                    (
+                        env.view.pending_send_session.as_deref(),
+                        &env.view.pending_send_target
+                    ),
+                    (Some(id.as_str()), &LiveSendTarget::Terminal),
+                    "{case}: the paste opens the selected session's dialog"
+                );
+                let sent = env.view.handle_key(key(KeyCode::Enter), None);
+                assert!(
+                    matches!(&sent, Some(Action::SendMessage(session, message)) if *session == id && message == "term\nstatus?"),
+                    "{case}: {sent:?}"
+                );
+            }
+            "row-trashed" | "row-purged" => {
+                let SessionFeedResult::Snapshot(mut snapshot) =
+                    super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle")
+                else {
+                    unreachable!()
+                };
+                let next = std::sync::Arc::make_mut(&mut snapshot);
+                if case == "row-trashed" {
+                    next.contents.sessions[0].trashed_at =
+                        Some(crate::time::Timestamp::now().to_rfc3339());
+                    next.contents.sessions[0].lifecycle_generation += 1;
+                } else {
+                    next.contents.sessions.retain(|row| row.id != id);
+                }
+                env.view
+                    .session_feed
+                    .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+                env.view.apply_session_feed();
+                assert!(
+                    !env.view.send_drafts.contains_key(&draft_key),
+                    "{case}: the draft goes with the row"
+                );
+                let sent = send_from_dialog(&mut env, &id, "x");
+                assert!(typed_only(&sent, &id), "{case}: {sent:?}");
+            }
+            "row-in-another-profile" => {
+                let SessionFeedResult::Snapshot(mut snapshot) =
+                    super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle")
+                else {
+                    unreachable!()
+                };
+                let rows = snapshot.contents.sessions.clone();
+                let next = std::sync::Arc::make_mut(&mut snapshot);
+                next.contents.sessions[0].profile = "elsewhere".into();
+                env.view.active_profile = Some(next.contents.sessions[1].profile.clone());
+                env.view
+                    .session_feed
+                    .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+                env.view.apply_session_feed();
+                assert!(
+                    env.view.get_instance(&id).is_none() && env.view.get_instance(&other).is_some(),
+                    "{case}: the snapshot applied and left the row out of this profile"
+                );
+                assert_eq!(
+                    env.view.send_drafts.get(&draft_key).map(String::as_str),
+                    Some("hello"),
+                    "{case}: the draft stays with its live row"
+                );
+                // Back in the row's profile, a newer snapshot shows it again and the draft sends.
+                env.view.active_profile = Some(rows[0].profile.clone());
+                let back = super::fixture_snapshot(
+                    rows,
+                    "test",
+                    "test",
+                    env.view.session_feed.next_revision_for_test(),
+                );
+                env.view
+                    .session_feed
+                    .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(back)));
+                env.view.apply_session_feed();
+                assert!(
+                    env.view.get_instance(&id).is_some(),
+                    "{case}: the row is back"
+                );
+                let sent = send_from_dialog(&mut env, &id, "");
+                assert!(
+                    matches!(&sent, Some(Action::SendMessage(session, message)) if *session == id && message == "hello"),
+                    "{case}: {sent:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 }

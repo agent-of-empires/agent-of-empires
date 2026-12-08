@@ -42,6 +42,8 @@ export interface BridgeGrants {
   capabilities: readonly string[];
   readOnly: boolean;
   cityhall: boolean;
+  /** The dashboard's own origin, which openUrl refuses: its routes go through openSession. */
+  origin: string;
 }
 
 export type BridgeResolution = { call: BridgeCall } | { error: BridgeErrorCode; message: string };
@@ -60,7 +62,7 @@ export function parseRequest(data: unknown): BridgeRequest | null {
   return { id, method, params: params ?? {} };
 }
 
-type Parse = (params: Record<string, unknown>) => BridgeCall | null;
+type Parse = (params: Record<string, unknown>, grants: BridgeGrants) => BridgeCall | null;
 
 // The target must be a session sessions.list returns, so the page needs to read it too.
 const TARGET_CAPS = ["session.read", "session.write"];
@@ -78,14 +80,23 @@ const parseContextMenu: Parse = ({ id, x, y, items }) => {
   return { method: "session.contextMenu", sessionId: id, x, y, items: items ?? [] };
 };
 
-// Absolute http(s) only: a relative path would resolve against the dashboard, and openSession covers its routes.
-const isWebUrl = (v: unknown): v is string => {
-  if (!isText(v)) return false;
+/** An absolute http(s) URL off `origin`, as its parsed `href`, or null. The parsed form is what gets opened:
+ *  `window.open` resolves its argument against the dashboard, so `https:example.org` would otherwise open a
+ *  dashboard path. */
+const externalWebUrl = (v: unknown, origin: string): string | null => {
+  if (!isText(v)) return null;
   try {
-    return ["http:", "https:"].includes(new URL(v).protocol);
+    const url = new URL(v);
+    const web = url.protocol === "http:" || url.protocol === "https:";
+    return web && url.origin !== origin ? url.href : null;
   } catch {
-    return false;
+    return null;
   }
+};
+
+const parseOpenUrl: Parse = ({ url }, { origin }) => {
+  const href = externalWebUrl(url, origin);
+  return href ? { method: "openUrl", url: href } : null;
 };
 
 const sessionTarget =
@@ -118,10 +129,7 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
     },
   ],
   // Not `mutates`: opening a link changes nothing in aoe.
-  [
-    "openUrl",
-    { capabilities: ["browser_open"], parse: ({ url }) => (isWebUrl(url) ? { method: "openUrl", url } : null) },
-  ],
+  ["openUrl", { capabilities: ["browser_open"], parse: parseOpenUrl }],
   ["session.archive", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.archive") }],
   ["session.trash", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.trash") }],
   // Not `mutates`: the user picks every action in the host's own menu, which applies the dashboard's modes itself.
@@ -132,7 +140,7 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
 export function resolveRequest(req: BridgeRequest, grants: BridgeGrants): BridgeResolution {
   const spec = METHODS.get(req.method);
   if (!spec) return { error: "unknown_method", message: `Unknown method ${req.method}.` };
-  const call = spec.parse(req.params);
+  const call = spec.parse(req.params, grants);
   if (!call) return { error: "invalid_params", message: `Invalid params for ${req.method}.` };
   const missing = spec.capabilities?.find((cap) => !grants.capabilities.includes(cap));
   if (missing) return { error: "capability_denied", message: `${req.method} requires the ${missing} capability.` };

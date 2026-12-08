@@ -18,14 +18,14 @@ import { SidebarCompactContext } from "../lib/sidebarCompact";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { useServerDown } from "../lib/connectionState";
-import { workspaceAttentionCount } from "../lib/sidebarSort";
+import { sessionNeedsAttention } from "../lib/sidebarSort";
 import { useUnreadIndicatorEnabled } from "../lib/unreadIndicator";
 import { useSidebarTriage } from "../hooks/useSidebarTriage";
 import { sessionWorkspaces } from "../lib/sessionWorkspace";
 import { ProjectsSection } from "./ProjectsSection";
 import { FoldChevron, PlusIcon, StrokeIcon } from "./icons";
 import { OverflowMenu, type OverflowItem } from "./OverflowMenu";
-import { Search, SquarePen } from "lucide-react";
+import { Search, SquarePen, X } from "lucide-react";
 import { usePersistedFlag } from "./usePersistedFlag";
 import { NAV_ITEM, ROWS, onSidebarArrowKey } from "./sidebar/keyboardNav";
 import { newDragClickGuard, useSuppressClickAfterDrag, type DragClickGuard } from "./sidebar/dnd";
@@ -33,14 +33,21 @@ import {
   filterFlat,
   filterNested,
   makeRowFilter,
+  noMatchSentence,
   renderedOrder,
+  sessionPassesAll,
+  shownSessionCount,
   sunkViews,
   visibleSubgroups,
+  type SessionTest,
 } from "./sidebar/filterGroups";
 import { FlatGroupList, NestedGroupList, type DragOptions, type ListContext } from "./sidebar/GroupLists";
 import { SessionRow } from "./sidebar/SessionRow";
 import { SidebarSuggestions } from "./sidebar/SidebarSuggestions";
-import { FacetPanel, SidebarToolbar } from "./sidebar/SidebarToolbar";
+import { SidebarToolbar } from "./sidebar/SidebarToolbar";
+import { FilterMenu } from "./sidebar/FilterMenu";
+import { FilterChips } from "./sidebar/FilterChips";
+import { useMenuFilters } from "./sidebar/useMenuFilters";
 import { SidebarNav } from "./sidebar/SidebarNav";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import { TrashMenu } from "./sidebar/TrashMenu";
@@ -103,6 +110,8 @@ interface Props {
   onEditProjectSettings?: (group: SidebarGroup) => void;
   /** Saved projects with no live session. */
   savedProjects: RepoGroup[];
+  /** Every registered Project, which names the Filter menu's Project options. */
+  projects?: ProjectInfo[];
   onAddProject: () => void;
   onEditProject: (project: ProjectInfo) => void;
   onRemoveProject: (group: RepoGroup) => void;
@@ -121,6 +130,7 @@ interface Props {
   canArrangeView?: boolean;
   /** False in CityHall client mode, which hides project management. */
   canManageProjects?: boolean;
+  canToggleMcp?: boolean;
   pluginSortRef: { pluginId: string; entryId: string } | null;
   onPluginSortChange: (ref: { pluginId: string; entryId: string }) => void;
   /** Enables the "Suggested" Group, which shows only while the `sidebar` suggestions pref is on. */
@@ -161,30 +171,54 @@ export function WorkspaceSidebar(props: Props) {
 
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
-  const [facetOpen, setFacetOpen] = useState(false);
   const [newGroupOpen, setNewGroupOpen] = useState(false);
   // A momentary triage view of this browser, so it is in memory only and clears with the filter panel.
   const [needsYou, setNeedsYou] = useState(false);
   const pluginAttention = usePluginAttention();
   const unreadCounts = useUnreadIndicatorEnabled();
   const filterRef = useRef<HTMLInputElement>(null);
+  const needsYouRef = useRef<HTMLButtonElement>(null);
   const [sunkExpanded, toggleSunkExpanded] = usePersistedFlag("aoe-sidebar-sunk-expanded", false);
   // The compact rail has no filter controls, so a query typed earlier stops applying without being cleared.
   const activeFilterQuery = compact ? "" : filterQuery;
   const activeNeedsYou = needsYou && !compact;
   const q = activeFilterQuery.trim().toLowerCase();
-  const hasFilter = !!q || facets.activeFacets.length > 0 || activeNeedsYou;
+  const isNested = groupBy === "project";
+  const everyGroup = useMemo(
+    () => (isNested ? nestedGroups.flatMap((ng) => ng.subgroups) : groups),
+    [isNested, groups, nestedGroups],
+  );
+  const sessionNeedsYou = useCallback(
+    (s: Workspace["sessions"][number]) => sessionNeedsAttention(s, pluginAttention, unreadCounts),
+    [pluginAttention, unreadCounts],
+  );
+  const menu = useMenuFilters(everyGroup, props.projects ?? [], facets);
+  // Like the text, menu picks stop applying on the compact rail, which has no bar.
+  const menuOn = menu.chips.length > 0 && !compact;
+  const sessionTests = useMemo(
+    () =>
+      [
+        menuOn ? menu.sessionTest : null,
+        menuOn ? facets.sessionTest : null,
+        activeNeedsYou ? sessionNeedsYou : null,
+      ].filter((t): t is SessionTest => t !== null),
+    [menuOn, menu.sessionTest, facets.sessionTest, activeNeedsYou, sessionNeedsYou],
+  );
+  // Headers and the result line count the Sessions every test accepts.
+  const countSession = useMemo(
+    () => (sessionTests.length > 0 ? sessionPassesAll(sessionTests) : undefined),
+    [sessionTests],
+  );
+  const pathTest = menuOn ? menu.pathTest : null;
+  const hasFilter = !!q || menuOn || activeNeedsYou;
 
-  const { matchesFacets } = facets;
   const [filteredGroups, filteredNested] = useMemo(() => {
     if (!hasFilter) return [groups, nestedGroups] as const;
-    const needs = activeNeedsYou
-      ? (ws: Workspace) => workspaceAttentionCount(ws, pluginAttention, unreadCounts) > 0
-      : undefined;
-    const keep = makeRowFilter(q, matchesFacets, needs);
+    const keep = makeRowFilter(q, pathTest ?? (() => true), sessionTests);
     return [filterFlat(groups, keep), filterNested(nestedGroups, keep)] as const;
-  }, [hasFilter, activeNeedsYou, pluginAttention, unreadCounts, q, matchesFacets, groups, nestedGroups]);
-  const isNested = groupBy === "project";
+  }, [hasFilter, q, pathTest, sessionTests, groups, nestedGroups]);
+  // Global, whatever else is on: the chip says how many Sessions Needs you would show.
+  const needsYouCount = useMemo(() => shownSessionCount(everyGroup, sessionNeedsYou), [everyGroup, sessionNeedsYou]);
 
   // An expanded sibling keeps its own optimistic override, which has to reconcile against its one session,
   // also after its siblings are gone. Groups repeats a workspace per Group, so the records come from every
@@ -232,6 +266,7 @@ export function WorkspaceSidebar(props: Props) {
 
   const ctx: ListContext = {
     hasFilter,
+    countSession,
     readOnly,
     offline,
     displayedActiveId: selection.displayedActiveId,
@@ -261,6 +296,7 @@ export function WorkspaceSidebar(props: Props) {
       onStop: props.onStopSession,
       onStart: props.onStartSession,
       onSwitchView: props.onSwitchView,
+      canToggleMcp: props.canToggleMcp,
       readOnly,
       optimistic: triage.optimisticFor(v.workspace),
       onPinToggle: triage.pinToggle,
@@ -274,10 +310,15 @@ export function WorkspaceSidebar(props: Props) {
   };
 
   const savedProjectsMatchQuery =
+    (props.canManageProjects ?? true) &&
     !!q &&
     props.savedProjects.some((p) => p.displayName.toLowerCase().includes(q) || p.repoPath.toLowerCase().includes(q));
-  const hasResults =
-    (isNested ? filteredNested.length : filteredGroups.length) > 0 || (savedProjectsMatchQuery && !activeNeedsYou);
+  // A saved Project has no Session, so no Session or menu filter can keep it.
+  const savedProjectsShown = savedProjectsMatchQuery && !activeNeedsYou && !menuOn;
+  const hasResults = (isNested ? filteredNested.length : filteredGroups.length) > 0 || savedProjectsShown;
+  const noMatches = hasFilter && !hasResults;
+  // Under a filter the Projects section lists only Projects the text matches, so with none it would only be noise.
+  const showProjects = !hasFilter || savedProjectsShown;
   const sunk = activeNeedsYou
     ? []
     : sunkViews(isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups);
@@ -304,18 +345,30 @@ export function WorkspaceSidebar(props: Props) {
     dragClickGuard,
   };
 
+  // Closing the bar clears every filter in it, so nothing stays hidden by a filter you can't see.
   const toggleFilter = () => {
     setFilterOpen((o) => {
       if (o) {
         setFilterQuery("");
         setNeedsYou(false);
+        menu.clear();
+        facets.clearFacets();
       }
       return !o;
     });
     if (!filterOpen) requestAnimationFrame(() => filterRef.current?.focus());
   };
 
-  // A row the arrow keys focus scrolls into view clear of the pinned title row, which grows with the filter and facets.
+  const clearAll = () => {
+    setFilterQuery("");
+    setNeedsYou(false);
+    menu.clear();
+    facets.clearFacets();
+    // The pressed button goes with the filters. Every filter lives in the bar, so its field is there.
+    filterRef.current?.focus();
+  };
+
+  // A row the arrow keys focus scrolls into view clear of the pinned title row, which grows with the filter bar and its chips.
   const padScrollerForPinnedRow = useCallback((el: HTMLDivElement | null) => {
     const scroller = el?.parentElement;
     if (!el || !scroller) return;
@@ -355,7 +408,7 @@ export function WorkspaceSidebar(props: Props) {
           open ? "" : "md:hidden"
         }`}
       >
-        {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its view options
+        {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its list options
             and filters, stays at the top. */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
           <SidebarNav compact={compact} offline={offline} onNew={() => props.onNew()} onSearch={props.onOpenPalette} />
@@ -378,12 +431,7 @@ export function WorkspaceSidebar(props: Props) {
               pluginSorts={pluginSorts}
               pluginSortRef={props.pluginSortRef}
               onPluginSortChange={props.onPluginSortChange}
-              hasFacets={facets.facetSpecs.length > 0}
-              facetsActive={facets.activeFacets.length > 0}
-              facetOpen={facetOpen}
-              onToggleFacets={() => setFacetOpen((o) => !o)}
               filterOpen={filterOpen}
-              filterActive={activeNeedsYou}
               onToggleFilter={toggleFilter}
               headingAnchored={!!props.drawer}
               onHome={props.onHome}
@@ -395,42 +443,90 @@ export function WorkspaceSidebar(props: Props) {
             />
 
             {filterOpen && !compact && (
-              <div className="px-3 pb-2 flex items-center gap-1.5">
-                <input
-                  ref={filterRef}
-                  type="text"
-                  value={filterQuery}
-                  onChange={(e) => setFilterQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") toggleFilter();
-                  }}
-                  placeholder="Filter by name, branch, agent..."
-                  data-testid="sidebar-filter-input"
-                  className="min-w-0 flex-1 bg-surface-800 border border-surface-700 rounded-md px-2.5 py-1.5 text-[13px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  aria-pressed={needsYou}
-                  onClick={() => setNeedsYou((v) => !v)}
-                  data-testid="sidebar-filter-needs-you"
-                  title="Show only sessions that need you"
-                  className={`shrink-0 h-8 px-2 rounded-md border text-[12px] cursor-pointer transition-colors ${
-                    needsYou
-                      ? "border-brand-600 bg-brand-500/15 text-brand-500"
-                      : "border-surface-700 text-text-secondary hover:text-text-primary hover:bg-surface-700/40"
-                  }`}
-                >
-                  Needs you
-                </button>
+              <div className="px-3 pb-2 flex flex-col gap-1.5">
+                {/* The Filter menu's popover is positioned against this row, so it never outgrows a narrow sidebar. */}
+                <div role="search" className="relative flex items-center gap-1.5">
+                  <div className="relative flex min-w-0 flex-1 items-center">
+                    <Search size={14} aria-hidden className="pointer-events-none absolute left-2.5 text-text-dim" />
+                    <input
+                      ref={filterRef}
+                      type="text"
+                      value={filterQuery}
+                      onChange={(e) => setFilterQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Escape") return;
+                        // Text clears first; Escape in an empty field hides the bar.
+                        if (filterQuery) setFilterQuery("");
+                        else toggleFilter();
+                      }}
+                      // The field handles Escape itself, so the app's Escape (dialogs, the file viewer) stays out.
+                      data-owns-escape="open"
+                      placeholder="Filter sessions"
+                      aria-label="Filter Sessions by Title, branch, path, Agent or group"
+                      data-testid="sidebar-filter-input"
+                      className="min-w-0 flex-1 h-[34px] max-md:h-11 bg-surface-800 border border-surface-700 rounded-md pl-8 pr-8 text-[13px] max-md:text-[16px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
+                    />
+                    {filterQuery && (
+                      <button
+                        type="button"
+                        aria-label="Clear text"
+                        data-testid="sidebar-filter-clear-text"
+                        onClick={() => {
+                          setFilterQuery("");
+                          filterRef.current?.focus();
+                        }}
+                        className="absolute right-1 inline-flex items-center justify-center w-6 h-6 max-md:w-11 max-md:h-11 rounded text-text-dim hover:text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                      >
+                        <X size={14} aria-hidden />
+                      </button>
+                    )}
+                  </div>
+                  <FilterMenu sections={menu.sections} activeCount={menu.chips.length} />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    ref={needsYouRef}
+                    type="button"
+                    aria-pressed={needsYou}
+                    onClick={() => setNeedsYou((v) => !v)}
+                    data-testid="sidebar-filter-needs-you"
+                    title="Show only sessions that need you"
+                    className={`shrink-0 inline-flex items-center gap-1 h-[26px] max-md:h-11 px-2 rounded-full border text-[12px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
+                      needsYou
+                        ? "border-brand-600 bg-brand-500/15 text-brand-500"
+                        : "border-surface-700 text-text-secondary hover:text-text-primary hover:bg-surface-700/40"
+                    }`}
+                  >
+                    <span aria-hidden>⠃</span>
+                    Needs you
+                    <span data-testid="sidebar-filter-needs-you-count" className="tabular-nums">
+                      {needsYouCount}
+                    </span>
+                    {needsYou && <X size={12} aria-hidden />}
+                  </button>
+                  <FilterChips chips={menu.chips} fallbackRef={needsYouRef} />
+                </div>
               </div>
             )}
 
-            {facetOpen && !compact && facets.facetSpecs.length > 0 && (
-              <FacetPanel
-                facetSpecs={facets.facetSpecs}
-                selectedValues={facets.selectedValues}
-                onToggle={facets.toggleValue}
-              />
+            {hasFilter && !compact && (
+              <div className="px-3 pb-2 flex items-center justify-between gap-2 text-[12px] text-text-muted">
+                <span role="status" data-testid="sidebar-filter-result">
+                  {shownSessionCount(
+                    isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups,
+                    countSession,
+                  )}{" "}
+                  of {shownSessionCount(everyGroup)} Sessions
+                </span>
+                <button
+                  type="button"
+                  onClick={clearAll}
+                  data-testid="sidebar-filter-clear-all"
+                  className="shrink-0 max-md:h-11 px-1 rounded text-text-secondary hover:text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                >
+                  Clear all
+                </button>
+              </div>
             )}
           </div>
           <div className="px-2 pt-1">
@@ -479,7 +575,7 @@ export function WorkspaceSidebar(props: Props) {
               </div>
             )}
 
-            {(props.canManageProjects ?? true) && !activeNeedsYou && (
+            {(props.canManageProjects ?? true) && showProjects && (
               <ProjectsSection
                 projects={props.savedProjects}
                 drawsRepoHeaders={isNested}
@@ -493,17 +589,19 @@ export function WorkspaceSidebar(props: Props) {
               />
             )}
 
-            {!hasResults && hasFilter && (
-              <div className="px-4 py-8 text-center">
-                <p className="text-sm text-text-muted">
-                  {activeFilterQuery.trim() ? (
-                    <>No matches for &ldquo;{activeFilterQuery}&rdquo;</>
-                  ) : activeNeedsYou ? (
-                    "Nothing needs you"
-                  ) : (
-                    "No matching sessions"
-                  )}
+            {noMatches && (
+              <div className="px-4 py-8 text-center" data-testid="sidebar-filter-empty">
+                <p className="text-sm font-medium text-text-secondary">No Sessions match</p>
+                <p className="mt-1 text-[13px] text-text-muted">
+                  {noMatchSentence(activeFilterQuery.trim(), activeNeedsYou, menuOn)}
                 </p>
+                <button
+                  type="button"
+                  onClick={clearAll}
+                  className="mt-4 inline-flex items-center h-8 max-md:h-11 px-3 rounded-md border border-surface-700 text-[13px] text-text-secondary hover:text-text-primary hover:bg-surface-700/40 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                >
+                  Clear filters
+                </button>
               </div>
             )}
 

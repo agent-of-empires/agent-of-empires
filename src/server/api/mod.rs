@@ -13,6 +13,7 @@ pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
 mod mcp;
+mod mcp_auth;
 mod mutation_guard;
 pub(crate) mod plugin_settings;
 pub mod plugins;
@@ -31,12 +32,12 @@ mod telemetry;
 
 pub(crate) use acp::structured_spawn_error_message;
 pub use acp::{
-    acp_attachment, acp_cancel, acp_cancel_subagent, acp_context_primer, acp_disable, acp_enable,
-    acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments, acp_replay,
-    acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check, acp_worker_log,
-    agent_install_info, get_option_catalog, install_agent, list_acp_agents,
-    list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp, shutdown_acp,
-    spawn_acp, switch_acp_agent, switch_acp_provider,
+    acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
+    acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
+    acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
+    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
+    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
+    shutdown_acp, spawn_acp, switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
@@ -52,7 +53,11 @@ pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
-    keep_mcp_server, resolve_mcp_conflict,
+    get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
+};
+pub use mcp_auth::{
+    cancel_mcp_login_attempt, complete_mcp_login, delete_mcp_login, list_mcp_logins,
+    mcp_login_attempt, mcp_login_callback, start_mcp_login,
 };
 pub use plugin_settings::resolve_options;
 pub use plugins::{
@@ -83,11 +88,12 @@ pub use sessions::{
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
     read_output, reclaim_session_ownership, recreate_container, rename_session, restart_session,
-    restore_session, review_creation_trust, save_session_file, search_sessions, send_message,
-    serve_session_artifact, session_account_targets, session_diff_file, session_diff_file_raw,
-    session_diff_files, session_file, session_file_raw, set_worktree_name, start_session,
-    stop_auxiliary, stop_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
+    restore_session, review_creation_trust, save_session_file, search_sessions,
+    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
+    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
+    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
+    summarize_session, touch_session_access, trash_session, update_session_archive,
+    update_session_diff_base, update_session_group, update_session_ignored,
     update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
     update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
@@ -584,6 +590,7 @@ mod tests {
             "sessions/update.rs",
             include_str!("sessions/update.rs"),
             &[
+                "set_session_diff_base",
                 "update_session_diff_base",
                 "update_session_group",
                 "update_session_notifications",
@@ -630,7 +637,18 @@ mod tests {
                 "drop_mcp_server",
                 "edit_mcp_server",
                 "keep_mcp_server",
+                "put_mcp_toggle",
                 "resolve_mcp_conflict",
+            ],
+        ),
+        (
+            "mcp_auth.rs",
+            include_str!("mcp_auth.rs"),
+            &[
+                "cancel_mcp_login_attempt",
+                "complete_mcp_login",
+                "delete_mcp_login",
+                "start_mcp_login",
             ],
         ),
         (
@@ -701,6 +719,7 @@ mod tests {
             &[
                 "acp_cancel",
                 "acp_cancel_subagent",
+                "acp_cancel_turn",
                 "acp_force_end_turn",
                 "acp_prompt",
                 "acp_prompt_diff_comments",
@@ -717,6 +736,11 @@ mod tests {
             "acp/config.rs",
             include_str!("acp/config.rs"),
             &["acp_set_config_option", "acp_set_mode"],
+        ),
+        (
+            "acp/quickstart.rs",
+            include_str!("acp/quickstart.rs"),
+            &["apply_quickstart"],
         ),
         (
             "push.rs",
@@ -958,6 +982,30 @@ mod tests {
             "/mcp/plugins/{plugin}/{server}",
             "super::mcp_plugins::service(state.clone())",
             "Read-only daemons run no plugin host, so the endpoint forwards nothing there.",
+        ),
+        (
+            "POST",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "PUT",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "PATCH",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "DELETE",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
         ),
     ];
 
@@ -2010,12 +2058,14 @@ mod tests {
             ("POST", "/api/mcp/servers/work/resolve"),
             ("POST", "/api/mcp/servers/work/keep"),
             ("POST", "/api/mcp/servers/work/drop"),
+            ("PUT", "/api/mcp/toggles/global"),
             ("PATCH", "/api/sessions/missing/group"),
             ("PUT", "/api/sessions/missing/file"),
             ("POST", "/api/sessions/missing/send"),
             ("POST", "/api/sessions/missing/paste-image"),
             ("PATCH", "/api/sessions/missing/notifications"),
             ("PATCH", "/api/sessions/missing/diff-base"),
+            ("POST", "/api/sessions/missing/diff-base"),
             ("PATCH", "/api/sessions/missing/worktree-name"),
             ("POST", "/api/sessions/missing/projects"),
             ("PATCH", "/api/sessions/missing/pin"),
@@ -2518,5 +2568,257 @@ mod tests {
         assert!(validate_profile_name("my-profile").is_ok());
         assert!(validate_profile_name("profile_2").is_ok());
         assert!(validate_profile_name("A").is_ok());
+    }
+
+    /// Blocking work on the served profile keeps the profile namespace until it returns, even when
+    /// its request is cancelled, so a rename can't move the profile mid-read or write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn served_profile_work_holds_the_namespace_until_it_ends() -> anyhow::Result<()> {
+        use crate::server::state::{PauseStop, ServedProfilePause, SERVED_PROFILE_PAUSE};
+        use crate::session::config::settings_schema::OptionSource;
+        use axum::extract::{Path, Query, State};
+        use axum::response::IntoResponse;
+        use axum::Json;
+        use futures_util::future::BoxFuture;
+        use futures_util::FutureExt;
+        use std::sync::Arc;
+        use tokio::task::JoinHandle;
+        use tower::ServiceExt;
+
+        type Call = fn(Arc<AppState>) -> BoxFuture<'static, Response>;
+
+        /// A row's tasks, kept outside its body so cleanup can wait for them after a failure.
+        struct Tasks {
+            stops: tokio::sync::mpsc::UnboundedReceiver<PauseStop>,
+            resume: Option<std::sync::mpsc::Sender<()>>,
+            op: Option<JoinHandle<Response>>,
+            rename: Option<JoinHandle<Result<Response, std::convert::Infallible>>>,
+        }
+
+        fn deadline() -> tokio::time::Instant {
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+        }
+
+        async fn join<T>(task: &mut Option<JoinHandle<T>>) -> anyhow::Result<T> {
+            let joined = tokio::time::timeout_at(deadline(), task.as_mut().expect("spawned")).await;
+            let joined = joined.map_err(|_| anyhow::anyhow!("did not finish"))?;
+            *task = None;
+            Ok(joined?)
+        }
+
+        async fn options(
+            state: &Arc<AppState>,
+            source: OptionSource,
+            depends: &[String],
+        ) -> Response {
+            match plugin_settings::resolve_option_source(state, source, depends).await {
+                Ok(_) => StatusCode::OK.into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+            }
+        }
+
+        async fn run_row(
+            row: &str,
+            state: &Arc<AppState>,
+            (call, status, cancelled): (Call, StatusCode, bool),
+            tasks: &mut Tasks,
+        ) -> anyhow::Result<()> {
+            tasks.op = Some(tokio::spawn(call(state.clone())));
+            tokio::select! {
+                stop = tasks.stops.recv() => {
+                    assert_eq!(stop, Some(PauseStop::Start), "{row} dropped its pause");
+                }
+                answer = tasks.op.as_mut().unwrap() => {
+                    tasks.op = None;
+                    panic!("{row} answered before its pause: {:?}", answer.map(|r| r.status()));
+                }
+                () = tokio::time::sleep_until(deadline()) => panic!("{row} never reached its pause"),
+            }
+            if cancelled {
+                let op = tasks.op.take().unwrap();
+                op.abort();
+                assert!(op.await.unwrap_err().is_cancelled(), "{row}");
+            }
+            assert!(
+                state.profile_namespace.try_write().is_err(),
+                "{row}: the namespace must stay held while the blocking work runs"
+            );
+
+            tasks.resume.as_ref().unwrap().send(())?;
+            let end = tokio::time::timeout_at(deadline(), tasks.stops.recv()).await;
+            assert_eq!(
+                end.ok().flatten(),
+                Some(PauseStop::End),
+                "{row}: the work never returned"
+            );
+            assert!(
+                state.profile_namespace.try_write().is_err(),
+                "{row}: the namespace must stay held until the blocking work returns"
+            );
+
+            tasks.rename = Some(tokio::spawn(
+                axum::Router::new()
+                    .route(
+                        "/api/profiles/{name}/rename",
+                        axum::routing::patch(rename_profile),
+                    )
+                    .with_state(state.clone())
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("PATCH")
+                            .uri("/api/profiles/held/rename")
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(r#"{"new_name":"renamed"}"#))?,
+                    ),
+            ));
+            // With the namespace held, a failed read means the rename is queued for it.
+            let queued = deadline();
+            while state.profile_namespace.try_read().is_ok() {
+                assert!(
+                    tokio::time::Instant::now() < queued,
+                    "{row}: the rename never queued"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(!tasks.rename.as_ref().unwrap().is_finished(), "{row}");
+
+            tasks.resume.as_ref().unwrap().send(())?;
+            if tasks.op.is_some() {
+                assert_eq!(join(&mut tasks.op).await?.status(), status, "{row}");
+            }
+            let renamed = join(&mut tasks.rename).await?;
+            assert_eq!(renamed?.status(), StatusCode::OK, "{row}");
+            assert_eq!(*state.served_profile(), "renamed", "{row}");
+            Ok(())
+        }
+
+        /// Releases the work and waits, with a deadline, for it, the request and the rename.
+        async fn settle(tasks: &mut Tasks) -> bool {
+            SERVED_PROFILE_PAUSE.lock().unwrap().take();
+            tasks.resume = None;
+            let settled = async {
+                // The stops close once the work has returned or its unreached pause is cleared.
+                while tasks.stops.recv().await.is_some() {}
+                if let Some(op) = tasks.op.as_mut() {
+                    let _ = op.await;
+                }
+                if let Some(rename) = tasks.rename.as_mut() {
+                    let _ = rename.await;
+                }
+            };
+            tokio::time::timeout_at(deadline(), settled).await.is_ok()
+        }
+
+        let rows: [(&str, Call, StatusCode); 6] = [
+            (
+                "get_mcp_servers",
+                |state| {
+                    async move {
+                        let query =
+                            Query::try_from_uri(&"/?agent=claude".parse().unwrap()).unwrap();
+                        mcp::get_mcp_servers(State(state), query)
+                            .await
+                            .into_response()
+                    }
+                    .boxed()
+                },
+                StatusCode::OK,
+            ),
+            (
+                "resolve_mcp_conflict",
+                |state| {
+                    async move {
+                        let body = serde_json::from_value(serde_json::json!({
+                            "agent": "claude", "winner": "aoe", "fingerprint": "f",
+                        }))
+                        .unwrap();
+                        mcp::resolve_mcp_conflict(State(state), Path("srv".into()), Ok(Json(body)))
+                            .await
+                            .into_response()
+                    }
+                    .boxed()
+                },
+                // No conflict in the fixture, so the resolution is stale once the work ends.
+                StatusCode::CONFLICT,
+            ),
+            (
+                "run_write (delete_mcp_server)",
+                |state| {
+                    async move {
+                        mcp::delete_mcp_server(
+                            State(state),
+                            mutation_guard::ElevatedMutationGuard,
+                            Path("missing".into()),
+                        )
+                        .await
+                        .into_response()
+                    }
+                    .boxed()
+                },
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "acp_agents options",
+                |state| async move { options(&state, OptionSource::AcpAgents, &[]).await }.boxed(),
+                StatusCode::OK,
+            ),
+            (
+                "acp_models pin check",
+                |state| {
+                    // An unknown agent, so no capability probe is spawned after the pin check.
+                    let depends = ["definitely-not-an-agent-xyz".to_string()];
+                    async move { options(&state, OptionSource::AcpModels, &depends).await }.boxed()
+                },
+                StatusCode::OK,
+            ),
+            (
+                "projects options",
+                |state| async move { options(&state, OptionSource::Projects, &[]).await }.boxed(),
+                StatusCode::OK,
+            ),
+        ];
+        for (handler, call, status) in rows {
+            for cancelled in [false, true] {
+                let row = format!("{handler}{}", if cancelled { ", cancelled" } else { "" });
+                // A fresh app dir per row: the rename moves the served profile.
+                let home = crate::session::test_support::isolate_app_dir();
+                crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+                crate::session::create_profile("held")?;
+                let state = crate::server::test_support::build_test_app_state_configured(
+                    Vec::new(),
+                    |state| state.profile = std::sync::RwLock::new("held".into()),
+                );
+                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+                let (stops_tx, stops) = tokio::sync::mpsc::unbounded_channel();
+                let (resume, paused) = std::sync::mpsc::channel();
+                *SERVED_PROFILE_PAUSE.lock().unwrap() = Some(ServedProfilePause {
+                    profile: "held".into(),
+                    stops: stops_tx,
+                    resume: paused,
+                });
+                let mut tasks = Tasks {
+                    stops,
+                    resume: Some(resume),
+                    op: None,
+                    rename: None,
+                };
+                let body = run_row(&row, &state, (call, status, cancelled), &mut tasks);
+                let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+                if !settle(&mut tasks).await {
+                    // Work may still run in the sandbox, so keep it rather than restore HOME.
+                    std::mem::forget(home);
+                    panic!("{row}: its work outlived cleanup");
+                }
+                drop(state);
+                drop(home);
+                match outcome {
+                    Ok(result) => result?,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        }
+        Ok(())
     }
 }

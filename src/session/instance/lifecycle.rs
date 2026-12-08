@@ -700,6 +700,7 @@ impl Instance {
         {
             return;
         }
+        self.recovered_fork_child = None;
         let scope_failure = if cleanup_pane {
             if let Err(error) = self.kill_clean_locked() {
                 tracing::debug!(target: "session.lifecycle", session = %self.id, %error, "pane cleanup failed");

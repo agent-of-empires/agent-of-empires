@@ -12,6 +12,7 @@ const integration: PluginAgentIntegration = {
   replies: false,
   launch: { container_env: { ACME_HOME: "/state\u001b[2J" }, oneshot_flag: "-p" },
   detection: { mode: "native_only" },
+  profile: { todos: true, mcp_prefixes: ["mcp__acme__"], memory_path_regex: "memory/\u202e[a-z]+\\.md$" },
   reply_fallback: { allow: [{ kind: "literal", value: "y" }], deny: [{ kind: "literal", value: "n" }] },
 };
 const install: PluginInstallConsent = {
@@ -25,6 +26,7 @@ const install: PluginInstallConsent = {
   ui: [],
   agent_integrations: [integration],
   build_steps: [],
+  sandbox_report_dir: "/tmp/aoe-hooks",
   fingerprint: "abc",
 };
 const update: PluginUpdateConsent = {
@@ -38,6 +40,7 @@ const update: PluginUpdateConsent = {
   ui: [],
   agent_integrations: [integration],
   build_steps: [],
+  sandbox_report_dir: "/tmp/aoe-hooks",
   runtime_change: null,
   trust_downgrade: false,
   fingerprint: "abc",
@@ -70,6 +73,9 @@ describe("plugin agent consent", () => {
     expect(text).toContain("acme\\u{202e}helper: agent --run");
     expect(text).toContain("sandbox environment: ACME_HOME=/state\\u{1b}[2J");
     expect(text).toContain("detection: native_only");
+    expect(text).toContain("profile: todos");
+    expect(text).toContain("profile mcp prefixes: mcp__acme__");
+    expect(text).toContain("profile memory path regex (runs in the browser): memory/\\u{202e}[a-z]+\\.md$");
     expect(text).toContain('reply fallback: allow ["y"], deny ["n"]');
     expect(text).not.toContain("\u202e");
     expect(text).not.toContain("\u001b");

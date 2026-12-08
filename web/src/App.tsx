@@ -44,6 +44,7 @@ import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
 import { onSoundBlocked } from "./lib/soundPlayer";
 import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
+import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
@@ -115,7 +116,6 @@ import {
   stopSession,
   startSession,
   acpEnable,
-  acpDisable,
   fetchAbout,
   fetchSettings,
   reportTelemetrySeen,
@@ -147,7 +147,14 @@ import { usableAgentProfile } from "./lib/agentProfile";
 import { IdleDecayWindowContext, parseIdleDecayWindowMs } from "./lib/idleDecay";
 import { parseUnreadIndicatorEnabled, UnreadIndicatorContext, useUnreadIndicatorEnabled } from "./lib/unreadIndicator";
 import { parseSessionRowTagMode, SessionRowTagContext, type SessionRowTagMode } from "./lib/sessionRowTag";
-import { PanelDefaultsContext, parsePanelDefaults, usePanelDefaults, type PanelDefaults } from "./lib/panelDefaults";
+import {
+  LOADING_PANELS,
+  PanelDefaultsContext,
+  parsePanelDefaults,
+  usePanelDefaults,
+  type PanelDefaults,
+} from "./lib/panelDefaults";
+import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
 import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
@@ -163,6 +170,8 @@ import {
   requestNavigate,
 } from "./lib/sessionRoute";
 import { dispatchFocusTerminal, requestSessionInputFocus, setPendingTerminalFocus } from "./lib/terminalFocus";
+import { cycleModeItem } from "./lib/cycleMode";
+import { useCycleModeTap } from "./hooks/useCycleModeTap";
 import {
   bindHiddenInput,
   clearMobileKeyboardProxyInput,
@@ -342,6 +351,7 @@ import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
 import { useConversationSearch } from "./hooks/useConversationSearch";
 import { BannerStack } from "./components/BannerStack";
+import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ElevationPrompt } from "./components/ElevationPrompt";
 
 // Pre-#1832 per-browser tour-seen flag. Read once on load to migrate users who
@@ -363,7 +373,8 @@ export default function App() {
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
-  const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(() => parsePanelDefaults(null));
+  const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
+  const [mobileKeyBar, setMobileKeyBar] = useState<MobileKeyBar>(() => parseMobileKeyBar(null));
 
   const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
     setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
@@ -371,14 +382,16 @@ export default function App() {
     setSessionRowTagMode(parseSessionRowTagMode(settings));
     setSystemHealthEnabled(parseSystemHealthEnabled(settings));
     setPanelDefaults(parsePanelDefaults(settings));
+    setMobileKeyBar(parseMobileKeyBar(settings));
   }, []);
 
-  // A save can land while an earlier read is in flight; only the latest applies.
+  // A save can land while an earlier read is in flight; only the latest applies. A failed read keeps what is loaded.
   const settingsReadSeq = useRef(0);
   const refreshAppSettings = useCallback(async () => {
     const seq = ++settingsReadSeq.current;
     const settings = await fetchSettings();
-    if (seq === settingsReadSeq.current) applyAppSettings(settings);
+    if (!settings || seq !== settingsReadSeq.current) return;
+    applyAppSettings(settings);
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);
@@ -437,6 +450,7 @@ export default function App() {
 
   const handleLogout = async () => {
     await logout();
+    clearAcpCache();
     setLoginAuthenticated(false);
   };
 
@@ -463,13 +477,15 @@ export default function App() {
         <SessionRowTagContext.Provider value={sessionRowTagMode}>
           <SystemHealthEnabledContext.Provider value={systemHealthEnabled}>
             <PanelDefaultsContext.Provider value={panelDefaults}>
-              {/* PluginUiProvider must sit above AppContent: AppContent itself reads
+              <MobileKeyBarContext.Provider value={mobileKeyBar}>
+                {/* PluginUiProvider must sit above AppContent: AppContent itself reads
                   the plugin UI snapshot (usePluginPanes), so the provider can't live
                   inside its own return. */}
-              <PluginUiProvider>
-                <AppContent loginRequired={loginRequired} onLogout={handleLogout} resolvedTheme={resolvedTheme} />
-              </PluginUiProvider>
-              <ElevationPrompt />
+                <PluginUiProvider>
+                  <AppContent loginRequired={loginRequired} onLogout={handleLogout} resolvedTheme={resolvedTheme} />
+                </PluginUiProvider>
+                <ElevationPrompt />
+              </MobileKeyBarContext.Provider>
             </PanelDefaultsContext.Provider>
           </SystemHealthEnabledContext.Provider>
         </SessionRowTagContext.Provider>
@@ -666,7 +682,8 @@ function AppContent({
     },
     [cancelCue, applyPushedStatus],
   );
-  useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
+  const statusStream = useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
+  const liveUpdates = useLiveUpdatesStatus(statusStream.outage);
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
   useEffect(() => onSoundBlocked(() => toastBus.handler?.info("Click anywhere on this page to turn on sounds.")), []);
 
@@ -680,7 +697,7 @@ function AppContent({
     loadTrash,
   });
 
-  useOrphanSweep(sessions, sessionsLoaded && !error, trashedCount);
+  useOrphanSweep(sessions, sessionsLoaded, error, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginPages = usePluginPages();
@@ -1614,26 +1631,23 @@ function AppContent({
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
-    const { sessionId, toStructured } = switchViewTarget;
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
-    if (toStructured) {
-      const enabled = await acpEnable(sessionId);
-      setSwitchViewTarget(null);
-      if (!enabled) {
-        toastBus.handler?.error("Failed to switch to structured view");
-        return;
-      }
-    } else {
-      const disabled = await acpDisable(sessionId);
-      setSwitchViewTarget(null);
-      if (!disabled.ok) {
-        toastBus.handler?.error(disabled.message ?? "Failed to switch to terminal");
-        return;
-      }
+    const enabled = await acpEnable(switchViewTarget.sessionId);
+    setSwitchViewTarget(null);
+    if (!enabled) {
+      toastBus.handler?.error("Failed to switch to structured view");
+      return;
     }
-    toastBus.handler?.info(`Switched to ${toStructured ? "structured view" : "terminal"}`);
+    toastBus.handler?.info("Switched to structured view");
   }, [switchViewTarget]);
+
+  // The dialog runs the switch to terminal itself and stays open on a refusal.
+  // A stale dialog's late success must not close a dialog retargeted to another session.
+  const handleSwitchedToTerminal = useCallback((sessionId: string) => {
+    setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
+    toastBus.handler?.info("Switched to terminal");
+  }, []);
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
@@ -2322,14 +2336,25 @@ function AppContent({
         onStart: handleStartSession,
         onSwitchView: handleSwitchView,
         onCreateSession: handleCreateSession,
+        canToggleMcp: !caps.cityhall,
       }}
     />
   );
+  const cycleTap = useCycleModeTap(refreshSessions, activeSession?.id, activeSession?.agent_mode);
   const phoneSessionItems = useMemo<OverflowItem[] | undefined>(() => {
     if (!singlePane || !activeSession) return undefined;
     const s = activeSession;
     const items: OverflowItem[] = [];
     if (caps.readOnly) return undefined;
+    // Its keys reach the agent through the terminal the agent view shows.
+    const cycle =
+      rightPanelView === "agent"
+        ? cycleModeItem(s, {
+            pending: cycleTap.pending,
+            onSent: () => cycleTap.onSent(s.id, s.agent_mode),
+          })
+        : undefined;
+    if (cycle) items.push(cycle);
     if (s.branch) {
       const branch = s.branch;
       items.push({
@@ -2357,8 +2382,10 @@ function AppContent({
     if (!s.trashed_at) {
       items.push({ label: "Move to Trash", icon: Trash2, onClick: () => void handleSessionStateAction(s.id, "trash") });
     }
+    // Cycle mode is the agent's, a group of its own above the Session's actions.
+    if (cycle && items[1]) items[1] = { ...items[1], separated: true };
     return items;
-  }, [singlePane, activeSession, caps.readOnly, handleSessionStateAction, handleStopSession]);
+  }, [singlePane, activeSession, caps.readOnly, rightPanelView, cycleTap, handleSessionStateAction, handleStopSession]);
 
   const commandActions = useCommandActions({
     sessions,
@@ -2391,7 +2418,11 @@ function AppContent({
     (href: string) => (focusNavigation(focusSessionId) === "new-window" ? window.open(href, "_blank") : navigate(href)),
     [navigate, focusSessionId],
   );
-  const openSettingsTab = useCallback((tab: string) => openSettings(`/settings/${tab}`), [openSettings]);
+  const openSettingsTab = useCallback(
+    (tab: string, field?: string) =>
+      openSettings(`/settings/${tab}${field ? `?field=${encodeURIComponent(field)}` : ""}`),
+    [openSettings],
+  );
   const settingsCommands = useSettingsCommands({
     open: showPalette,
     readOnly: caps.readOnly,
@@ -2769,6 +2800,7 @@ function AppContent({
             await refreshProjects();
           }}
           profile={searchParams.get("profile")}
+          historyKey={location.key}
           onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
           presetFocus={
             searchParams.get("preset_provider") && searchParams.get("preset_criterion")
@@ -3124,7 +3156,15 @@ function AppContent({
         about={serverAbout}
         profile={serverAbout?.profile ?? ""}
         refresh={setup.refresh}
-        onLeave={() => navigate("/")}
+        onLeave={(firstSession) => {
+          navigate("/");
+          if (firstSession) {
+            // A leftover failed-create restore would outrank this prefill.
+            clearRestore();
+            setWizardPrefill(firstSession);
+            setShowSessionWizard(true);
+          }
+        }}
       />
     );
   }
@@ -3195,6 +3235,9 @@ function AppContent({
         !!activeSession &&
         !rightDockCollapsed
       }
+      liveUpdatesDelayed={
+        liveUpdates.delayed ? { onReconnect: statusStream.reconnect, onDismiss: liveUpdates.dismiss } : undefined
+      }
     />
   );
 
@@ -3209,381 +3252,400 @@ function AppContent({
           readOnly={caps.readOnly}
           available={!error}
         >
-          <div
-            // The session drawer's colour on a phone: its home, and behind a Session card the drawer pushes aside, so
-            // nothing lighter shows past the card's rounded edge.
-            className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 md:chrome-canvas text-text-primary overflow-hidden safe-area-inset`}
-            // What a phone's floating header covers, for the views that keep their banners and first lines clear of it.
-            style={
-              phoneDrawer ? ({ "--phone-header-h": "76px", "--phone-overlay-top": "76px" } as CSSProperties) : undefined
-            }
-          >
-            {phoneDrawer && (
-              // Under the clock, which an installed app draws beneath: the page colour, never content. Fixed and opaque,
-              // so iOS 26 tints the status bar from it rather than blurring; under sheets and dialogs, and following the
-              // visible viewport while the keyboard pans the page.
-              <div
-                className={`md:hidden fixed inset-x-0 top-[var(--vv-offset-top,0px)] z-30 h-[env(safe-area-inset-top)] transition-colors duration-[400ms] [mask-image:linear-gradient(to_bottom,#000_calc(100%-0.375rem),transparent)] ${
-                  drawerPushed || phoneHome ? "bg-surface-950" : "bg-surface-900"
-                }`}
-              />
-            )}
-            {!phoneDrawer && (
-              // A phone's Settings heads its own page; a wide one puts Back and its search in this header.
-              <div className={showSettings ? "max-md:hidden" : undefined}>{topBar}</div>
-            )}
-            {/* A phone's pages host the banners under their own top controls. */}
-            {!phonePagesHostBanners && bannerStack}
-            {focusMode && focusSession.title !== null && !focusSession.gone && (
-              <FocusModeNote title={focusSession.title} />
-            )}
+          <SandboxImageProvider>
+            <div
+              // The session drawer's colour on a phone: its home, and behind a Session card the drawer pushes aside, so
+              // nothing lighter shows past the card's rounded edge.
+              className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 md:chrome-canvas text-text-primary overflow-hidden safe-area-inset`}
+              // What a phone's floating header covers, for the views that keep their banners and first lines clear of it.
+              style={
+                phoneDrawer
+                  ? ({ "--phone-header-h": "76px", "--phone-overlay-top": "76px" } as CSSProperties)
+                  : undefined
+              }
+            >
+              {phoneDrawer && (
+                // Under the clock, which an installed app draws beneath: the page colour, never content. Fixed and opaque,
+                // so iOS 26 tints the status bar from it rather than blurring; under sheets and dialogs, and following the
+                // visible viewport while the keyboard pans the page.
+                <div
+                  className={`md:hidden fixed inset-x-0 top-[var(--vv-offset-top,0px)] z-30 h-[env(safe-area-inset-top)] transition-colors duration-[400ms] [mask-image:linear-gradient(to_bottom,#000_calc(100%-0.375rem),transparent)] ${
+                    drawerPushed || phoneHome ? "bg-surface-950" : "bg-surface-900"
+                  }`}
+                />
+              )}
+              {!phoneDrawer && (
+                // A phone's Settings heads its own page; a wide one puts Back and its search in this header.
+                <div className={showSettings ? "max-md:hidden" : undefined}>{topBar}</div>
+              )}
+              {/* A phone's pages host the banners under their own top controls. */}
+              {!phonePagesHostBanners && bannerStack}
+              {focusMode && focusSession.title !== null && !focusSession.gone && (
+                <FocusModeNote title={focusSession.title} />
+              )}
 
-            <div className="flex flex-1 min-h-0">
-              {!fullPageView && !focusMode && (
-                <WorkspaceSidebar
-                  drawer={phoneDrawer}
-                  onHome={
+              <div className="flex flex-1 min-h-0">
+                {!fullPageView && !focusMode && (
+                  <WorkspaceSidebar
+                    drawer={phoneDrawer}
+                    onHome={
+                      phoneDrawer
+                        ? () => {
+                            setSidebarOpen(false);
+                            handleGoDashboard();
+                          }
+                        : undefined
+                    }
+                    menuItems={appMenu}
+                    runtimeEpoch={runtimeEpoch}
+                    onSessionMutation={applySessionMutation}
+                    groupBy={sidebar.groupBy}
+                    sort={sidebar.sort}
+                    onGroupByChange={sidebar.selectGroupBy}
+                    onSortChange={sidebar.selectSort}
+                    groups={sidebar.groups}
+                    nestedGroups={sidebar.nestedGroups}
+                    trashedWorkspaces={trashedWorkspaces}
+                    trashedCount={trashedCount}
+                    trashLoaded={trashLoaded}
+                    onLoadTrash={loadTrash}
+                    onToggleSubgroup={sidebar.toggleSubgroupCollapsed}
+                    onMoveWorkspace={sidebar.moveWorkspace}
+                    onMoveRepository={sidebar.moveRepository}
+                    onMoveGroup={sidebar.moveGroupHeader}
+                    activeId={activeWorkspace?.id ?? null}
+                    activeSessionId={activeSessionId}
+                    open={sidebarOpen}
+                    onOpenChange={setSidebarOpen}
+                    onSelect={handleSelectWorkspace}
+                    onToggleRepo={sidebar.toggleRepoCollapsed}
+                    onToggleGroup={sidebar.toggleGroupCollapsed}
+                    onNew={(prefill) => {
+                      setWizardPrefill(prefill?.group ? { group: prefill.group } : undefined);
+                      setShowSessionWizard(true);
+                    }}
+                    onGroupCreated={refreshSessions}
+                    onCreateSession={handleCreateSession}
+                    onOpenPalette={() => setShowPalette(true)}
+                    onPinProject={projectsReady ? handlePinProject : undefined}
+                    onUnpinProject={projectsReady ? handleUnpinProject : undefined}
+                    onEditProjectSettings={handleEditProjectSettings}
+                    savedProjects={sidebar.savedProjects}
+                    projects={projects}
+                    onAddProject={handleAddProject}
+                    onEditProject={handleEditProject}
+                    onRemoveProject={handleRemoveProject}
+                    onSettings={handleOpenSettings}
+                    onDeleteSession={handleDeleteSession}
+                    onRestoreSession={handleRestoreSession}
+                    onEmptyTrash={handleEmptyTrash}
+                    onRetryTrash={handleRetryTrash}
+                    onStopSession={handleStopSession}
+                    onStartSession={handleStartSession}
+                    onSwitchView={handleSwitchView}
+                    readOnly={caps.readOnly}
+                    canArrangeView={!caps.cityhall}
+                    canManageProjects={caps.canManageProjects}
+                    canToggleMcp={!caps.cityhall}
+                    pluginSortRef={sidebar.pluginSortRef}
+                    onPluginSortChange={sidebar.selectPluginSort}
+                    suggestions={{
+                      readOnly: caps.readOnly || !caps.canManageSuggestions,
+                      cityhall: caps.cityhall,
+                      onEditPreset: caps.canManageSuggestions
+                        ? (providerId, criterion) =>
+                            requestNavigate(
+                              `/settings/suggestions?${new URLSearchParams({ preset_provider: providerId, preset_criterion: criterion })}`,
+                            )
+                        : undefined,
+                      onPrepare: (prefill) => {
+                        setWizardPrefill(prefill);
+                        setShowSessionWizard(true);
+                      },
+                      onOpenSession: (id) => requestNavigate(`/session/${encodeURIComponent(id)}`),
+                      onViewAll: () => requestNavigate("/suggestions"),
+                    }}
+                  />
+                )}
+
+                <div
+                  ref={cardRef}
+                  // With a Session open on a phone this is a card over the session drawer: the drawer pushes it aside
+                  // whole, header and all, as clawbolt's and Claude's apps do.
+                  className={`flex-1 flex flex-col min-h-0 min-w-0 ${PUSH_MOTION} ${phoneHome ? "max-md:pt-[var(--phone-header-h)]" : ""} ${
                     phoneDrawer
-                      ? () => {
-                          setSidebarOpen(false);
-                          handleGoDashboard();
+                      ? `max-md:relative max-md:z-10 ${phoneHome ? "max-md:bg-surface-950" : "max-md:bg-surface-900"} max-md:has-[>[data-phone-banner]:not(:empty)]:[--phone-overlay-top:0px]`
+                      : ""
+                  } ${
+                    drawerPushed
+                      ? "max-md:translate-x-[var(--aoe-drawer-w)] max-md:rounded-[28px] max-md:overflow-hidden max-md:drawer-card-shadow"
+                      : ""
+                  }`}
+                >
+                  {phoneDrawer && (
+                    // Floats over the Session, which scrolls beneath it; only its controls take taps. Placed by `top`, not a
+                    // transform, which would bound the ⋯ backdrop's `fixed` box to this strip.
+                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_button]:pointer-events-auto [&_[role=menu]]:pointer-events-auto [&_[data-testid=session-title-pill]]:pointer-events-auto">
+                      {topBar}
+                    </div>
+                  )}
+                  {phoneDrawer && (
+                    // In the card's flow under the floating header, whose menus open over it. While it shows, the
+                    // views below it start right under it instead of clearing the header themselves.
+                    <div
+                      data-phone-banner
+                      className={`md:hidden shrink-0 mx-3 mb-2 ${phoneHome ? "" : "mt-[var(--phone-header-h)]"} ${PHONE_BANNER_CARD}`}
+                    >
+                      {bannerStack}
+                    </div>
+                  )}
+                  {renderContent()}
+                  {phoneDrawer && (
+                    // Dims the pushed-aside Session; a tap on it closes the drawer.
+                    <button
+                      ref={scrimRef}
+                      type="button"
+                      tabIndex={-1}
+                      aria-label="Close sessions"
+                      data-testid="sidebar-drawer-scrim"
+                      onClick={() => setSidebarOpen(false)}
+                      className={`md:hidden absolute inset-0 z-40 bg-black/15 cursor-pointer transition-[opacity,visibility] duration-[400ms] motion-reduce:transition-none ${
+                        drawerPushed ? "opacity-100" : "opacity-0 invisible"
+                      }`}
+                    />
+                  )}
+                </div>
+              </div>
+
+              {titleMenu && renderSessionMenu(titleMenu)}
+              {legend && <SidebarLegend anchor={legend.anchor} onClose={closeLegend} opener={legend.opener} />}
+
+              {showSessionWizard && (
+                <SessionWizard
+                  restore={wizardRestore ?? undefined}
+                  onReopenFailure={reopenFailure}
+                  servedProfile={servedProfileReady ? serverAbout?.profile : undefined}
+                  onRetryServedProfile={refreshServerAbout}
+                  onClose={() => {
+                    setShowSessionWizard(false);
+                    setWizardPrefill(undefined);
+                    clearRestore();
+                  }}
+                  onOpenSettingsTab={openSettingsTab}
+                  onCreated={(session?: SessionResponse) => {
+                    if (session) {
+                      injectSession(session);
+                      navigate(`/session/${encodeURIComponent(session.id)}`);
+                      if (window.innerWidth < 768) setSidebarOpen(false);
+                    }
+                    setShowSessionWizard(false);
+                    setWizardPrefill(undefined);
+                    clearRestore();
+                  }}
+                  onCreatedInBackground={(session?: SessionResponse) => {
+                    if (!session) return;
+                    injectSession(session);
+                    toastBus.handler?.info(`"${session.title}" is ready`);
+                  }}
+                  prefill={wizardPrefill}
+                  nameOnly={caps.nameOnlyWizard}
+                  canFixStructuredView={!caps.readOnly && !caps.cityhall}
+                  onEditPreset={
+                    caps.canManageSuggestions
+                      ? ({ providerId, criterion }) => {
+                          setShowSessionWizard(false);
+                          setWizardPrefill(undefined);
+                          const q = new URLSearchParams({
+                            preset_provider: providerId,
+                            preset_criterion: criterion,
+                            from: "suggestions",
+                          });
+                          navigate(`/settings/suggestions?${q}`);
                         }
                       : undefined
                   }
-                  menuItems={appMenu}
-                  runtimeEpoch={runtimeEpoch}
-                  onSessionMutation={applySessionMutation}
-                  groupBy={sidebar.groupBy}
-                  sort={sidebar.sort}
-                  onGroupByChange={sidebar.selectGroupBy}
-                  onSortChange={sidebar.selectSort}
-                  groups={sidebar.groups}
-                  nestedGroups={sidebar.nestedGroups}
-                  trashedWorkspaces={trashedWorkspaces}
-                  trashedCount={trashedCount}
-                  trashLoaded={trashLoaded}
-                  onLoadTrash={loadTrash}
-                  onToggleSubgroup={sidebar.toggleSubgroupCollapsed}
-                  onMoveWorkspace={sidebar.moveWorkspace}
-                  onMoveRepository={sidebar.moveRepository}
-                  onMoveGroup={sidebar.moveGroupHeader}
-                  activeId={activeWorkspace?.id ?? null}
-                  activeSessionId={activeSessionId}
-                  open={sidebarOpen}
-                  onOpenChange={setSidebarOpen}
-                  onSelect={handleSelectWorkspace}
-                  onToggleRepo={sidebar.toggleRepoCollapsed}
-                  onToggleGroup={sidebar.toggleGroupCollapsed}
-                  onNew={(prefill) => {
-                    setWizardPrefill(prefill?.group ? { group: prefill.group } : undefined);
-                    setShowSessionWizard(true);
-                  }}
-                  onGroupCreated={refreshSessions}
-                  onCreateSession={handleCreateSession}
-                  onOpenPalette={() => setShowPalette(true)}
-                  onPinProject={projectsReady ? handlePinProject : undefined}
-                  onUnpinProject={projectsReady ? handleUnpinProject : undefined}
-                  onEditProjectSettings={handleEditProjectSettings}
-                  savedProjects={sidebar.savedProjects}
-                  onAddProject={handleAddProject}
-                  onEditProject={handleEditProject}
-                  onRemoveProject={handleRemoveProject}
-                  onSettings={handleOpenSettings}
-                  onDeleteSession={handleDeleteSession}
-                  onRestoreSession={handleRestoreSession}
-                  onEmptyTrash={handleEmptyTrash}
-                  onRetryTrash={handleRetryTrash}
-                  onStopSession={handleStopSession}
-                  onStartSession={handleStartSession}
-                  onSwitchView={handleSwitchView}
-                  readOnly={caps.readOnly}
-                  canArrangeView={!caps.cityhall}
-                  canManageProjects={caps.canManageProjects}
-                  pluginSortRef={sidebar.pluginSortRef}
-                  onPluginSortChange={sidebar.selectPluginSort}
-                  suggestions={{
-                    readOnly: caps.readOnly || !caps.canManageSuggestions,
-                    cityhall: caps.cityhall,
-                    onEditPreset: caps.canManageSuggestions
-                      ? (providerId, criterion) =>
-                          requestNavigate(
-                            `/settings/suggestions?${new URLSearchParams({ preset_provider: providerId, preset_criterion: criterion })}`,
-                          )
-                      : undefined,
-                    onPrepare: (prefill) => {
-                      setWizardPrefill(prefill);
-                      setShowSessionWizard(true);
-                    },
-                    onOpenSession: (id) => requestNavigate(`/session/${encodeURIComponent(id)}`),
-                    onViewAll: () => requestNavigate("/suggestions"),
+                />
+              )}
+
+              {projectForm && (
+                <ProjectFormModal
+                  initial={projectForm.editProject}
+                  profile={projectForm.profile}
+                  onClose={() => setProjectForm(null)}
+                  onSaved={() => refreshProjects()}
+                />
+              )}
+
+              {scratchSettingsOpen && (
+                <ScratchOverridesModal
+                  profile={serverAbout?.profile ?? ""}
+                  onClose={() => setScratchSettingsOpen(false)}
+                />
+              )}
+
+              {tour.tourElement}
+
+              {showHelp && <HelpOverlay onClose={() => setShowHelp(false)} />}
+              {terminalSwitcherOpen && canOpenTerminals && (
+                <TerminalSwitcherOverlay
+                  groups={shellGroups}
+                  newTerminalFor={isMdUp ? newTerminalFor : undefined}
+                  onPick={pickShell}
+                  onNew={() => newTerminal()}
+                  onClose={() => setTerminalSwitcherOpen(false)}
+                />
+              )}
+
+              {tips.isOpen && (
+                <TipsModal
+                  tips={tips.tips}
+                  startIndex={tips.startIndex}
+                  enabled={tips.enabled}
+                  onMarkSeen={tips.markSeen}
+                  onSetEnabled={tips.setEnabled}
+                  onClose={tips.close}
+                />
+              )}
+
+              {showAbout && <AboutModal onClose={() => setShowAbout(false)} sessionId={activeSessionId} />}
+
+              {deletingSession && deletingCleanupDefaults && (
+                <DeleteSessionDialog
+                  sessionTitle={deletingSession.title}
+                  branchName={deletingBranchName}
+                  hasManagedWorktree={deletingSessions.some((session) => session.has_cleanable_worktree ?? false)}
+                  isSandboxed={deletingSessions.some((session) => session.is_sandboxed)}
+                  isScratch={deletingSessions.some((session) => session.scratch)}
+                  cleanupDefaults={deletingCleanupDefaults}
+                  defaultToTrash={deletingDefaultToTrash}
+                  affectedSessions={deletingSessions.map((session) => ({
+                    id: session.id,
+                    title: session.title,
+                    isSandboxed: session.is_sandboxed,
+                  }))}
+                  worktreeSharedWith={deletingWorktreeSharedWith}
+                  onConfirm={handleConfirmDelete}
+                  onTrash={handleConfirmTrash}
+                  onCancel={() => setDeletingSessions([])}
+                />
+              )}
+
+              {stoppingSession && (
+                <StopSessionDialog
+                  sessionTitle={stoppingSession.title}
+                  onConfirm={handleConfirmStop}
+                  onCancel={() => setStoppingSessionId(null)}
+                />
+              )}
+
+              {switchViewTarget && switchViewSession && (
+                <SwitchViewDialog
+                  key={switchViewTarget.sessionId}
+                  {...(switchViewTarget.toStructured
+                    ? {
+                        toStructured: true as const,
+                        keepsContext: switchViewSession.keeps_context ?? false,
+                        onConfirm: handleConfirmSwitchView,
+                      }
+                    : {
+                        toStructured: false as const,
+                        sessionId: switchViewTarget.sessionId,
+                        onSwitched: () => handleSwitchedToTerminal(switchViewTarget.sessionId),
+                      })}
+                  sessionTitle={switchViewSession.title}
+                  onCancel={() => setSwitchViewTarget(null)}
+                />
+              )}
+
+              <CommandPalette
+                open={showPalette}
+                onClose={() => {
+                  setShowPalette(false);
+                  setPaletteQuery("");
+                }}
+                actions={[
+                  ...commandActions,
+                  ...conversationActions,
+                  ...pluginPageActions,
+                  suggestionsAction,
+                  ...settingsCommands,
+                  ...pluginCommandActions,
+                ]}
+                onSearchChange={setPaletteQuery}
+                searching={conversationSearching}
+              />
+
+              {pluginLinkPicker}
+
+              {snoozeTargetId && (
+                <SnoozeModal
+                  title="Snooze session"
+                  onCancel={() => setSnoozeTargetId(null)}
+                  onPick={(minutes) => {
+                    reportFeatureUse("snooze_toggle");
+                    const id = snoozeTargetId;
+                    setSnoozeTargetId(null);
+                    void setSessionSnooze(id, minutes).then((result) => {
+                      if (result) applySession(result);
+                      else reportError("Failed to snooze session");
+                    });
                   }}
                 />
               )}
 
-              <div
-                ref={cardRef}
-                // With a Session open on a phone this is a card over the session drawer: the drawer pushes it aside
-                // whole, header and all, as clawbolt's and Claude's apps do.
-                className={`flex-1 flex flex-col min-h-0 min-w-0 ${PUSH_MOTION} ${phoneHome ? "max-md:pt-[var(--phone-header-h)]" : ""} ${
-                  phoneDrawer
-                    ? `max-md:relative max-md:z-10 ${phoneHome ? "max-md:bg-surface-950" : "max-md:bg-surface-900"} max-md:has-[>[data-phone-banner]:not(:empty)]:[--phone-overlay-top:0px]`
-                    : ""
-                } ${
-                  drawerPushed
-                    ? "max-md:translate-x-[var(--aoe-drawer-w)] max-md:rounded-[28px] max-md:overflow-hidden max-md:drawer-card-shadow"
-                    : ""
-                }`}
-              >
-                {phoneDrawer && (
-                  // Floats over the Session, which scrolls beneath it; only its controls take taps. Placed by `top`, not a
-                  // transform, which would bound the ⋯ backdrop's `fixed` box to this strip.
-                  <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_button]:pointer-events-auto [&_[role=menu]]:pointer-events-auto [&_[data-testid=session-title-pill]]:pointer-events-auto">
-                    {topBar}
-                  </div>
-                )}
-                {phoneDrawer && (
-                  // In the card's flow under the floating header, whose menus open over it. While it shows, the
-                  // views below it start right under it instead of clearing the header themselves.
-                  <div
-                    data-phone-banner
-                    className={`md:hidden shrink-0 mx-3 mb-2 ${phoneHome ? "" : "mt-[var(--phone-header-h)]"} ${PHONE_BANNER_CARD}`}
-                  >
-                    {bannerStack}
-                  </div>
-                )}
-                {renderContent()}
-                {phoneDrawer && (
-                  // Dims the pushed-aside Session; a tap on it closes the drawer.
-                  <button
-                    ref={scrimRef}
-                    type="button"
-                    tabIndex={-1}
-                    aria-label="Close sessions"
-                    data-testid="sidebar-drawer-scrim"
-                    onClick={() => setSidebarOpen(false)}
-                    className={`md:hidden absolute inset-0 z-40 bg-black/15 cursor-pointer transition-[opacity,visibility] duration-[400ms] motion-reduce:transition-none ${
-                      drawerPushed ? "opacity-100" : "opacity-0 invisible"
-                    }`}
-                  />
-                )}
-              </div>
-            </div>
-
-            {titleMenu && renderSessionMenu(titleMenu)}
-            {legend && <SidebarLegend anchor={legend.anchor} onClose={closeLegend} opener={legend.opener} />}
-
-            {showSessionWizard && (
-              <SessionWizard
-                restore={wizardRestore ?? undefined}
-                onReopenFailure={reopenFailure}
-                servedProfile={servedProfileReady ? serverAbout?.profile : undefined}
-                onRetryServedProfile={refreshServerAbout}
-                onClose={() => {
-                  setShowSessionWizard(false);
-                  setWizardPrefill(undefined);
-                  clearRestore();
-                }}
-                onOpenSettingsTab={openSettingsTab}
-                onCreated={(session?: SessionResponse) => {
-                  if (session) {
-                    injectSession(session);
-                    navigate(`/session/${encodeURIComponent(session.id)}`);
-                    if (window.innerWidth < 768) setSidebarOpen(false);
+              {singlePane && activeWorkspace && activeSession && (
+                <MobileRightPanelPicker
+                  open={pickerOpen}
+                  active={rightPanelView}
+                  sessionTitle={activeSession.title}
+                  availablePanes={dockPaneIds}
+                  describePane={paneDescriptor}
+                  shellGroups={caps.canUseTerminal ? shellGroups : []}
+                  onPickShell={(shell) => {
+                    setPickerOpen(false);
+                    pickShell(shell);
+                  }}
+                  shownShell={
+                    rightPanelView === "paired" && mobileShellShown
+                      ? {
+                          ...mobileShellShown,
+                          mode: shownShellMode(mobileShellShown.sessionId, mobileShellShown.index),
+                        }
+                      : null
                   }
-                  setShowSessionWizard(false);
-                  setWizardPrefill(undefined);
-                  clearRestore();
-                }}
-                onCreatedInBackground={(session?: SessionResponse) => {
-                  if (!session) return;
-                  injectSession(session);
-                  toastBus.handler?.info(`"${session.title}" is ready`);
-                }}
-                prefill={wizardPrefill}
-                nameOnly={caps.nameOnlyWizard}
-                onEditPreset={
-                  caps.canManageSuggestions
-                    ? ({ providerId, criterion }) => {
-                        setShowSessionWizard(false);
-                        setWizardPrefill(undefined);
-                        const q = new URLSearchParams({
-                          preset_provider: providerId,
-                          preset_criterion: criterion,
-                          from: "suggestions",
-                        });
-                        navigate(`/settings/suggestions?${q}`);
-                      }
+                  onSelect={handlePickView}
+                  onClose={closePicker}
+                />
+              )}
+
+              <textarea
+                ref={setKeyboardProxyRef}
+                data-keyboard-proxy
+                data-session-input={
+                  activeSession &&
+                  !fullPageView &&
+                  (!singlePane || rightPanelView === "agent" || rightPanelView === "paired")
+                    ? ""
                     : undefined
                 }
+                aria-hidden="true"
+                tabIndex={-1}
+                // Keep the element in the visual viewport. Focusing a zero-size
+                // textarea thousands of pixels above an iOS PWA can leave WebKit's
+                // focus scroll in a broken state until the keyboard is toggled.
+                // This matches the live terminal's hidden input geometry.
+                className="fixed bottom-0 left-0 w-px h-px opacity-0 pointer-events-none"
+                style={{ caretColor: "transparent", color: "transparent" }}
+                // Typed text stays in this textarea as IME context (see
+                // bindHiddenInput), so keep the OS from rewriting it the way the
+                // live terminal's own hidden input already does.
+                autoCapitalize="off"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
               />
-            )}
-
-            {projectForm && (
-              <ProjectFormModal
-                initial={projectForm.editProject}
-                profile={projectForm.profile}
-                onClose={() => setProjectForm(null)}
-                onSaved={() => refreshProjects()}
-              />
-            )}
-
-            {scratchSettingsOpen && (
-              <ScratchOverridesModal
-                profile={serverAbout?.profile ?? ""}
-                onClose={() => setScratchSettingsOpen(false)}
-              />
-            )}
-
-            {tour.tourElement}
-
-            {showHelp && <HelpOverlay onClose={() => setShowHelp(false)} />}
-            {terminalSwitcherOpen && canOpenTerminals && (
-              <TerminalSwitcherOverlay
-                groups={shellGroups}
-                newTerminalFor={isMdUp ? newTerminalFor : undefined}
-                onPick={pickShell}
-                onNew={() => newTerminal()}
-                onClose={() => setTerminalSwitcherOpen(false)}
-              />
-            )}
-
-            {tips.isOpen && (
-              <TipsModal
-                tips={tips.tips}
-                startIndex={tips.startIndex}
-                enabled={tips.enabled}
-                onMarkSeen={tips.markSeen}
-                onSetEnabled={tips.setEnabled}
-                onClose={tips.close}
-              />
-            )}
-
-            {showAbout && <AboutModal onClose={() => setShowAbout(false)} sessionId={activeSessionId} />}
-
-            {deletingSession && deletingCleanupDefaults && (
-              <DeleteSessionDialog
-                sessionTitle={deletingSession.title}
-                branchName={deletingBranchName}
-                hasManagedWorktree={deletingSessions.some((session) => session.has_cleanable_worktree ?? false)}
-                isSandboxed={deletingSessions.some((session) => session.is_sandboxed)}
-                isScratch={deletingSessions.some((session) => session.scratch)}
-                cleanupDefaults={deletingCleanupDefaults}
-                defaultToTrash={deletingDefaultToTrash}
-                affectedSessions={deletingSessions.map((session) => ({
-                  id: session.id,
-                  title: session.title,
-                  isSandboxed: session.is_sandboxed,
-                }))}
-                worktreeSharedWith={deletingWorktreeSharedWith}
-                onConfirm={handleConfirmDelete}
-                onTrash={handleConfirmTrash}
-                onCancel={() => setDeletingSessions([])}
-              />
-            )}
-
-            {stoppingSession && (
-              <StopSessionDialog
-                sessionTitle={stoppingSession.title}
-                onConfirm={handleConfirmStop}
-                onCancel={() => setStoppingSessionId(null)}
-              />
-            )}
-
-            {switchViewTarget && switchViewSession && (
-              <SwitchViewDialog
-                sessionTitle={switchViewSession.title}
-                toStructured={switchViewTarget.toStructured}
-                keepsContext={switchViewSession.keeps_context ?? false}
-                onConfirm={handleConfirmSwitchView}
-                onCancel={() => setSwitchViewTarget(null)}
-              />
-            )}
-
-            <CommandPalette
-              open={showPalette}
-              onClose={() => {
-                setShowPalette(false);
-                setPaletteQuery("");
-              }}
-              actions={[
-                ...commandActions,
-                ...conversationActions,
-                ...pluginPageActions,
-                suggestionsAction,
-                ...settingsCommands,
-                ...pluginCommandActions,
-              ]}
-              onSearchChange={setPaletteQuery}
-              searching={conversationSearching}
-            />
-
-            {pluginLinkPicker}
-
-            {snoozeTargetId && (
-              <SnoozeModal
-                title="Snooze session"
-                onCancel={() => setSnoozeTargetId(null)}
-                onPick={(minutes) => {
-                  reportFeatureUse("snooze_toggle");
-                  const id = snoozeTargetId;
-                  setSnoozeTargetId(null);
-                  void setSessionSnooze(id, minutes).then((result) => {
-                    if (result) applySession(result);
-                    else reportError("Failed to snooze session");
-                  });
-                }}
-              />
-            )}
-
-            {singlePane && activeWorkspace && activeSession && (
-              <MobileRightPanelPicker
-                open={pickerOpen}
-                active={rightPanelView}
-                sessionTitle={activeSession.title}
-                availablePanes={dockPaneIds}
-                describePane={paneDescriptor}
-                shellGroups={caps.canUseTerminal ? shellGroups : []}
-                onPickShell={(shell) => {
-                  setPickerOpen(false);
-                  pickShell(shell);
-                }}
-                shownShell={
-                  rightPanelView === "paired" && mobileShellShown
-                    ? { ...mobileShellShown, mode: shownShellMode(mobileShellShown.sessionId, mobileShellShown.index) }
-                    : null
-                }
-                onSelect={handlePickView}
-                onClose={closePicker}
-              />
-            )}
-
-            <textarea
-              ref={setKeyboardProxyRef}
-              data-keyboard-proxy
-              data-session-input={
-                activeSession &&
-                !fullPageView &&
-                (!singlePane || rightPanelView === "agent" || rightPanelView === "paired")
-                  ? ""
-                  : undefined
-              }
-              aria-hidden="true"
-              tabIndex={-1}
-              // Keep the element in the visual viewport. Focusing a zero-size
-              // textarea thousands of pixels above an iOS PWA can leave WebKit's
-              // focus scroll in a broken state until the keyboard is toggled.
-              // This matches the live terminal's hidden input geometry.
-              className="fixed bottom-0 left-0 w-px h-px opacity-0 pointer-events-none"
-              style={{ caretColor: "transparent", color: "transparent" }}
-              // Typed text stays in this textarea as IME context (see
-              // bindHiddenInput), so keep the OS from rewriting it the way the
-              // live terminal's own hidden input already does.
-              autoCapitalize="off"
-              autoCorrect="off"
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </div>
+            </div>
+          </SandboxImageProvider>
         </SessionActionProvider>
       </DiffScopeContext.Provider>
     </AcpPrefsProvider>

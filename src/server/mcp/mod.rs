@@ -27,12 +27,13 @@ use serde::{Deserialize, Serialize};
 use super::api::sessions::{
     list_sessions_envelope, session_response_from_instance, SessionFilter, SessionsView,
 };
-use super::auth::AuthenticatedCallerSession;
+use super::auth::{AuthenticatedCallerSession, ScopedMcpCaller};
 use super::state::AppState;
 use crate::daemon::SessionResponse;
 use crate::session::SessionScope;
 
 mod control;
+mod scope;
 mod wait;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
@@ -83,6 +84,7 @@ impl McpServer {
     async fn list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<SessionsView>, rmcp::ErrorData> {
         let filter = SessionFilter {
             scope: Some(match params.state {
@@ -92,9 +94,10 @@ impl McpServer {
             group: params.group,
             children_of: params.children_of,
         };
+        let confined = scoped_caller_id(&context).is_some();
         list_sessions_envelope(&self.state, filter)
             .await
-            .map(Json)
+            .map(|view| Json(if confined { view.confined() } else { view }))
             .map_err(|_| rmcp::ErrorData::internal_error("Session snapshot unavailable", None))
     }
 
@@ -132,7 +135,25 @@ impl ServerHandler for McpServer {
         if self.caller_parent(&context).await.is_none() {
             tools.retain(|tool| tool.name != "send_to_parent");
         }
+        if scoped_caller_id(&context).is_some() {
+            tools.retain(|tool| scope::tool_listed_to_scoped(&tool.name));
+        }
         Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    /// A caller holding only its scoped credential is confined to its own session tree first.
+    async fn call_tool(
+        &self,
+        mut request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if let Some(caller) = scoped_caller_id(&context) {
+            if let Some(refusal) = self.scope_refusal(&caller, &mut request).await {
+                return Ok(refusal.into());
+            }
+        }
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
     }
 
     /// Per-request metadata is required, so no version that negotiates through `initialize` can
@@ -148,6 +169,17 @@ fn caller_session_id(context: &RequestContext<RoleServer>) -> Option<String> {
         .extensions
         .get::<axum::http::request::Parts>()
         .and_then(|parts| parts.extensions.get::<AuthenticatedCallerSession>())
+        .map(|AuthenticatedCallerSession(id)| id.clone())
+}
+
+/// The session that made this request with its scoped credential, which confines it to its own
+/// session tree. `None` for every other caller.
+fn scoped_caller_id(context: &RequestContext<RoleServer>) -> Option<String> {
+    let parts = context.extensions.get::<axum::http::request::Parts>()?;
+    parts.extensions.get::<ScopedMcpCaller>()?;
+    parts
+        .extensions
+        .get::<AuthenticatedCallerSession>()
         .map(|AuthenticatedCallerSession(id)| id.clone())
 }
 

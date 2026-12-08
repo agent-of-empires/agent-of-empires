@@ -18,7 +18,7 @@ With no provider installed, the web homepage and the empty `/suggestions` view o
 
 Providers are off until you turn one on, in the setup sheet, in Settings › Suggestions › Sources, or through the API (`PATCH /api/suggestions/prefs` with `provider_enabled`). The sheet turns on each source it installs, and no other. To skip the sheet, install a provider with `aoe plugin install` ([Plugins](../plugins.md)), then turn it on. While every installed provider is off, the homepage section and `/suggestions` say so and offer **Turn it on** (**Turn them on** for several); a read-only dashboard says it can't turn them on.
 
-Suggestions stay off until you set them up. A **New: suggested sessions** tip shows once in the TUI and the dashboard, saying how to turn them on, while every installed provider is off, or while none is installed and a featured plugin offers them. The dashboard walkthrough also has a step on the homepage's Suggested section, skipped when the section is not on the page. The TUI intro's last page lists `S`.
+Suggestions stay off until you set them up. A **New: suggested sessions** tip shows once in the TUI and the dashboard, saying how to turn them on, while every installed provider is off, or while none is installed and a featured plugin offers them. The dashboard walkthrough also has a step on the homepage's Suggested section, skipped when the section is not on the page.
 
 ## Web dashboard
 
@@ -53,15 +53,19 @@ Tick the checkbox on each row (or **Select all shown**), then **Start N** in the
 
 ### Auto start
 
-Off by default. In **Settings › Suggestions**, a plugin kind's preset has an **Auto start** switch (the Agent kind has none: sessions can push more suggestions, so no cap would hold). Turning it on asks first: auto start launches an agent on text written by others (issue and PR content) with no human check, and says so again when the preset has Yolo on, since such a kind is never auto started. Pick a per-refresh cap from 1 to 10 (default 3).
+Off by default. In **Settings › Suggestions**, a plugin kind's preset has an **Auto start** switch (the Agent kind has none: sessions can push more suggestions, so no cap would hold), and its kind row says `Auto start · up to N per refresh` while it is on. Turning it on asks first: auto start launches an agent on text written by others (issue and PR content) with no human check, and says so again when the preset has Yolo on, since such a kind is never auto started. Pick a per-refresh cap from 1 to 10 (default 3).
 
-After each provider publish, AoE starts up to the cap of that kind's items that:
+The switch is per kind, not per repo: turning it on covers every source key that kind publishes, so every repo for the GitHub plugin, every mapped Linear team or project, and the Reminders plugin's Start project. Which item starts is still decided per suggestion by the second rule below.
+
+AoE sweeps the kind as soon as you turn the switch on and again after each provider publish, and starts up to the cap of that kind's items that:
 
 - are not stale or dismissed and have no Session linked yet,
-- have exactly one linked Project, need no hooks or MCP review, and use a preset with Yolo off,
+- resolve to exactly one Start project (a linked repo, a mapped Linear team or project, the Reminders plugin's Start project), need no hooks or MCP review, and use a preset with Yolo off,
 - were never auto started before (each item is tried once, even if the start fails).
 
-Nothing runs when you turn the switch on, only after the next publish, and only for a provider that is switched on, and only when the daemon accepts changes (not on a read-only dashboard or in CityHall mode). Items left alone show a "Not auto started: <reason>" note while the switch is on. A failed start keeps "Auto start failed: <reason>. Start it by hand." on the row and is not retried.
+Turning the switch on spends the current refresh's cap: a kind that has already started its cap since the last publish starts nothing more until the next one. Changing the cap of a kind that is already on does not sweep.
+
+Nothing starts for a provider that is switched off, and nothing starts when the daemon does not accept changes (not on a read-only dashboard or in CityHall mode). Items left alone show a "Not auto started: <reason>" note while the switch is on; turning it off clears it. A failed start keeps "Auto start failed: <reason>. Start it by hand." on the row until you turn the switch off, and is not retried.
 
 ### After starting
 
@@ -71,7 +75,7 @@ If a start fails, the row shows "Couldn't start: <reason>" and what to do, such 
 
 ### Dismiss and restore
 
-**Dismiss** (✕) hides an item. A bar offers **Undo** for 10 seconds; on the homepage it also offers "Stop suggesting <kind>", which turns that kind off. Dismissed items stay under the **Dismissed** chip, where ↶ **Restore** brings them back. A dismissal is remembered by provider and item, so it survives the plugin publishing the same item again.
+**Dismiss** (✕) hides the item until its trigger changes: the plugin publishing it again unchanged keeps it hidden, while a new trigger, such as a new comment or a changed reason, brings it back. A bar offers **Undo** for 10 seconds, **Dismiss forever**, which hides the item through later triggers too, and on the homepage "Stop suggesting <kind>", which turns that kind off. Dismissed items stay under the **Dismissed** chip, where ↶ **Restore** brings them back and **Forever** makes the dismissal permanent.
 
 ### Stale and hidden items
 
@@ -133,7 +137,8 @@ Strict mode moves the letters by Home's rule: a bare letter takes Shift, and a S
 | `N` | `Ctrl+N` | Another session for the item that does not take its link, so a started item can have more than one |
 | Space | Space | Mark or unmark the item. Enter then starts every marked item one after another; a failure does not stop the rest, and one needing a hooks review stays on its row |
 | `a` | `A` | Turn auto start on or off for the item's kind. Turning it on asks first |
-| `z` | `Z` | Dismiss or restore |
+| `z` | `Z` | Dismiss until its trigger changes, or restore |
+| `X` | `Ctrl+F` | Dismiss forever, through later triggers. Press it, then Enter to confirm |
 | `d` | `D` | Show or hide dismissed items |
 | `t` | `T` | Turn on pre-trust, on a Session blocked on folder trust |
 | `h` | `H` | Show or hide the Suggested row on Home (the **Show in the sidebar** setting). The pane stays open until Esc |
@@ -162,3 +167,4 @@ In [CityHall mode](web-dashboard.md#cityhall-client-mode) the suggestion routes 
 - **Setup checks failing.** In the setup sheet, follow each failed check's fix text, then **Check again**.
 - **A kind of suggestion is missing.** Its switch under Settings › Suggestions › Kinds, or the whole source, may be off.
 - **Start is greyed out.** Read-only or offline, see above.
+- **Auto start starts nothing.** It needs its Start project linked (a repo, a mapped Linear team or project, the Reminders plugin's Start project), no hooks or MCP review on it, a preset without Yolo, and a provider that is switched on; while the switch is on, the row says which one is missing. Nothing starts before a suggestion is published, so press Refresh.

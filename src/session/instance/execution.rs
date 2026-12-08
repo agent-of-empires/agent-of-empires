@@ -243,8 +243,11 @@ fn ensure_claude_store_root(
 /// resume nor a `/tmp` wipe, so without this a session can stay `Preallocated`
 /// for good and be refused as a fork parent despite holding a complete
 /// transcript. Existence uses the same probe as the `--resume` arm.
+///
+/// `container_cwd` is the cwd a sandboxed agent sees, under which it names its project.
 pub(super) fn transcript_confirms_reserved_claude_conversation(
     binding: &ConversationBinding,
+    container_cwd: Option<&str>,
 ) -> bool {
     if binding.provenance != ConversationProvenance::Preallocated {
         return false;
@@ -258,12 +261,19 @@ pub(super) fn transcript_confirms_reserved_claude_conversation(
     let Some(store) = single_store(&execution.stores) else {
         return false;
     };
-    !crate::session::capture::claude_host_transcript_confirmed_absent(
-        &execution.cwd.to_string_lossy(),
-        &binding.session_id,
-        &[],
-        Some(store),
-    )
+    // Confirmation needs the transcript seen: a lookup that can't tell confirms nothing.
+    let seen = match container_cwd {
+        Some(cwd) => {
+            crate::session::capture::claude_transcript_lookup_in(store, cwd, &binding.session_id)
+        }
+        None => crate::session::capture::claude_host_transcript_lookup(
+            &execution.cwd.to_string_lossy(),
+            &binding.session_id,
+            &[],
+            Some(store),
+        ),
+    };
+    seen == Some(true)
 }
 
 /// Confirms, from inside a live pane's sidecar poller, the reserved Claude id
@@ -278,6 +288,7 @@ pub(super) fn transcript_confirms_reserved_claude_conversation(
 pub(super) struct ReservedClaudeConfirmation {
     binding: ConversationBinding,
     active: ActiveExecution,
+    container_cwd: Option<String>,
     superseded: std::cell::Cell<bool>,
     confirmed: std::cell::OnceCell<crate::session::poller::SessionIdObservation>,
 }
@@ -295,6 +306,12 @@ impl ReservedClaudeConfirmation {
         })?;
         Some(Self {
             binding: binding.clone(),
+            container_cwd: active.container.is_some().then(|| {
+                active
+                    .container_cwd
+                    .clone()
+                    .unwrap_or_else(|| instance.container_workdir())
+            }),
             active: active.clone(),
             superseded: std::cell::Cell::new(false),
             confirmed: std::cell::OnceCell::new(),
@@ -329,7 +346,10 @@ impl ReservedClaudeConfirmation {
         if let Some(confirmed) = self.confirmed.get() {
             return Some(confirmed.clone());
         }
-        if !transcript_confirms_reserved_claude_conversation(&self.binding) {
+        if !transcript_confirms_reserved_claude_conversation(
+            &self.binding,
+            self.container_cwd.as_deref(),
+        ) {
             return None;
         }
         let execution = self.binding.execution.clone()?;
@@ -374,6 +394,10 @@ pub(crate) struct ActiveExecution {
     pub(crate) binding: ExecutionBinding,
     pub(crate) capture: Option<CaptureContext>,
     pub(crate) container: Option<crate::containers::ContainerExecutionSnapshot>,
+    /// The canonical cwd a sandboxed launch ran in, inside its container. Rows recorded
+    /// before it was kept have none and fall back to the configured workdir.
+    #[serde(default)]
+    pub(crate) container_cwd: Option<String>,
 }
 
 /// A sandboxed launch that resolved no native execution: the launch id its exec exported as
@@ -466,6 +490,9 @@ impl NativeAgent {
                 .and_then(|capture| match capture.backend {
                     aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
                         Some(crate::agents::SessionCaptureBackend::Omp)
+                    }
+                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                        Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
                     }
                     _ => None,
                 }),
@@ -1428,24 +1455,38 @@ impl NativeLaunchInputs {
 
     fn hook_capture_context(&self, instance_id: &str) -> Result<Option<CaptureContext>> {
         let leaf = crate::hooks::session_id_leaf(Some(&self.launch_id))?;
-        let directory = if self.container.is_some() {
-            PathBuf::from(crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER).join(instance_id)
+        // A container reaches this directory through the launch's bind mount,
+        // whose target is the container-side base; the host base is a different
+        // path the mount does not create.
+        let base = if self.container.is_some() {
+            PathBuf::from(crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER)
         } else {
-            crate::hooks::hook_base_path().join(instance_id)
+            crate::hooks::hook_base_path()
         };
-        let path = self.canonical_path(&directory.join(leaf.as_ref()))?;
+        let path = self.canonical_path(&base.join(instance_id).join(leaf.as_ref()))?;
         let location = self.physical_location(&path);
         Ok((location.filesystem == "host").then_some(CaptureContext::Hooks(location.path)))
     }
 }
 
+/// A launch with an id reads `session_id.<id>`, the leaf its writer names: the execution's, else
+/// the id a sandboxed launch without one exported as its marker. With no execution, the plain leaf
+/// answers when that leaf yields no usable id (missing, invalid or stale); a launch clears the
+/// plain leaf before it starts, so an older hook wrote it.
 pub(super) fn hook_session_observation(
     instance_id: &str,
     active_execution: Option<&ActiveExecution>,
+    sandbox_launch: Option<&SandboxLaunch>,
     max_age: Option<std::time::Duration>,
 ) -> Option<crate::session::poller::SessionIdObservation> {
     let Some(active) = active_execution else {
-        return crate::hooks::read_hook_session_id_within(instance_id, "session_id", max_age)
+        let launch_leaf = sandbox_launch
+            .and_then(|launch| crate::hooks::session_id_leaf(Some(&launch.launch_id)).ok());
+        return launch_leaf
+            .and_then(|leaf| crate::hooks::read_hook_session_id_within(instance_id, &leaf, max_age))
+            .or_else(|| {
+                crate::hooks::read_hook_session_id_within(instance_id, "session_id", max_age)
+            })
             .map(|sid| crate::session::poller::SessionIdObservation::instance_sidecar(sid, None));
     };
     let CaptureContext::Hooks(source) = active.capture.as_ref()? else {
@@ -1955,6 +1996,25 @@ impl Instance {
         Ok(actual)
     }
 
+    /// Whether the target conversation records the bundled identity's own route.
+    ///
+    /// A declaration that appears later must not reinterpret that launch: the
+    /// store and configuration it recorded are the route recovery validates, so
+    /// an explicit use or fork would otherwise fail the binding check and a
+    /// default restart would lose the recorded store. A store-backed declaration
+    /// resolves that same route itself, so it still answers the launch.
+    fn retains_bundled_execution(
+        &self,
+        target: Option<(&str, Option<&ConversationBinding>, bool)>,
+    ) -> bool {
+        crate::plugin::bundled_agents::definition(&self.tool).is_some()
+            && target
+                .and_then(|(_, binding, _)| binding)
+                .filter(|binding| binding.is_known())
+                .and_then(|binding| binding.execution.as_ref())
+                .is_some_and(|execution| !execution.stores.is_empty())
+    }
+
     pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
         let extra = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
@@ -2011,16 +2071,24 @@ impl Instance {
                     || agent.contribution().command.as_deref() == Some(self.command.as_str())
             }) {
                 let identity = NativeAgent::Declared(declared.clone());
-                return declared
-                    .with_definition(|agent| {
-                        anyhow::ensure!(
-                            !Self::contains_active_shell_syntax(&self.get_tool_command())
-                                && self.launch_invokes_resolved_agent_directly(agent),
-                            "managed conversation requires the declared direct executable"
-                        );
-                        self.resolve_native_execution_for(target, &config, agent, identity)
-                    })
-                    .context("invalid agent declaration")?;
+                let resolved = declared.with_definition(|agent| {
+                    anyhow::ensure!(
+                        !Self::contains_active_shell_syntax(&self.get_tool_command())
+                            && self.launch_invokes_resolved_agent_directly(agent),
+                        "managed conversation requires the declared direct executable"
+                    );
+                    self.resolve_native_execution_for(target, &config, agent, identity)
+                });
+                // A declaration that records no store cannot answer a binding the
+                // bundled identity launched, so that launch keeps the recorded
+                // route; a store-backed declaration resolves it itself.
+                let records_a_store = matches!(
+                    &resolved,
+                    Some(Ok(execution)) if !execution.binding.stores.is_empty()
+                );
+                if records_a_store || !self.retains_bundled_execution(target) {
+                    return resolved.context("invalid agent declaration")?;
+                }
             }
         }
         let agent =
@@ -2100,11 +2168,18 @@ impl Instance {
         let mut pi_transcript_path = None;
         let mut namespace_arguments = Vec::new();
         let mut store_override = None;
-        let omp_backend = agent
+        let capture_backend = agent
             .session_support
             .and_then(|support| support.capture)
-            .is_some_and(|capture| capture.backend == crate::agents::SessionCaptureBackend::Omp);
-        let mut roots = if omp_backend {
+            .map(|capture| capture.backend);
+        let omp_backend = capture_backend == Some(crate::agents::SessionCaptureBackend::Omp);
+        // A declared sidecar has no conversation store of its own: the provider's
+        // extension publishes identity through the hook directory. It therefore
+        // skips the per-agent namespace dispatch, which has no entry for a
+        // plugin-provided tool.
+        let sidecar_backend =
+            capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
+        let mut roots = if omp_backend || sidecar_backend {
             Vec::new()
         } else {
             match agent.name {
@@ -2611,6 +2686,9 @@ impl Instance {
             inputs.cwd.clone()
         };
         let cwd = inputs.physical_location(&cwd);
+        // With no store, the binding still needs a filesystem domain, and the
+        // working directory the pane runs in is the one the sidecar describes.
+        let filesystem = filesystem.or_else(|| sidecar_backend.then(|| cwd.filesystem.clone()));
         let capture = if agent
             .session_support
             .as_ref()
@@ -2818,35 +2896,40 @@ impl Instance {
         })
     }
 
-    /// Whether two executions describe one context.
-    ///
     /// Host paths compare by local filesystem identity. Paths in every other
     /// filesystem domain compare as pure lexical paths.
+    pub(super) fn paths_match(
+        left: &std::path::Path,
+        right: &std::path::Path,
+        filesystem: &str,
+    ) -> bool {
+        if left == right {
+            return true;
+        }
+        let identity = |path: &std::path::Path| {
+            if filesystem == "host" {
+                crate::session::capture::canonicalize_allowing_missing_leaf(path)
+                    .unwrap_or_else(|| crate::git::template::lexical_normalize(path))
+            } else {
+                crate::git::template::lexical_normalize(path)
+            }
+        };
+        identity(left) == identity(right)
+    }
+
+    /// Whether two executions describe one context.
     pub(super) fn execution_identity_matches(
         left: &ExecutionBinding,
         right: &ExecutionBinding,
     ) -> bool {
-        fn paths_match(left: &std::path::Path, right: &std::path::Path, filesystem: &str) -> bool {
-            if left == right {
-                return true;
-            }
-            let identity = |path: &std::path::Path| {
-                if filesystem == "host" {
-                    crate::session::capture::canonicalize_allowing_missing_leaf(path)
-                        .unwrap_or_else(|| crate::git::template::lexical_normalize(path))
-                } else {
-                    crate::git::template::lexical_normalize(path)
-                }
-            };
-            identity(left) == identity(right)
-        }
-        fn locations_match(left: &[ExecutionLocation], right: &[ExecutionLocation]) -> bool {
+        let paths_match = Self::paths_match;
+        let locations_match = |left: &[ExecutionLocation], right: &[ExecutionLocation]| {
             left.len() == right.len()
                 && left.iter().zip(right).all(|(left, right)| {
                     left.filesystem == right.filesystem
                         && paths_match(&left.path, &right.path, &left.filesystem)
                 })
-        }
+        };
         left.agent == right.agent
             && left.filesystem == right.filesystem
             && left.cwd_filesystem == right.cwd_filesystem
@@ -2878,12 +2961,31 @@ impl Instance {
             .context("conversation provenance is unknown; use aoe session set-session-id with an explicitly configured execution identity and store before resuming or forking")?;
         anyhow::ensure!(binding.is_known() || binding.is_unattributed() || (!explicit && binding.provenance == ConversationProvenance::Preallocated),
             "conversation has not been observed or explicitly asserted; a preallocated ID is not a forkable conversation");
+        // A fork pins the launch to the parent's own transcript directory, so that
+        // one store is derived from the binding rather than compared to it. Every
+        // other identity check, configuration included, still applies.
+        let forking_into_the_parent_store = matches!(
+            &self.resume_intent,
+            ResumeIntent::Fork { from } if from == sid
+        ) && binding
+            .transcript_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .is_some_and(|directory| {
+                execution.stores.len() == 1
+                    && Self::paths_match(&execution.stores[0], directory, &execution.filesystem)
+                    && binding
+                        .execution
+                        .as_ref()
+                        .is_some_and(|bound| Self::execution_matches_destination(bound, execution))
+            });
         // Default may adopt a known ID after a context move when agent and filesystem agree.
         anyhow::ensure!(
-            binding
-                .execution
-                .as_ref()
-                .is_some_and(|bound| Self::execution_identity_matches(bound, execution))
+            forking_into_the_parent_store
+                || binding
+                    .execution
+                    .as_ref()
+                    .is_some_and(|bound| Self::execution_identity_matches(bound, execution))
                 || !binding.is_known()
                 || (matches!(self.resume_intent, ResumeIntent::Default)
                     && binding.is_known()
@@ -2940,22 +3042,27 @@ enum ManagedArgumentPolicy {
 
 fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
     use crate::agents::SessionCaptureBackend::{
-        Claude, Codex, Gemini, Hermes, HookSidecar, Kimi, Omp, OpenCode, Pi, PrimeAgent,
+        Claude, Codex, ExtensionSidecar, Gemini, Hermes, HookSidecar, Kimi, Omp, OpenCode, Pi,
+        PrimeAgent,
     };
     let backend = agent
         .session_support
         .and_then(|support| support.capture)
         .map(|capture| capture.backend);
-    if let Some(backend) = backend {
-        return match backend {
-            Omp => ManagedArgumentPolicy::Omp,
-            Pi => ManagedArgumentPolicy::Pi,
-            PrimeAgent => ManagedArgumentPolicy::Prime,
-            Codex => ManagedArgumentPolicy::Codex,
-            OpenCode => ManagedArgumentPolicy::OpenCode,
-            Claude => ManagedArgumentPolicy::Claude,
-            Gemini | HookSidecar | Hermes | Kimi => ManagedArgumentPolicy::Generic,
-        };
+    let backend_policy = match backend {
+        Some(Omp) => Some(ManagedArgumentPolicy::Omp),
+        Some(Pi) => Some(ManagedArgumentPolicy::Pi),
+        Some(PrimeAgent) => Some(ManagedArgumentPolicy::Prime),
+        Some(Codex) => Some(ManagedArgumentPolicy::Codex),
+        Some(OpenCode) => Some(ManagedArgumentPolicy::OpenCode),
+        Some(Claude) => Some(ManagedArgumentPolicy::Claude),
+        Some(Gemini | HookSidecar | Hermes | Kimi) => Some(ManagedArgumentPolicy::Generic),
+        // A plugin-declared agent has no core argv table; the tool-name fallback
+        // below still recognizes a tool core knows.
+        Some(ExtensionSidecar) | None => None,
+    };
+    if let Some(policy) = backend_policy {
+        return policy;
     }
     match agent.name {
         "omp" => ManagedArgumentPolicy::Omp,
@@ -2984,15 +3091,21 @@ fn resume_contract(
                 .map(|capture| capture.backend),
         )
     };
-    if let Some(agent) = crate::agents::native_definition(&execution.agent) {
-        return contract(agent);
+    let builtin = crate::agents::native_definition(&execution.agent);
+    // A declaration that speaks for this pane's tool is what launched it, so it
+    // names the backend even where a retained built-in identity still answers: a
+    // declared sidecar has no store for the built-in reader to consult. A binding
+    // that has stores launched under the built-in reader, and a store-bearing
+    // declaration answers it only by resolving that same route, so the reader and
+    // its backend stay.
+    if execution.agent == own_tool {
+        if let Some(declared) =
+            declared.filter(|_| builtin.is_none() || execution.stores.is_empty())
+        {
+            return declared.with_definition(contract).unwrap_or((false, None));
+        }
     }
-    if execution.agent != own_tool {
-        return (false, None);
-    }
-    declared
-        .and_then(|declared| declared.with_definition(contract))
-        .unwrap_or((false, None))
+    builtin.map_or((false, None), contract)
 }
 
 pub(super) fn validate_managed_arguments(
@@ -3329,6 +3442,21 @@ pub(crate) struct ConversationState {
 }
 
 impl ConversationState {
+    /// A fork that has not recorded a child yet, so the intent must survive
+    /// until the child is captured. Only minting forks reach this state: the
+    /// launch asserts that any other fork is seeded.
+    pub(crate) fn awaits_fork_child(&self) -> bool {
+        matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
+    }
+
+    /// Whether a launch spends this intent, so the durable state falls back to
+    /// `Default`.
+    pub(crate) fn promotes_on_launch(&self, has_publisher: bool) -> bool {
+        matches!(self.intent, ResumeIntent::Cleared)
+            || (matches!(self.intent, ResumeIntent::Fork { .. }) && !self.awaits_fork_child())
+            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
+    }
+
     pub(crate) fn matches(&self, instance: &Instance) -> bool {
         self.tool == instance.tool
             && self.session_id == instance.agent_session_id
@@ -3406,6 +3534,37 @@ impl Instance {
                 .then(|| self.pi_session_path.clone())
                 .flatten()
         })
+    }
+
+    /// Whether this launch can adopt a captured conversation at all, so the
+    /// capture is worth probing for.
+    pub(super) fn can_recover_launch_child(&self) -> bool {
+        self.resume_intent.is_default() || self.conversation_state().awaits_fork_child()
+    }
+
+    /// Whether an unattended capture may adopt `sid` as this launch's
+    /// conversation: always under `Default`, and under a pending fork only for
+    /// its child, never the parent.
+    pub(super) fn recovers_launch_child(&self, sid: Option<&str>) -> bool {
+        match &self.resume_intent {
+            ResumeIntent::Default => true,
+            ResumeIntent::Fork { .. } => sid.is_some_and(|sid| {
+                super::sid_persist::fork_capture_gate(
+                    &self.resume_intent,
+                    &self.conversation_state(),
+                    sid,
+                ) == Some(true)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Spend a pending fork once its child is adopted in memory.
+    pub(super) fn settle_recovered_fork(&mut self) {
+        if matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
+            self.resume_intent = ResumeIntent::Default;
+            self.resume_binding = None;
+        }
     }
 
     pub(crate) fn apply_conversation_observation(
@@ -4196,6 +4355,44 @@ mod tests {
         assert!(!instance.launch_invokes_resolved_agent_directly(agent));
     }
 
+    /// An extension-sidecar declaration for `tool`, as `plugin-omp` will publish.
+    /// A bundled fallback is only replaced from the reserved namespace.
+    fn declared_sidecar_fixture(tool: &str) -> crate::plugin::agent_integration::DeclaredAgent {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
+            r#"
+id = "aoe.sidecar"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#
+        ))
+        .unwrap();
+        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+            crate::plugin::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            },
+        ]));
+        crate::plugin::agent_integration::declared_agent(registry, tool, std::iter::empty())
+            .unwrap()
+    }
+
     /// An OMP-backed declaration whose tool label matches no built-in agent.
     fn declared_omp_fixture() -> crate::plugin::agent_integration::DeclaredAgent {
         let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
@@ -4239,28 +4436,59 @@ sandbox = "unsupported"
 
     #[test]
     fn declared_binding_answers_to_its_own_declaration() {
-        let binding = |agent: &str| ExecutionBinding {
+        let binding = |agent: &str, stores: &[&str]| ExecutionBinding {
             agent: agent.into(),
-            stores: vec![std::path::PathBuf::from("/tmp/store")],
+            stores: stores.iter().map(std::path::PathBuf::from).collect(),
             configuration: Vec::new(),
             cwd: std::path::PathBuf::from("/tmp"),
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
             exported_default_store: None,
         };
+        let store = &["/tmp/store"];
         let omp = Some(crate::agents::SessionCaptureBackend::Omp);
         let declared = declared_omp_fixture();
         assert_eq!(
-            resume_contract(&binding("example-helper"), "example-helper", Some(declared)),
+            resume_contract(
+                &binding("example-helper", store),
+                "example-helper",
+                Some(declared)
+            ),
             (true, omp)
         );
         // The bundled identity answers even while a declaration hides it from
         // listings, so recovery does not depend on which plugin provides OMP.
-        assert_eq!(resume_contract(&binding("omp"), "omp", None), (true, omp));
+        assert_eq!(
+            resume_contract(&binding("omp", store), "omp", None),
+            (true, omp)
+        );
+        // A sidecar launch records no store, so it answers with the
+        // declaration's backend: there is nothing for the built-in reader.
+        assert_eq!(
+            resume_contract(
+                &binding("omp", &[]),
+                "omp",
+                Some(declared_sidecar_fixture("omp"))
+            ),
+            (
+                true,
+                Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+            )
+        );
+        // A store-bearing binding launched under the built-in reader keeps it
+        // when the declaration appears later.
+        assert_eq!(
+            resume_contract(
+                &binding("omp", store),
+                "omp",
+                Some(declared_sidecar_fixture("omp"))
+            ),
+            (true, omp)
+        );
         // Another tool's binding never inherits this pane's declaration.
         assert_eq!(
             resume_contract(
-                &binding("other-helper"),
+                &binding("other-helper", store),
                 "example-helper",
                 Some(declared_omp_fixture())
             ),
@@ -4268,7 +4496,7 @@ sandbox = "unsupported"
         );
         assert_eq!(
             resume_contract(
-                &binding("claude"),
+                &binding("claude", store),
                 "example-helper",
                 Some(declared_omp_fixture())
             ),
@@ -4316,6 +4544,423 @@ sandbox = "unsupported"
             .unwrap();
     }
 
+    /// Installs a sidecar-backed declaration for `tool`. A bundled fallback such
+    /// as `omp` is only replaced by a reserved-namespace id.
+    fn install_declared_sidecar_plugin(id: &str, tool: &str) {
+        install_declared_manifest(
+            id,
+            &format!(
+                r#"
+id = "{id}"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#
+            ),
+        );
+    }
+
+    /// Installs a declaration for `tool` that keeps OMP's store-backed capture
+    /// and its own resume flag.
+    fn install_declared_omp_capture_plugin(id: &str, tool: &str) {
+        install_declared_manifest(
+            id,
+            &format!(
+                r#"
+id = "{id}"
+name = "Omp capture"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#
+            ),
+        );
+    }
+
+    fn install_declared_manifest(id: &str, manifest: &str) {
+        let dir = crate::plugin::plugins_dir().unwrap().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
+            .unwrap()
+            .is_reserved_namespace();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                id.into(),
+                crate::session::PluginConfig {
+                    dev: reserved,
+                    source: reserved.then(|| "local".to_owned()),
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: Vec::new(),
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_generic_declared_sidecar_binds_hook_capture_without_a_store() {
+        let temp = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "example-helper",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_sidecar_plugin("acme.sidecar", "example-helper");
+
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("declared-sidecar", project.to_str().unwrap());
+        instance.tool = "example-helper".into();
+        instance.command = "example-helper".into();
+
+        // The host has no namespace for a plugin tool, so resolution must not
+        // reach the per-agent store dispatch that refuses one.
+        let execution = instance
+            .resolve_native_execution(None)
+            .expect("a generic sidecar declaration resolves without a store");
+        assert!(execution.binding.stores.is_empty());
+        assert_eq!(execution.binding.filesystem, "host");
+        let Some(CaptureContext::Hooks(source)) = execution.capture else {
+            panic!("the sidecar declaration must own hook capture");
+        };
+        assert_eq!(
+            source.file_name().and_then(|name| name.to_str()),
+            Some(format!("session_id.{}", execution.inputs.launch_id).as_str())
+        );
+        // Recovery reads the same backend, so an id binds without the transcript
+        // a built-in OMP reader would demand.
+        let bound = instance
+            .asserted_resume_binding("2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11", None)
+            .expect("a declared sidecar binds an id without a store");
+        assert_eq!(bound.session_id, "2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11");
+    }
+
+    /// Recovery resolves the declaration when no launch is recorded, so an OMP
+    /// sidecar binds an id without the transcript it has no store for.
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_omp_sidecar_binds_without_an_active_execution() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_sidecar_plugin("aoe.sidecar", "omp");
+
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("omp-sidecar-recovery", project.to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+        assert!(instance.active_execution.is_none());
+
+        let bound = instance
+            .asserted_resume_binding("2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11", None)
+            .expect("a declared OMP sidecar binds an id without a store");
+        assert_eq!(bound.session_id, "2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11");
+        assert!(bound
+            .execution
+            .is_some_and(|execution| execution.stores.is_empty()));
+    }
+
+    /// A declaration for `omp` hides the bundled definition from listings, so
+    /// the launch resolves through the declaration and publishes through the hook
+    /// sidecar. Capture must follow that launch, not the tool name's built-in
+    /// reader, or an OMP session with the plugin installed stops capturing.
+    #[test]
+    #[serial_test::serial]
+    fn an_omp_sidecar_launch_captures_through_its_declaration() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_sidecar_plugin("aoe.sidecar", "omp");
+
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("omp-sidecar-launch", project.to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+
+        let execution = instance
+            .resolve_native_execution(None)
+            .expect("a declared OMP sidecar resolves");
+        assert_eq!(execution.binding.agent, "omp");
+        assert!(execution.binding.stores.is_empty());
+        assert!(
+            matches!(execution.capture, Some(CaptureContext::Hooks(_))),
+            "the declaration publishes through the hook sidecar"
+        );
+        instance.active_execution = Some(ActiveExecution {
+            launch_id: execution.inputs.launch_id.clone(),
+            binding: execution.binding.clone(),
+            capture: execution.capture.clone(),
+            container: None,
+            container_cwd: None,
+        });
+        assert_eq!(
+            instance
+                .source_session_support()
+                .map(|(capture, context)| (capture.backend, context)),
+            Some((
+                crate::agents::SessionCaptureBackend::ExtensionSidecar,
+                crate::agents::SessionCaptureContext::PaneScoped
+            ))
+        );
+        assert!(instance.capture_reads_hook_sidecar());
+
+        // A launch the same tool ran under its built-in reader keeps that reader.
+        instance.active_execution.as_mut().unwrap().capture = None;
+        assert_eq!(
+            instance
+                .source_session_support()
+                .map(|(capture, _)| capture.backend),
+            Some(crate::agents::SessionCaptureBackend::Omp)
+        );
+    }
+
+    /// A launch the bundled fallback recorded keeps its store and configuration
+    /// when an extension-sidecar declaration appears later. A takeover must not
+    /// reinterpret the earlier launch, or an explicit use or fork fails the
+    /// binding check and a default restart loses the recorded store.
+    #[test]
+    #[serial_test::serial]
+    fn an_omp_takeover_keeps_the_route_of_a_retained_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("omp-takeover", project.to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+
+        // The pre-takeover launch, resolved while the bundled fallback lists OMP.
+        let recorded = instance
+            .resolve_native_execution(None)
+            .expect("the bundled fallback resolves")
+            .binding;
+        assert!(
+            !recorded.stores.is_empty(),
+            "the bundled route records a store"
+        );
+        let sid = "33333333-4444-4555-8666-777777777777";
+        let transcript = recorded.stores[0].join(format!("2026-08-05T00-00-00-000Z_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": sid,
+                    "cwd": project.to_str().unwrap(),
+                })
+            ),
+        )
+        .unwrap();
+
+        install_declared_sidecar_plugin("aoe.sidecar", "omp");
+        assert!(crate::agents::get_agent("omp").is_none());
+
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(recorded.clone()),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(transcript),
+        });
+
+        // A default restart keeps the recorded store and still validates.
+        let resumed = instance
+            .resolve_native_execution(instance.conversation_target())
+            .expect("a retained binding resolves through its own route");
+        assert_eq!(resumed.binding.stores, recorded.stores);
+        assert_eq!(resumed.target_session_id.as_deref(), Some(sid));
+        instance
+            .validate_conversation_target(&resumed.binding, Some(sid))
+            .expect("the retained binding still names this launch");
+
+        // So does an explicit fork, which stays pinned to the parent's store.
+        instance.resume_intent = ResumeIntent::Fork { from: sid.into() };
+        instance.resume_binding = instance.agent_session_binding.clone();
+        let fork = instance
+            .resolve_native_execution(instance.conversation_target())
+            .expect("a fork of a retained binding resolves");
+        assert_eq!(fork.binding.stores, recorded.stores);
+        let parent_store = recorded.stores[0].to_str().unwrap();
+        assert!(
+            fork.namespace_arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--session-dir" && pair[1] == parent_store),
+            "the fork stays pinned to the parent's store: {:?}",
+            fork.namespace_arguments
+        );
+        instance
+            .validate_conversation_target(&fork.binding, Some(sid))
+            .expect("the fork validates against the parent binding");
+    }
+
+    /// A store-backed declaration stays the launch's own contract. It records the
+    /// store family the bundled fallback would, so it can answer that binding and
+    /// its resume flag must not become the fallback's.
+    #[test]
+    #[serial_test::serial]
+    fn a_store_backed_omp_declaration_keeps_its_resume_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_omp_capture_plugin("aoe.omp", "omp");
+        assert!(crate::agents::get_agent("omp").is_none());
+
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("omp-store-declaration", project.to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+
+        let launch = instance
+            .resolve_native_execution(None)
+            .expect("a store-backed OMP declaration resolves");
+        assert!(matches!(launch.agent, NativeAgent::Declared(_)));
+        let recorded = launch.binding.clone();
+        assert!(
+            !recorded.stores.is_empty(),
+            "the declaration records a store"
+        );
+
+        let sid = "33333333-4444-4555-8666-777777777777";
+        let transcript = recorded.stores[0].join(format!("2026-08-05T00-00-00-000Z_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": sid,
+                    "cwd": project.to_str().unwrap(),
+                })
+            ),
+        )
+        .unwrap();
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(recorded),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(transcript),
+        });
+
+        let resumed = instance
+            .resolve_native_execution(instance.conversation_target())
+            .expect("an unchanged declaration resumes its own launch");
+        assert!(
+            matches!(resumed.agent, NativeAgent::Declared(_)),
+            "the declaration launches, not the fallback it took over"
+        );
+        assert_eq!(resumed.target_session_id.as_deref(), Some(sid));
+        instance
+            .validate_conversation_target(&resumed.binding, Some(sid))
+            .expect("the recorded store still validates");
+        let flags = match &resumed.agent {
+            NativeAgent::Declared(declared) => declared
+                .with_definition(|agent| {
+                    super::super::launch_command::build_resume_flags(Some(agent), sid, true)
+                })
+                .unwrap(),
+            NativeAgent::Builtin(agent) => {
+                super::super::launch_command::build_resume_flags(Some(*agent), sid, true)
+            }
+        };
+        assert_eq!(
+            flags,
+            format!("--continue {sid}"),
+            "the fallback's flag must not replace the declaration's"
+        );
+    }
+
     /// Installs an OMP-backed declaration for `example-helper` in the isolated
     /// app directory, so the global registry resolves it.
     fn install_declared_omp_plugin() {
@@ -4347,6 +4992,7 @@ sandbox = "unsupported"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4477,8 +5123,17 @@ sandbox = "unsupported"
 
         let binding = instance
             .asserted_resume_binding(sid, Some(&transcript))
-            .expect("recovery still binds while the fallback is hidden");
+            .expect("a store-backed declaration still binds beside the bundled fallback");
         assert_eq!(binding.session_id, sid);
+        assert_eq!(
+            binding.transcript_path.as_deref(),
+            Some(transcript.canonicalize().unwrap().as_path())
+        );
+        let execution = binding
+            .execution
+            .as_ref()
+            .expect("recovery records the execution it bound");
+        assert_eq!(execution.stores, vec![store.canonicalize().unwrap()]);
     }
 
     #[test]
@@ -4759,13 +5414,47 @@ sandbox = "unsupported"
         );
         std::fs::create_dir_all(&project_dir).unwrap();
         std::fs::write(project_dir.join(format!("{present}.jsonl")), "data\n").unwrap();
+        // A sandboxed Claude names its project by the container's cwd (#5960).
+        let boxed = "22222222-3333-4444-5555-666666666666";
+        let container_dir = store.path().join("projects").join(
+            crate::session::capture::encode_claude_project_path("/workspace/project"),
+        );
+        std::fs::create_dir_all(&container_dir).unwrap();
+        std::fs::write(container_dir.join(format!("{boxed}.jsonl")), "data\n").unwrap();
+
+        // A project dir that is a link to itself: the lookup can't tell, so nothing confirms.
+        let looped = store.path().join("projects").join(
+            crate::session::capture::encode_claude_project_path("/workspace/looped"),
+        );
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
 
         use ConversationProvenance::{Preallocated, Unknown};
         let second = store.path().join("second");
-        // (sid, agent, filesystem, provenance, extra store, confirmed)
-        for (sid, agent, filesystem, provenance, extra, confirmed) in [
-            (present, "claude", "host", Preallocated, None, true),
-            (absent, "claude", "host", Preallocated, None, false),
+        let sandboxed = Some("/workspace/project");
+        // (sid, agent, filesystem, provenance, extra store, container cwd, confirmed)
+        for (sid, agent, filesystem, provenance, extra, container_cwd, confirmed) in [
+            (present, "claude", "host", Preallocated, None, None, true),
+            (absent, "claude", "host", Preallocated, None, None, false),
+            (boxed, "claude", "host", Preallocated, None, sandboxed, true),
+            (boxed, "claude", "host", Preallocated, None, None, false),
+            (
+                boxed,
+                "claude",
+                "host",
+                Preallocated,
+                None,
+                Some("/workspace/looped"),
+                false,
+            ),
+            (
+                present,
+                "claude",
+                "host",
+                Preallocated,
+                None,
+                sandboxed,
+                false,
+            ),
             // A container store is not on this filesystem.
             (
                 present,
@@ -4773,16 +5462,18 @@ sandbox = "unsupported"
                 "container:session",
                 Preallocated,
                 None,
+                None,
                 false,
             ),
-            (present, "codex", "host", Preallocated, None, false),
-            (present, "claude", "host", Unknown, None, false),
+            (present, "codex", "host", Preallocated, None, None, false),
+            (present, "claude", "host", Unknown, None, None, false),
             (
                 present,
                 "claude",
                 "host",
                 Preallocated,
                 Some(&second),
+                None,
                 false,
             ),
         ] {
@@ -4803,9 +5494,9 @@ sandbox = "unsupported"
                 transcript_path: None,
             };
             assert_eq!(
-                transcript_confirms_reserved_claude_conversation(&binding),
+                transcript_confirms_reserved_claude_conversation(&binding, container_cwd),
                 confirmed,
-                "sid={sid} agent={agent} filesystem={filesystem} provenance={provenance:?} extra={extra:?}"
+                "sid={sid} agent={agent} filesystem={filesystem} provenance={provenance:?} extra={extra:?} container_cwd={container_cwd:?}"
             );
         }
     }
@@ -4877,6 +5568,89 @@ sandbox = "unsupported"
             None,
             "latched after a /clear"
         );
+    }
+
+    /// A sandboxed reserved id is confirmed under the canonical cwd its launch ran in, not the
+    /// configured workdir, which can be an alias of it. A row recorded without one keeps the
+    /// configured workdir.
+    #[test]
+    fn reserved_claude_confirmation_reads_the_launch_container_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let reserved = "019342ab-1234-7def-8901-abcdef012346";
+        let mut inst = super::super::test_helpers::reserved_claude_instance(root.path(), reserved);
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "fixture".into(),
+            container_name: "fixture".into(),
+            extra_env: None,
+            custom_instruction: None,
+            container_workdir: Some("/workspace/link".into()),
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
+        });
+        let store = &inst.active_execution.as_ref().unwrap().binding.stores[0];
+        let project =
+            store
+                .join("projects")
+                .join(crate::session::capture::encode_claude_project_path(
+                    "/workspace/project",
+                ));
+        // (case, cwd the launch recorded, the transcript appears only after the poller's first
+        // read, confirms the reserved id)
+        for (case, recorded, late, confirms) in [
+            (
+                "canonical-recorded",
+                Some("/workspace/project"),
+                false,
+                true,
+            ),
+            ("late-transcript", Some("/workspace/project"), true, true),
+            ("recorded-before-upgrade", None, false, false),
+        ] {
+            let _ = std::fs::remove_dir_all(&project);
+            if !late {
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::write(project.join(format!("{reserved}.jsonl")), "{}\n").unwrap();
+            }
+            let active = inst.active_execution.as_mut().unwrap();
+            active.container = Some(crate::containers::ContainerExecutionSnapshot {
+                runtime: crate::containers::RuntimeExecutionSnapshot {
+                    kind: crate::session::ContainerRuntimeName::Docker,
+                    program: root.path().join("docker"),
+                    cwd: root.path().to_path_buf(),
+                    endpoint: String::new(),
+                    local_mounts: true,
+                    routing: Vec::new(),
+                    global_arguments: Vec::new(),
+                },
+                name: "fixture".into(),
+                id: "fixture-id".into(),
+                mounts: Vec::new(),
+                shadow_mounts: Vec::new(),
+            });
+            active.container_cwd = recorded.map(str::to_owned);
+            let confirmation = ReservedClaudeConfirmation::for_instance(&inst).unwrap();
+            if late {
+                // No identity hook: the poller's read before the agent wrote its transcript.
+                assert_eq!(
+                    confirmation.observe(None, || None).map(|o| o.sid),
+                    None,
+                    "{case}: nothing to confirm yet"
+                );
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::write(project.join(format!("{reserved}.jsonl")), "{}\n").unwrap();
+            }
+            assert_eq!(
+                confirmation
+                    .observe(None, || None)
+                    .map(|observation| observation.sid),
+                confirms.then(|| reserved.to_owned()),
+                "{case}"
+            );
+        }
     }
 
     fn hermes_fixture() -> (tempfile::TempDir, NativeLaunchInputs, rusqlite::Connection) {
@@ -5200,6 +5974,60 @@ sandbox = "unsupported"
             ),
             Err(crate::session::ForkDenied::UnlaunchedFork)
         );
+    }
+
+    /// A fork derives its one store from the parent transcript's directory, so a
+    /// parent recorded on the config root can fork into its session directory.
+    /// The rest of the identity still has to match: Pi keeps the same transcript
+    /// directory across a configuration change, and the fork must not adopt it.
+    #[test]
+    fn a_fork_into_the_parent_store_still_matches_the_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config-a");
+        let store = config.join("sessions/project");
+        std::fs::create_dir_all(&store).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let transcript = store.join(format!("2026-01-01T00-00-00-000Z_{sid}.jsonl"));
+        std::fs::write(
+            &transcript,
+            format!("{}\n", serde_json::json!({"type": "session", "id": sid})),
+        )
+        .unwrap();
+        let location = |path: &std::path::Path| ExecutionLocation {
+            filesystem: "host".into(),
+            path: path.to_path_buf(),
+        };
+        let binding =
+            |configuration: Vec<ExecutionLocation>, stores: Vec<PathBuf>| ExecutionBinding {
+                agent: "pi".into(),
+                stores,
+                configuration,
+                exported_default_store: Some(false),
+                cwd: root.path().to_path_buf(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+            };
+
+        let mut inst = Instance::new("pi-fork", root.path().to_str().unwrap());
+        inst.tool = "pi".into();
+        inst.resume_intent = ResumeIntent::Fork { from: sid.into() };
+        inst.resume_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(binding(vec![location(&config)], vec![config.clone()])),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(transcript),
+        });
+        let launch = |configuration: &std::path::Path| {
+            binding(vec![location(configuration)], vec![store.clone()])
+        };
+
+        inst.validate_conversation_target(&launch(&config), Some(sid))
+            .expect("the parent's own store and context may fork");
+        let elsewhere = root.path().join("config-b");
+        let error = inst
+            .validate_conversation_target(&launch(&elsewhere), Some(sid))
+            .expect_err("a fork must not adopt a changed configuration directory");
+        assert!(error.to_string().contains("execution identity"), "{error}");
     }
 
     /// The exported `CLAUDE_CONFIG_DIR` and the store recorded on the binding

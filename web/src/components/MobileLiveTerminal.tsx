@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, RefObject } from "react";
 import type { AnsiSegment } from "../lib/ansi";
 import {
@@ -101,6 +101,13 @@ export interface MobileLiveTerminalProps {
   chatStyle: boolean;
   /** The soft keyboard occludes the viewport; defers the row latch so keyboard-shrunk rows never reach tmux. */
   keyboardOpen: boolean;
+  /** Height a key row that comes and goes with the keyboard takes from the pane while shown; the grid adds it back,
+   *  so showing or hiding the row never changes what tmux gets. */
+  transientRowHeight?: number;
+  /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
+  onProxyFocusChange?: (focused: boolean) => void;
+  /** Names where typing goes, for a screen reader on the focused hidden input. */
+  inputDescription?: string;
 }
 
 /** Heights behind the iOS standalone bottom band: the app root should reach `screen` in portrait. */
@@ -153,7 +160,11 @@ export function MobileLiveTerminal({
   onInputFocusChange,
   chatStyle,
   keyboardOpen,
+  transientRowHeight = 0,
+  onProxyFocusChange,
+  inputDescription,
 }: MobileLiveTerminalProps) {
+  const inputDescriptionId = useId();
   const { settings, update } = useWebSettings();
   const coarse = useIsCoarsePointer();
   const fontKey = coarse ? "mobileFontSize" : "desktopFontSize";
@@ -608,8 +619,8 @@ export function MobileLiveTerminal({
     let timer: ReturnType<typeof setTimeout> | null = null;
     const compute = () => {
       const width = el.clientWidth;
-      const height = el.clientHeight;
-      if (width <= 0 || height <= 0) return;
+      if (width <= 0 || el.clientHeight <= 0) return;
+      const height = el.clientHeight + transientRowHeight;
       const cols = Math.floor(width / charW);
       const latch = latchRef.current;
       const widthChanged = Math.abs(width - latch.width) > 1;
@@ -642,7 +653,18 @@ export function MobileLiveTerminal({
       ro.disconnect();
       if (timer) clearTimeout(timer);
     };
-  }, [active, charW, lineH, latchRef, sendResize, setWindow, pinIfWasAtBottom, keyboardOpen, pinchGeneration]);
+  }, [
+    active,
+    charW,
+    lineH,
+    latchRef,
+    sendResize,
+    setWindow,
+    pinIfWasAtBottom,
+    keyboardOpen,
+    pinchGeneration,
+    transientRowHeight,
+  ]);
 
   // Opening the keyboard means typing: return to the live prompt before the viewport shrinks.
   useEffect(() => {
@@ -732,6 +754,7 @@ export function MobileLiveTerminal({
     onTabEscape,
     // A hardware keyboard never occludes, so it keeps focus for the next line.
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
+    onProxyFocusChange,
   });
 
   const cursorRow = connected && !reading ? live.row : -1;
@@ -820,7 +843,8 @@ export function MobileLiveTerminal({
 
       {showScrollbar && (
         <ForwardScrollbar
-          disabled={selectionHeld}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={selectionHeld || !active}
           pageNotches={pageNotches}
           scrollNotches={forward.scrollNotches}
           cancelScroll={cancelTouchWheelQueue}
@@ -853,12 +877,11 @@ export function MobileLiveTerminal({
       {LIVE_DEBUG && <InputTraceOverlay inputRef={inputRef} active={active} />}
 
       {(reading || selectionHeld) && (
-        // On touch the joystick stacks above the keyboard button, so this sits left of the keyboard button.
         <button
           type="button"
           onClick={jumpToLatest}
           aria-label="Back to live"
-          className={`absolute ${coarse ? "right-[60px] bottom-3" : "right-3 bottom-16"} z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]`}
+          className={`absolute ${coarse ? "right-3 bottom-3" : "right-3 bottom-16"} z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]`}
         >
           <StrokeIcon size={16} strokeWidth="2" hidden>
             <polyline points="6 9 12 15 18 9" />
@@ -869,6 +892,7 @@ export function MobileLiveTerminal({
       <textarea
         ref={inputRef}
         aria-label="Live terminal input"
+        aria-describedby={inputDescription ? inputDescriptionId : undefined}
         readOnly={readOnly}
         className="absolute bottom-2 left-2 w-px h-px opacity-0"
         // iOS draws the caret ignoring opacity; caret-color hides it.
@@ -891,6 +915,11 @@ export function MobileLiveTerminal({
         onCompositionStart={() => input.onCompositionStart()}
         onCompositionEnd={() => input.onCompositionEnd()}
       />
+      {inputDescription && (
+        <span id={inputDescriptionId} hidden>
+          {inputDescription}
+        </span>
+      )}
     </div>
   );
 }

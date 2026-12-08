@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tracing::warn;
 
 use crate::acp::acp_client::{known_container_workdir, AcpError, SandboxLayout};
-use crate::plugin::mcp_serve::ServedServer;
+use crate::plugin::mcp_serve::{PluginListing, ServedServer};
 use crate::server::daemon_endpoint::SandboxSocket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use crate::session::{SandboxInfo, WorkspaceInfo};
@@ -31,6 +31,8 @@ pub struct McpRewriteContext {
     pub plugin_served: Vec<PluginServed>,
     /// Plugins already told at launch that this session cannot reach their servers.
     pub unreachable_notified: Vec<String>,
+    /// Decides which plugin-served servers a hook may add.
+    pub toggles: crate::session::mcp::mcp_toggle::OwnedToggleLayers,
 }
 
 /// A session entry for a server a plugin serves through the daemon. The entry carries
@@ -637,6 +639,10 @@ pub trait McpRewriter: Send + Sync {
         Box::pin(std::future::ready(Vec::new()))
     }
 
+    fn list_served<'a>(&'a self, _ctx: &'a McpRewriteContext) -> BoxFuture<'a, Vec<PluginListing>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
+
     /// Tells the user a plugin's MCP server replaced one of their configured servers.
     fn report_serve_notice(&self, _plugin_id: &str, _message: &str) {}
 
@@ -674,6 +680,13 @@ pub fn report_serve_failure(plugin_id: &str, message: &str) {
 pub async fn served_servers(ctx: &McpRewriteContext) -> Vec<ServedServer> {
     match current_rewriter() {
         Some(rewriter) => rewriter.served_servers(ctx).await,
+        None => Vec::new(),
+    }
+}
+
+pub async fn listed_servers(ctx: &McpRewriteContext) -> Vec<PluginListing> {
+    match current_rewriter() {
+        Some(rewriter) => rewriter.list_served(ctx).await,
         None => Vec::new(),
     }
 }
@@ -882,6 +895,7 @@ mod tests {
             cwd: "/w".into(),
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
+            toggles: Default::default(),
         }
     }
 
@@ -1207,6 +1221,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: Some(container_workdir.into()),
             provider: None,
+            workspace_root_identity: None,
         }
     }
 

@@ -195,7 +195,7 @@ export function PluginPageView({
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
     if (!page) return;
-    const grants = { capabilities: page.capabilities, readOnly, cityhall };
+    const grants = { capabilities: page.capabilities, readOnly, cityhall, origin: window.location.origin };
     const serve = (channel: MessagePort) => (e: MessageEvent) => {
       const call = parseRequest(e.data);
       if (!call) return;

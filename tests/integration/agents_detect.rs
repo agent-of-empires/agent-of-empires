@@ -58,6 +58,7 @@ fn agents_detect_reports_the_deciding_rule_and_exit_code() {
             "status": "running",
             "visible": true,
             "diagnostic": null,
+            "mode": null,
         })
     );
 
@@ -83,6 +84,35 @@ fn agents_detect_reports_the_deciding_rule_and_exit_code() {
     );
     assert_eq!(code, Some(0), "{stdout}");
     assert!(stdout.contains("\"hook_waiting\""), "{stdout}");
+
+    // The mode line is read below the input box whether or not a rule decides.
+    let moded = write(
+        "moded.toml",
+        &format!(
+            "{MANIFEST}[input_box]\nprompt = '>'\n[mode]\nline = '^\u{bb} (?P<label>.+ on)$'\n"
+        ),
+    );
+    for (pane, code, rule, mode) in [
+        (
+            "working on it\n> \n\u{2500}\u{2500}\u{2500}\n\u{bb} auto mode on\n",
+            0,
+            "working",
+            "auto mode on",
+        ),
+        (
+            "nothing to see\n> \n\u{2500}\u{2500}\u{2500}\n\u{bb} plan mode on\n",
+            1,
+            "",
+            "plan mode on",
+        ),
+    ] {
+        let pane = write("moded.txt", pane);
+        let (got, stdout, _) = run(home, &["--manifest", &moded, "--pane", &pane, "--json"]);
+        assert_eq!(got, Some(code), "{stdout}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+        assert_eq!(json["rule"].as_str().unwrap_or(""), rule, "{stdout}");
+        assert_eq!(json["mode"], mode, "{stdout}");
+    }
 
     for args in [
         vec!["--manifest", &broken, "--pane", &busy],

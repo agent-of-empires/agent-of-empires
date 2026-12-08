@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use similar::{ChangeTag, TextDiff};
 
 use super::error::{GitError, Result};
@@ -800,12 +801,112 @@ pub fn get_default_base_ref(repo_path: &Path) -> Result<String> {
     Ok(git_wt.detect_default_branch_info()?.qualified_ref())
 }
 
-/// Whether `reference` resolves through the same chain
-/// `compute_changed_files` uses, so the CLI can validate a ref before
-/// persisting it as a per-session diff base (#970).
-pub fn validate_ref(repo_path: &Path, reference: &str) -> Result<()> {
+type CheckoutPathStamp = ((u64, u64), Option<std::time::SystemTime>);
+
+pub(crate) struct CheckoutProof {
+    common_dir: (PathBuf, Option<CheckoutPathStamp>),
+    paths: [(PathBuf, Option<CheckoutPathStamp>); 6],
+}
+
+impl CheckoutProof {
+    pub(crate) fn common_dir(&self) -> &Path {
+        &self.common_dir.0
+    }
+
+    fn stamp(path: &Path) -> std::io::Result<Option<CheckoutPathStamp>> {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Ok(Some((
+                crate::process::metadata_identity(&metadata),
+                if metadata.is_file() {
+                    Some(metadata.modified()?)
+                } else {
+                    None
+                },
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn observe(path: PathBuf) -> std::io::Result<(PathBuf, Option<CheckoutPathStamp>)> {
+        let stamp = Self::stamp(&path)?;
+        Ok((path, stamp))
+    }
+
+    fn still_current(&self) -> bool {
+        std::iter::once(&self.common_dir)
+            .chain(&self.paths)
+            .all(|(path, before)| Self::stamp(path).is_ok_and(|after| after == *before))
+    }
+
+    /// `None` means the checkout changed, rather than the ref going missing.
+    pub(crate) fn recheck_ref(&self, repo_path: &Path, reference: &str) -> Option<bool> {
+        if !self.still_current() {
+            return None;
+        }
+        let repo = git2::Repository::open(repo_path).ok()?;
+        if repo.commondir() != self.common_dir.0 {
+            return None;
+        }
+        let resolves = get_commit_from_ref(&repo, reference).is_ok();
+        self.still_current().then_some(resolves)
+    }
+}
+
+/// Validate a ref in the recorded checkout. AoE-owned checkouts must be linked worktrees.
+pub(crate) fn validate_ref(
+    repo_path: &Path,
+    reference: &str,
+    main_repo_path: Option<&Path>,
+    managed: bool,
+) -> anyhow::Result<CheckoutProof> {
+    let checkout = CheckoutProof::observe(repo_path.to_owned())?;
+    anyhow::ensure!(checkout.1.is_some(), "Checkout path is missing");
+    let gitfile = CheckoutProof::observe(repo_path.join(".git"))?;
     let repo = git2::Repository::open(repo_path)?;
-    get_commit_from_ref(&repo, reference).map(|_| ())
+    let proof = CheckoutProof {
+        common_dir: CheckoutProof::observe(repo.commondir().to_owned())?,
+        paths: [
+            checkout,
+            gitfile,
+            CheckoutProof::observe(repo.path().to_owned())?,
+            CheckoutProof::observe(repo.path().join("commondir"))?,
+            CheckoutProof::observe(repo.path().join("HEAD"))?,
+            CheckoutProof::observe(repo.path().join("gitdir"))?,
+        ],
+    };
+    if managed || repo.is_worktree() {
+        let admin = repo.path().canonicalize()?;
+        let common_dir = repo.commondir().canonicalize()?;
+        anyhow::ensure!(
+            repo.is_worktree()
+                && (!managed || repo_path.symlink_metadata()?.is_dir())
+                && repo_path.join(".git").symlink_metadata()?.is_file()
+                && admin.parent() == Some(common_dir.join("worktrees").as_path())
+                && super::worktree::GitWorktree::admin_points_back_to(&admin, repo_path),
+            "Checkout is no longer a worktree of its repository"
+        );
+    }
+    if let Some(main_repo_path) = main_repo_path {
+        let main = git2::Repository::open(main_repo_path)?;
+        anyhow::ensure!(
+            repo.commondir().canonicalize()? == main.commondir().canonicalize()?,
+            "Checkout does not belong to its recorded repository"
+        );
+        if !repo.is_worktree() {
+            let recorded = main
+                .workdir()
+                .context("Recorded repository has no checkout")?;
+            let opened = repo.workdir().context("Repository has no checkout")?;
+            let checkout = repo_path.canonicalize()?;
+            anyhow::ensure!(
+                checkout == recorded.canonicalize()? && checkout == opened.canonicalize()?,
+                "Checkout is not the recorded main worktree"
+            );
+        }
+    }
+    get_commit_from_ref(&repo, reference)?;
+    Ok(proof)
 }
 
 #[cfg(test)]
@@ -1290,14 +1391,40 @@ mod tests {
     fn validate_ref_accepts_only_a_resolvable_ref() {
         let (dir, repo) = setup_test_repo();
         let head = repo.head().unwrap().shorthand().unwrap().to_string();
-        validate_ref(dir.path(), &head).expect("the HEAD branch resolves");
-        assert!(validate_ref(dir.path(), "definitely-does-not-exist").is_err());
+        validate_ref(dir.path(), &head, None, false).expect("the HEAD branch resolves");
+        assert!(validate_ref(dir.path(), "definitely-does-not-exist", None, false).is_err());
 
         let bare = TempDir::new().unwrap();
         assert!(
-            validate_ref(bare.path(), "main").is_err(),
+            validate_ref(bare.path(), "main", None, false).is_err(),
             "a path that is not a repo resolves nothing"
         );
+    }
+
+    #[test]
+    fn validate_ref_accepts_recorded_borrowed_main_and_linked_checkouts() -> anyhow::Result<()> {
+        let (dir, repo) = setup_test_repo();
+        let worktrees = TempDir::new()?;
+        let linked = worktrees.path().join("borrowed");
+        repo.worktree("borrowed", &linked, None)?;
+        validate_ref(dir.path(), "HEAD", Some(dir.path()), false)?;
+        validate_ref(&linked, "HEAD", Some(dir.path()), false)?;
+        validate_ref(&linked, "HEAD", None, false)?;
+        let misplaced = worktrees.path().join("misplaced");
+        fs::create_dir(&misplaced)?;
+        fs::copy(linked.join(".git"), misplaced.join(".git"))?;
+        assert!(validate_ref(&misplaced, "HEAD", None, false).is_err());
+        assert!(validate_ref(dir.path(), "HEAD", Some(dir.path()), true).is_err());
+
+        let proof = validate_ref(&linked, "HEAD", None, false)?;
+        assert_eq!(proof.recheck_ref(&linked, "HEAD"), Some(true));
+        let linked_repo = git2::Repository::open(&linked)?;
+        let pointer = linked_repo.path().join("commondir");
+        let replacement = linked_repo.path().join("commondir.new");
+        fs::copy(&pointer, &replacement)?;
+        fs::rename(replacement, pointer)?;
+        assert_eq!(proof.recheck_ref(&linked, "HEAD"), None);
+        Ok(())
     }
 
     #[test]

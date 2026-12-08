@@ -138,7 +138,7 @@ test("the sidebar's Start options menu stays in view and takes a pointer click o
     ),
   ).toBe(true);
   await page.mouse.click(ib.x + ib.width / 2, ib.y + ib.height / 2);
-  await expect.poll(() => dismissed).toEqual({ provider_id: "github", id: "i1" });
+  await expect.poll(() => dismissed).toEqual({ provider_id: "github", id: "i1", scope: "trigger" });
 });
 
 test("Start in… moves to stay in view once its Projects load", async ({ page }) => {

@@ -1235,6 +1235,7 @@ mod tests {
     #[serial_test::serial]
     fn kill_session_if_present_kills_or_swallows_missing() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard =
@@ -1335,6 +1336,7 @@ mod tests {
             return;
         }
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -1555,6 +1557,7 @@ esac
             return;
         }
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -1672,6 +1675,7 @@ esac
             return;
         }
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -1694,6 +1698,7 @@ esac
     #[serial_test::serial]
     fn pane_title_reads_the_panes_published_title() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_pane_title");

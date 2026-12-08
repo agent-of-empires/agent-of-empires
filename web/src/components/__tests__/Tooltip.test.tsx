@@ -143,7 +143,7 @@ describe("Tooltip", () => {
 describe("Tooltip held closed by its caller", () => {
   it("does not resurface a hover that ended while held closed", () => {
     const view = render(
-      <Tooltip text="View options" open={false}>
+      <Tooltip text="List options" open={false}>
         <button>trigger</button>
       </Tooltip>,
     );
@@ -151,7 +151,7 @@ describe("Tooltip held closed by its caller", () => {
     fireEvent.mouseEnter(trigger.parentElement!);
     fireEvent.mouseLeave(trigger.parentElement!);
     view.rerender(
-      <Tooltip text="View options">
+      <Tooltip text="List options">
         <button>trigger</button>
       </Tooltip>,
     );

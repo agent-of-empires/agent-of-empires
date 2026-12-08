@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp::protocol::{
     SwitchAgentRequest, SwitchAgentResponse, SwitchProviderRequest, SwitchProviderResponse,
 };
+use crate::server::acp_events::RetryStartingGuard;
 use crate::server::acp_reconciler::install_rate_limit_continuation;
 use crate::server::api::find_instance;
 
@@ -238,11 +239,7 @@ pub async fn spawn_acp(
         .acp_supervisor
         .reserve_spawn(
             &id,
-            if request.stored_acp_session_id.is_some() {
-                crate::acp::supervisor::ResumeKind::Spawn
-            } else {
-                crate::acp::supervisor::ResumeKind::SpawnFirst
-            },
+            request.resume_kind(),
             crate::process::worker_registry::ResumeAuthority::Explicit,
         )
         .await
@@ -258,12 +255,31 @@ pub async fn spawn_acp(
             &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
+    if reservation.is_some() && !super::super::agent_policy().await.allows(&agent) {
+        return supervisor_error_response(
+            "spawn failed",
+            &SupervisorError::AgentNotAllowed(agent.clone()),
+        );
+    }
+    // Past every refusal: only the launch itself can fail from here.
+    let starting = match &reservation {
+        Some(reservation) => {
+            RetryStartingGuard::begin(&state, &id, reservation.lease().epoch()).await
+        }
+        None => None,
+    };
     drop(exclusion);
     if let Some(reservation) = reservation {
         if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
             return supervisor_error_response("spawn failed", &e);
         }
     }
+    // The worker is installed, so its own frames move the row whatever happens to this request.
+    if let Some(starting) = starting {
+        starting.disarm();
+    }
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#launched")).await;
     if rate_limit_resume_resets_at.is_some() {
         // Reacquire only for installing the continuation. The guard is not
         // held while the adapter launch and its hooks run.
@@ -343,6 +359,24 @@ fn restart_purge_conflict() -> Response {
         .into_response()
 }
 
+/// Ends the turns of carried prompts that no replacement worker received.
+struct AbandonCarried {
+    state: Arc<AppState>,
+    id: String,
+    carried: crate::acp::acp_client::CarriedPrompts,
+    armed: bool,
+}
+
+impl Drop for AbandonCarried {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state
+                .acp_supervisor
+                .abandon_carried_prompts(&self.id, &self.carried);
+        }
+    }
+}
+
 async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpRequest) -> Response {
     let restart = match state
         .acp_supervisor
@@ -367,6 +401,12 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(crate::acp::supervisor::RestartClaimConflict::Purge) => {
             return restart_purge_conflict();
         }
+    };
+    let mut abandon = AbandonCarried {
+        state: state.clone(),
+        id: id.clone(),
+        carried: restart.carried().clone(),
+        armed: true,
     };
     let Some(preflight_instance) = find_instance(&state, &id).await else {
         return session_not_found();
@@ -407,7 +447,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
 
     let stop_request = state
         .acp_supervisor
-        .begin_stop_request(&id, "user_stopped", None, false)
+        .begin_restart_stop_request(&id, &restart)
         .await;
     let was_resuming = stop_request.cancelled_launch();
     // A running worker must finish its current submission before restart
@@ -430,7 +470,12 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if was_resuming {
         if let Err(e) = state
             .acp_supervisor
-            .shutdown_and_wait_for_restart(&id, std::time::Duration::from_secs(5), &restart)
+            .shutdown_and_wait_for_restart(
+                &id,
+                std::time::Duration::from_secs(5),
+                &restart,
+                stop_request.terminal(),
+            )
             .await
         {
             return supervisor_error_response("restart shutdown failed", &e);
@@ -489,9 +534,24 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
     // Running workers are stopped only after the submission barrier is held.
     if !was_resuming {
+        // The barrier is held, so no prompt joins the list after this read.
+        let (carried, assigned) = state.acp_supervisor.take_unconsumed_prompts(&id).await;
+        // An assigned worker may be mid-turn, and that turn's Stopped is its own.
+        let handoff = !carried.is_empty() && !assigned;
+        let terminal = if handoff {
+            crate::acp::runner_lifecycle::StopTerminal::Handoff
+        } else {
+            crate::acp::runner_lifecycle::StopTerminal::Publish
+        };
+        restart.carried().extend(carried);
         if let Err(e) = state
             .acp_supervisor
-            .shutdown_and_wait_for_restart(&id, std::time::Duration::from_secs(5), &restart)
+            .shutdown_and_wait_for_restart(
+                &id,
+                std::time::Duration::from_secs(5),
+                &restart,
+                terminal,
+            )
             .await
         {
             return supervisor_error_response("restart shutdown failed", &e);
@@ -620,23 +680,37 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
-    drop(exclusion);
-    match state
+    let reservation = match state
         .acp_supervisor
-        .spawn_for_restart(
-            request,
+        .reserve_for_restart(
+            &id,
+            request.resume_kind(),
             crate::process::worker_registry::ResumeAuthority::Explicit,
             &restart,
         )
         .await
     {
-        Ok(()) => Json(SpawnAcpResponse {
-            session_id: id,
-            agent,
-            status: "running",
-        })
-        .into_response(),
-        Err(SupervisorError::PurgeInProgress(_)) => restart_purge_conflict(),
+        Ok(reservation) => reservation,
+        Err(SupervisorError::PurgeInProgress(_)) => return restart_purge_conflict(),
+        Err(e) => return supervisor_error_response("restart spawn failed", &e),
+    };
+    // Past every refusal, capacity included, and after resume_structured_stop read the row's
+    // `Stopped`.
+    let starting = RetryStartingGuard::begin(&state, &id, reservation.lease().epoch()).await;
+    drop(exclusion);
+    match state.acp_supervisor.spawn_inner(request, reservation).await {
+        Ok(()) => {
+            abandon.armed = false;
+            if let Some(starting) = starting {
+                starting.disarm();
+            }
+            Json(SpawnAcpResponse {
+                session_id: id,
+                agent,
+                status: "running",
+            })
+            .into_response()
+        }
         Err(e) => supervisor_error_response("restart spawn failed", &e),
     }
 }
@@ -667,9 +741,24 @@ async fn validate_restart_agent(
     Ok(())
 }
 
+async fn begin_stop_effects(
+    state: &AppState,
+    id: &str,
+) -> crate::acp::supervisor::StopRequestGuard {
+    let request = state
+        .acp_supervisor
+        .begin_stop_request(id, "user_stopped", None, false)
+        .await;
+    state.acp_supervisor.cancel_restart_request(id).await;
+    request
+}
+
+/// Stop the structured worker. `?if_turn_seq=n` stops only while the turn that
+/// began at event `n` is still running; otherwise it is a 409 `stale_target`.
 pub async fn shutdown_acp(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::extract::Query(condition): axum::extract::Query<TurnCondition>,
 ) -> impl IntoResponse {
     if let Some(resp) = read_only_block(&state) {
         return resp;
@@ -702,17 +791,46 @@ pub async fn shutdown_acp(
             if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            let stop_request = state
-                .acp_supervisor
-                .begin_stop_request(&id, "user_stopped", None, false)
-                .await;
-            let cancelled_target = stop_request.cancelled_target();
-            state.acp_supervisor.cancel_restart_request(&id).await;
-            let Some(_submission) = state
-                .session_service
-                .prompt_submission_for_session(&id)
-                .await
-            else {
+            // A conditional stop claims its turn under the submission guard, as
+            // `POST /stop` does, so a named cancel that holds the guard is never
+            // answered `cancelling` by a claim that may yet be refused.
+            let conditional = condition.if_turn_seq.is_some();
+            let held = if conditional {
+                let Some(held) = state
+                    .session_service
+                    .prompt_submission_for_session(&id)
+                    .await
+                else {
+                    return session_not_found();
+                };
+                Some(held)
+            } else {
+                None
+            };
+            let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
+                Ok(claim) => claim,
+                Err(resp) => return resp,
+            };
+            // Cancelling pending launches and restarts cannot be undone. A conditional
+            // stop leaves that to its retirement, which runs after the worker capture
+            // has confirmed the turn, so a refused stop cancels nothing.
+            let (_stop_request, cancelled_target) = if conditional {
+                (None, false)
+            } else {
+                let request = begin_stop_effects(&state, &id).await;
+                let cancelled = request.cancelled_target();
+                (Some(request), cancelled)
+            };
+            let submission = match held {
+                Some(held) => Some(held),
+                None => {
+                    state
+                        .session_service
+                        .prompt_submission_for_session(&id)
+                        .await
+                }
+            };
+            let Some(_submission) = submission else {
                 return if cancelled_target {
                     StatusCode::NO_CONTENT.into_response()
                 } else {
@@ -731,14 +849,20 @@ pub async fn shutdown_acp(
             if !instance.is_structured() {
                 return not_structured_response();
             }
+            // A newer turn may have replaced the claimed one.
+            if !stop_claim.holds() {
+                return stale_target_response(&state, &id).await;
+            }
             match crate::server::api::sessions::stop_structured_with_commit(
                 &state,
                 instance.source_profile,
                 &id,
+                stop_claim.probe(),
             )
             .await
             {
                 Ok(()) => {
+                    stop_claim.keep();
                     tracing::info!(
                         target: "session.stop",
                         session = %id,
@@ -1310,11 +1434,7 @@ pub async fn switch_acp_provider(
         .acp_supervisor
         .reserve_spawn(
             &id,
-            if request.stored_acp_session_id.is_some() {
-                crate::acp::supervisor::ResumeKind::Spawn
-            } else {
-                crate::acp::supervisor::ResumeKind::SpawnFirst
-            },
+            request.resume_kind(),
             crate::process::worker_registry::ResumeAuthority::Explicit,
         )
         .await
@@ -1605,9 +1725,13 @@ mod tests {
                     crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record),
                 )
                 .await;
-            let response = shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response();
+            let response = shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .into_response();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             let exit = tokio::time::timeout(std::time::Duration::from_secs(5), runner.wait())
                 .await
@@ -1685,9 +1809,13 @@ mod tests {
             let request_state = state.clone();
             let id = row.id.clone();
             let request = tokio::spawn(async move {
-                shutdown_acp(State(request_state), Path(id))
-                    .await
-                    .into_response()
+                shutdown_acp(
+                    State(request_state),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
             });
             let change = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
                 .await
@@ -1762,10 +1890,14 @@ mod tests {
         row.view = View::Structured;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let stopped = Storage::open_unwatched("default")
@@ -1796,10 +1928,14 @@ mod tests {
 
         // A subsequent real stop must still cancel both launch paths.
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         assert!(request.cancellation().is_cancelled());
@@ -1818,10 +1954,14 @@ mod tests {
         row.status = Status::Running;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let observed = Storage::open_unwatched("default")
@@ -1830,10 +1970,14 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let newer = Storage::open_unwatched("default")
@@ -1886,17 +2030,25 @@ mod tests {
         row.status = Status::Running;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::CONFLICT
         );
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path("missing-stop-target".into()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path("missing-stop-target".into()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NOT_FOUND
         );
         let retained = Storage::open_unwatched("default")
@@ -1925,10 +2077,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NOT_FOUND
         );
         assert!(!state
@@ -2437,9 +2593,13 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&body).starts_with("restart_in_progress:"));
 
-        let stopped = shutdown_acp(State(Arc::clone(&state)), Path(id.clone()))
-            .await
-            .into_response();
+        let stopped = shutdown_acp(
+            State(Arc::clone(&state)),
+            Path(id.clone()),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
         let restart_response = tokio::time::timeout(std::time::Duration::from_secs(1), restarting)
             .await
@@ -2522,7 +2682,11 @@ mod tests {
 
         let stopped = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            shutdown_acp(State(Arc::clone(&state)), Path(id.clone())),
+            shutdown_acp(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                axum::extract::Query(Default::default()),
+            ),
         )
         .await
         .expect("DELETE cancels launch before waiting on the submission guard")
@@ -2557,9 +2721,13 @@ mod tests {
             code: crate::daemon::ReloadFailureCode::Metadata,
             profiles: Vec::new(),
         };
-        let response = shutdown_acp(State(Arc::clone(&state)), Path(id))
-            .await
-            .into_response();
+        let response = shutdown_acp(
+            State(Arc::clone(&state)),
+            Path(id),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!pending.cancellation().is_cancelled());
     }
@@ -2623,7 +2791,15 @@ mod tests {
         let stopping = {
             let state = Arc::clone(&state);
             let id = id.clone();
-            tokio::spawn(async move { shutdown_acp(State(state), Path(id)).await.into_response() })
+            tokio::spawn(async move {
+                shutdown_acp(
+                    State(state),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
+            })
         };
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(1), claims.recv())
@@ -2732,6 +2908,317 @@ mod tests {
         }
     }
 
+    /// A prompt accepted before the worker's session was assigned
+    /// reaches the replacement exactly once and does not end Stopped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restart_carries_prompts_accepted_before_assignment() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Replacement {
+            /// Establishes a session, taking its carried prompts.
+            Takes,
+            /// Fails before any session exists.
+            Fails,
+            /// Waits for a force stop, then takes what is left.
+            ForceStopped,
+            /// Waits for a user stop, then takes what is left.
+            UserStopped,
+        }
+        struct Case {
+            name: &'static str,
+            /// Carried to the old worker by an earlier restart, still undelivered.
+            carried: &'static [&'static str],
+            prompts: &'static [&'static str],
+            assigned_first: bool,
+            /// A force stop lands on the old worker before the restart.
+            force_stop_first: bool,
+            replacement: Replacement,
+            delivered: &'static [&'static str],
+            /// Whether the old worker's stop owes a published `Stopped`; test
+            /// workers never publish it, so the debt is what shows the policy.
+            old_stop_publishes: bool,
+            /// `Stopped` events with these reasons end up published.
+            stopped: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                name: "one carried",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "two carried in order",
+                carried: &[],
+                prompts: &["a", "b"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a", "b"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "no replay after assignment",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: true,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &[],
+                old_stop_publishes: true,
+                stopped: &[],
+            },
+            Case {
+                name: "second restart of an assigned worker keeps its Stopped",
+                carried: &["b"],
+                prompts: &[],
+                assigned_first: true,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["b"],
+                old_stop_publishes: true,
+                stopped: &[],
+            },
+            Case {
+                name: "nothing carried",
+                carried: &[],
+                prompts: &[],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &[],
+                old_stop_publishes: true,
+                stopped: &[],
+            },
+            Case {
+                name: "replacement fails to start",
+                carried: &[],
+                prompts: &["a", "b"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Fails,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_stopped"],
+            },
+            Case {
+                name: "force stop during handoff",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::ForceStopped,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_forced"],
+            },
+            Case {
+                name: "user stop during handoff",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::UserStopped,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_stopped"],
+            },
+            Case {
+                name: "second restart carries the earlier carried prompt first",
+                carried: &["a"],
+                prompts: &["b"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a", "b"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "second restart with nothing newly typed",
+                carried: &["a"],
+                prompts: &[],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "force stop before the restart",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: true,
+                replacement: Replacement::Takes,
+                delivered: &[],
+                old_stop_publishes: true,
+                stopped: &["user_forced"],
+            },
+            Case {
+                name: "user stop after the second restart",
+                carried: &["a"],
+                prompts: &["b"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::UserStopped,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_stopped"],
+            },
+        ];
+        for case in cases {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut instance = crate::session::Instance::new("carry", "/tmp/aoe-restart-carry");
+            instance.view = crate::session::View::Structured;
+            instance.agent_name = Some("claude".into());
+            instance.source_profile = "default".into();
+            let id = instance.id.clone();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![instance.clone()],
+            );
+
+            let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+            let resume_rx = Arc::new(std::sync::Mutex::new(Some(resume_rx)));
+            let replacement = case.replacement;
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _| {
+                let (seen, started) = (seen_tx.clone(), started_tx.clone());
+                let resume = resume_rx.lock().unwrap().take();
+                Box::pin(async move {
+                    let carried = config
+                        .launch_lease
+                        .and_then(|lease| lease.carried_prompts())
+                        .expect("a restart launch owns the carried prompts");
+                    started.send(()).expect("test receiver remains open");
+                    if matches!(
+                        replacement,
+                        Replacement::ForceStopped | Replacement::UserStopped
+                    ) {
+                        resume
+                            .expect("one launch")
+                            .await
+                            .expect("test releases launch");
+                    }
+                    if replacement != Replacement::Fails {
+                        seen.send(carried.take_texts_for_test())
+                            .expect("test receiver remains open");
+                    }
+                    Err(crate::acp::acp_client::AcpError::Spawn(
+                        "replacement ends the launch".into(),
+                    ))
+                })
+            });
+            let state = crate::server::test_support::build_test_app_state_with_launcher(
+                vec![instance],
+                launcher,
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            state
+                .acp_supervisor
+                .test_insert_unassigned_worker(&id)
+                .await;
+            let old_lease = state
+                .acp_supervisor
+                .test_current_lease(&id)
+                .expect("worker installed");
+            old_lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(
+                case.carried,
+            ));
+            for text in case.prompts {
+                state
+                    .acp_supervisor
+                    .send_prompt(&id, text, text, &[])
+                    .await
+                    .expect("worker accepts the prompt");
+            }
+            state.acp_supervisor.test_flush_worker_commands(&id).await;
+            if case.assigned_first {
+                state.acp_supervisor.test_mark_worker_assigned(&id).await;
+            }
+
+            if case.force_stop_first {
+                state.acp_supervisor.force_end_turn(&id).await;
+            }
+            let restarting = {
+                let state = Arc::clone(&state);
+                let id = id.clone();
+                tokio::spawn(async move {
+                    restart_acp(
+                        State(state),
+                        Path(id),
+                        Ok(Json(SpawnAcpRequest {
+                            agent: None,
+                            model: None,
+                            additional_dirs: Vec::new(),
+                            provider_env: Vec::new(),
+                        })),
+                    )
+                    .await
+                    .into_response()
+                })
+            };
+            if matches!(
+                case.replacement,
+                Replacement::ForceStopped | Replacement::UserStopped
+            ) {
+                tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+                    .await
+                    .expect("the replacement launch starts")
+                    .expect("launcher alive");
+                if case.replacement == Replacement::ForceStopped {
+                    state.acp_supervisor.force_end_turn(&id).await;
+                } else {
+                    state
+                        .acp_supervisor
+                        .shutdown(&id)
+                        .await
+                        .expect("user stop of the starting replacement");
+                }
+                resume_tx.send(()).expect("launch waits for the force stop");
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), restarting)
+                .await
+                .unwrap_or_else(|_| panic!("{}: restart finishes", case.name))
+                .expect("restart task panicked");
+
+            let delivered = if case.replacement == Replacement::Fails {
+                Vec::new()
+            } else {
+                seen_rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|| panic!("{}: replacement launched", case.name))
+            };
+            assert_eq!(delivered, case.delivered, "{}", case.name);
+            let stopped: Vec<String> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::Stopped { reason } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, case.stopped, "{}", case.name);
+            assert_eq!(
+                old_lease.test_stop_publishes(),
+                Some(case.old_stop_publishes),
+                "{}",
+                case.name
+            );
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn restart_waits_for_submission_before_stopping_a_running_worker() {
@@ -2812,10 +3299,14 @@ mod tests {
         assert!(commands.lock().unwrap().contains(&"shutdown"));
 
         assert_eq!(
-            shutdown_acp(State(Arc::clone(&state)), Path(id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let restart_response = tokio::time::timeout(std::time::Duration::from_secs(1), restarting)
@@ -2887,10 +3378,14 @@ mod tests {
         .await
         .expect("replacement runs after request cancellation");
         assert_eq!(
-            shutdown_acp(State(Arc::clone(&state)), Path(id))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(Arc::clone(&state)),
+                Path(id),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
     }
@@ -3653,6 +4148,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         inst.source_profile = "default".to_string();
         let id = inst.id.clone();
@@ -3761,6 +4257,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let id = inst.id.clone();
         let state = seeded_state(inst).await;
@@ -3898,6 +4395,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             inst
         };
@@ -4005,6 +4503,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             let id = inst.id.clone();
             let state = seeded_state(inst).await;
@@ -4116,6 +4615,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             let id = inst.id.clone();
             let state = seeded_state(inst).await;
@@ -4202,6 +4702,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let id = inst.id.clone();
         let state = seeded_state(inst).await;
@@ -4276,6 +4777,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let id = inst.id.clone();
         let state = seeded_state(inst).await;

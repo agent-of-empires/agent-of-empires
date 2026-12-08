@@ -15,10 +15,13 @@ use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use super::access::{authority_from_url, resolve_access_policy};
+use super::access::{
+    authority_from_url, evaluate_access, is_wildcard_bind, norm_host, norm_origin,
+    resolve_access_policy, AccessDecision,
+};
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
-use super::ip_discovery::{local_published_hosts, IpKind};
+use super::ip_discovery::{classify_host, local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
 use super::serve_snapshot::{
@@ -57,6 +60,67 @@ pub(super) fn remote_serve_url_contents(
     let remote_url = with_token(remote_base_url);
     let loopback_url = with_token(&format!("http://127.0.0.1:{local_port}"));
     format!("{remote_url}\nlocalhost\t{loopback_url}\n")
+}
+
+fn https_base_of_host(entry: &str) -> Option<String> {
+    let name = norm_host(entry);
+    let is_address = name.parse::<std::net::IpAddr>().is_ok() || is_wildcard_bind(&name);
+    if name.is_empty() || name == "localhost" || name.ends_with(".localhost") || is_address {
+        return None;
+    }
+    let port = entry
+        .trim()
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .filter(|port| *port != 443);
+    Some(match port {
+        Some(port) => format!("https://{name}:{port}"),
+        None => format!("https://{name}"),
+    })
+}
+
+fn mcp_callback_base(
+    tunnel_url: Option<&str>,
+    allowed_origins: &[String],
+    allowed_hosts: &[String],
+    host: &str,
+    local_port: Option<u16>,
+    behind_proxy: bool,
+) -> Option<String> {
+    let https = |url: &str| {
+        url.starts_with("https://")
+            .then(|| url.trim_end_matches('/').to_string())
+    };
+    if let Some(base) = tunnel_url.and_then(https) {
+        return Some(base);
+    }
+    let (gate_hosts, _) =
+        resolve_access_policy(host, local_port.unwrap_or(0), allowed_hosts, &[], None);
+    let passes_host_gate = |base: &String| {
+        behind_proxy
+            || authority_from_url(base).is_some_and(|authority| {
+                evaluate_access(Some(&authority), None, &gate_hosts, &[]) == AccessDecision::Allow
+            })
+    };
+    if let Some(base) = allowed_origins
+        .iter()
+        .filter_map(|origin| https(&norm_origin(origin)))
+        .find(passes_host_gate)
+    {
+        return Some(base);
+    }
+    if behind_proxy {
+        return allowed_hosts
+            .iter()
+            .find_map(|entry| https_base_of_host(entry));
+    }
+    let loopback = match norm_host(host).as_str() {
+        "::1" => "[::1]",
+        "localhost" | "127.0.0.1" => "127.0.0.1",
+        _ if is_wildcard_bind(host) => "127.0.0.1",
+        _ => return None,
+    };
+    local_port.map(|port| format!("http://{loopback}:{port}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -690,9 +754,14 @@ pub(crate) async fn start_server(
         None
     };
 
-    let mcp_session_secret = mcp_session_secret(
+    let plugin_endpoints =
+        mcp_endpoints_wanted(config.mcp.enabled, crate::plugin::registry().all());
+    let crate::server::session_credential::McpSecrets {
+        session: mcp_session_secret,
+        oauth_proxy: mcp_oauth_proxy_secret,
+    } = crate::server::session_credential::McpSecrets::load(
         crate::session::get_app_dir(),
-        mcp_endpoints_wanted(config.web.mcp_enabled, crate::plugin::registry().all()),
+        plugin_endpoints,
     );
 
     let acp_events_tx = broadcast::channel(ACP_CHANNEL_CAPACITY).0;
@@ -947,13 +1016,7 @@ pub(crate) async fn start_server(
         }
         None
     } else {
-        let make_url = |h: &str| {
-            if let Some(ref token) = auth_token {
-                format!("http://{}:{}/?token={}", h, port, token)
-            } else {
-                format!("http://{}:{}/", h, port)
-            }
-        };
+        let make_url = |h: &str| dashboard_url(h, local_port, auth_token.as_deref());
 
         // Collect labeled URLs in preference order (Tailscale > LAN > localhost).
         // When bound to 0.0.0.0 we're reachable on all three; on a specific
@@ -964,7 +1027,7 @@ pub(crate) async fn start_server(
                 .map(|(kind, host)| (kind, make_url(&host)))
                 .collect()
         } else {
-            vec![(IpKind::Loopback, make_url(host))]
+            vec![(classify_host(host), make_url(host))]
         };
 
         // The daemon child's stdout is the log file, which must never hold the token.
@@ -993,23 +1056,20 @@ pub(crate) async fn start_server(
             }
         }
 
-        if open_browser && !is_daemon {
-            if cfg!(feature = "web") {
-                // The gate refuses plaintext LAN and tailnet URLs, so open the loopback one.
-                let openable = if allow_plaintext_remote {
-                    labeled_urls.first()
-                } else {
-                    labeled_urls
-                        .iter()
-                        .find(|(kind, _)| *kind == IpKind::Loopback)
-                };
-                if let Some((_, url)) = openable {
-                    maybe_open_browser(url);
+        let gates = OpenGates {
+            requested: open_browser,
+            is_daemon,
+            has_dashboard: cfg!(feature = "web"),
+        };
+        if let Some(url) = browser_url(gates, allow_plaintext_remote, &labeled_urls) {
+            // A text browser from `BROWSER` blocks until it exits, and its request
+            // waits on the serve loop started below.
+            let url = url.to_owned();
+            std::thread::spawn(move || {
+                if let Err(e) = crate::util::open_url::open_url(&url) {
+                    tracing::info!(target: "http.middleware", "browser open skipped: {e}");
                 }
-            } else {
-                // Opening a browser on an API-only daemon lands on a 404.
-                eprintln!("--open ignored: this build has no dashboard bundle");
-            }
+            });
         }
 
         // serve.url: primary URL on line 1 (unlabeled, backward-compatible with any `head
@@ -1075,14 +1135,19 @@ pub(crate) async fn start_server(
     // CityHall denies plugin endpoints, so sessions get no entries for them.
     let plugin_listener = listener.as_ref().filter(|_| !cityhall_mode);
     let plugin_socket =
-        bind_plugin_socket(mcp_session_secret.is_some() && plugin_listener.is_some());
+        bind_plugin_socket(mcp_oauth_proxy_secret.is_some() && plugin_listener.is_some());
     if let Some(listener) = plugin_listener {
         record_daemon_endpoint(
             listener.local_addr()?,
             &allowed_hosts,
             allow_plaintext_remote,
             plugin_socket_probe(plugin_socket.is_some()),
-            mcp_session_secret.clone(),
+            mcp_oauth_proxy_secret.clone(),
+            EndpointServes {
+                mcp: config.mcp.enabled,
+                plugin_endpoints: mcp_session_secret.is_some(),
+                oauth_local_only: login_manager.is_enabled(),
+            },
         );
     }
 
@@ -1096,6 +1161,12 @@ pub(crate) async fn start_server(
         .await?
         .and_then(|path| path.to_str().map(str::to_owned));
     let shutdown = session_service.work.shutdown.clone();
+    let mcp_auth = Arc::new(super::mcp_auth::LoginManager::new(
+        &crate::session::get_app_dir()?,
+        plugin_host
+            .clone()
+            .map(|host| host as Arc<dyn super::mcp_auth::LoginNotifier>),
+    )?);
     let state = Arc::new(AppState {
         profile: if profile.is_empty() {
             canonical_metadata.default_profile.clone()
@@ -1125,6 +1196,7 @@ pub(crate) async fn start_server(
         token_manager: Arc::clone(&token_manager),
         login_manager: Arc::clone(&login_manager),
         mcp_session_secret,
+        mcp_oauth_proxy_secret,
         passkey_manager,
         rate_limiter: Arc::clone(&rate_limiter),
         behind_tunnel: remote || tailnet || behind_proxy,
@@ -1147,6 +1219,7 @@ pub(crate) async fn start_server(
             crate::session::smart_rename::MAX_CONCURRENT,
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
+        retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -1172,10 +1245,20 @@ pub(crate) async fn start_server(
         acp_control_cache: acp_control_cache.clone(),
         acp_supervisor: acp_supervisor.clone(),
         plugin_host: plugin_host.clone(),
+        mcp_auth,
+        mcp_callback_base: mcp_callback_base(
+            tunnel_handle.as_ref().map(|handle| handle.url.as_str()),
+            &extra_allowed_origins,
+            &extra_allowed_hosts,
+            host,
+            listener.as_ref().map(|_| local_port),
+            behind_proxy,
+        ),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
         push_enabled,
         web_config: config.web.clone(),
+        mcp_config: config.mcp.clone(),
         web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
@@ -1649,11 +1732,45 @@ fn serve_plugin_socket(
     None
 }
 
-/// Launch the chosen browser URL without failing startup if it cannot open.
-pub(super) fn maybe_open_browser(url: &str) {
-    if let Err(e) = crate::util::open_url::open_url(url) {
-        tracing::info!(target: "http.middleware", "--open skipped: {e}");
+/// A dashboard URL on the bound port, bracketing an IPv6 literal host.
+fn dashboard_url(host: &str, port: u16, token: Option<&str>) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match token {
+        Some(token) => format!("http://{host}:{port}/?token={token}"),
+        None => format!("http://{host}:{port}/"),
     }
+}
+
+/// Whether this startup may open a browser at all.
+#[derive(Clone, Copy)]
+struct OpenGates {
+    requested: bool,
+    is_daemon: bool,
+    has_dashboard: bool,
+}
+
+/// The startup URL to open, if any. An API-only build would land on a 404,
+/// and the gate refuses plaintext LAN and tailnet URLs, so only loopback opens
+/// unless plaintext remote is allowed.
+fn browser_url(
+    gates: OpenGates,
+    allow_plaintext_remote: bool,
+    urls: &[(IpKind, String)],
+) -> Option<&str> {
+    if !gates.requested || gates.is_daemon || !gates.has_dashboard {
+        return None;
+    }
+    let mut candidates = urls.iter();
+    let chosen = if allow_plaintext_remote {
+        candidates.next()
+    } else {
+        candidates.find(|(kind, _)| *kind == IpKind::Loopback)
+    };
+    chosen.map(|(_, url)| url.as_str())
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
@@ -1747,8 +1864,8 @@ fn install_mcp_rewriter(plugin_host: Option<std::sync::Arc<crate::plugin::host::
     )));
 }
 
-/// Whether the daemon needs the session credential secret: for `/mcp`, or for the plugin
-/// endpoints when any installed plugin, active or not, holds `mcp.serve`.
+/// Whether the daemon serves the plugin endpoints: with `/mcp`, or when any installed plugin,
+/// active or not, holds `mcp.serve`.
 fn mcp_endpoints_wanted(mcp_enabled: bool, plugins: &[crate::plugin::LoadedPlugin]) -> bool {
     mcp_enabled
         || plugins.iter().any(|p| {
@@ -1759,33 +1876,15 @@ fn mcp_endpoints_wanted(mcp_enabled: bool, plugins: &[crate::plugin::LoadedPlugi
         })
 }
 
-/// The session credential secret, loaded or generated only when `wanted`, so a daemon that
-/// serves no MCP endpoint never gets this file on disk.
-fn mcp_session_secret(
-    app_dir: anyhow::Result<std::path::PathBuf>,
-    wanted: bool,
-) -> Option<Arc<crate::server::session_credential::McpSessionSecret>> {
-    if !wanted {
-        return None;
-    }
-    let loaded = app_dir.and_then(|dir| {
-        crate::server::session_credential::McpSessionSecret::load_or_generate(
-            &dir.join("mcp_session_secret"),
-        )
-    });
-    match loaded {
-        Ok(secret) => Some(Arc::new(secret)),
-        Err(e) => {
-            tracing::warn!(target: "http.middleware",
-                error = format!("{e:#}"),
-                "MCP session credentials disabled: failed to load the secret");
-            None
-        }
-    }
+#[derive(Clone, Copy)]
+struct EndpointServes {
+    mcp: bool,
+    plugin_endpoints: bool,
+    oauth_local_only: bool,
 }
 
-/// Plugin entries need session credentials; none without the secret. Sandboxes use the plugin
-/// socket when bound, else the sandbox URL, which needs a wildcard bind,
+/// No endpoint without the secret; plugin entries also need `plugin_endpoints`. Sandboxes use
+/// the plugin socket when bound, else the sandbox URL, which needs a wildcard bind,
 /// `host.containers.internal` in `allowed_hosts` (the list the DNS-rebinding gate enforces)
 /// and `allow_plaintext_remote`: a URL the plaintext gate would reject is not published.
 fn record_daemon_endpoint(
@@ -1794,21 +1893,88 @@ fn record_daemon_endpoint(
     allow_plaintext_remote: bool,
     sandbox_socket: Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket>,
     secret: Option<Arc<crate::server::session_credential::McpSessionSecret>>,
+    serves: EndpointServes,
 ) {
     use crate::server::daemon_endpoint::{
         host_url_for, sandbox_url_for, set_daemon_endpoint, DaemonEndpoint,
     };
+    let EndpointServes {
+        mcp,
+        plugin_endpoints,
+        oauth_local_only,
+    } = serves;
     set_daemon_endpoint(secret.map(|secret| DaemonEndpoint {
         host_url: host_url_for(addr, allow_plaintext_remote),
         sandbox_url: sandbox_url_for(addr, allowed_hosts, allow_plaintext_remote),
         sandbox_socket,
+        mcp,
         secret,
+        plugin_endpoints,
+        oauth_local_only,
     }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_url_brackets_ipv6_hosts() {
+        for (host, token, want) in [
+            ("127.0.0.1", Some("t"), "http://127.0.0.1:9/?token=t"),
+            ("localhost", None, "http://localhost:9/"),
+            ("::1", Some("t"), "http://[::1]:9/?token=t"),
+            ("fd00::1", None, "http://[fd00::1]:9/"),
+        ] {
+            assert_eq!(dashboard_url(host, 9, token), want, "{host}");
+        }
+    }
+
+    #[test]
+    fn browser_url_opens_only_a_reachable_dashboard_url() {
+        let all = [
+            (IpKind::Tailscale, "http://ts/".to_string()),
+            (IpKind::Lan, "http://lan/".to_string()),
+            (IpKind::Loopback, "http://lo/".to_string()),
+        ];
+        let lan = [(IpKind::Lan, "http://lan/".to_string())];
+        let on = OpenGates {
+            requested: true,
+            is_daemon: false,
+            has_dashboard: true,
+        };
+        let no_open = OpenGates {
+            requested: false,
+            ..on
+        };
+        let daemon = OpenGates {
+            is_daemon: true,
+            ..on
+        };
+        let no_bundle = OpenGates {
+            has_dashboard: false,
+            ..on
+        };
+        type Case<'a> = (
+            &'a str,
+            OpenGates,
+            bool,
+            &'a [(IpKind, String)],
+            Option<&'a str>,
+        );
+        let cases: [Case; 7] = [
+            ("loopback", on, false, &all, Some("http://lo/")),
+            ("plaintext remote", on, true, &all, Some("http://ts/")),
+            ("--no-open", no_open, false, &all, None),
+            ("daemon child", daemon, false, &all, None),
+            ("no bundle", no_bundle, false, &all, None),
+            ("no loopback url", on, false, &lan, None),
+            ("no urls", on, true, &[], None),
+        ];
+        for (case, gates, plaintext, urls, want) in cases {
+            assert_eq!(browser_url(gates, plaintext, urls), want, "{case}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_start_is_bounded_from_the_daemon_start_not_from_the_wait() {
@@ -1873,14 +2039,22 @@ mod tests {
             .unwrap(),
         );
         let allowed = vec!["host.containers.internal".to_string()];
+        let all = EndpointServes {
+            mcp: true,
+            plugin_endpoints: true,
+            oauth_local_only: false,
+        };
         record_daemon_endpoint(
             "0.0.0.0:8123".parse().unwrap(),
             &allowed,
             true,
             None,
             Some(secret.clone()),
+            all,
         );
         let endpoint = daemon_endpoint().expect("recorded");
+        assert!(endpoint.plugin_endpoints);
+        assert!(endpoint.mcp);
         assert_eq!(endpoint.host_url.as_deref(), Some("http://127.0.0.1:8123"));
         assert_eq!(
             endpoint.sandbox_url.as_deref(),
@@ -1895,6 +2069,7 @@ mod tests {
             false,
             None,
             Some(secret.clone()),
+            all,
         );
         let endpoint = daemon_endpoint().expect("recorded");
         assert_eq!(endpoint.host_url.as_deref(), Some("http://127.0.0.1:8123"));
@@ -1904,7 +2079,8 @@ mod tests {
             &allowed,
             false,
             None,
-            Some(secret),
+            Some(secret.clone()),
+            all,
         );
         let endpoint = daemon_endpoint().expect("recorded");
         assert_eq!(endpoint.host_url, None);
@@ -1915,14 +2091,32 @@ mod tests {
             &allowed,
             true,
             None,
+            Some(secret),
+            EndpointServes {
+                mcp: false,
+                plugin_endpoints: false,
+                oauth_local_only: true,
+            },
+        );
+        let endpoint = daemon_endpoint().expect("an OAuth-only daemon still records its URL");
+        assert!(!endpoint.plugin_endpoints);
+        assert!(!endpoint.mcp);
+        assert!(endpoint.oauth_local_only);
+        assert_eq!(endpoint.host_url.as_deref(), Some("http://127.0.0.1:8123"));
+
+        record_daemon_endpoint(
+            "127.0.0.1:8123".parse().unwrap(),
+            &allowed,
+            true,
             None,
+            None,
+            all,
         );
         assert!(daemon_endpoint().is_none(), "no secret clears the endpoint");
     }
 
-    /// The secret exists only when `/mcp` is on or an installed plugin serves MCP servers.
     #[test]
-    fn the_session_secret_is_created_only_when_an_mcp_endpoint_is_served() {
+    fn the_session_secret_is_always_created_but_plugin_endpoints_only_when_served() {
         let manifest = |caps: &str| {
             aoe_plugin_api::PluginManifest::from_toml_str(&format!(
                 "id = \"acme.p\"\nname = \"N\"\nversion = \"1.0.0\"\napi_version = 26\ncapabilities = [{caps}]\n\n[runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n"
@@ -1959,16 +2153,26 @@ mod tests {
                 "{case}"
             );
             let dir = tempfile::tempdir().unwrap();
-            let secret = mcp_session_secret(Ok(dir.path().to_path_buf()), wanted);
+            let secrets = crate::server::session_credential::McpSecrets::load(
+                Ok(dir.path().to_path_buf()),
+                wanted,
+            );
             let file = dir.path().join("mcp_session_secret");
-            assert_eq!(secret.is_some(), wanted, "{case}");
-            assert_eq!(file.exists(), wanted, "{case}: no file unless wanted");
-            if wanted {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "{case}");
-            }
+            assert_eq!(secrets.session.is_some(), wanted, "{case}");
+            assert!(secrets.oauth_proxy.is_some(), "{case}");
+            assert!(
+                file.exists(),
+                "{case}: the OAuth proxy always needs the file"
+            );
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{case}");
         }
+        let failed = crate::server::session_credential::McpSecrets::load(
+            Err(anyhow::anyhow!("no app dir")),
+            true,
+        );
+        assert!(failed.session.is_none() && failed.oauth_proxy.is_none());
     }
 
     #[tokio::test]
@@ -2101,6 +2305,197 @@ mod tests {
             remote_serve_url_contents("https://aoe.example.test", 8080, Some("secret")),
             "https://aoe.example.test/?token=secret\n\
              localhost\thttp://127.0.0.1:8080/?token=secret\n"
+        );
+    }
+
+    #[test]
+    fn mcp_callback_base_comes_only_from_the_daemons_own_addresses() {
+        let proxy = vec![
+            "http://proxy.example.test".to_string(),
+            "HTTPS://Proxy.Example.Test:443/".to_string(),
+        ];
+        let cases: [(Option<&str>, &[String], &str, Option<u16>, Option<&str>); 9] = [
+            (
+                Some("https://aoe.ts.example/"),
+                &proxy,
+                "127.0.0.1",
+                Some(8080),
+                Some("https://aoe.ts.example"),
+            ),
+            (
+                Some("http://tunnel.example.test"),
+                &[],
+                "192.0.2.4",
+                Some(8080),
+                None,
+            ),
+            (None, &proxy, "192.0.2.4", Some(8080), None),
+            (
+                None,
+                &[],
+                "127.0.0.1",
+                Some(8080),
+                Some("http://127.0.0.1:8080"),
+            ),
+            (
+                None,
+                &[],
+                "localhost",
+                Some(8080),
+                Some("http://127.0.0.1:8080"),
+            ),
+            (None, &[], "::1", Some(8080), Some("http://[::1]:8080")),
+            (
+                None,
+                &[],
+                "0.0.0.0",
+                Some(8080),
+                Some("http://127.0.0.1:8080"),
+            ),
+            (None, &[], "192.0.2.4", Some(8080), None),
+            (None, &[], "127.0.0.1", None, None),
+        ];
+        for (tunnel, origins, host, port, expected) in cases {
+            assert_eq!(
+                mcp_callback_base(tunnel, origins, &[], host, port, false).as_deref(),
+                expected,
+                "{tunnel:?} {origins:?} {host} {port:?}"
+            );
+        }
+        let names = |hosts: &[&str]| hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>();
+        for (origins, hosts, host, expected) in [
+            (
+                &proxy,
+                names(&[]),
+                "0.0.0.0",
+                Some("https://proxy.example.test"),
+            ),
+            (
+                &proxy,
+                names(&[]),
+                "127.0.0.1",
+                Some("https://proxy.example.test"),
+            ),
+            (
+                &proxy,
+                names(&["agent.example.test"]),
+                "127.0.0.1",
+                Some("https://proxy.example.test"),
+            ),
+            (&Vec::new(), names(&[]), "0.0.0.0", None),
+            (&Vec::new(), names(&[]), "127.0.0.1", None),
+            (
+                &Vec::new(),
+                names(&["agent.example.test"]),
+                "127.0.0.1",
+                Some("https://agent.example.test"),
+            ),
+            (
+                &Vec::new(),
+                names(&["Agent.Example.Test."]),
+                "0.0.0.0",
+                Some("https://agent.example.test"),
+            ),
+            (
+                &Vec::new(),
+                names(&["agent.example.test:8443"]),
+                "127.0.0.1",
+                Some("https://agent.example.test:8443"),
+            ),
+            (
+                &Vec::new(),
+                names(&["agent.example.test:443"]),
+                "127.0.0.1",
+                Some("https://agent.example.test"),
+            ),
+            (
+                &Vec::new(),
+                names(&[
+                    "localhost",
+                    "127.0.0.1",
+                    "192.0.2.4",
+                    "[::1]:8080",
+                    "::",
+                    "0.0.0.0:80",
+                ]),
+                "127.0.0.1",
+                None,
+            ),
+            (
+                &Vec::new(),
+                names(&[
+                    "localhost",
+                    "192.0.2.4",
+                    "first.example.test",
+                    "second.example.test",
+                ]),
+                "127.0.0.1",
+                Some("https://first.example.test"),
+            ),
+        ] {
+            assert_eq!(
+                mcp_callback_base(None, origins, &hosts, host, Some(8080), true).as_deref(),
+                expected,
+                "behind a proxy: {origins:?} {hosts:?} {host}"
+            );
+        }
+        let gated = mcp_callback_base(
+            None,
+            &proxy,
+            &names(&["proxy.example.test"]),
+            "192.0.2.4",
+            Some(8080),
+            false,
+        );
+        assert_eq!(gated.as_deref(), Some("https://proxy.example.test"));
+        let (hosts, _) = resolve_access_policy(
+            "192.0.2.4",
+            8080,
+            &names(&["proxy.example.test"]),
+            &[],
+            None,
+        );
+        assert_eq!(
+            evaluate_access(Some("proxy.example.test"), None, &hosts, &[]),
+            AccessDecision::Allow,
+            "the advertised callback host passes the host gate"
+        );
+        assert_eq!(
+            mcp_callback_base(
+                None,
+                &proxy,
+                &names(&["other.example.test"]),
+                "127.0.0.1",
+                Some(8080),
+                false
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:8080"),
+            "an origin whose host the gate would deny is not advertised"
+        );
+        assert_eq!(
+            mcp_callback_base(
+                None,
+                &[],
+                &names(&["agent.example.test"]),
+                "192.0.2.4",
+                Some(8080),
+                false
+            ),
+            None,
+            "a directly bound daemon does not guess https from a host name"
+        );
+        assert_eq!(
+            mcp_callback_base(
+                None,
+                &[],
+                &names(&["agent.example.test"]),
+                "127.0.0.1",
+                Some(8080),
+                false
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:8080")
         );
     }
 

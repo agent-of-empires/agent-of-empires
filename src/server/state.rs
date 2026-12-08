@@ -177,9 +177,11 @@ pub struct AppState {
     pub token_manager: Arc<TokenManager>,
     pub login_manager: Arc<login::LoginManager>,
     /// Signs session-scoped `/mcp` and plugin endpoint credentials (`X-AoE-Session` + HMAC
-    /// bearer). `None` when neither `mcp_enabled` nor an installed `mcp.serve` plugin needs it,
+    /// bearer). `None` when neither `mcp.enabled` nor an installed `mcp.serve` plugin needs it,
     /// or the secret failed to load. Present does not mean `/mcp` is mounted.
     pub mcp_session_secret: Option<Arc<super::session_credential::McpSessionSecret>>,
+    /// Always loaded, unlike `mcp_session_secret`; `None` only when loading failed.
+    pub mcp_oauth_proxy_secret: Option<Arc<super::session_credential::McpSessionSecret>>,
     pub passkey_manager: Arc<super::passkeys::PasskeyManager>,
     pub rate_limiter: Arc<RateLimiter>,
     pub behind_tunnel: bool,
@@ -255,6 +257,8 @@ pub struct AppState {
     /// last-summary seq). Synchronous mutex; tiny critical sections. See
     /// `session::conversation_summary` and #2808.
     pub summary_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Structured sessions a Retry holds at `Starting`, each with the attempt that owns it.
+    pub(crate) retry_starting: super::acp_events::RetryStarting,
     /// Global cap on concurrent conversation-summary one-shots. Separate from
     /// `smart_rename_semaphore` (permits=2) and sized to 1: a summary runs the
     /// agent over the whole transcript, so it is slower and costlier than a
@@ -312,6 +316,8 @@ pub struct AppState {
     /// Snapshot of the resolved WebConfig at startup. Consumed by the
     /// push consumer task to evaluate per-event-type defaults.
     pub web_config: crate::session::config::WebConfig,
+    /// Snapshot of the resolved McpConfig at startup.
+    pub mcp_config: crate::session::config::McpConfig,
     /// Broadcasts acp events to subscribed WebSocket clients. The
     /// channel carries `(session_id, serialized event JSON)` frames so
     /// clients can filter by session. Empty when no clients are
@@ -336,6 +342,8 @@ pub struct AppState {
     /// The Tier 1 plugin worker host. `None` in test harnesses that do not
     /// stand up a host; `Some` in a live daemon.
     pub plugin_host: Option<Arc<crate::plugin::host::PluginHost>>,
+    pub mcp_auth: Arc<crate::server::mcp_auth::LoginManager>,
+    pub mcp_callback_base: Option<String>,
     /// Tracks in-flight web plugin install / update / uninstall jobs so the
     /// dashboard can tail their host-side log. In-memory; see
     /// `api::plugins::PluginJobRegistry`.
@@ -427,6 +435,23 @@ impl AppState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Runs `work` on a blocking thread with the served profile, holding the profile namespace
+    /// until `work` returns.
+    pub(crate) async fn blocking_on_served_profile<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&str) -> R + Send + 'static,
+    ) -> Result<R, tokio::task::JoinError> {
+        let namespace = self.profile_namespace.clone().read_owned().await;
+        let profile = self.served_profile().to_string();
+        tokio::task::spawn_blocking(move || {
+            let _namespace = namespace;
+            #[cfg(test)]
+            let _pause = served_profile_pause(&profile);
+            work(&profile)
+        })
+        .await
+    }
+
     pub(crate) fn rename_served_profile(&self, old_name: &str, new_name: &str) {
         let mut profile = self
             .profile
@@ -435,6 +460,13 @@ impl AppState {
         if *profile == old_name {
             new_name.clone_into(&mut *profile);
         }
+    }
+
+    /// Invalidates disk reads taken before an in-memory row change, so a reload can't
+    /// apply one over it. Bump before releasing `instances.write()` to leave no gap.
+    pub(crate) fn note_row_mutation(&self) {
+        self.mutation_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) async fn mark_reload_failure(&self, health: crate::daemon::RuntimeHealth) {
@@ -593,6 +625,56 @@ pub(super) async fn instance_lock_in(
         .entry(id.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+#[cfg(test)]
+pub(crate) struct ServedProfilePause {
+    pub(crate) profile: String,
+    pub(crate) stops: tokio::sync::mpsc::UnboundedSender<PauseStop>,
+    pub(crate) resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) enum PauseStop {
+    Start,
+    End,
+}
+
+#[cfg(test)]
+impl ServedProfilePause {
+    fn stop(&self, at: PauseStop) {
+        let _ = self.stops.send(at);
+        // A disconnected resume is a failing test's cleanup releasing the work.
+        let _ = self.resume.recv_timeout(std::time::Duration::from_secs(10));
+    }
+}
+
+/// Stops blocking work on the named served profile before it runs and again after it returns,
+/// both while it holds the namespace.
+#[cfg(test)]
+pub(crate) static SERVED_PROFILE_PAUSE: std::sync::Mutex<Option<ServedProfilePause>> =
+    std::sync::Mutex::new(None);
+
+/// Makes the `End` stop when dropped, after the work.
+#[cfg(test)]
+pub(crate) struct ServedProfileEnd(ServedProfilePause);
+
+#[cfg(test)]
+impl Drop for ServedProfileEnd {
+    fn drop(&mut self) {
+        self.0.stop(PauseStop::End);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn served_profile_pause(profile: &str) -> Option<ServedProfileEnd> {
+    let pause = SERVED_PROFILE_PAUSE
+        .lock()
+        .unwrap()
+        .take_if(|pause| pause.profile == profile)?;
+    pause.stop(PauseStop::Start);
+    Some(ServedProfileEnd(pause))
 }
 
 #[cfg(test)]

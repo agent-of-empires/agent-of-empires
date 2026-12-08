@@ -7,14 +7,14 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use aoe_plugin_api::agent_integration::AgentIntegrationContribution;
+use aoe_plugin_api::agent_integration::{AcpDeclaration, AcpEnv, AgentIntegrationContribution};
 use aoe_plugin_api::{BuildStep, PluginId, PluginManifest, RuntimeSpec, UiContribution};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{update_config, CapabilityGrant, Config, PluginConfig, StorageFlock};
 
 use super::changelog::UpdateChangelog;
-use super::featured::FeaturedIndex;
+use super::featured::{FeaturedIndex, PinMismatch};
 use super::fetch::{self, FetchedPlugin};
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::registry::{LoadedPlugin, ValidationState};
@@ -803,6 +803,8 @@ pub struct UpdateConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Where a sandboxed provider's reports are read, as the container sees it.
+    pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
     pub trust_downgrade: bool,
     pub fingerprint: String,
@@ -836,6 +838,19 @@ pub(crate) struct PluginAlreadyInstalled {
     id: String,
 }
 
+/// Why a candidate cannot claim a reserved (`aoe.*` / `agent-of-empires.*`) id.
+/// Each reason is its own error so a Client can name the refusal instead of
+/// reporting a generic preview failure.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReservedNamespaceRefusal {
+    #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
+    Unlisted { id: String },
+    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
+    UnpinnedVersion { id: String, version: String },
+    #[error("plugin {id:?} release {version} does not hash to its pinned featured tree; the release may have been replaced")]
+    TreeHashMismatch { id: String, version: String },
+}
+
 struct PreparedInstall {
     persisted_source: String,
     unverified: bool,
@@ -846,6 +861,7 @@ struct PreparedInstall {
     id: String,
     capabilities: Vec<String>,
     manifest_hash: String,
+    env_policy: Option<String>,
     fingerprint: String,
     validation: ValidationState,
 }
@@ -862,6 +878,8 @@ pub struct InstallConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Where a sandboxed provider's reports are read, as the container sees it.
+    pub sandbox_report_dir: String,
     pub fingerprint: String,
 }
 
@@ -880,18 +898,28 @@ async fn prepare_install(
         let fetched = staged.as_ref().unwrap();
 
         let id = fetched.manifest.id.as_str().to_string();
-        let featured_verified = !dev && verify_featured(&FeaturedIndex::load()?, fetched)?;
-        reject_reserved_or_builtin(&fetched.manifest, featured_verified || dev)?;
+        let gate = candidate_gate(fetched, dev)?;
+        let featured_verified = !dev && gate == FeaturedGate::Verified;
+        reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
         reject_incompatible_host(&fetched.manifest)?;
 
         if super::plugins_dir()?.join(&id).exists() {
             return Err(PluginAlreadyInstalled { id }.into());
         }
 
-        let capabilities = capability_strings(fetched)?;
+        let capabilities = capability_strings(&fetched.manifest)?;
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
         let trust = trust_label(featured_verified, dev);
-        let fingerprint = fingerprint(&fetched.tree_hash, fetched.asset_sha256.as_deref(), trust);
+        let env_policy = super::agent_integration::inherited_env_policy(
+            &id,
+            &fetched.manifest.agent_integrations,
+        );
+        let fingerprint = fingerprint(
+            &fetched.tree_hash,
+            fetched.asset_sha256.as_deref(),
+            trust,
+            env_policy.as_deref(),
+        );
         let persisted_source = persisted_source(&resolved.source, input);
         let validation = install_validation(featured_verified, dev, &persisted_source);
 
@@ -905,6 +933,7 @@ async fn prepare_install(
             id,
             capabilities,
             manifest_hash,
+            env_policy,
             fingerprint,
             validation,
         })
@@ -1050,6 +1079,7 @@ fn settle_install(
             &p.id,
             &p.capabilities,
             &p.manifest_hash,
+            p.env_policy.clone(),
             p.dev,
         )?;
         write_lock(
@@ -1132,7 +1162,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
     let operation = begin_operation()?;
     let p = prepare_install(input, dev, Some(operation)).await?;
     let consent = InstallConsent {
-        id: p.id,
+        id: p.id.clone(),
         version: p.fetched.manifest.version.clone(),
         source: p.persisted_source,
         notice: p.notice,
@@ -1153,7 +1183,8 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
     p.fetched.cleanup().await?;
@@ -1220,6 +1251,7 @@ struct Prepared {
     prior_grant: Option<CapabilityGrant>,
     capabilities: Vec<String>,
     manifest_hash: String,
+    env_policy: Option<String>,
     fingerprint: String,
     prior_fingerprint: Option<String>,
     prior_requested_ref: Option<String>,
@@ -1244,6 +1276,7 @@ struct Prepared {
 /// agent commands carry the display-escaped form rather than the raw bytes.
 /// The runnable command in the manifest is never altered.
 fn disclosure_integrations(
+    plugin_id: &str,
     integrations: &[AgentIntegrationContribution],
 ) -> Vec<AgentIntegrationContribution> {
     integrations
@@ -1253,13 +1286,68 @@ fn disclosure_integrations(
             if let Some(command) = &out.command {
                 out.command = Some(super::agent_integration::display_command(command));
             }
+            if let Some(acp) = &mut out.acp {
+                if acp.env == AcpEnv::default()
+                    && super::agent_integration::takes_over(plugin_id, integration)
+                {
+                    if let Some(inherited) =
+                        crate::acp::AgentRegistry::builtin_env_for(&integration.tool)
+                    {
+                        acp.env = inherited;
+                    }
+                }
+                escape_acp(acp);
+            }
             out
         })
         .collect()
 }
 
-fn fingerprint(tree_hash: &str, asset_sha256: Option<&str>, trust: &str) -> String {
-    format!("{tree_hash}|{}|{trust}", asset_sha256.unwrap_or(""))
+/// Display-escape every free-form string of an `acp` declaration, `proxy.command` included.
+fn escape_acp(acp: &mut AcpDeclaration) {
+    use super::agent_integration::display_command as esc;
+    let escape_all = |values: &mut Vec<String>| values.iter_mut().for_each(|v| *v = esc(v));
+    acp.id = esc(&acp.id);
+    acp.display_name = esc(&acp.display_name);
+    acp.proxy.command = esc(&acp.proxy.command);
+    escape_all(&mut acp.aliases);
+    escape_all(&mut acp.env.allowlist);
+    escape_all(&mut acp.env.host_only);
+    acp.env.defaults = std::mem::take(&mut acp.env.defaults)
+        .into_iter()
+        .map(|(key, value)| (esc(&key), esc(&value)))
+        .collect();
+    if let Some(adapter) = &mut acp.adapter {
+        adapter.upstream_package = esc(&adapter.upstream_package);
+        adapter.upstream_pin = esc(&adapter.upstream_pin);
+        adapter.package_dir = esc(&adapter.package_dir);
+    }
+    if let Some(compat) = &mut acp.compat {
+        compat.expected_agent_name = compat.expected_agent_name.as_deref().map(esc);
+        compat.min_version = compat.min_version.as_deref().map(esc);
+        compat.capability_min_versions = std::mem::take(&mut compat.capability_min_versions)
+            .into_iter()
+            .map(|(name, min)| (esc(&name), esc(&min)))
+            .collect();
+    }
+    acp.profile
+        .modes
+        .iter_mut()
+        .for_each(|mode| mode.id = esc(&mode.id));
+}
+
+/// Binds a confirmation to the package and to the inherited env policy it was shown with.
+fn fingerprint(
+    tree_hash: &str,
+    asset_sha256: Option<&str>,
+    trust: &str,
+    env_policy: Option<&str>,
+) -> String {
+    format!(
+        "{tree_hash}|{}|{trust}|{}",
+        asset_sha256.unwrap_or(""),
+        env_policy.unwrap_or("")
+    )
 }
 
 fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
@@ -1315,11 +1403,9 @@ async fn prepare_update(
                 fetched.manifest.id.as_str()
             );
         }
-        let featured_verified = !dev && verify_featured(&FeaturedIndex::load()?, fetched)?;
-        reject_reserved_or_builtin(&fetched.manifest, featured_verified || dev)?;
-        reject_incompatible_host(&fetched.manifest)?;
+        let (gate, capabilities) = review_update_candidate(fetched, dev)?;
+        let featured_verified = !dev && gate == FeaturedGate::Verified;
 
-        let capabilities = capability_strings(fetched)?;
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
         let installed = prior_grant.as_ref().and_then(|_| installed_manifest(id));
         let grant_valid = installed.as_ref().is_some_and(|(manifest, hash)| {
@@ -1362,9 +1448,27 @@ async fn prepare_update(
         let target_resolved_commit = fetched.resolved_commit.clone();
 
         let trust = trust_label(featured_verified, dev);
-        let prior_fingerprint =
-            prior_locked.map(|l| fingerprint(&l.tree_hash, l.asset_sha256.as_deref(), &l.trust));
-        let fingerprint = fingerprint(&fetched.tree_hash, fetched.asset_sha256.as_deref(), trust);
+        let env_policy = super::agent_integration::inherited_env_policy(
+            id,
+            &fetched.manifest.agent_integrations,
+        );
+        let prior_fingerprint = prior_locked.map(|l| {
+            let prior_policy = installed.as_ref().and_then(|(manifest, _)| {
+                super::agent_integration::inherited_env_policy(id, &manifest.agent_integrations)
+            });
+            fingerprint(
+                &l.tree_hash,
+                l.asset_sha256.as_deref(),
+                &l.trust,
+                prior_policy.as_deref(),
+            )
+        });
+        let fingerprint = fingerprint(
+            &fetched.tree_hash,
+            fetched.asset_sha256.as_deref(),
+            trust,
+            env_policy.as_deref(),
+        );
 
         let prior_caps: BTreeSet<&str> = prior_grant
             .as_ref()
@@ -1413,7 +1517,12 @@ async fn prepare_update(
         };
         let trust_downgrade = prior_trust == "featured" && !featured_verified;
 
+        let env_changed = prior_grant
+            .as_ref()
+            .is_some_and(|g| g.env_policy != env_policy);
+
         let needs_consent = (!capabilities.is_empty() && caps_changed)
+            || env_changed
             || build_changed
             || ui_changed
             || agents_changed
@@ -1431,6 +1540,7 @@ async fn prepare_update(
             prior_grant,
             capabilities,
             manifest_hash,
+            env_policy,
             fingerprint,
             prior_fingerprint,
             prior_requested_ref,
@@ -1559,6 +1669,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 Some(CapabilityGrant {
                     manifest_hash: prepared.manifest_hash.clone(),
                     capabilities: prepared.capabilities.clone(),
+                    env_policy: prepared.env_policy.clone(),
                     granted_at: crate::time::Timestamp::now(),
                 })
             } else {
@@ -1568,12 +1679,14 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
             Some(CapabilityGrant {
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: vec![],
+                env_policy: prepared.env_policy.clone(),
                 granted_at: crate::time::Timestamp::now(),
             })
         } else {
             prepared.prior_grant.clone().map(|g| CapabilityGrant {
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: g.capabilities,
+                env_policy: prepared.env_policy.clone(),
                 granted_at: g.granted_at,
             })
         })
@@ -1655,7 +1768,8 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
         fingerprint: p.fingerprint.clone(),
@@ -1739,6 +1853,7 @@ pub async fn apply_update(
     let grant = Some(CapabilityGrant {
         manifest_hash: prepared.manifest_hash.clone(),
         capabilities: prepared.capabilities.clone(),
+        env_policy: prepared.env_policy.clone(),
         granted_at: crate::time::Timestamp::now(),
     });
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
@@ -1810,7 +1925,7 @@ pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
                 id: u.id.clone(),
             })
             .collect(),
-        agent_integrations: disclosure_integrations(&plugin.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
         manifest_hash: plugin.manifest_hash.clone(),
     })
 }
@@ -1822,6 +1937,9 @@ pub fn approve_installed(id: &str, expected_manifest_hash: &str) -> Result<()> {
     if consent.manifest_hash != expected_manifest_hash {
         bail!("{id} changed on disk since its disclosure was shown; review it again");
     }
+    let env_policy = super::registry().get(id).and_then(|plugin| {
+        super::agent_integration::inherited_env_policy(id, &plugin.manifest.agent_integrations)
+    });
     update_config(|config| {
         let Some(entry) = config.plugins.get_mut(id) else {
             bail!("{id} is not an installed external plugin");
@@ -1832,6 +1950,7 @@ pub fn approve_installed(id: &str, expected_manifest_hash: &str) -> Result<()> {
         entry.grant = Some(CapabilityGrant {
             manifest_hash: consent.manifest_hash.clone(),
             capabilities: consent.capabilities.clone(),
+            env_policy: env_policy.clone(),
             granted_at: crate::time::Timestamp::now(),
         });
         Ok(())
@@ -2045,15 +2164,32 @@ pub fn uninstall_logged(id: &str, log: &OperationLog) -> Result<()> {
     Ok(())
 }
 
-fn reject_reserved_or_builtin(manifest: &PluginManifest, featured_verified: bool) -> Result<()> {
+fn reject_reserved_or_builtin(
+    manifest: &PluginManifest,
+    gate: FeaturedGate,
+    dev: bool,
+) -> Result<()> {
     let id = manifest.id.as_str();
     if super::registry::is_builtin_id(id) {
         bail!("plugin id {id:?} collides with a builtin plugin");
     }
-    if manifest.id.is_reserved_namespace() && !featured_verified {
-        bail!("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one");
+    if !manifest.id.is_reserved_namespace() || gate == FeaturedGate::Verified || dev {
+        return Ok(());
     }
-    Ok(())
+    Err(match gate {
+        FeaturedGate::Verified => unreachable!("handled above"),
+        FeaturedGate::Unlisted => ReservedNamespaceRefusal::Unlisted { id: id.to_string() }.into(),
+        FeaturedGate::Unpinned => ReservedNamespaceRefusal::UnpinnedVersion {
+            id: id.to_string(),
+            version: manifest.version.clone(),
+        }
+        .into(),
+        FeaturedGate::TreeHashMismatch => ReservedNamespaceRefusal::TreeHashMismatch {
+            id: id.to_string(),
+            version: manifest.version.clone(),
+        }
+        .into(),
+    })
 }
 
 fn reject_incompatible_host(manifest: &PluginManifest) -> Result<()> {
@@ -2140,10 +2276,49 @@ fn confirm_unverified() -> Result<bool> {
     ))
 }
 
-fn verify_featured(featured: &FeaturedIndex, fetched: &FetchedPlugin) -> Result<bool> {
+/// Every gate `prepare_update` applies to a candidate before consent, with the
+/// capabilities an approval would disclose. The update check calls it too, so
+/// availability never advertises a release the update path refuses.
+pub(super) fn review_update_candidate(
+    fetched: &FetchedPlugin,
+    dev: bool,
+) -> Result<(FeaturedGate, Vec<String>)> {
+    let gate = candidate_gate(fetched, dev)?;
+    reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
+    reject_incompatible_host(&fetched.manifest)?;
+    let capabilities = capability_strings(&fetched.manifest)?;
+    Ok((gate, capabilities))
+}
+
+/// A `--dev` install skips featured verification entirely; everything else is
+/// judged against the embedded index.
+fn candidate_gate(fetched: &FetchedPlugin, dev: bool) -> Result<FeaturedGate> {
+    if dev {
+        return Ok(FeaturedGate::Unlisted);
+    }
+    featured_gate(&FeaturedIndex::load()?, fetched)
+}
+
+/// How the embedded index judges a fetched candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FeaturedGate {
+    /// This exact version and tree are vetted.
+    Verified,
+    /// The id is not in the index at all.
+    Unlisted,
+    /// The candidate's version has no vetted tree in this build.
+    Unpinned,
+    /// The version is vetted, but the fetched tree is not the attested one.
+    TreeHashMismatch,
+}
+
+pub(super) fn featured_gate(
+    featured: &FeaturedIndex,
+    fetched: &FetchedPlugin,
+) -> Result<FeaturedGate> {
     let id = fetched.manifest.id.as_str();
     let Some(entry) = featured.get(id) else {
-        return Ok(false);
+        return Ok(FeaturedGate::Unlisted);
     };
     if matches!(
         fetched.manifest.runtime,
@@ -2158,12 +2333,17 @@ fn verify_featured(featured: &FeaturedIndex, fetched: &FetchedPlugin) -> Result<
             entry.source
         );
     }
-    Ok(entry.verifies(&fetched.tree_hash))
+    Ok(
+        match entry.pin_mismatch(&fetched.manifest.version, &fetched.tree_hash) {
+            None => FeaturedGate::Verified,
+            Some(PinMismatch::Unpinned) => FeaturedGate::Unpinned,
+            Some(PinMismatch::TreeHash) => FeaturedGate::TreeHashMismatch,
+        },
+    )
 }
 
-fn capability_strings(fetched: &FetchedPlugin) -> Result<Vec<String>> {
-    let unknown: Vec<&str> = fetched
-        .manifest
+fn capability_strings(manifest: &PluginManifest) -> Result<Vec<String>> {
+    let unknown: Vec<&str> = manifest
         .capabilities
         .iter()
         .filter(|c| !c.is_known())
@@ -2175,8 +2355,7 @@ fn capability_strings(fetched: &FetchedPlugin) -> Result<Vec<String>> {
             unknown.join(", ")
         );
     }
-    Ok(fetched
-        .manifest
+    Ok(manifest
         .capabilities
         .iter()
         .map(|c| c.as_str().to_string())
@@ -2803,6 +2982,7 @@ fn persist_install(
     id: &str,
     capabilities: &[String],
     manifest_hash: &str,
+    env_policy: Option<String>,
     dev: bool,
 ) -> Result<()> {
     update_config(|config| {
@@ -2815,6 +2995,7 @@ fn persist_install(
         entry.grant = Some(CapabilityGrant {
             manifest_hash: manifest_hash.to_string(),
             capabilities: capabilities.to_vec(),
+            env_policy,
             granted_at: crate::time::Timestamp::now(),
         });
     })
@@ -2974,6 +3155,7 @@ mod tests {
                     id: PUBLICATION_ID.to_owned(),
                     capabilities: Vec::new(),
                     manifest_hash,
+                    env_policy: None,
                     fingerprint: String::new(),
                     validation: install_validation(false, false, PUBLICATION_SOURCE),
                 };
@@ -2981,7 +3163,8 @@ mod tests {
             } else {
                 std::fs::create_dir(&final_dir).unwrap();
                 std::fs::write(final_dir.join("payload"), b"old").unwrap();
-                persist_install(PUBLICATION_SOURCE, PUBLICATION_ID, &[], "old", false).unwrap();
+                persist_install(PUBLICATION_SOURCE, PUBLICATION_ID, &[], "old", None, false)
+                    .unwrap();
                 write_lock(PUBLICATION_ID, &fetched, "old", "unpinned").unwrap();
                 let prior = PriorMetadata::capture(PUBLICATION_ID).unwrap();
                 replace_and_build(
@@ -3797,6 +3980,16 @@ mod tests {
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"outside");
     }
 
+    struct RestoreMode(Vec<std::path::PathBuf>);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for path in &self.0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
     #[test]
     fn owned_cleanup_unlinks_legacy_and_internal_links_without_changing_targets() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -3804,6 +3997,7 @@ mod tests {
         let outside = fixture.path().join("user-source");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("retained"), b"user bytes").unwrap();
+        let mut restore = RestoreMode(vec![outside.clone()]);
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o555)).unwrap();
         let before = std::fs::metadata(&outside).unwrap();
         let legacy = fixture.path().join("legacy-dev");
@@ -3814,6 +4008,8 @@ mod tests {
         std::fs::create_dir(&owned).unwrap();
         std::fs::create_dir(owned.join("nested")).unwrap();
         std::fs::write(owned.join("nested/payload"), b"owned bytes").unwrap();
+        restore.0.push(owned.clone());
+        restore.0.push(owned.join("nested"));
         std::fs::set_permissions(owned.join("nested"), std::fs::Permissions::from_mode(0o555))
             .unwrap();
         symlink(&outside, owned.join("outside")).unwrap();
@@ -3828,7 +4024,6 @@ mod tests {
             std::fs::read(outside.join("retained")).unwrap(),
             b"user bytes"
         );
-        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     async fn readonly_installation_cleanup(case: &str) {
@@ -3852,12 +4047,26 @@ mod tests {
             source.path().join("assets"),
             source.path().join("assets/nested"),
         ];
+        let _restore = RestoreMode(directories.to_vec());
         for directory in &directories {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         let source_identity = std::fs::metadata(source.path()).unwrap();
         let input = source.path().to_str().unwrap();
         let final_dir = super::super::plugins_dir().unwrap().join(id);
+        let backup = final_dir.with_file_name(format!("{id}.bak"));
+        let _installed = RestoreMode(
+            [&final_dir, &backup]
+                .iter()
+                .flat_map(|tree| {
+                    [
+                        tree.to_path_buf(),
+                        tree.join("assets"),
+                        tree.join("assets/nested"),
+                    ]
+                })
+                .collect(),
+        );
         if case == "failed-install" {
             std::fs::write(
                 &manifest,
@@ -3876,8 +4085,6 @@ mod tests {
                     std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
                     0o555
                 );
-                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
             }
             return;
         }
@@ -3946,9 +4153,6 @@ mod tests {
             b"retained"
         );
         assert!(begin_operation().is_ok());
-        for directory in &directories {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
     }
 
     #[tokio::test]
@@ -4090,6 +4294,7 @@ mod tests {
         let readonly = source.path().join("readonly");
         std::fs::create_dir(&readonly).unwrap();
         std::fs::write(readonly.join("payload"), b"approved").unwrap();
+        let _restore = RestoreMode(vec![readonly.clone()]);
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
         let operation = begin_operation().unwrap();
         let prepared = prepare_install(
@@ -4182,7 +4387,6 @@ mod tests {
             std::fs::read(readonly.join("payload")).unwrap(),
             b"approved"
         );
-        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o700)).unwrap();
         drop(operation);
         assert!(begin_operation().is_ok());
     }
@@ -4756,6 +4960,7 @@ mod tests {
         let grant = CapabilityGrant {
             manifest_hash: approved.manifest_hash.clone(),
             capabilities: approved.capabilities.clone(),
+            env_policy: approved.env_policy.clone(),
             granted_at: crate::time::Timestamp::now(),
         };
         finish_update(approved, Some(grant), operation, provision)
@@ -4842,11 +5047,281 @@ mod tests {
             replies: false,
             ..Default::default()
         };
-        let disclosed = disclosure_integrations(std::slice::from_ref(&raw));
+        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
         // The consent that the CLI/TUI/web serialize carries the escaped form.
         assert_eq!(disclosed[0].command.as_deref(), Some("x\\u{202e}tail"));
         // The manifest / launch command stays raw.
         assert_eq!(raw.command.as_deref(), Some("x\u{202e}tail"));
+    }
+
+    fn acp_integration() -> AgentIntegrationContribution {
+        use aoe_plugin_api::agent_integration::{
+            AcpAdapter, AcpCompat, AcpEnv, AcpFailurePolicy, AcpProfile, AcpProxy,
+        };
+        AgentIntegrationContribution {
+            tool: "helper".into(),
+            provider_versions: vec![">=1".into()],
+            acp: Some(AcpDeclaration {
+                id: "helper-acp".into(),
+                aliases: Vec::new(),
+                display_name: "Helper".into(),
+                proxy: AcpProxy {
+                    command: "bin/proxy".into(),
+                    protocol_version: 1,
+                    primitive_schema_version: 3,
+                },
+                adapter: Some(AcpAdapter {
+                    upstream_package: "@acme/helper-acp".into(),
+                    upstream_pin: "2.1.0".into(),
+                    package_dir: "adapter".into(),
+                    binary: None,
+                }),
+                env: AcpEnv {
+                    allowlist: vec!["HELPER_KEY".into()],
+                    ..AcpEnv::default()
+                },
+                compat: Some(AcpCompat {
+                    expected_agent_name: Some("@acme/helper-acp".into()),
+                    min_version: Some("2.0.0".into()),
+                    capability_min_versions: Default::default(),
+                }),
+                profile: AcpProfile::default(),
+                failure_policy: AcpFailurePolicy::Refuse,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn disclosure_shows_the_env_a_bundled_takeover_inherits() {
+        let bundled = crate::acp::AgentRegistry::builtin_env_for("claude").unwrap();
+        assert_ne!(bundled, AcpEnv::default());
+        let takeover = |env: AcpEnv| {
+            let mut i = acp_integration();
+            i.tool = "claude".into();
+            let acp = i.acp.as_mut().unwrap();
+            acp.id = "claude".into();
+            acp.env = env;
+            i
+        };
+        let env_of = |plugin: &str, i: &AgentIntegrationContribution| {
+            disclosure_integrations(plugin, std::slice::from_ref(i))[0]
+                .acp
+                .as_ref()
+                .unwrap()
+                .env
+                .clone()
+        };
+        let inherits = takeover(AcpEnv::default());
+        assert_eq!(env_of("aoe.x", &inherits), bundled);
+        assert_eq!(env_of("acme.x", &inherits), AcpEnv::default());
+        let own = takeover(AcpEnv {
+            allowlist: vec!["OWN".into()],
+            ..AcpEnv::default()
+        });
+        assert_eq!(env_of("aoe.x", &own).allowlist, ["OWN"]);
+        assert_eq!(
+            inherits.acp.as_ref().unwrap().env,
+            AcpEnv::default(),
+            "raw manifest stays untouched"
+        );
+    }
+
+    #[test]
+    fn grant_is_bound_to_the_inherited_env_of_a_takeover() {
+        use super::super::agent_integration::{inherited_env_digest, inherited_env_policy};
+        let mut inheriting = acp_integration();
+        inheriting.tool = "claude".into();
+        let acp = inheriting.acp.as_mut().unwrap();
+        acp.id = "claude".into();
+        acp.env = AcpEnv::default();
+        let mut manifest = PluginManifest::from_toml_str(
+            "id = \"aoe.claude\"\nname = \"C\"\nversion = \"1.0.0\"\napi_version = 28\n",
+        )
+        .unwrap();
+        manifest.agent_integrations = vec![inheriting];
+        let grant = |env_policy| CapabilityGrant {
+            manifest_hash: "sha256:abc".into(),
+            capabilities: vec![],
+            env_policy,
+            granted_at: crate::time::Timestamp::now(),
+        };
+        let covers = |g: &CapabilityGrant, m: &PluginManifest| {
+            super::super::registry::grant_covers(g, m, "sha256:abc")
+        };
+
+        let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);
+        assert!(policy.is_some());
+        assert!(covers(&grant(policy), &manifest));
+
+        // Same manifest bytes, but the grant was approved under a narrower bundled env.
+        let mut narrower = crate::acp::AgentRegistry::builtin_env_for("claude").unwrap();
+        narrower.allowlist.pop();
+        let stale = inherited_env_digest(vec![("claude".into(), narrower)]);
+        assert!(!covers(&grant(stale), &manifest));
+        assert!(!covers(&grant(None), &manifest));
+
+        // No inheriting takeover: no policy, and a grant without one still covers.
+        manifest.agent_integrations = vec![acp_integration()];
+        assert_eq!(
+            inherited_env_policy("aoe.claude", &manifest.agent_integrations),
+            None
+        );
+        assert!(covers(&grant(None), &manifest));
+        assert!(!covers(&grant(Some("sha256:x".into())), &manifest));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn confirmation_is_bound_to_the_previewed_env_policy() {
+        assert_ne!(
+            fingerprint("t", None, "dev", None),
+            fingerprint("t", None, "dev", Some("sha256:a"))
+        );
+
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        let input = source.path().to_str().unwrap().to_owned();
+        let manifest = |version: &str| {
+            format!(
+                "id = \"acme.bound\"\nname = \"Bound\"\nversion = \"{version}\"\napi_version = 2\n"
+            )
+        };
+        std::fs::write(source.path().join("aoe-plugin.toml"), manifest("1.0.0")).unwrap();
+        let consent = preview_install(&input, false).await.unwrap();
+        let stale = format!("{}sha256:stale", consent.fingerprint);
+        let error = apply_install(&input, &stale, false, OperationLog::Inherit)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed since it was shown"));
+        apply_install(&input, &consent.fingerprint, false, OperationLog::Inherit)
+            .await
+            .unwrap();
+
+        std::fs::write(source.path().join("aoe-plugin.toml"), manifest("2.0.0")).unwrap();
+        let fingerprint = match preview_update("acme.bound", true).await.unwrap() {
+            UpdatePreview::SafeUpdate { fingerprint, .. } => fingerprint,
+            UpdatePreview::ConsentRequired { consent, .. } => consent.fingerprint,
+            UpdatePreview::NoUpdate { .. } => panic!("fixture must update"),
+        };
+        let stale = format!("{fingerprint}sha256:stale");
+        let error = apply_update("acme.bound", Some(stale), true, OperationLog::Inherit)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed since it was shown"));
+    }
+
+    #[test]
+    fn disclosure_integrations_escapes_the_acp_declaration_for_display() {
+        let mut raw = acp_integration();
+        let acp = raw.acp.as_mut().unwrap();
+        acp.proxy.command = "bin/x\u{202e}proxy".into();
+        acp.display_name = "H\u{1b}elper".into();
+        acp.env.allowlist.push("K\u{202e}".into());
+        acp.adapter.as_mut().unwrap().upstream_pin = "2\u{1b}".into();
+        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
+        let shown = disclosed[0].acp.as_ref().unwrap();
+        assert_eq!(shown.proxy.command, "bin/x\\u{202e}proxy");
+        assert_eq!(shown.display_name, "H\\u{1b}elper");
+        assert_eq!(shown.env.allowlist[1], "K\\u{202e}");
+        assert_eq!(shown.adapter.as_ref().unwrap().upstream_pin, "2\\u{1b}");
+        assert_eq!(
+            raw.acp.as_ref().unwrap().proxy.command,
+            "bin/x\u{202e}proxy"
+        );
+    }
+
+    /// The whole-struct comparison re-prompts for any change of the `acp` part, and for
+    /// nothing else.
+    #[test]
+    fn acp_declaration_changes_require_consent() {
+        let base = acp_integration();
+        let previous = std::slice::from_ref(&base);
+        let cases: [(&str, fn(&mut AgentIntegrationContribution), bool); 8] = [
+            ("unchanged", |_| {}, false),
+            (
+                "adapter lock",
+                |i| {
+                    i.acp
+                        .as_mut()
+                        .unwrap()
+                        .adapter
+                        .as_mut()
+                        .unwrap()
+                        .upstream_pin = "2.2.0".into()
+                },
+                true,
+            ),
+            (
+                "proxy command",
+                |i| i.acp.as_mut().unwrap().proxy.command = "bin/other".into(),
+                true,
+            ),
+            (
+                "env allowlist",
+                |i| {
+                    i.acp
+                        .as_mut()
+                        .unwrap()
+                        .env
+                        .allowlist
+                        .push("OTHER_KEY".into())
+                },
+                true,
+            ),
+            (
+                "compat",
+                |i| {
+                    i.acp.as_mut().unwrap().compat.as_mut().unwrap().min_version =
+                        Some("1.0.0".into())
+                },
+                true,
+            ),
+            (
+                "provider versions",
+                |i| i.provider_versions = vec![">=2".into()],
+                true,
+            ),
+            (
+                "failure policy",
+                |i| {
+                    i.acp.as_mut().unwrap().failure_policy =
+                        aoe_plugin_api::agent_integration::AcpFailurePolicy::NeutralBoot
+                },
+                true,
+            ),
+            ("acp dropped", |i| i.acp = None, true),
+        ];
+        for (name, change, expected) in cases {
+            let mut next = base.clone();
+            change(&mut next);
+            assert_eq!(
+                agent_integrations_changed(Some(previous), &[next]),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    /// `acp.agent.provide` is a known capability, and `capability_strings` feeds both the
+    /// install preview and the update preview's added list, so both show it.
+    #[test]
+    fn the_acp_capability_is_listed_in_install_and_update_previews() {
+        let manifest = PluginManifest::from_toml_str(
+            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"1.0.0\"\napi_version = 37\n\
+             capabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"helper\"\n\
+             [agent_integrations.acp]\nid = \"helper-acp\"\ndisplay_name = \"Helper\"\n\
+             failure_policy = \"refuse\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+             protocol_version = 1\nprimitive_schema_version = 3\n",
+        )
+        .unwrap();
+        let capabilities = capability_strings(&manifest).unwrap();
+        assert_eq!(capabilities, ["acp.agent.provide"]);
+        assert!(install_needs_consent(&capabilities, &[], &[], &[]));
     }
 
     #[test]

@@ -79,6 +79,31 @@ describe("TopBar", () => {
     }
   });
 
+  it("shows the delayed live updates status in the right zone, before the pane buttons, with or without a Session", () => {
+    const delayed = { onReconnect: vi.fn(), onDismiss: vi.fn() };
+    const empty = render(<TopBar {...topBarProps()} />, { wrapper: MemoryRouter });
+    expect(empty.queryByTestId("live-updates-status")).toBeNull();
+    empty.rerender(<TopBar {...topBarProps()} liveUpdatesDelayed={delayed} />);
+    expect(empty.getByTestId("live-updates-status")).toBeTruthy();
+    empty.unmount();
+
+    const workspace = { id: "ws-1", projectPath: "/p", sessions: [] } as unknown as Workspace;
+    const open = render(
+      <TopBar
+        {...topBarProps({
+          activeWorkspace: workspace,
+          activeSession: { title: "t", project_path: "/p" } as SessionResponse,
+        })}
+        terminal={{ open: false, onToggle: vi.fn() }}
+        liveUpdatesDelayed={delayed}
+      />,
+      { wrapper: MemoryRouter },
+    );
+    const status = open.getByTestId("live-updates-status");
+    const terminal = open.getByRole("button", { name: "Toggle terminal pane" });
+    expect(status.compareDocumentPosition(terminal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it("heads an open session with its project and title, as Claude Code desktop does", () => {
     const workspace = {
       id: "ws-1",

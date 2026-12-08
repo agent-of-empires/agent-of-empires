@@ -3,11 +3,11 @@ import { useEffect, useEffectEvent, useState } from "react";
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-/** A radio group is one stop: its checked radio, or its first one while none is checked. */
+/** A radio group is one stop: its checked radio, or its first enabled one while none is checked. */
 function radioStop(radio: HTMLInputElement, root: HTMLElement): boolean {
   if (radio.checked || !radio.name) return true;
   const group = Array.from(root.querySelectorAll<HTMLInputElement>('input[type="radio"]')).filter(
-    (other) => other.name === radio.name,
+    (other) => other.name === radio.name && !other.disabled,
   );
   return group[0] === radio && !group.some((other) => other.checked);
 }
