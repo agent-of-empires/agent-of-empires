@@ -1,22 +1,16 @@
-import { useEffect, useRef } from "react";
 import type { ConnectionBannerState } from "../hooks/useConnectionBanner";
 import { useOnline } from "../hooks/useOnline";
 import { StrokeIcon } from "./icons";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
+type DisconnectBannerProps =
+  | { state: Extract<ConnectionBannerState, "reconnected"> }
+  /** `onRetry` is Try again: retry now instead of waiting for the next poll. */
+  | { state: Extract<ConnectionBannerState, "down">; onRetry: () => void };
+
 /** Full-width banner shown when the Daemon is unreachable. */
-export function DisconnectBanner({
-  state,
-  onRetry,
-  onOnline,
-}: {
-  state: ConnectionBannerState;
-  /** Try again: retry now instead of waiting for the next poll. */
-  onRetry?: () => void;
-  /** The network came back while the banner shows. */
-  onOnline?: () => void;
-}) {
-  if (state === "reconnected") {
+export function DisconnectBanner(props: DisconnectBannerProps) {
+  if (props.state === "reconnected") {
     return (
       <div
         role="status"
@@ -29,17 +23,11 @@ export function DisconnectBanner({
       </div>
     );
   }
-  return <DownBanner onRetry={onRetry} onOnline={onOnline} />;
+  return <DownBanner onRetry={props.onRetry} />;
 }
 
-function DownBanner({ onRetry, onOnline }: { onRetry?: () => void; onOnline?: () => void }) {
+function DownBanner({ onRetry }: { onRetry: () => void }) {
   const online = useOnline();
-  const wasOnline = useRef(online);
-  useEffect(() => {
-    if (!wasOnline.current && online) onOnline?.();
-    wasOnline.current = online;
-  }, [online, onOnline]);
-
   return (
     <div
       role="alert"

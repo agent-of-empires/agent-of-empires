@@ -32,9 +32,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function Banner(props: { onRetry?: () => void; onOnline?: () => void }) {
+function Banner({ onRetry = () => {} }: { onRetry?: () => void }) {
   const state = useConnectionBanner();
-  return state && <DisconnectBanner state={state} {...props} />;
+  if (state === "down") return <DisconnectBanner state="down" onRetry={onRetry} />;
+  return state && <DisconnectBanner state={state} />;
 }
 
 describe("DisconnectBanner", () => {
@@ -91,24 +92,21 @@ describe("DisconnectBanner", () => {
     }
   });
 
-  it("names a lost network live, and retries once when it returns", () => {
+  it("names a lost network live, offline and back, with no outside rerender", () => {
     try {
       let online = true;
       vi.spyOn(navigator, "onLine", "get").mockImplementation(() => online);
-      const onOnline = vi.fn();
-      render(<Banner onOnline={onOnline} />);
+      render(<Banner />);
       act(() => setServerDown(true));
       expect(screen.getByRole("alert").textContent).toContain("Daemon unreachable. Reconnecting…");
 
       online = false;
       act(() => window.dispatchEvent(new Event("offline")));
       expect(screen.getByRole("alert").textContent).toContain("Offline. Reconnecting…");
-      expect(onOnline).not.toHaveBeenCalled();
 
       online = true;
       act(() => window.dispatchEvent(new Event("online")));
       expect(screen.getByRole("alert").textContent).toContain("Daemon unreachable. Reconnecting…");
-      expect(onOnline).toHaveBeenCalledOnce();
     } finally {
       vi.restoreAllMocks();
     }

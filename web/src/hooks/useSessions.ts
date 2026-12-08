@@ -17,6 +17,7 @@ import {
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
 import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { listen } from "./domEvents";
 import {
   applyViewPatch,
   DEFAULT_SIDEBAR_VIEW,
@@ -461,7 +462,7 @@ export function useSessions() {
       }
     };
     // A read still in flight may be the one hanging, so it is dropped rather than waited on.
-    retryList.current = () => {
+    const retry = () => {
       refreshQueued = false;
       clearTimeout(timer);
       clearTimeout(deadline);
@@ -470,8 +471,12 @@ export function useSessions() {
       active?.abort();
       void readList(false);
     };
+    retryList.current = retry;
+    // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
+    const stopOnline = listen(retry, [window, "online"]);
     void readList(true);
     return () => {
+      stopOnline();
       refreshList.current = null;
       retryList.current = null;
       clearTimeout(timer);

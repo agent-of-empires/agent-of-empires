@@ -3186,7 +3186,6 @@ function AppContent({
     <BannerStack
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
       onRetryConnection={retryConnection}
-      onConnectionOnline={retrySessions}
       tourActive={tour.isTourActive}
     />
   );
