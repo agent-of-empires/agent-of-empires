@@ -200,6 +200,7 @@ test.describe("Phone session stack", () => {
     await page.getByRole("button", { name: "More options" }).click();
     const items = page.getByRole("menuitem");
     await expect(items).toHaveText([
+      "Cycle mode",
       /Copy branch\s*feat\/cart/,
       "Pin",
       "Snooze…",
@@ -212,6 +213,6 @@ test.describe("Phone session stack", () => {
       "Tips",
       "About",
     ]);
-    await expect(page.getByRole("separator")).toHaveCount(2);
+    await expect(page.getByRole("separator")).toHaveCount(3);
   });
 });

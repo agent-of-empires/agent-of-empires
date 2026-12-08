@@ -73,8 +73,14 @@ describe("loadPersistedState", () => {
     }
   });
 
+  it("tags a cached elicitation without a mode as a form", () => {
+    const { mode: _mode, ...legacy } = { mode: "form", nonce: "e-old", message: "Pick", questions: [], resolved: null };
+    writeEntry("legacy-mode", { ...emptyAcpState(), pendingElicitations: [legacy] });
+    expect(loadPersistedState("legacy-mode")?.pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
+  });
+
   it("preserves stored values", () => {
-    const elicitation = { nonce: "e-1", message: "Pick", questions: [], resolved: null };
+    const elicitation = { mode: "form", nonce: "e-1", message: "Pick", questions: [], resolved: null };
     const activity = [{ id: "u", kind: "user_prompt", text: "u", at: "t" }];
     writeEntry("seq", { ...emptyAcpState(), oldestSeq: 42, activity, pendingElicitations: [elicitation] });
     const loaded = loadPersistedState("seq");

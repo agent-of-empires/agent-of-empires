@@ -6,6 +6,7 @@ import {
   BACKGROUND_TASK_STATUSES,
   emptyAcpState,
   normaliseTurnState,
+  withElicitationMode,
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
@@ -266,6 +267,7 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
         // An older bundle stored task ids rather than records; the daemon's snapshot refills them.
         if (!Array.isArray(base.backgroundTasks) || !base.backgroundTasks.every(isTaskRecord))
           base.backgroundTasks = [];
+        base.pendingElicitations = base.pendingElicitations.map(withElicitationMode);
       }
     }
     // Unconfirmed rows outlive a missing or evicted transcript.

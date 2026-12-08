@@ -12,6 +12,7 @@ use axum::{
 
 use super::principal::Principal;
 use super::AppState;
+use crate::session::mcp::mcp_auth::McpAuthKeyId;
 
 /// Constant-time string comparison to prevent timing attacks on token values.
 pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -177,20 +178,79 @@ fn should_refresh_session_cookie(path: &str) -> bool {
     !is_login_session_exempt(path)
 }
 
-/// Emit the accept event for a derived plugin-server credential.
-fn log_plugin_credential_accepted(
-    client_ip: IpAddr,
-    path: &str,
-    caller: &AuthenticatedPluginCaller,
-) {
-    tracing::trace!(
-        target: "auth.middleware",
-        ip = %client_ip,
-        path = %path,
-        plugin = %caller.plugin,
-        server = %caller.server,
-        "auth accepted via plugin-server credential"
-    );
+enum DerivedCaller {
+    Plugin(AuthenticatedPluginCaller),
+    Oauth(AuthenticatedOauthCaller),
+}
+
+pub(crate) fn local_caller(client_ip: IpAddr) -> bool {
+    client_ip.to_canonical().is_loopback()
+}
+
+const FORWARDING_MARKERS: [&str; 9] = [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "cf-ray",
+    "cdn-loop",
+    "via",
+];
+
+pub(crate) fn direct_local_peer(peer: SocketAddr, headers: &axum::http::HeaderMap) -> bool {
+    local_caller(peer.ip())
+        && !FORWARDING_MARKERS
+            .iter()
+            .any(|name| headers.contains_key(*name))
+}
+
+impl DerivedCaller {
+    fn admitted_from(&self, client_ip: IpAddr, direct_local: bool, login_enabled: bool) -> bool {
+        match self {
+            DerivedCaller::Plugin(_) => true,
+            DerivedCaller::Oauth(_) => !login_enabled || direct_local || local_caller(client_ip),
+        }
+    }
+
+    fn session(&self) -> Option<&str> {
+        match self {
+            DerivedCaller::Plugin(caller) => caller.session.as_deref(),
+            DerivedCaller::Oauth(caller) => Some(&caller.session),
+        }
+    }
+
+    fn log_accepted(&self, client_ip: IpAddr, path: &str) {
+        match self {
+            DerivedCaller::Plugin(caller) => tracing::trace!(
+                target: "auth.middleware",
+                ip = %client_ip,
+                path = %path,
+                plugin = %caller.plugin,
+                server = %caller.server,
+                "auth accepted via plugin-server credential"
+            ),
+            DerivedCaller::Oauth(caller) => tracing::trace!(
+                target: "auth.middleware",
+                ip = %client_ip,
+                path = %path,
+                key = %caller.key_id.as_str(),
+                "auth accepted via MCP OAuth proxy credential"
+            ),
+        }
+    }
+
+    fn insert_into(self, request: &mut Request) {
+        match self {
+            DerivedCaller::Plugin(caller) => {
+                request.extensions_mut().insert(caller);
+            }
+            DerivedCaller::Oauth(caller) => {
+                request.extensions_mut().insert(caller);
+            }
+        }
+    }
 }
 
 /// Whether a request path + method needs an elevated login session (step-up auth, 15-minute
@@ -322,6 +382,16 @@ pub struct AuthenticatedPluginCaller {
     pub session: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedOauthCaller {
+    pub key_id: McpAuthKeyId,
+    pub session: String,
+}
+
+fn oauth_endpoint(path: &str) -> Option<McpAuthKeyId> {
+    McpAuthKeyId::parse(path.strip_prefix("/mcp/oauth/")?)
+}
+
 /// The `(plugin, server)` of exactly `/mcp/plugins/{plugin}/{server}`.
 fn plugin_endpoint(path: &str) -> Option<(&str, &str)> {
     let (plugin, server) = path.strip_prefix("/mcp/plugins/")?.split_once('/')?;
@@ -346,10 +416,7 @@ fn session_credential_claim(state: &AppState, request: &Request) -> Option<Strin
         .to_str()
         .ok()?
         .to_string();
-    let presented = extract_tokens(request)
-        .into_iter()
-        .find(|(_, source)| *source == TokenSource::Bearer)
-        .map(|(value, _)| value)?;
+    let presented = bearer_token(request)?;
     secret.verify(&session_id, presented).then_some(session_id)
 }
 
@@ -365,13 +432,15 @@ async fn session_is_live(state: &AppState, session_id: &str) -> bool {
 
 /// [`session_credential_claim`], but only for `/mcp` itself and only while it is mounted: this
 /// credential authenticates that surface alone, never the REST API, WebSocket routes or
-/// `/mcp/plugins/...`, which take the derived credential of [`live_plugin_caller`] instead.
+/// `/mcp/plugins/...` or `/mcp/oauth/...`, which take a derived credential instead.
 fn session_credential_claim_for_mcp(state: &AppState, request: &Request) -> Option<String> {
     let path = request.uri().path();
     if !state.mcp_config.enabled
         || !is_mcp_path(path)
         || path == "/mcp/plugins"
         || path.starts_with("/mcp/plugins/")
+        || path == "/mcp/oauth"
+        || path.starts_with("/mcp/oauth/")
     {
         return None;
     }
@@ -402,50 +471,89 @@ fn attach_scoped_caller(request: &mut Request, session_id: String) {
     extensions.insert(ScopedMcpCaller);
 }
 
-/// `(plugin, server, session)` of a plugin endpoint request whose bearer is the credential
-/// derived for that exact `(plugin, server)` and the session named by `X-AoE-Session`. Owned,
-/// because `Request` is not `Sync` and must not be held across an await. Does not check that
-/// the session is live; see [`live_plugin_caller`].
+/// A plugin endpoint request whose bearer is the credential derived for that exact
+/// `(plugin, server)` and the session named by `X-AoE-Session`. Owned, because `Request` is not
+/// `Sync` and must not be held across an await. Does not check that the session is live.
 fn plugin_credential_claim(
     state: &AppState,
     request: &Request,
-) -> Option<(String, String, String)> {
+) -> Option<AuthenticatedPluginCaller> {
     let (plugin, server) = plugin_endpoint(request.uri().path())?;
     let secret = state.mcp_session_secret.as_ref()?;
     let session = request.headers().get(SESSION_HEADER)?.to_str().ok()?;
-    let presented = extract_tokens(request)
-        .into_iter()
-        .find(|(_, source)| *source == TokenSource::Bearer)
-        .map(|(value, _)| value)?;
+    let presented = bearer_token(request)?;
     secret
         .verify_plugin_server(plugin, server, session, presented)
-        .then(|| (plugin.to_string(), server.to_string(), session.to_string()))
-}
-
-/// The caller for a verified [`plugin_credential_claim`], if its session is still live.
-async fn live_plugin_caller(
-    state: &AppState,
-    claim: Option<(String, String, String)>,
-) -> Option<AuthenticatedPluginCaller> {
-    let (plugin, server, session) = claim?;
-    session_is_live(state, &session)
-        .await
-        .then_some(AuthenticatedPluginCaller {
-            plugin,
-            server,
-            session: Some(session),
+        .then(|| AuthenticatedPluginCaller {
+            plugin: plugin.to_string(),
+            server: server.to_string(),
+            session: Some(session.to_string()),
         })
 }
 
-/// The caller on the sandbox plugin socket, which accepts nothing but a live derived credential.
-/// `&mut` keeps the future `Send`, as in [`attach_caller_session`].
+fn oauth_credential_claim(state: &AppState, request: &Request) -> Option<AuthenticatedOauthCaller> {
+    let key_id = oauth_endpoint(request.uri().path())?;
+    let secret = state.mcp_oauth_proxy_secret.as_ref()?;
+    let session = request.headers().get(SESSION_HEADER)?.to_str().ok()?;
+    let presented = bearer_token(request)?;
+    secret
+        .verify_oauth_proxy(session, &key_id, presented)
+        .then(|| AuthenticatedOauthCaller {
+            key_id,
+            session: session.to_string(),
+        })
+}
+
+fn bearer_token(request: &Request) -> Option<&str> {
+    extract_tokens(request)
+        .into_iter()
+        .find(|(_, source)| *source == TokenSource::Bearer)
+        .map(|(value, _)| value)
+}
+
+fn derived_credential_claim(state: &AppState, request: &Request) -> Option<DerivedCaller> {
+    plugin_credential_claim(state, request)
+        .map(DerivedCaller::Plugin)
+        .or_else(|| oauth_credential_claim(state, request).map(DerivedCaller::Oauth))
+}
+
+async fn live_derived_caller(
+    state: &AppState,
+    claim: Option<DerivedCaller>,
+) -> Option<DerivedCaller> {
+    let claim = claim?;
+    let live = match claim.session() {
+        Some(session) => session_is_live(state, session).await,
+        None => false,
+    };
+    live.then_some(claim)
+}
+
+/// Each route kind accepts only its own live derived credential.
 #[cfg(target_os = "linux")]
-pub(super) async fn socket_plugin_caller(
+pub(super) async fn attach_socket_caller(
     state: &AppState,
     request: &mut Request,
-) -> Option<AuthenticatedPluginCaller> {
-    let claim = plugin_credential_claim(state, request);
-    live_plugin_caller(state, claim).await
+) -> Result<(), StatusCode> {
+    let path = request.uri().path();
+    let claim = if path.starts_with("/mcp/plugins/") {
+        if state.mcp_session_secret.is_none() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        plugin_credential_claim(state, request).map(DerivedCaller::Plugin)
+    } else if path.starts_with("/mcp/oauth/") {
+        if state.mcp_oauth_proxy_secret.is_none() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        oauth_credential_claim(state, request).map(DerivedCaller::Oauth)
+    } else {
+        None
+    };
+    let caller = live_derived_caller(state, claim)
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    caller.insert_into(request);
+    Ok(())
 }
 
 /// The caller for a plugin endpoint request that authenticated by any means other than the
@@ -459,26 +567,23 @@ fn daemon_plugin_caller(path: &str) -> Option<AuthenticatedPluginCaller> {
     })
 }
 
-/// Attach [`AuthenticatedCallerSession`] (on `/mcp`) or [`AuthenticatedPluginCaller`] (on a
-/// plugin endpoint) to `request` when it carries a live session credential, regardless of which
-/// gate (token, no-auth, or the passphrase wall) already decided to let the request through.
-/// On a plugin endpoint without one, the caller is the daemon (no session).
-///
-/// Takes `&mut Request`, not `&Request`: unlike a shared reference, `&mut Request` is `Send`
-/// without requiring `Request` to be `Sync`, so this can safely await internally.
+/// `&mut Request` is `Send` without `Request: Sync`, so this can await.
 async fn attach_caller_session(state: &AppState, request: &mut Request) {
-    let claim = plugin_credential_claim(state, request);
-    let plugin_caller = live_plugin_caller(state, claim).await;
-    attach_resolved_caller(state, request, plugin_caller).await;
+    let claim = derived_credential_claim(state, request);
+    let derived = live_derived_caller(state, claim).await;
+    attach_resolved_caller(state, request, derived).await;
 }
 
-/// [`attach_caller_session`] with the [`live_plugin_caller`] already resolved.
 async fn attach_resolved_caller(
     state: &AppState,
     request: &mut Request,
-    plugin_caller: Option<AuthenticatedPluginCaller>,
+    derived: Option<DerivedCaller>,
 ) {
-    if let Some(caller) = plugin_caller.or_else(|| daemon_plugin_caller(request.uri().path())) {
+    if let Some(caller) = derived {
+        caller.insert_into(request);
+        return;
+    }
+    if let Some(caller) = daemon_plugin_caller(request.uri().path()) {
         request.extensions_mut().insert(caller);
         return;
     }
@@ -606,17 +711,21 @@ async fn run_passphrase_wall(
     state: &AppState,
     mut request: Request,
     client_ip: IpAddr,
+    direct_local: bool,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
 
-    // A verified derived credential on its own plugin endpoint for a live session is already
-    // scoped to one plugin server of that session, so it skips the login.
-    let claim = plugin_credential_claim(state, &request);
-    if let Some(caller) = live_plugin_caller(state, claim).await {
-        log_plugin_credential_accepted(client_ip, &path, &caller);
-        request.extensions_mut().insert(caller);
+    // A verified derived credential on its own endpoint for a live session is already scoped to
+    // one server of that session, so it skips the login.
+    let claim = derived_credential_claim(state, &request);
+    if let Some(caller) = live_derived_caller(state, claim)
+        .await
+        .filter(|caller| caller.admitted_from(client_ip, direct_local, true))
+    {
+        caller.log_accepted(client_ip, &path);
+        caller.insert_into(&mut request);
         return next.run(request).await;
     }
 
@@ -696,7 +805,7 @@ async fn run_passphrase_wall(
         .extensions_mut()
         .insert(AuthenticatedBrowserSession(session_id.clone()));
     request.extensions_mut().insert(Principal::Device);
-    // Not a live plugin caller: the check at the top returned for one.
+    // Not a live derived caller: the check at the top returned for one.
     attach_resolved_caller(state, &mut request, None).await;
 
     let mut response = next.run(request).await;
@@ -709,6 +818,27 @@ async fn run_passphrase_wall(
     );
 
     response
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CredentialFreeCaller(pub IpAddr);
+
+#[derive(Clone, Copy, Debug)]
+pub struct CallerAddress(pub IpAddr);
+
+fn rate_limited_response(remaining_secs: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("Retry-After", remaining_secs.to_string())],
+        axum::Json(serde_json::json!({
+            "error": "rate_limited",
+            "message": format!(
+                "Too many failed attempts. Try again in {} seconds.",
+                remaining_secs
+            )
+        })),
+    )
+        .into_response()
 }
 
 pub async fn auth_middleware(
@@ -741,6 +871,13 @@ pub async fn auth_middleware(
         ),
     };
     let client_ip = state.ingress(addr, request.headers()).client_ip;
+    let direct_local = direct_local_peer(addr, request.headers());
+    request
+        .extensions_mut()
+        .insert(CallerAddress(match peer_uid {
+            Some(_) => IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
+            None => client_ip,
+        }));
 
     if let Some(uid) = peer_uid {
         // The socket's owner is identified by the kernel, not by anything the
@@ -750,6 +887,18 @@ pub async fn auth_middleware(
             .extensions_mut()
             .insert(Principal::LocalPeer { uid });
         attach_caller_session(&state, &mut request).await;
+        return next.run(request).await;
+    }
+
+    if let Some(why) = super::access::credential_free_route(request.method(), request.uri().path())
+    {
+        if let Some(remaining_secs) = state.rate_limiter.check_locked_any(client_ip).await {
+            return rate_limited_response(remaining_secs);
+        }
+        tracing::trace!(target: "auth.middleware", path = %request.uri().path(), why, "credential-free route");
+        request
+            .extensions_mut()
+            .insert(CredentialFreeCaller(client_ip));
         return next.run(request).await;
     }
 
@@ -789,7 +938,7 @@ pub async fn auth_middleware(
             request
                 .extensions_mut()
                 .insert(AuthenticatedTokenHash([0u8; 32]));
-            return run_passphrase_wall(&state, request, client_ip, next).await;
+            return run_passphrase_wall(&state, request, client_ip, direct_local, next).await;
         }
         NO_AUTH_LOGGED.call_once(|| {
             tracing::info!(
@@ -819,18 +968,7 @@ pub async fn auth_middleware(
             remaining_secs,
             "rejecting request from locked-out IP"
         );
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", remaining_secs.to_string())],
-            axum::Json(serde_json::json!({
-                "error": "rate_limited",
-                "message": format!(
-                    "Too many failed attempts. Try again in {} seconds.",
-                    remaining_secs
-                )
-            })),
-        )
-            .into_response();
+        return rate_limited_response(remaining_secs);
     }
 
     // Steady-state path.
@@ -863,12 +1001,15 @@ pub async fn auth_middleware(
     let mut needs_upgrade = false;
     let mut matched_token_hash: Option<[u8; 32]> = None;
     let mut caller_session: Option<String> = None;
-    let mut plugin_caller: Option<AuthenticatedPluginCaller> = None;
+    let mut derived_caller: Option<DerivedCaller> = None;
 
-    let claim = plugin_credential_claim(&state, &request);
-    if let Some(caller) = live_plugin_caller(&state, claim).await {
+    let claim = derived_credential_claim(&state, &request);
+    if let Some(caller) = live_derived_caller(&state, claim)
+        .await
+        .filter(|caller| caller.admitted_from(client_ip, direct_local, login_enabled))
+    {
         matched_source = Some(TokenSource::SessionCredential);
-        plugin_caller = Some(caller);
+        derived_caller = Some(caller);
     }
 
     let mut scoped_caller = false;
@@ -883,10 +1024,7 @@ pub async fn auth_middleware(
     if let Some(claimed_session_id) = session_credential_claim_for_mcp(&state, &request) {
         if session_is_live(&state, &claimed_session_id).await {
             matched_source = Some(TokenSource::SessionCredential);
-            matched_token_hash = extract_tokens(&request)
-                .into_iter()
-                .find(|(_, source)| *source == TokenSource::Bearer)
-                .map(|(value, _)| super::push::sha256_token(value));
+            matched_token_hash = bearer_token(&request).map(super::push::sha256_token);
             caller_session = Some(claimed_session_id);
         }
     }
@@ -951,10 +1089,10 @@ pub async fn auth_middleware(
             .into_response();
     };
 
-    let plugin_credential = plugin_caller.is_some() || scoped_caller;
-    // Token valid: record success, stamp owner, record device. A plugin credential proves no
+    let derived_credential = derived_caller.is_some() || scoped_caller;
+    // Token valid: record success, stamp owner, record device. A derived credential proves no
     // token, so it neither resets the IP's token budget nor makes its caller a token holder.
-    if !plugin_credential {
+    if !derived_credential {
         state
             .rate_limiter
             .record_success(client_ip, super::rate_limit::AuthBudget::Token)
@@ -972,7 +1110,7 @@ pub async fn auth_middleware(
             .extensions_mut()
             .insert(AuthenticatedTokenHash(hash));
     }
-    if !plugin_credential {
+    if !derived_credential {
         request.extensions_mut().insert(Principal::TokenHolder);
     }
     if let Some(session_id) = caller_session {
@@ -985,19 +1123,24 @@ pub async fn auth_middleware(
         }
     }
     let path = request.uri().path().to_string();
-    if let Some(caller) = &plugin_caller {
-        log_plugin_credential_accepted(client_ip, &path, caller);
-    }
-    if let Some(caller) = plugin_caller.or_else(|| daemon_plugin_caller(&path)) {
-        request.extensions_mut().insert(caller);
+    match derived_caller {
+        Some(caller) => {
+            caller.log_accepted(client_ip, &path);
+            caller.insert_into(&mut request);
+        }
+        None => {
+            if let Some(caller) = daemon_plugin_caller(&path) {
+                request.extensions_mut().insert(caller);
+            }
+        }
     }
     let should_attach_token =
         matches!(source, TokenSource::QueryParam | TokenSource::Bearer) || needs_upgrade;
 
     let login_exempt = is_login_session_exempt(&path);
-    // A verified derived plugin credential is scoped to one plugin server of a live session,
-    // so, like a login-exempt path, it needs no login.
-    if login_enabled && !login_exempt && !plugin_credential {
+    // A verified derived credential is scoped to one server of a live session, so, like a
+    // login-exempt path, it needs no login.
+    if login_enabled && !login_exempt && !derived_credential {
         tracing::warn!(
             target: "auth",
             ip = %client_ip,
@@ -1716,6 +1859,32 @@ mod tests {
                 ),
                 Some(crate::daemon::ApiErrorCode::ElevationRequired),
                 "{token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_local_peer_is_loopback_without_any_forwarding_header() {
+        let headers = |names: &[&'static str]| {
+            let mut map = axum::http::HeaderMap::new();
+            for name in names {
+                map.append(*name, "203.0.113.9".parse().unwrap());
+            }
+            map
+        };
+        let peer = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert!(direct_local_peer(peer("127.0.0.1:1"), &headers(&[])));
+        assert!(direct_local_peer(peer("[::1]:1"), &headers(&[])));
+        assert!(direct_local_peer(
+            peer("[::ffff:127.0.0.1]:1"),
+            &headers(&["accept"])
+        ));
+        assert!(!direct_local_peer(peer("192.0.2.9:1"), &headers(&[])));
+        assert!(!direct_local_peer(peer("0.0.0.0:0"), &headers(&[])));
+        for marker in FORWARDING_MARKERS {
+            assert!(
+                !direct_local_peer(peer("127.0.0.1:1"), &headers(&[marker])),
+                "{marker}"
             );
         }
     }

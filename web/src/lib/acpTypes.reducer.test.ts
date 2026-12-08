@@ -7,7 +7,9 @@ import {
   webRendersServerRow,
   emptyAcpState,
   isVisiblyBusy,
+  mergePrependedActivity,
   mergeServerRows,
+  mergeSnapshotRows,
   patchServerRow,
   MAX_FINISHED_BACKGROUND_TASKS,
   shellTasks,
@@ -16,6 +18,7 @@ import {
   type AcpEvent,
   type AcpState,
   type Elicitation,
+  type FormElicitation,
   type ReducedState,
   type TranscriptRow,
   type ActivityRow,
@@ -179,11 +182,11 @@ describe("applyReducedState (Tier 1.2)", () => {
 });
 
 describe("summarizeAnswers (#2209)", () => {
-  function question(field_key: string, kind: Elicitation["questions"][number]["kind"], title?: string) {
+  function question(field_key: string, kind: FormElicitation["questions"][number]["kind"], title?: string) {
     return { field_key, title: title ?? null, required: false, kind, options: [] };
   }
-  function form(questions: Elicitation["questions"]): Elicitation {
-    return { nonce: "n", message: "m", questions, requested_at: "2026-01-01T00:00:00Z" };
+  function form(questions: FormElicitation["questions"]): Elicitation {
+    return { mode: "form", nonce: "n", message: "m", questions, requested_at: "2026-01-01T00:00:00Z" };
   }
 
   it("renders every answer kind in question order, omitting unanswered fields and labelling untitled ones by key", () => {
@@ -230,6 +233,18 @@ describe("summarizeAnswers (#2209)", () => {
     };
     expect(summarizeAnswers(form([q]), { color: "tok_blue" })[0]!.answer).toBe("Blue");
     expect(summarizeAnswers(form([q]), { color: "Green" })[0]!.answer).toBe("Green");
+  });
+
+  it("has no answers to summarize for a URL elicitation", () => {
+    const url: Elicitation = {
+      mode: "url",
+      nonce: "n",
+      message: "m",
+      url: "https://example.com/auth",
+      elicitation_id: "e",
+      requested_at: "2026-01-01T00:00:00Z",
+    };
+    expect(summarizeAnswers(url, {})).toEqual([]);
   });
 });
 
@@ -970,5 +985,34 @@ describe("patchServerRow (Tier 4 delta Patch)", () => {
     expect(patched[0]!.text).toBe("Terminal");
     const appended = patchServerRow(existing, { id: "msg-9", kind: "message", text: "hi", at: "t" });
     expect(appended.map((r) => r.id)).toEqual(["start-a", "msg-9"]);
+  });
+});
+
+describe("mergeSnapshotRows", () => {
+  const msg = (id: string, text = id) => ({ id, kind: "message" as const, text, at: "2026-01-01T00:00:00Z" });
+  const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
+
+  it("places unseen rows relative to the snapshot order, without duplicates", () => {
+    const existing = [msg("c"), msg("d")];
+    expect(mergeSnapshotRows(existing, [])).toBe(existing);
+    const merged = mergeSnapshotRows(existing, [msg("a"), msg("b"), msg("c", "new"), msg("x"), msg("d"), msg("e")]);
+    expect(ids(merged)).toEqual(["c", "x", "d", "e"]);
+    expect(merged[0]!.text).toBe("new");
+  });
+
+  it("drops leading unseen rows when a later one is present, so a prepended page does not duplicate them", () => {
+    const merged = mergeSnapshotRows([msg("t2")], [msg("t0"), msg("t1"), msg("t2")]);
+    expect(ids(merged)).toEqual(["t2"]);
+    expect(ids(mergePrependedActivity([msg("t0"), msg("t1")], merged))).toEqual(["t0", "t1", "t2"]);
+  });
+
+  it("keepExisting leaves matched rows untouched but still inserts unseen later rows", () => {
+    const merged = mergeSnapshotRows([msg("c", "full")], [msg("a"), msg("c", "partial"), msg("d")], true);
+    expect(ids(merged)).toEqual(["c", "d"]);
+    expect(merged[0]!.text).toBe("full");
+  });
+
+  it("appends the snapshot when none of it is present", () => {
+    expect(ids(mergeSnapshotRows([msg("a")], [msg("b"), msg("c")]))).toEqual(["a", "b", "c"]);
   });
 });

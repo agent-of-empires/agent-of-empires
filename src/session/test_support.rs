@@ -456,6 +456,14 @@ pub(crate) fn isolate_home(temp: &Path) -> HomeGuard {
     ])
 }
 
+/// A project directory of the test's own under `temp`, for a test whose code reads project files (`.env`, the
+/// project config): a fixed path such as `/tmp/x` reads whatever the host left there (#6628).
+pub(crate) fn project_dir(temp: &Path) -> String {
+    let dir = temp.join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.display().to_string()
+}
+
 /// Captures every event emitted on the current thread until dropped.
 ///
 /// Scoped on purpose: a process-global capture subscriber serializes every

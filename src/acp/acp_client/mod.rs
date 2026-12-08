@@ -1235,7 +1235,9 @@ impl AcpClient {
         // Rendered for the transcript before `build_response` consumes it (#2209).
         let answers = match &resolution {
             ElicitationResolution::Accept { answers } => summarize_answers(elicitation, answers),
-            ElicitationResolution::Decline | ElicitationResolution::Cancel => Vec::new(),
+            ElicitationResolution::Open
+            | ElicitationResolution::Decline
+            | ElicitationResolution::Cancel => Vec::new(),
         };
         let response = build_response(elicitation, resolution)
             .map_err(|e| AcpError::InvalidAnswer(e.to_string()))?;
