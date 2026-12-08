@@ -311,26 +311,31 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn host_player_plays_nothing_for_a_boot_seed() {
-        let mut row = Instance::new("b", "/tmp/aoe-host-sound-b");
-        row.status = Status::Idle;
-        let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let mut seeded = Instance::new("b", "/tmp/aoe-host-sound-b");
+        seeded.status = Status::Running;
+        seeded.source_profile = "seeded".to_string();
+        let mut live = Instance::new("l", "/tmp/aoe-host-sound-l");
+        live.status = Status::Error;
+        live.source_profile = "live".to_string();
+        let (seeded_id, live_id) = (seeded.id.clone(), live.id.clone());
+        let state = crate::server::test_support::build_test_app_state(vec![seeded, live]);
         let (played_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
         let player = tokio::spawn(run_host_player(
             state.clone(),
             state.status_tx.subscribe(),
-            move |_, event| played_tx.send(event).unwrap(),
+            move |profile, event| played_tx.send((profile, event)).unwrap(),
         ));
-        for new in [Status::Running, Status::Idle] {
-            let seed = StatusChange {
-                boot_seed: true,
-                ..change(&id, new)
-            };
-            state.status_tx.send(seed).unwrap();
-        }
-        set_status(&state, &id, Status::Error).await;
-        state.status_tx.send(change(&id, Status::Error)).unwrap();
-        assert_eq!(next_played(&mut played).await, SoundEvent::Error);
+        let seed = StatusChange {
+            boot_seed: true,
+            ..change(&seeded_id, Status::Running)
+        };
+        state.status_tx.send(seed).unwrap();
+        state
+            .status_tx
+            .send(change(&live_id, Status::Error))
+            .unwrap();
+        let (profile, event) = next_played(&mut played).await;
+        assert_eq!((profile.as_str(), event), ("live", SoundEvent::Error));
 
         state.shutdown.cancel();
         player.await.unwrap();
