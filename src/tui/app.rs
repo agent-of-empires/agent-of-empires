@@ -408,17 +408,25 @@ impl App {
             }
         };
         let version = env!("CARGO_PKG_VERSION");
-        if !app_state.has_seen_welcome {
-            self.home.show_intro(&self.theme_name);
-        } else if app_state.last_seen_version.as_deref() != Some(version) {
-            self.home
-                .show_changelog(app_state.last_seen_version.clone());
-        } else if !app_state.has_responded_to_telemetry {
-            self.home.show_telemetry_consent();
+        // Finishing or skipping the web setup ends the welcome too.
+        let first_run =
+            !app_state.has_seen_welcome && !app_state.setup_finished && !app_state.setup_deferred;
+        if first_run {
+            self.home.show_welcome();
+        } else {
+            if app_state.last_seen_version.as_deref() != Some(version) {
+                self.home
+                    .show_changelog(app_state.last_seen_version.clone());
+            }
+            // A line on Home, not a dialog, so it can sit under the changelog.
+            if !app_state.has_responded_to_telemetry && !crate::telemetry::do_not_track() {
+                self.home.ask_telemetry();
+            }
         }
-        if !app_state.has_seen_welcome || app_state.last_seen_version.as_deref() != Some(version) {
+        // The welcome is marked seen in the local state file once answered, so quitting
+        // it brings it back next launch.
+        if app_state.last_seen_version.as_deref() != Some(version) {
             if let Err(error) = update_app_state(|state| {
-                state.has_seen_welcome = true;
                 state.last_seen_version = Some(version.to_string());
             }) {
                 tracing::warn!(target: "tui.startup", %error, "failed to persist onboarding state");
@@ -708,11 +716,15 @@ impl App {
         Ok(result)
     }
 
+    /// The browser handoff the welcome asked for, run once the terminal is restored.
+    pub(crate) fn take_browser_handoff(&mut self) -> Option<crate::tui::first_run::BrowserHandoff> {
+        self.home.take_browser_handoff()
+    }
+
     pub fn show_startup_warning(&mut self, message: &str) {
         // Warnings preempt onboarding dialogs.
-        self.home.intro_dialog = None;
+        self.home.welcome_dialog = None;
         self.home.changelog_dialog = None;
-        self.home.telemetry_consent_dialog = None;
         tracing::info!(target: "tui.dialog", dialog = "warning", "opening warning dialog");
         self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
             "Warning", message,
@@ -1006,6 +1018,7 @@ impl App {
                                                             || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
                                                             || self.home.handle_diagnostics_click(mouse.column, mouse.row)
                                                             || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
+                                                            || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                                         {
                                                         } else if self.home.handle_tips_badge_click(mouse.column, mouse.row) {
                                                             let _ = self.home.clear_preview_selection();
@@ -1222,18 +1235,11 @@ impl App {
                                     self.draw(terminal)?;
                                     None
                                 } else if self.home.handle_dialog_click(mouse.column, mouse.row)
-                                {
-                                    let _ = self.home.clear_preview_selection();
-                                    // Apply an intro theme pick before the next frame.
-                                    if let Some(name) = self.home.take_pending_intro_theme() {
-                                        self.set_theme(&name);
-                                    }
-                                    self.draw(terminal)?;
-                                    None
-                                } else if self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
+                                    || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
                                     || self.home.handle_diagnostics_click(mouse.column, mouse.row)
                                     || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
                                     || self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                    || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                 {
                                     let _ = self.home.clear_preview_selection();
                                     self.draw(terminal)?;
@@ -1594,9 +1600,6 @@ impl App {
             needs_full_refresh |= self.home.try_clear_recovered_reload_dialog();
             needs_full_refresh |= self.home.poll_live_send_takeover();
             needs_full_refresh |= self.home.try_present_shortcut_bar_tip();
-            // The wizard's ACP default seeds the first session only once the
-            // Daemon has confirmed the write.
-            needs_full_refresh |= self.home.take_intro_acp_save();
 
             if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                 crate::session::write_tui_heartbeat();
@@ -6387,8 +6390,58 @@ mod tests {
                 tools.is_empty(),
                 "{tools:?}"
             );
-            // The dead-end screen and the wizard never share the first run.
-            assert_eq!(app.home.intro_dialog.is_none(), tools.is_empty());
+            // The dead-end screen and the welcome never share the first run.
+            assert_eq!(app.home.welcome_dialog.is_none(), tools.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_asks_about_usage_counts_on_a_line_until_answered_unless_do_not_track() {
+        // (answered, DO_NOT_TRACK, upgraded, asks)
+        for (answered, dnt, upgraded, asks) in [
+            (false, false, false, true),
+            (false, false, true, true),
+            (true, false, false, false),
+            (false, true, false, false),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let _env = if dnt {
+                crate::session::test_support::EnvGuard::set(&[("DO_NOT_TRACK", "1")])
+            } else {
+                crate::session::test_support::EnvGuard::unset(&["DO_NOT_TRACK"])
+            };
+            crate::session::get_profile_dir("test").unwrap();
+            update_app_state(|state| {
+                state.has_seen_welcome = true;
+                state.has_responded_to_telemetry = answered;
+                state.last_seen_version = Some(if upgraded {
+                    "0.0.1".to_string()
+                } else {
+                    env!("CARGO_PKG_VERSION").to_string()
+                });
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&["claude"]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&["claude"]),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            let case = (answered, dnt, upgraded);
+            assert_eq!(app.home.telemetry_ask, asks, "{case:?}");
+            assert_eq!(app.home.changelog_dialog.is_some(), upgraded, "{case:?}");
+            assert_eq!(app.home.has_dialog(), upgraded, "the ask is never a dialog");
         }
     }
 
@@ -6426,7 +6479,7 @@ mod tests {
             app.available_tools_rx = Some(rx);
             assert!(!app.poll_tool_detection());
             assert!(app.home.no_agents_dialog.is_none());
-            assert!(app.home.intro_dialog.is_none());
+            assert!(app.home.welcome_dialog.is_none());
             assert!(!Config::load_or_warn().app_state.has_seen_welcome);
 
             tx.send(DetectedTools {
@@ -6448,10 +6501,17 @@ mod tests {
             }
             assert_eq!(app.home.available_tools.available_list().len(), tools.len());
             // With the Structured view offered, no terminal agent is not a dead
-            // end: the wizard reaches the bundled adapter.
+            // end: New Session can still offer the bundled adapter.
             assert!(app.home.no_agents_dialog.is_none());
-            assert_eq!(app.home.intro_dialog.is_some(), !suppress);
-            assert_eq!(Config::load_or_warn().app_state.has_seen_welcome, !suppress);
+            assert_eq!(app.home.welcome_dialog.is_some(), !suppress);
+            assert!(
+                !app.home.telemetry_ask,
+                "first run never asks about telemetry"
+            );
+            assert!(
+                !Config::load_or_warn().app_state.has_seen_welcome,
+                "answering the welcome marks it seen, not opening it"
+            );
             assert!(
                 !app.poll_tool_detection(),
                 "completion is applied only once"

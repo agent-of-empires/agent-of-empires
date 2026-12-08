@@ -189,13 +189,10 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
         } as React.CSSProperties
       }
     >
-      {/* Same frame as the terminal pane: bright while focus is inside, faint otherwise. */}
       <div
         aria-hidden="true"
         data-pane-frame
-        className={`pointer-events-none absolute inset-0 z-10 ring-inset transition-shadow ${
-          coarse ? "" : "ring-1 ring-surface-700/40 group-focus-within/pane:ring-terminal-active"
-        }`}
+        className={`pointer-events-none absolute inset-0 z-10 ring-inset ${coarse ? "" : "ring-1 ring-surface-700/40"}`}
       />
       {children}
     </div>

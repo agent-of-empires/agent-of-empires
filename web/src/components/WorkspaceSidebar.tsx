@@ -130,6 +130,7 @@ interface Props {
   canArrangeView?: boolean;
   /** False in CityHall client mode, which hides project management. */
   canManageProjects?: boolean;
+  canToggleMcp?: boolean;
   pluginSortRef: { pluginId: string; entryId: string } | null;
   onPluginSortChange: (ref: { pluginId: string; entryId: string }) => void;
   /** Enables the "Suggested" Group, which shows only while the `sidebar` suggestions pref is on. */
@@ -295,6 +296,7 @@ export function WorkspaceSidebar(props: Props) {
       onStop: props.onStopSession,
       onStart: props.onStartSession,
       onSwitchView: props.onSwitchView,
+      canToggleMcp: props.canToggleMcp,
       readOnly,
       optimistic: triage.optimisticFor(v.workspace),
       onPinToggle: triage.pinToggle,

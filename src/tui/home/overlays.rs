@@ -89,6 +89,9 @@ impl HomeView {
             }
         }
         changed |= self.tick_sandbox_login();
+        if let Some(dialog) = &mut self.mcp_login_dialog {
+            changed |= dialog.tick();
+        }
 
         // Poll the skills manager's in-flight share.
         if let Some(dialog) = &mut self.skills_manager_dialog {
@@ -122,7 +125,7 @@ impl HomeView {
             || self.info_dialog.is_some()
             || self.changelog_dialog.is_some()
             || self
-                .intro_dialog
+                .welcome_dialog
                 .as_ref()
                 .is_some_and(|d| d.wants_text_selection())
     }
@@ -150,6 +153,7 @@ impl HomeView {
             || self.rename_dialog.is_some()
             || self.worktree_name_dialog.is_some()
             || self.sandbox_login_dialog.is_some()
+            || self.mcp_login_dialog.is_some()
             || self.new_group_dialog.is_some()
             || self.restart_dialog.is_some()
             || self.context_menu.is_some()
@@ -157,7 +161,7 @@ impl HomeView {
             || self.create_hook_failed.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
-            || self.intro_dialog.is_some()
+            || self.welcome_dialog.is_some()
             || self.no_agents_dialog.is_some()
             || self.changelog_dialog.is_some()
             || self.info_dialog.is_some()
@@ -177,7 +181,6 @@ impl HomeView {
             || self.permission_response_dialog.is_some()
             || self.agent_question_dialog.is_some()
             || self.update_confirm_dialog.is_some()
-            || self.telemetry_consent_dialog.is_some()
             || self.tips_dialog.is_some()
             || self.serve_view.is_some()
             || self.settings_view.is_some()

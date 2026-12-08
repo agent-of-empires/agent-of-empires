@@ -406,6 +406,25 @@ mod tests {
     }
 
     #[test]
+    fn instance_mcp_toggles_default_empty_and_round_trip() {
+        let mut inst: Instance = serde_json::from_value(serde_json::json!({
+            "id": "old-row", "title": "old", "project_path": "/repo",
+            "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(inst.mcp_toggles.is_empty());
+        assert!(serde_json::to_value(&inst)
+            .unwrap()
+            .get("mcp_toggles")
+            .is_none());
+
+        inst.mcp_toggles
+            .insert("plugin:acme.tools/docs".into(), false);
+        let back: Instance = serde_json::from_value(serde_json::to_value(&inst).unwrap()).unwrap();
+        assert_eq!(back.mcp_toggles, inst.mcp_toggles);
+    }
+
+    #[test]
     fn resume_intent_wire_format_is_pinned() {
         for (intent, wire) in [
             (ResumeIntent::Default, r#"{"kind":"Default"}"#),

@@ -267,7 +267,7 @@ test.describe("Desktop right panel split is unchanged (#1452)", () => {
     await expect(page.getByTestId("session-title-pill")).toBeHidden();
     await expect(picker(page)).toBeHidden();
     await expect(page.getByRole("button", { name: "Compose", exact: true })).toHaveCount(0);
-    await expect(page.getByRole("group", { name: "Arrow keys joystick" })).toHaveCount(0);
+    await expect(page.locator("[data-arrow-joystick]")).toHaveCount(0);
   });
 });
 

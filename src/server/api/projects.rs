@@ -357,6 +357,56 @@ async fn commit_project(
     crate::server::runtime::mutation_response(&snapshot.value.cursor, response)
 }
 
+pub(super) async fn set_mcp_toggle(
+    state: Arc<AppState>,
+    profile: String,
+    path: String,
+    key: String,
+    enabled: Option<bool>,
+) -> Response {
+    let lookup_profile = crate::session::config::effective_profile(&profile);
+    let found = tokio::task::spawn_blocking(move || {
+        projects::find_by_canonical_path_strict(&lookup_profile, std::path::Path::new(&path))
+    })
+    .await;
+    let project = match found {
+        Ok(Ok(Some(project))) => project,
+        Ok(Ok(None)) => return super::mcp::project_not_found(),
+        Ok(Err(error)) => {
+            tracing::error!(target: "http.api.projects", %error, "project lookup failed");
+            return project_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Failed to read the project registry",
+            );
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.projects", %error, "project lookup task failed");
+            return project_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Failed to read the project registry",
+            );
+        }
+    };
+    commit_project(
+        state,
+        project.scope,
+        Some(crate::session::config::effective_profile(&profile)),
+        StatusCode::OK,
+        move |profile, scope| {
+            projects::set_mcp_toggle(profile, scope, &project.path, key, enabled)
+                .map(|commit| commit.map_result(ProjectChange::Current))
+        },
+    )
+    .await
+}
+
+fn invalid_mcp_toggle_keys<'a>(mut keys: impl Iterator<Item = &'a String>) -> Option<Response> {
+    keys.find(|key| !crate::session::mcp::mcp_toggle::is_valid_key(key))
+        .map(|key| super::mcp::invalid_toggle_key(key))
+}
+
 #[tracing::instrument(target = "http.api.projects", skip_all)]
 pub async fn create_project(
     State(state): State<Arc<AppState>>,
@@ -374,6 +424,9 @@ pub async fn create_project(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
+    if let Some(response) = invalid_mcp_toggle_keys(body.overrides.mcp_toggles.keys()) {
+        return response;
+    }
     body.overrides.plugin_settings.retain(|_, settings| {
         settings.retain(|_, value| !value.is_null());
         !settings.is_empty()
@@ -440,7 +493,10 @@ pub async fn create_project(
         authorize(loopback.as_deref(), Capability::SkipElevation),
     )
     .await;
-    if !elevated && !plugin_settings.values().all(BTreeMap::is_empty) {
+    if !elevated
+        && (!plugin_settings.values().all(BTreeMap::is_empty)
+            || !project.overrides.mcp_toggles.is_empty())
+    {
         return elevation_required();
     }
     if let Err(message) = validate_plugin_settings(&plugin_settings) {
@@ -456,7 +512,7 @@ pub async fn create_project(
                 if elevated || effect.is_noop() {
                     Ok(())
                 } else {
-                    Err(RegistryError::Forbidden(PLUGIN_SETTINGS_ELEVATION.into()))
+                    Err(RegistryError::Forbidden(PROJECT_OVERRIDES_ELEVATION.into()))
                 }
             })
             .map(|commit| commit.map_result(ProjectChange::Current))
@@ -502,11 +558,12 @@ pub async fn delete_project(
                 &name,
                 anchored_path.as_deref(),
                 |entry, effect| {
-                    if elevated || (entry.overrides.plugin_settings.is_empty() && effect.is_noop())
-                    {
+                    let holds_nothing = entry.overrides.plugin_settings.is_empty()
+                        && entry.overrides.mcp_toggles.is_empty();
+                    if elevated || (holds_nothing && effect.is_noop()) {
                         Ok(())
                     } else {
-                        Err(RegistryError::Forbidden(PLUGIN_SETTINGS_ELEVATION.into()))
+                        Err(RegistryError::Forbidden(PROJECT_OVERRIDES_ELEVATION.into()))
                     }
                 },
             )
@@ -523,6 +580,7 @@ struct OverridesPatch {
     default_tool: Option<Option<String>>,
     /// Per plugin id, per setting key: `Some(value)` sets, `None` (JSON `null`) clears.
     plugin_settings: PluginSettingsPatch,
+    mcp_toggles: BTreeMap<String, Option<bool>>,
 }
 
 type PluginSettingsPatch = BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>;
@@ -534,6 +592,7 @@ impl OverridesPatch {
             && self.sandbox_enabled.is_none()
             && self.default_tool.is_none()
             && self.plugin_settings.is_empty()
+            && self.mcp_toggles.is_empty()
     }
 }
 
@@ -561,16 +620,39 @@ fn parse_plugin_settings_patch(
         .collect()
 }
 
-const PLUGIN_SETTINGS_ELEVATION: &str = "per-project plugin settings need a recent passphrase";
+fn parse_mcp_toggles_patch(
+    body: &serde_json::Value,
+) -> Result<BTreeMap<String, Option<bool>>, (&'static str, &'static str)> {
+    const BAD: (&str, &str) = (
+        "bad_field",
+        "overrides.mcp_toggles must map server keys to a boolean or null",
+    );
+    let Some(toggles) = body.get("mcp_toggles") else {
+        return Ok(BTreeMap::new());
+    };
+    toggles
+        .as_object()
+        .ok_or(BAD)?
+        .iter()
+        .map(|(key, value)| match value {
+            serde_json::Value::Null => Ok((key.clone(), None)),
+            serde_json::Value::Bool(enabled) => Ok((key.clone(), Some(*enabled))),
+            _ => Err(BAD),
+        })
+        .collect()
+}
 
-/// Per-project plugin values steer plugin behaviour like the machine-wide ones, so any set or
-/// clear needs the same elevation (`PATCH /api/settings` gates those). So does anything that would
-/// drop, reveal or shadow stored values: removing an entry, or one overriding another at its path.
+const PROJECT_OVERRIDES_ELEVATION: &str =
+    "per-project plugin settings and MCP toggles need a recent passphrase";
+
+/// Per-project plugin values and MCP toggles act like the machine-wide ones, so any set or clear
+/// needs the same elevation. So does anything that would drop, reveal or shadow stored values:
+/// removing an entry, or one overriding another at its path.
 fn elevation_required() -> axum::response::Response {
-    tracing::warn!(target: "http.api.projects", reason = "elevation_required", "rejected plugin settings write");
+    tracing::warn!(target: "http.api.projects", reason = "elevation_required", "rejected project override write");
     api_error_with_code_header(
         crate::daemon::ApiErrorCode::ElevationRequired,
-        PLUGIN_SETTINGS_ELEVATION,
+        PROJECT_OVERRIDES_ELEVATION,
     )
 }
 
@@ -653,6 +735,7 @@ fn parse_overrides_patch(
         sandbox_enabled,
         default_tool,
         plugin_settings: parse_plugin_settings_patch(body)?,
+        mcp_toggles: parse_mcp_toggles_patch(body)?,
     })
 }
 
@@ -692,6 +775,7 @@ fn parse_project_patch(
         sandbox_enabled: overrides.sandbox_enabled,
         default_tool: overrides.default_tool,
         plugin_settings: overrides.plugin_settings,
+        mcp_toggles: overrides.mcp_toggles,
     })
 }
 
@@ -722,7 +806,10 @@ pub async fn update_project(
         Ok(patch) => patch,
         Err((code, message)) => return project_error(StatusCode::BAD_REQUEST, code, message),
     };
-    if !patch.plugin_settings.values().all(BTreeMap::is_empty)
+    if let Some(response) = invalid_mcp_toggle_keys(patch.mcp_toggles.keys()) {
+        return response;
+    }
+    if (!patch.plugin_settings.values().all(BTreeMap::is_empty) || !patch.mcp_toggles.is_empty())
         && !handler_elevated(
             &state,
             session.as_deref(),
@@ -756,7 +843,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn plugin_setting_writes_need_elevation_but_other_overrides_do_not() {
+    async fn plugin_setting_and_mcp_toggle_writes_need_elevation_but_other_overrides_do_not() {
         use super::*;
         let home = tempfile::TempDir::new().unwrap();
         let _home = crate::session::test_support::isolate_home(home.path());
@@ -817,8 +904,21 @@ mod tests {
         }
         let (status, _) = patch(json!({"overrides": {"smart_rename": true}})).await;
         assert_eq!(status, StatusCode::OK, "other overrides stay non-elevated");
+        let toggle = json!({"overrides": {"mcp_toggles": {"docs": true}}});
+        let (status, error) = patch(toggle.clone()).await;
+        assert_eq!(
+            (status, error.as_deref()),
+            (StatusCode::FORBIDDEN, Some("elevation_required"))
+        );
+        let (status, error) = patch(json!({"overrides": {"mcp_toggles": {"a\nb": true}}})).await;
+        assert_eq!(
+            (status, error.as_deref()),
+            (StatusCode::BAD_REQUEST, Some("invalid_mcp_toggle_key"))
+        );
 
         state.login_manager.elevate_session(&session).await;
+        let (status, _) = patch(toggle).await;
+        assert_eq!(status, StatusCode::OK);
         let (status, error) = patch(plugin).await;
         assert_eq!(
             status,
@@ -837,9 +937,11 @@ mod tests {
         crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
         let repo = home.path().join("repo");
         let plain = home.path().join("plain");
+        let toggled = home.path().join("toggled");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&plain).unwrap();
-        for (name, path) in [("demo", &repo), ("plain", &plain)] {
+        std::fs::create_dir_all(&toggled).unwrap();
+        for (name, path) in [("demo", &repo), ("plain", &plain), ("toggled", &toggled)] {
             projects::add(
                 "test",
                 ProjectScope::Global,
@@ -850,6 +952,10 @@ mod tests {
         }
         projects::update_overrides("test", ProjectScope::Global, "demo", |ov| {
             ov.set_plugin_setting("acme.kit", "depth", Some(json!(1)))
+        })
+        .unwrap();
+        projects::update_overrides("test", ProjectScope::Global, "toggled", |ov| {
+            ov.mcp_toggles = [("docs".to_string(), false)].into();
         })
         .unwrap();
         let state =
@@ -905,6 +1011,23 @@ mod tests {
         assert_eq!(
             status(shadow(&repo).await.into_response()),
             StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(shadow(&toggled).await.into_response()),
+            StatusCode::FORBIDDEN,
+            "an empty profile entry would hide the stored MCP toggles"
+        );
+        assert_eq!(
+            status(delete("toggled").await.into_response()),
+            StatusCode::FORBIDDEN,
+            "deleting drops the stored MCP toggles"
+        );
+        assert_eq!(
+            projects::find_by_canonical_path("test", &toggled)
+                .unwrap()
+                .overrides
+                .mcp_toggles,
+            [("docs".to_string(), false)].into()
         );
         assert_eq!(
             status(delete("plain").await.into_response()),
@@ -1121,7 +1244,7 @@ mod tests {
     }
 
     #[test]
-    fn project_patch_parses_plugin_settings() {
+    fn project_patch_parses_plugin_settings_and_mcp_toggles() {
         let parsed = parse_project_patch(json!({
             "overrides": { "plugin_settings": { "acme.kit": { "depth": 3, "gone": null } } }
         }))
@@ -1130,9 +1253,24 @@ mod tests {
         assert_eq!(settings["depth"], Some(json!(3)));
         assert_eq!(settings["gone"], None);
 
+        let parsed = parse_project_patch(json!({
+            "overrides": { "mcp_toggles": { "docs": false, "gone": null } }
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.mcp_toggles,
+            [
+                ("docs".to_string(), Some(false)),
+                ("gone".to_string(), None)
+            ]
+            .into()
+        );
+
         for bad in [
             json!({"overrides": {"plugin_settings": []}}),
             json!({"overrides": {"plugin_settings": {"acme.kit": 1}}}),
+            json!({"overrides": {"mcp_toggles": []}}),
+            json!({"overrides": {"mcp_toggles": {"docs": "off"}}}),
         ] {
             assert_eq!(
                 parse_project_patch(bad.clone()).unwrap_err().0,
@@ -1287,6 +1425,7 @@ mod tests {
                         sandbox_enabled: Some(Some(true)),
                         default_tool: Some(Some("codex".into())),
                         plugin_settings: std::collections::BTreeMap::new(),
+                        mcp_toggles: std::collections::BTreeMap::new(),
                     })?))?,
             )
             .await?;

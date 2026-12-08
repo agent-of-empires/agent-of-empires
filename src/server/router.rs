@@ -88,6 +88,31 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/mcp/servers/{name}/drop",
             post(api::drop_mcp_server).layer(read_only.clone()),
         )
+        .route("/api/mcp/toggles", get(api::get_mcp_toggles))
+        .route(
+            "/api/mcp/toggles/{layer}",
+            put(api::put_mcp_toggle).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth", get(api::list_mcp_logins))
+        .route(
+            "/api/mcp/auth/start",
+            post(api::start_mcp_login).layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/complete",
+            post(api::complete_mcp_login).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth/callback", get(api::mcp_login_callback))
+        .route(
+            "/api/mcp/auth/attempts/{attempt_id}",
+            get(api::mcp_login_attempt)
+                .delete(api::cancel_mcp_login_attempt)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/{id}",
+            delete(api::delete_mcp_login).layer(read_only.clone()),
+        )
         // Unified skills management surface (#3050).
         .route("/api/skills", get(api::list_skills).post(api::create_skill))
         // Static, so it wins over `/api/skills/{directory}` and a managed skill
@@ -780,6 +805,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         app.route_service(
             "/mcp/plugins/{plugin}/{server}",
             super::mcp_plugins::service(state.clone()),
+        )
+    } else {
+        app
+    };
+    let app = if state.mcp_oauth_proxy_secret.is_some() {
+        app.route_service(
+            "/mcp/oauth/{key_id}",
+            super::mcp_oauth_proxy::service(state.clone()),
         )
     } else {
         app

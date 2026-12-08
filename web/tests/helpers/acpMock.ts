@@ -84,6 +84,15 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
     };
   }
   openMessageGroup.id = null;
+  if (ev.AgentThoughtChunk) {
+    return {
+      id: `think-${seq}`,
+      group_id: nextGroup(),
+      kind: "thinking",
+      at: now,
+      text: String(ev.AgentThoughtChunk.text ?? ""),
+    };
+  }
   if (ev.UserPromptSent) {
     const promptId = ev.UserPromptSent.prompt_id;
     return {

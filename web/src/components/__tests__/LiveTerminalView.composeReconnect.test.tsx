@@ -59,6 +59,39 @@ afterEach(() => {
 });
 
 describe("LiveTerminalView compose across a reconnect", () => {
+  it("keeps a refusal from a socket that is closing while the view still shows it connected, until a new socket owns the pane", async () => {
+    render(<LiveTerminalView readOnly={false} session={makeSession({ id: "compose-closing" })} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const open = (ws: FakeWS) =>
+      act(() => {
+        ws.readyState = FakeWS.OPEN;
+        ws.onopen?.({} as Event);
+        ws.onmessage?.({ data: JSON.stringify({ type: "size_owner", is_owner: true }) } as MessageEvent);
+      });
+    const old = FakeWS.sockets[0]!;
+    open(old);
+    fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
+    const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
+    fireEvent.input(text, { target: { value: "ship it" } });
+
+    // What a redial's ws.close() leaves until onclose: the socket is closing, the snapshot still connected and owning.
+    old.readyState = FakeWS.CLOSING;
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const sheet = screen.getByRole("dialog", { name: "Compose" });
+    expect(within(sheet).getByRole("alert").textContent, "refused at Send").toBe("Not sent: terminal not connected.");
+    expect(old.sent.filter((m) => typeof m === "string" && m.includes('"paste"'))).toEqual([]);
+
+    old.readyState = FakeWS.CLOSED;
+    act(() => old.onclose?.({ code: 1006 } as CloseEvent));
+    expect(within(sheet).getByRole("alert").textContent, "after onclose").toBe("Not sent: terminal not connected.");
+
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(FakeWS.sockets).toHaveLength(2);
+    open(FakeWS.sockets[1]!);
+    expect(within(sheet).queryByRole("alert"), "a new socket owns the pane").toBeNull();
+    expect(text.value).toBe("ship it");
+  });
+
   it("says still connecting, not take control, once a reconnect replaces a non-owner socket", async () => {
     render(<LiveTerminalView readOnly={false} session={makeSession({ id: "compose-reconnect" })} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
