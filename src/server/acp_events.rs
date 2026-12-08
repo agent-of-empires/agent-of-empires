@@ -4321,6 +4321,19 @@ mod tests {
         }
     }
 
+    /// A reattached in-flight turn reseeds from the current fold after the boot
+    /// seed, which then cannot put back the boot head's Running.
+    #[tokio::test]
+    async fn an_in_flight_reattach_seeds_the_boot_status_first() {
+        use crate::acp::state::test_support::stopped;
+        let (state, id) = deferred_seed_fixture(Status::Idle);
+        seed_acp_statuses(state.clone()).await.abort();
+        publish_live(&state, &id, 2, stopped("end_turn"));
+        crate::server::acp_reconciler::seed_in_flight_status(&state, &id).await;
+        seed_deferred_statuses(state.clone(), vec![id]).await;
+        assert_eq!(state.instances.read().await[0].status, Status::Idle);
+    }
+
     /// Record an event and fold it as the sink does, returning the frame it
     /// would broadcast.
     fn publish_live(state: &AppState, id: &str, seq: u64, event: Event) -> AcpBroadcastFrame {
