@@ -911,7 +911,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     None => {
                         lock_recover(&self.orphan_stops)
                             .entry(session_id.to_string())
-                            .or_insert(false);
+                            .or_insert(OrphanStop::owed("user_stopped"));
                     }
                 }
                 terminal
@@ -1745,17 +1745,36 @@ pub(super) async fn settle_sweeping_if_owed<S: BroadcastSink>(
     notify.notify_waiters();
 }
 
+/// A `Stopped` owed with no lease. `in_flight` marks a settle claimed by one
+/// consumer; `reason` is what the settle publishes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OrphanStop {
+    pub(super) in_flight: bool,
+    pub(super) reason: &'static str,
+}
+
+impl OrphanStop {
+    pub(super) fn owed(reason: &'static str) -> Self {
+        Self {
+            in_flight: false,
+            reason,
+        }
+    }
+}
+
+pub(super) type OrphanStops = std::sync::Mutex<std::collections::HashMap<String, OrphanStop>>;
+
 /// Claims and publishes the `Stopped` owed in `orphans` for `session_id`.
 /// False while it is still owed: a failed write, or a claim held elsewhere.
 pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
-    orphans: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    orphans: &OrphanStops,
     sink: &S,
     seqs: &super::SeqMap,
     session_id: &str,
 ) -> bool {
-    let claimed = match lock_recover(orphans).get_mut(session_id) {
+    let (claimed, reason) = match lock_recover(orphans).get_mut(session_id) {
         None => return true,
-        Some(in_flight) => !std::mem::replace(in_flight, true),
+        Some(owed) => (!std::mem::replace(&mut owed.in_flight, true), owed.reason),
     };
     if !claimed {
         return false;
@@ -1765,7 +1784,7 @@ pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
         seqs,
         session_id,
         &Event::Stopped {
-            reason: "user_stopped".into(),
+            reason: reason.into(),
         },
     )
     .1;
@@ -1775,16 +1794,12 @@ pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
 
 /// Ends a claimed settle. A failed one re-parks only an entry a forget has
 /// not removed meanwhile.
-fn finish_orphan_entry(
-    orphans: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
-    session_id: &str,
-    settled: bool,
-) {
+fn finish_orphan_entry(orphans: &OrphanStops, session_id: &str, settled: bool) {
     let mut orphans = lock_recover(orphans);
     if settled {
         orphans.remove(session_id);
-    } else if let Some(in_flight) = orphans.get_mut(session_id) {
-        *in_flight = false;
+    } else if let Some(owed) = orphans.get_mut(session_id) {
+        owed.in_flight = false;
     }
 }
 
@@ -2176,7 +2191,7 @@ mod tests {
         let (inner, _store, _rx, _store_tmp) = channel_sink();
         let sup = Supervisor::new(inner);
         let id = "orphan-deleted";
-        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
         sup.forget_session(id).unwrap();
         assert!(lock_recover(&sup.orphan_stops).is_empty());
     }
@@ -2197,7 +2212,7 @@ mod tests {
             });
             let sup = Supervisor::new(sink.clone());
             let id = "orphan-append-failure";
-            lock_recover(&sup.orphan_stops).insert(id.into(), false);
+            lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
             if via_stop {
                 let _ = sup.shutdown(id).await;
             } else {
@@ -2228,16 +2243,31 @@ mod tests {
         let (inner, store, _rx, _store_tmp) = channel_sink();
         let sup = Supervisor::new(inner);
         let id = "orphan-owned";
-        lock_recover(&sup.orphan_stops).insert(id.into(), true);
+        lock_recover(&sup.orphan_stops).insert(
+            id.into(),
+            OrphanStop {
+                in_flight: true,
+                ..OrphanStop::owed("user_stopped")
+            },
+        );
         // A settle is in flight: neither another drain nor a stop takes it.
         sup.settle_orphan_stop(id);
         let _ = sup.shutdown(id).await;
         assert!(store.replay_from(id, 0).is_empty());
         // A failed settle re-parks its entry, unless a forget removed it.
         sup.finish_orphan_stop(id, false);
-        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(
+            lock_recover(&sup.orphan_stops).get(id),
+            Some(&OrphanStop::owed("user_stopped"))
+        );
         sup.forget_session(id).unwrap();
-        lock_recover(&sup.orphan_stops).insert(id.into(), true);
+        lock_recover(&sup.orphan_stops).insert(
+            id.into(),
+            OrphanStop {
+                in_flight: true,
+                ..OrphanStop::owed("user_stopped")
+            },
+        );
         sup.forget_session(id).unwrap();
         sup.finish_orphan_stop(id, false);
         assert!(lock_recover(&sup.orphan_stops).is_empty());
@@ -2252,7 +2282,7 @@ mod tests {
         let (inner, store, _rx, _store_tmp) = channel_sink();
         let sup = Arc::new(Supervisor::new(inner));
         let id = "orphan-admission";
-        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
         let gate = sup.workers.lock().await;
         let drain = {
             let sup = Arc::clone(&sup);
@@ -2277,13 +2307,16 @@ mod tests {
         let (inner, store, _rx, _store_tmp) = channel_sink();
         let sup = Supervisor::new(inner);
         let id = "orphan-live-lease";
-        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
         let (client, _client_tx) =
             crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
         sup.test_install_handle(id, client, WorkerKind::Attached, None)
             .await;
         sup.retry_pending_teardowns().await;
-        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(
+            lock_recover(&sup.orphan_stops).get(id),
+            Some(&OrphanStop::owed("user_stopped"))
+        );
         assert!(store.replay_from(id, 0).is_empty());
     }
 
@@ -2321,7 +2354,7 @@ mod tests {
         let (inner, store, _rx, _store_tmp) = channel_sink();
         let sup = Supervisor::new(inner);
         let id = "orphan-admit";
-        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
         let _reservation = admit_replacement(&sup, id).await;
         assert!(lock_recover(&sup.orphan_stops).is_empty());
         sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
@@ -2345,7 +2378,7 @@ mod tests {
             let (inner, store, _rx, _store_tmp) = channel_sink();
             let sup = Arc::new(Supervisor::new(inner));
             let id = "orphan-race";
-            lock_recover(&sup.orphan_stops).insert(id.into(), false);
+            lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
             let gate = sup.workers.lock().await;
             let drain = {
                 let sup = Arc::clone(&sup);
@@ -2391,7 +2424,13 @@ mod tests {
             });
             let sup = Supervisor::new(sink.clone());
             let id = "orphan-admit-refused";
-            lock_recover(&sup.orphan_stops).insert(id.into(), claim_held);
+            lock_recover(&sup.orphan_stops).insert(
+                id.into(),
+                OrphanStop {
+                    in_flight: claim_held,
+                    ..OrphanStop::owed("user_stopped")
+                },
+            );
             let refused = sup
                 .begin_resume(
                     id,
@@ -2410,7 +2449,10 @@ mod tests {
             assert!(lock_recover(&sup.lifecycle).current_lease(id).is_none());
             assert_eq!(
                 lock_recover(&sup.orphan_stops).get(id),
-                Some(&claim_held),
+                Some(&OrphanStop {
+                    in_flight: claim_held,
+                    ..OrphanStop::owed("user_stopped")
+                }),
                 "claim_held: {claim_held}"
             );
             assert_eq!(stopped_count(&store, id), 0);

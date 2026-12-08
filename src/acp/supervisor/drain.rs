@@ -16,7 +16,9 @@ use super::launch::{
     overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
     resolve_mcp_servers, McpAgent, McpHostEnv, McpPaths, McpSandboxScope,
 };
-use super::teardown::{settle_sweeping_if_owed, tear_down_runner, wait_for_exit};
+use super::teardown::{
+    settle_sweeping_if_owed, tear_down_runner, wait_for_exit, OrphanStop, OrphanStops,
+};
 use super::{
     lock_recover, publish_next_persisted, publish_with_next_seq, BroadcastSink, Launcher,
     PendingContextReset, Persisted, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind,
@@ -78,7 +80,7 @@ struct Drain<S> {
     next_seqs: Arc<SeqMap>,
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
-    orphan_stops: Arc<std::sync::Mutex<HashMap<String, bool>>>,
+    orphan_stops: Arc<OrphanStops>,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
     notify: Arc<tokio::sync::Notify>,
@@ -169,32 +171,32 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "rate-limited; dropping worker handle without respawn"
                 );
-                // The drained rate_limited stop closes their turns once stored; another
-                // reason would supersede the park, so only that reason is retried.
+                // The drained rate_limited stop closes the running turn and carried prompts
+                // once stored; another reason would supersede the park, so only it is retried.
+                let mut stored = rate_limit_write.is_none_or(Persisted::wait);
+                if !stored {
+                    stored = publish_next_persisted(
+                        self.sink.as_ref(),
+                        &self.next_seqs,
+                        &self.session_id,
+                        &Event::Stopped {
+                            reason: "rate_limited".into(),
+                        },
+                    )
+                    .1;
+                }
+                if !stored {
+                    warn!(
+                        target: "acp.supervisor",
+                        session = %self.session_id,
+                        "rate_limited stop was not stored; owed until a later write lands"
+                    );
+                    lock_recover(&self.orphan_stops)
+                        .entry(self.session_id.clone())
+                        .or_insert(OrphanStop::owed("rate_limited"));
+                }
                 if let Some(carried) = lease.carried_prompts() {
-                    let mut stored = rate_limit_write.is_none_or(Persisted::wait);
-                    if !stored && !carried.is_empty() {
-                        stored = publish_next_persisted(
-                            self.sink.as_ref(),
-                            &self.next_seqs,
-                            &self.session_id,
-                            &Event::Stopped {
-                                reason: "rate_limited".into(),
-                            },
-                        )
-                        .1;
-                    } else {
-                        stored = true;
-                    }
-                    if stored {
-                        carried.clear();
-                    } else {
-                        warn!(
-                            target: "acp.supervisor",
-                            session = %self.session_id,
-                            "rate_limited stop was not stored; keeping the carried prompts"
-                        );
-                    }
+                    carried.clear();
                 }
                 self.drop_handle(&lease, None).await;
                 self.rate_limit_wake.notify_one();
@@ -628,7 +630,7 @@ impl<S: BroadcastSink> Drain<S> {
             if unwritten {
                 lock_recover(&self.orphan_stops)
                     .entry(self.session_id.clone())
-                    .or_insert(false);
+                    .or_insert(OrphanStop::owed("user_stopped"));
             }
         }
         // Nothing continues unproxied: the next respawn relaunches the proxy.
@@ -2114,7 +2116,10 @@ mod tests {
                 .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
                 .count()
         };
-        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(
+            lock_recover(&sup.orphan_stops).get(id),
+            Some(&OrphanStop::owed("user_stopped"))
+        );
         assert_eq!(stopped(), 0);
         sup.test_remove_worker(id).await;
         let admit = || {
@@ -2224,12 +2229,18 @@ mod tests {
                 proxied: false,
             },
         );
-        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(
+            lock_recover(&sup.orphan_stops).get(id),
+            Some(&OrphanStop::owed("user_stopped"))
+        );
         // The write fails again: the respawn is deferred and the entry stays owed.
         *sink.hook.lock().unwrap() = Some(Box::new(|| {}));
         assert!(driver.respawn(&lease, config.clone()).await.is_none());
         assert!(sup.take_startup_failures().contains(&id.to_string()));
-        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(
+            lock_recover(&sup.orphan_stops).get(id),
+            Some(&OrphanStop::owed("user_stopped"))
+        );
         assert_eq!(stopped_count(&store, id), 0);
         // After recovery the respawn goes ahead.
         let lease = install_respawn_lease(&sup, &config, id).await;
@@ -2587,10 +2598,13 @@ mod tests {
         let (sup, config) = respawn_fixture(sink, id).await;
         let sup = Arc::new(sup);
         let lease = install_respawn_lease(&sup, &config, id).await;
-        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
         // Before the respawn: the live lease keeps the entry.
         sup.retry_pending_teardowns().await;
-        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(
+            lock_recover(&sup.orphan_stops).get(id),
+            Some(&OrphanStop::owed("user_stopped"))
+        );
         let respawn = {
             let sup = Arc::clone(&sup);
             tokio::spawn(async move {
@@ -2835,11 +2849,12 @@ mod tests {
     }
 
     /// Fails the stores of `rate_limited` stops: the drain's own write, the
-    /// retry's write, or both. A failed store writes nothing.
+    /// retry's write, or both, until `fail_retry_write` is cleared. A failed
+    /// store writes nothing.
     struct RateLimitWrites {
         inner: Arc<ChannelSink>,
         fail_drain_write: bool,
-        fail_retry_write: bool,
+        fail_retry_write: std::sync::atomic::AtomicBool,
     }
 
     fn is_rate_limited_stop(event: &Event) -> bool {
@@ -2858,7 +2873,11 @@ mod tests {
         }
 
         fn queue_persisted(&self, id: &str, seq: u64, event: &Event) -> Persisted {
-            if self.fail_retry_write && is_rate_limited_stop(event) {
+            if self
+                .fail_retry_write
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && is_rate_limited_stop(event)
+            {
                 return failed_write();
             }
             self.inner.queue_persisted(id, seq, event)
@@ -2882,17 +2901,20 @@ mod tests {
         }
     }
 
-    /// A failed store of the `rate_limited` stop keeps the carried prompts until a
-    /// retry stores it, and never falls back to a reason that would end the park.
+    /// A failed store of the `rate_limited` stop never falls back to a reason that
+    /// would end the park. When the retry fails too, the owed stop outlives the
+    /// drain and the teardown pass stores it.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_rate_limit_store_keeps_the_carried_prompts_until_a_retry_stores_it() {
-        // (session, retry write fails, stored stops, carrier left)
+    async fn a_failed_rate_limit_store_is_retried_until_it_lands() {
+        // (session, carrier present, retry write fails)
         let cases = [
-            ("s-rl-retry", false, 1, true),
-            ("s-rl-lost", true, 0, false),
+            ("s-rl-retry", true, false),
+            ("s-rl-lost", true, true),
+            ("s-rl-bare-retry", false, false),
+            ("s-rl-bare-lost", false, true),
         ];
-        for (id, fail_retry_write, stored_stops, carrier_empty) in cases {
+        for (id, has_carrier, fail_retry_write) in cases {
             let (_home, _tmp) = isolate_home();
             let (inner, store, _rx, _store_tmp) = channel_sink();
             inner.publish(id, 1, &crate::acp::state::test_support::prompt("a"));
@@ -2906,13 +2928,15 @@ mod tests {
             let sink = Arc::new(RateLimitWrites {
                 inner,
                 fail_drain_write: true,
-                fail_retry_write,
+                fail_retry_write: std::sync::atomic::AtomicBool::new(fail_retry_write),
             });
-            let sup = Supervisor::new(sink);
+            let sup = Supervisor::new(Arc::clone(&sink));
             sup.hydrate_seqs(store.all_session_seqs());
             let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
             let lease = sup.test_install_stdio(id).await;
-            lease.set_carried_prompts(carried.clone());
+            if has_carrier {
+                lease.set_carried_prompts(carried.clone());
+            }
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
             let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
             inbound_tx
@@ -2926,17 +2950,34 @@ mod tests {
                 .await
                 .expect("drain task should exit within 2s of inbound close")
                 .unwrap();
-            let reasons: Vec<String> = store
-                .replay_from(id, 1)
-                .into_iter()
-                .filter_map(|(_, ev)| match ev {
-                    Event::Stopped { reason } => Some(reason),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(reasons.len(), stored_stops, "{id}: {reasons:?}");
-            assert!(reasons.iter().all(|r| r == "rate_limited"), "{id}");
-            assert_eq!(carried.is_empty(), carrier_empty, "{id}");
+            let reasons = || -> Vec<String> {
+                store
+                    .replay_from(id, 1)
+                    .into_iter()
+                    .filter_map(|(_, ev)| match ev {
+                        Event::Stopped { reason } => Some(reason),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert!(carried.is_empty() || !has_carrier, "{id}");
+            assert!(store.rate_limit_park(id).is_some(), "{id}");
+            if !fail_retry_write {
+                assert_eq!(reasons(), ["rate_limited"], "{id}");
+                assert!(lock_recover(&sup.orphan_stops).is_empty(), "{id}");
+                continue;
+            }
+            assert!(reasons().is_empty(), "{id}");
+            assert_eq!(
+                lock_recover(&sup.orphan_stops).get(id),
+                Some(&OrphanStop::owed("rate_limited")),
+                "{id}"
+            );
+            sink.fail_retry_write
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            sup.retry_pending_teardowns().await;
+            assert_eq!(reasons(), ["rate_limited"], "{id}");
+            assert!(lock_recover(&sup.orphan_stops).is_empty(), "{id}");
             assert!(store.rate_limit_park(id).is_some(), "{id}");
         }
     }

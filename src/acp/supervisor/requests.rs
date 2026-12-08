@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use super::launch::{apply_mode, set_spawn_model};
+use super::teardown::OrphanStop;
 use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
@@ -268,7 +269,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|carried| carried.close_and_clear_with(&claim));
         let from_orphan = {
             let mut orphans = lock_recover(&self.orphan_stops);
-            let owed = orphans.get(session_id) == Some(&false);
+            let owed = orphans.get(session_id).is_some_and(|owed| !owed.in_flight);
             if owed {
                 orphans.remove(session_id);
             }
@@ -310,7 +311,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         if orphaned {
             lock_recover(&self.orphan_stops)
                 .entry(session_id.to_string())
-                .or_insert(false);
+                .or_insert(OrphanStop::owed("user_stopped"));
         }
         if let Some(lease) = owed_to {
             self.park_if_retired(session_id, lease);
@@ -329,7 +330,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         {
             lock_recover(&self.orphan_stops)
                 .entry(session_id.to_string())
-                .or_insert(false);
+                .or_insert(OrphanStop::owed("user_stopped"));
         }
     }
 

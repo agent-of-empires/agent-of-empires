@@ -33,6 +33,7 @@ use super::runner_lifecycle::{
 use super::state::{AcpSessionId, Event};
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
 use crate::session::SandboxInfo;
+use teardown::OrphanStops;
 pub(crate) use teardown::{RetirementResources, RetirementTarget};
 
 pub(crate) use agents::{
@@ -283,7 +284,7 @@ pub struct Supervisor<S: BroadcastSink> {
     /// the debt; the periodic teardown pass retries them. The flag marks a
     /// settle in flight, so one consumer owns each. Never held across another
     /// lock.
-    orphan_stops: Arc<std::sync::Mutex<HashMap<String, bool>>>,
+    orphan_stops: Arc<OrphanStops>,
     spawn_requests: SpawnRequests,
     next_spawn_request_id: AtomicU64,
     next_stop_request_id: AtomicU64,
