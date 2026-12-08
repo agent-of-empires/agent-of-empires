@@ -257,10 +257,7 @@ pub fn hydrate(
     mark: Option<u64>,
 ) -> (AcpState, u64, u64, Option<Status>) {
     let restored = store.load_checkpoint(session_id).and_then(|stored| {
-        let state = parse_checkpoint(&stored)
-            // Agent switches are logged, so a differing agent means the
-            // Instance and the log disagree: replay in full.
-            .filter(|state| state.agent.0 == agent.0);
+        let state = parse_checkpoint(&stored);
         if state.is_none() {
             tracing::debug!(target: "acp.control_fold", session = %session_id, version = stored.fold_version, "dropped an unusable control checkpoint");
             store.delete_checkpoint(session_id);
@@ -277,16 +274,29 @@ pub fn hydrate(
     };
     let (mut state, mut since) = restored.unwrap_or_else(|| (fresh(), 0));
     let mut page = store.replay_page(session_id, since, None);
+    // Agent switches are logged, so a fold whose tail does not end on the
+    // Instance's agent disagrees with it: replay in full.
+    let tail_agent = page
+        .events
+        .iter()
+        .rev()
+        .find_map(|(_, event)| match event {
+            Event::AgentSwitched { to, .. } => Some(to.as_str()),
+            _ => None,
+        })
+        .unwrap_or(&state.agent.0);
+    let agent_disagrees = since > 0 && tail_agent != agent.0;
     // Checked after the tail read, so a prune racing it is caught.
     if since > page.highest_seq
+        || agent_disagrees
         || since > 0 && !page.events.is_empty() && store.pruned_past(session_id, since)
     {
-        tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head = page.highest_seq, "dropped a control checkpoint the log no longer continues");
+        tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head = page.highest_seq, agent_disagrees, "dropped a control checkpoint the log does not continue");
         store.delete_checkpoint(session_id);
         if since > page.highest_seq {
             page = store.replay_page(session_id, 0, None);
         } else {
-            // Only pinned rows survive at or below the checkpoint.
+            // After a prune only pinned rows survive at or below the checkpoint.
             let tail = std::mem::take(&mut page.events);
             page.events = store.replay_through(session_id, 0, since);
             page.events.extend(tail);
@@ -491,6 +501,47 @@ mod tests {
             .take_due_checkpoint("s-1")
             .expect("an interval past the checkpoint");
         assert_eq!(due.last_seq, 2 * CHECKPOINT_INTERVAL);
+    }
+
+    /// A switch logged after the checkpoint brings the fold to the Instance's
+    /// new agent, so only the tail is read; agents that still disagree after
+    /// the tail replay in full.
+    #[test]
+    fn hydrate_folds_an_agent_switch_from_the_checkpoint_tail() {
+        let codex = || AgentName("codex".into());
+        let switch = |to: &str| Event::AgentSwitched {
+            from: "claude".into(),
+            to: to.into(),
+            reason: "rate_limit".into(),
+        };
+        // (the switch the tail logs, rows read)
+        for (to, want_rows) in [("codex", 2), ("gemini", 4)] {
+            let store = EventStore::temporary_for_test(0).unwrap();
+            store.record("s-1", 1, &prompt("go")).unwrap();
+            store.record("s-1", 2, &stopped("end_turn")).unwrap();
+            hydrate(&store, "s-1", AgentName("claude".into()), None, None);
+            assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
+            store.record("s-1", 3, &switch(to)).unwrap();
+            store.record("s-1", 4, &prompt("again")).unwrap();
+
+            let before = store.rows_read();
+            let (mut state, last_seq, _, _) = hydrate(&store, "s-1", codex(), None, None);
+            assert_eq!(
+                (last_seq, store.rows_read() - before),
+                (4, want_rows),
+                "{to}"
+            );
+            let mut full = AcpState::new(AcpSessionId("s-1".into()), codex(), None);
+            for (seq, event) in store.replay_from("s-1", 0) {
+                let _ = full.apply_event(seq, event);
+            }
+            for fold in [&mut state, &mut full] {
+                if let Some(switch) = fold.last_agent_switch.as_mut() {
+                    switch.switched_at = crate::time::Timestamp::default();
+                }
+            }
+            assert_eq!(comparable(&state), comparable(&full), "{to}");
+        }
     }
 
     #[test]
