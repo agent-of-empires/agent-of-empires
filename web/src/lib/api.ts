@@ -1815,6 +1815,7 @@ export async function setTelemetryConsent(enabled: boolean): Promise<TelemetrySt
   const save = ++telemetryConsentSaves;
   const status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
   if (status) {
+    telemetryConsentWrites++;
     // A later save that landed first wins; an earlier one still counts when no later one has.
     if (save > telemetryConsentShown) {
       telemetryConsentShown = save;
@@ -1824,14 +1825,17 @@ export async function setTelemetryConsent(enabled: boolean): Promise<TelemetrySt
   }
   // The newest save failed: show what the Daemon holds, which an earlier save may have set.
   if (save === telemetryConsentSaves) {
+    const writes = telemetryConsentWrites;
     void fetchTelemetryStatus().then((held) => {
-      if (held && save === telemetryConsentSaves) notifyTelemetryConsent(held);
+      // A save that landed during the read is newer than what it returned.
+      if (held && save === telemetryConsentSaves && writes === telemetryConsentWrites) notifyTelemetryConsent(held);
     });
   }
   return null;
 }
 let telemetryConsentSaves = 0;
 let telemetryConsentShown = 0;
+let telemetryConsentWrites = 0;
 
 /// Allowlisted usage-signal names the daemon accepts on `/api/telemetry/seen`.
 /// Mirrors `USAGE_SIGNALS` in `src/telemetry/usage_signals.rs`; an off-list
