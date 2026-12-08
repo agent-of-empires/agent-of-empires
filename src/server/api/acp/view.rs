@@ -2031,6 +2031,82 @@ fn drive_terminal_handoff(
     })
 }
 
+/// Fail-closed ending for a handoff whose lifecycle generation no longer matches the row's: no
+/// owner can drive it, so it is dropped rather than retried forever. Returns whether it was dropped.
+fn discard_superseded_handoff_in(
+    native: &crate::server::session_store::NativeSessionStore,
+    session_id: &str,
+    intent_id: uuid::Uuid,
+) -> anyhow::Result<bool> {
+    let _title = crate::session::acquire_session_title_lock(session_id)?;
+    let _lifecycle = native
+        .storage()
+        .acquire_instance_lifecycle_lock(session_id)?;
+    let mut dropped = false;
+    (native as &dyn SessionStore).update(|rows, _| {
+        let Some(row) = rows.iter_mut().find(|row| row.id == session_id) else {
+            return Ok(());
+        };
+        let Some(intent) = row.terminal_handoff.as_ref() else {
+            return Ok(());
+        };
+        if intent.id != intent_id || intent.generation == row.lifecycle_generation {
+            return Ok(());
+        }
+        let owned = intent.generation;
+        row.release_lifecycle_reservation_if_owned(
+            crate::session::LifecycleOperation::Launch,
+            owned,
+        );
+        row.terminal_handoff = None;
+        row.status = Status::Error;
+        dropped = true;
+        Ok(())
+    })?;
+    Ok(dropped)
+}
+
+/// Retry bookkeeping for handoffs that keep failing for a reason other than supersession.
+mod handoff_backoff {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Consecutive failures retried at the maintenance cadence before backing off.
+    pub(super) const FREE_RETRIES: u32 = 5;
+    const BASE: Duration = Duration::from_secs(1);
+    const CAP: Duration = Duration::from_secs(300);
+
+    static FAILURES: Mutex<Option<HashMap<String, (u32, Instant)>>> = Mutex::new(None);
+
+    pub(super) fn due(id: &str) -> bool {
+        let map = FAILURES.lock().unwrap();
+        map.as_ref()
+            .and_then(|m| m.get(id))
+            .is_none_or(|(_, next)| Instant::now() >= *next)
+    }
+
+    pub(super) fn record_failure(id: &str) {
+        let mut map = FAILURES.lock().unwrap();
+        let entry = map
+            .get_or_insert_with(HashMap::new)
+            .entry(id.to_owned())
+            .or_insert((0, Instant::now()));
+        entry.0 = entry.0.saturating_add(1);
+        let delay = match entry.0.checked_sub(FREE_RETRIES) {
+            None => Duration::ZERO,
+            Some(over) => BASE.saturating_mul(1u32 << over.min(9)).min(CAP),
+        };
+        entry.1 = Instant::now() + delay;
+    }
+
+    pub(super) fn clear(id: &str) {
+        if let Some(map) = FAILURES.lock().unwrap().as_mut() {
+            map.remove(id);
+        }
+    }
+}
+
 pub(crate) async fn recover_pending_terminal_handoffs(
     state: &Arc<AppState>,
     mode: HandoffRecovery,
@@ -2054,6 +2130,9 @@ pub(crate) async fn recover_pending_terminal_handoffs(
         })
         .collect();
     for (id, profile, intent_id) in pending {
+        if !startup && !handoff_backoff::due(&id) {
+            continue;
+        }
         let driver = match crate::session::try_acquire_terminal_handoff_driver(&id) {
             Ok(Some(driver)) => Arc::new(driver),
             Ok(None) => continue,
@@ -2065,6 +2144,8 @@ pub(crate) async fn recover_pending_terminal_handoffs(
         let recovery_state = state.clone();
         let work = state.runtime.work.clone();
         let log_id = id.clone();
+        let log_profile = profile.clone();
+        let log_driver = driver.clone();
         let result = work
             .run("server.terminal_handoff_recovery", async move {
                 drive_terminal_handoff(
@@ -2083,13 +2164,45 @@ pub(crate) async fn recover_pending_terminal_handoffs(
             })
             .await;
         match result {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => handoff_backoff::clear(&log_id),
             Ok(Err(error)) if error.is::<CommandSelectorEnded>() => {
+                handoff_backoff::clear(&log_id);
                 tracing::warn!(target: "acp.switch", session = %log_id, %error,
                     "persisted terminal handoff ended without a launch")
             }
-            Ok(Err(error)) => tracing::warn!(target: "acp.switch", session = %log_id, %error,
-                "persisted terminal handoff remains pending"),
+            Ok(Err(error))
+                if matches!(
+                    error.downcast_ref::<crate::session::LifecycleReservationError>(),
+                    Some(crate::session::LifecycleReservationError::Superseded)
+                ) =>
+            {
+                let discard_state = state.clone();
+                let discard_id = log_id.clone();
+                let discard = tokio::task::spawn_blocking(move || {
+                    let _driver = log_driver;
+                    let native = NativeHandoffStore::open(discard_state, &log_profile, None)?;
+                    discard_superseded_handoff_in(&native, &discard_id, intent_id)
+                })
+                .await;
+                match discard {
+                    Ok(Ok(true)) => {
+                        handoff_backoff::clear(&log_id);
+                        tracing::warn!(target: "acp.switch", session = %log_id, %error,
+                            "superseded terminal handoff dropped");
+                    }
+                    other => {
+                        handoff_backoff::record_failure(&log_id);
+                        tracing::warn!(target: "acp.switch", session = %log_id, %error,
+                            discard = ?other.map(|r| r.map_err(|e| e.to_string())),
+                            "superseded terminal handoff remains pending");
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                handoff_backoff::record_failure(&log_id);
+                tracing::warn!(target: "acp.switch", session = %log_id, %error,
+                    "persisted terminal handoff remains pending")
+            }
             Err(_) => break,
         }
     }
@@ -5913,6 +6026,74 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_superseded_handoff_on_an_archived_structured_row_ends_instead_of_retrying(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let mut stale = structured_claude_row("stale handoff", path, Some("sid-stale"));
+        stale.lifecycle_generation = 3;
+        stale.terminal_handoff = Some(Box::new(crate::session::test_support::launch_owed_handoff(
+            &stale,
+        )));
+        // A later lifecycle change (such as archiving) advanced the generation past the handoff's.
+        stale.lifecycle_generation = 5;
+        stale.archived_at = Some(crate::time::Timestamp::now());
+        let stale_id = stale.id.clone();
+        let rows = vec![stale];
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let stored = || -> anyhow::Result<Instance> {
+            Ok(crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .into_iter()
+                .find(|r| r.id == stale_id)
+                .unwrap())
+        };
+        assert!(stored()?.terminal_handoff.is_some());
+
+        recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
+        let ended = stored()?;
+        assert!(
+            ended.terminal_handoff.is_none(),
+            "the stale handoff is dropped"
+        );
+        assert_eq!(ended.view, View::Structured);
+        assert!(ended.is_structured());
+        assert_eq!(ended.status, Status::Error);
+        assert!(ended.archived_at.is_some());
+        assert!(ended.lifecycle_reservation.is_none());
+
+        // Nothing is left to retry, so later passes change nothing.
+        let before = ended.lifecycle_generation;
+        recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
+        recover_pending_terminal_handoffs(&state, HandoffRecovery::Startup).await;
+        let after = stored()?;
+        assert!(after.terminal_handoff.is_none());
+        assert_eq!(after.lifecycle_generation, before);
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_backoff_defers_a_failing_session_until_it_clears() {
+        let id = "backoff-test-session";
+        assert!(handoff_backoff::due(id));
+        for _ in 0..handoff_backoff::FREE_RETRIES {
+            assert!(handoff_backoff::due(id));
+            handoff_backoff::record_failure(id);
+        }
+        assert!(
+            !handoff_backoff::due(id),
+            "repeated failures defer the next attempt"
+        );
+        handoff_backoff::clear(id);
+        assert!(handoff_backoff::due(id));
     }
 
     #[tokio::test]
