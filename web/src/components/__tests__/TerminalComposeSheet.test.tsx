@@ -180,6 +180,8 @@ describe("TerminalComposeSheet", () => {
       fireEvent.click(screen.getByRole("button", { name: action }));
       expect(sheet.onClose).toHaveBeenCalled();
       expect(getComposeDraft("two-tabs")).toBe("newer");
+      // An Undo would write the older text back over the newer draft.
+      expect(toastBus.handler!.infoAction, "no Undo offered").not.toHaveBeenCalled();
     },
   );
 
