@@ -65,6 +65,25 @@ impl Allowance {
     }
 }
 
+/// What a prefill would need from the user, as the note saying so; `Ok` with the
+/// Project's path when nothing. Read again at the create, because the item or
+/// its preset can change while the sweep awaits a start.
+pub(super) fn eligible(prefill: &serde_json::Value) -> Result<String, String> {
+    let Some(path) = prefill["project"]["path"].as_str() else {
+        return Err("no Project is linked to it".into());
+    };
+    if prefill["yolo"].as_bool().unwrap_or(false) {
+        return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
+    }
+    if prefill["extra_projects"]
+        .as_array()
+        .is_some_and(|extras| !extras.is_empty())
+    {
+        return Err("more than one Project is linked to it".into());
+    }
+    Ok(path.to_string())
+}
+
 /// What Start would need from the user, as the note saying so; `Ok` with the
 /// Project's path when nothing.
 fn needs_nothing(
@@ -89,24 +108,13 @@ fn needs_nothing(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let Some(path) = prefill["project"]["path"].as_str() else {
-        return Err("no Project is linked to it".into());
-    };
-    if prefill["yolo"].as_bool().unwrap_or(false) {
-        return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
-    }
-    if prefill["extra_projects"]
-        .as_array()
-        .is_some_and(|extras| !extras.is_empty())
-    {
-        return Err("more than one Project is linked to it".into());
-    }
-    let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(path))
+    let path = eligible(&prefill)?;
+    let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(&path))
         .map_err(|error| error.to_string())?;
     if review.hooks_need_trust || review.mcp_need_trust {
         return Err("the project's hooks need a review first".into());
     }
-    Ok(path.to_string())
+    Ok(path)
 }
 
 /// The admitted Project of an auto start, as the Session's own path: the same
@@ -164,6 +172,20 @@ fn stale_attributions(
         })
         .map(|start| start.session_id.clone())
         .collect()
+}
+
+/// The Sessions whose attribution is stale, or `None` when the inventory they
+/// were read against is not a complete one. A reload merges its inventory before
+/// it publishes the health that clears it, so both are read under the
+/// publication guard: a Session missing from that merge is not a gone one.
+async fn stale_in_a_complete_inventory(
+    state: &AppState,
+    started: &[suggestions::AutoSession],
+) -> Option<Vec<String>> {
+    let _publication = state.publication.read().await;
+    let instances = state.instances.read().await;
+    let gone = stale_attributions(started, &instances);
+    (*state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy).then_some(gone)
 }
 
 /// The error code and message of a refused or failed start.
@@ -252,8 +274,11 @@ async fn sweep_pass(
             continue;
         }
         let mut skips: Vec<(String, String)> = Vec::new();
+        // A pass that could not read a complete inventory has no full picture of
+        // the items, so its notes are not the whole set.
+        let mut swept = true;
         for (criterion, start) in &criteria {
-            sweep_criterion(
+            swept &= sweep_criterion(
                 state,
                 &host,
                 &provider,
@@ -265,7 +290,7 @@ async fn sweep_pass(
             .await;
         }
         // A pass for one kind leaves the notes the other kinds' last pass wrote.
-        let (provider_id, prune) = (provider.id.clone(), only.is_none());
+        let (provider_id, prune) = (provider.id.clone(), only.is_none() && swept);
         run(&host, move |conn, profile| {
             suggestions::set_auto_skips(conn, profile, &provider_id, &skips, prune)
         })
@@ -281,18 +306,7 @@ async fn sweep_criterion(
     (criterion, start): (&str, suggestions::AutoStart),
     allowance: &mut Allowance,
     skips: &mut Vec<(String, String)>,
-) {
-    // A degraded reload reads part of the Session inventory at most: taking a
-    // missing Session for a gone one would drop its attribution, and a create
-    // would be refused after the once-only ledger had spent the item.
-    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        tracing::warn!(
-            target: "plugin.suggestions",
-            criterion,
-            "auto start skipped: the Session inventory is incomplete"
-        );
-        return;
-    }
+) -> bool {
     let suggestions::AutoStart {
         cap,
         in_flight: in_flight_limit,
@@ -325,13 +339,20 @@ async fn sweep_criterion(
                     criterion,
                     "auto start skipped: the Sessions it started could not be read: {failed:?}"
                 );
-                return;
+                return false;
             }
         }
     };
-    let gone = {
-        let instances = state.instances.read().await;
-        stale_attributions(&started, &instances)
+    // A degraded reload reads part of the Session inventory at most: taking a
+    // missing Session for a gone one would drop its attribution, and a create
+    // would be refused after the once-only ledger had spent the item.
+    let Some(gone) = stale_in_a_complete_inventory(state, &started).await else {
+        tracing::warn!(
+            target: "plugin.suggestions",
+            criterion,
+            "auto start skipped: the Session inventory is incomplete"
+        );
+        return false;
     };
     if !gone.is_empty() {
         run(host, move |conn, profile| {
@@ -448,6 +469,12 @@ async fn sweep_criterion(
         if matches!(code.as_str(), "already_started" | "stale_suggestion") {
             continue;
         }
+        // The item or its preset started needing the user between admission and
+        // the create. The attempt stays spent; the note says what it needs now.
+        if code == "eligibility_changed" {
+            skips.push((item.id.clone(), format!("{SKIPPED}{reason}")));
+            continue;
+        }
         // The Project was relinked between admission and the create, so nothing
         // was made. Free the attempt instead of spending it on that race, and
         // say why the item stayed a suggestion.
@@ -474,6 +501,7 @@ async fn sweep_criterion(
         })
         .await;
     }
+    true
 }
 
 #[cfg(test)]

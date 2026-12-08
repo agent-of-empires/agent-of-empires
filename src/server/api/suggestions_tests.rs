@@ -2153,3 +2153,229 @@ async fn an_auto_start_refuses_a_suggestion_whose_project_moved() {
     });
     assert_eq!(linked, 0, "and nothing took the item's link");
 }
+
+/// The sweep admits an item from one read of it and creates it from a later
+/// one. A preset that turned on YOLO in between must not start an agent the
+/// sweep was never allowed to start, though the Project is the same.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_auto_start_refuses_an_item_that_now_needs_the_user() {
+    use crate::plugin::suggestions as store;
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    let (_, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await;
+    let project = prepared["project"]["path"].as_str().unwrap().to_string();
+    f.host.with_suggestions_db(|conn, profile| {
+        let mut preset = store::default_preset(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile),
+        );
+        preset.yolo = true;
+        store::set_preset(conn, profile, PROVIDER, "assigned", &preset).unwrap();
+    });
+    let body = serde_json::from_value(json!({
+        "provider_id": PROVIDER,
+        "id": "a",
+    }))
+    .unwrap();
+
+    let response = super::suggestions::start_suggestion_with(
+        &f.state,
+        Ok(axum::Json(body)),
+        Some(crate::plugin::suggestions::AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: project,
+        }),
+    )
+    .await;
+
+    let (status, answer) = super::suggestions::response_json(response).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"], "eligibility_changed");
+    assert_eq!(
+        answer["message"],
+        "its preset runs the agent in YOLO mode, which needs your approval"
+    );
+    assert!(f.state.instances.read().await.is_empty(), "nothing started");
+}
+
+/// The notes a pass writes are the whole set only when it swept every kind. A
+/// pass that stopped on a partial inventory must leave them as they were.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_degraded_sweep_keeps_the_notes_a_healthy_pass_wrote() {
+    let f = fixture();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/auto-start",
+        json!({
+            "provider_id": PROVIDER,
+            "criterion": "assigned",
+            "enabled": true,
+            "cap": 1,
+            "in_flight": 1,
+        }),
+    )
+    .await;
+    f.host.with_suggestions_db(|conn, profile| {
+        conn.execute(
+            "INSERT OR IGNORE INTO suggestion_provider_prefs (profile, provider_id, enabled)
+             VALUES (?1, ?2, 1)",
+            [profile, PROVIDER],
+        )
+        .unwrap();
+        crate::plugin::suggestions::set_auto_skips(
+            conn,
+            profile,
+            PROVIDER,
+            &[(
+                "a".to_string(),
+                "Not auto started: the limit of 1 per refresh was reached".to_string(),
+            )],
+            true,
+        )
+        .unwrap();
+    });
+    let notes = || -> i64 {
+        f.host.with_suggestions_db(|conn, _| {
+            conn.query_row("SELECT COUNT(*) FROM suggestion_auto_skips", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        })
+    };
+
+    *f.state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+        code: crate::daemon::ReloadFailureCode::ProfileData,
+        profiles: vec!["default".to_string()],
+    };
+    super::suggestions::sweep_auto_start(&f.state).await;
+    assert_eq!(notes(), 1, "a partial inventory does not clear the notes");
+
+    *f.state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+    super::suggestions::sweep_auto_start(&f.state).await;
+    assert_eq!(notes(), 0, "a complete pass replaces them with its own");
+}
+
+/// The sweep prunes attribution against the Session inventory, and a reload
+/// merges that inventory before it publishes the health that clears it. A
+/// sweep must wait for the reload rather than take a Session that merge is
+/// momentarily missing for a gone one.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_sweep_leaves_attribution_alone_while_a_reload_is_publishing() {
+    use crate::plugin::suggestions as store;
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    let (_, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await;
+    let project = prepared["project"]["path"].as_str().unwrap().to_string();
+    f.host.with_suggestions_db(|conn, profile| {
+        store::claim_link(
+            conn,
+            profile,
+            PROVIDER,
+            "started-before-the-reload",
+            store::Start {
+                session_id: "s-reloading",
+                via: store::StartedVia::Start(None),
+                auto_start: Some(&store::AutoOrigin {
+                    criterion: "assigned".into(),
+                    project_path: project.clone(),
+                }),
+            },
+            &|_| false,
+        )
+        .unwrap();
+        store::settle_link(
+            conn,
+            profile,
+            PROVIDER,
+            "started-before-the-reload",
+            "s-reloading",
+        )
+        .unwrap();
+    });
+    f.call(
+        Method::PUT,
+        "/api/suggestions/auto-start",
+        json!({
+            "provider_id": PROVIDER,
+            "criterion": "assigned",
+            "enabled": true,
+            "cap": 5,
+            "in_flight": 1,
+        }),
+    )
+    .await;
+    let count = |table: &str| -> i64 {
+        f.host.with_suggestions_db(|conn, _| {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        })
+    };
+
+    // A reload holds the inventory it is merging and the health it publishes
+    // after it, so a sweep that reached the prune waits on both.
+    let merge = f.state.instances.write().await;
+    let publication = f.state.publication.clone();
+    let state = f.state.clone();
+    let sweep = tokio::spawn(async move { super::suggestions::sweep_auto_start(&state).await });
+    // The sweep holds the publication guard once it is inside the prune, which
+    // is what a sweep that read the inventory on its own would not do.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while publication.try_write().is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweep reached the prune without the publication guard"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        count("suggestion_auto_sessions"),
+        1,
+        "a Session a publishing reload does not show yet is not a gone one"
+    );
+
+    // The reload could not read it, so it publishes degraded health.
+    *f.state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+        code: crate::daemon::ReloadFailureCode::ProfileData,
+        profiles: vec!["default".to_string()],
+    };
+    drop(merge);
+    sweep.await.unwrap();
+    assert_eq!(count("suggestion_auto_sessions"), 1, "the row is kept");
+
+    // The inventory reads again and the Session is really gone.
+    *f.state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+    super::suggestions::sweep_auto_start(&f.state).await;
+    assert_eq!(
+        count("suggestion_auto_sessions"),
+        0,
+        "a complete inventory that lacks the Session frees its slot"
+    );
+}

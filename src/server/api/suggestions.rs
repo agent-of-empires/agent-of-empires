@@ -1074,6 +1074,15 @@ pub(super) async fn start_suggestion_with(
         );
     }
 
+    // The sweep admitted this Session from an earlier read: an item that now
+    // needs the user (a YOLO preset, another Project linked) must not start
+    // unseen, and the Project alone does not say so.
+    if auto.is_some() {
+        if let Err(reason) = auto::eligible(&prefill) {
+            return api_error(StatusCode::CONFLICT, "eligibility_changed", reason);
+        }
+    }
+
     // The create gate still refuses unapproved hooks; this tells the caller what to approve.
     let profile = state.served_profile().to_string();
     let (review_profile, review_path) = (profile.clone(), path.clone());
