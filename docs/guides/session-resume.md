@@ -93,6 +93,10 @@ Local diagnostics include the native refusal chain and any scope-retirement erro
 If AoE stops after dispatching a native launch but before saving its pane
 receipt, startup leaves that launch unverified. It cannot adopt a pane by
 name or prove that the original execution stopped from an empty socket.
+Inspect the existing pane before retrying. If you intend to replace its
+execution, use an explicit Restart, or Stop and then Start. If AoE refuses
+because ownership is unproven, verify the original execution independently
+before taking further action.
 
 | Context | `set-session-id` | Fork | Remedy |
 |---------|------------------|------|--------|
