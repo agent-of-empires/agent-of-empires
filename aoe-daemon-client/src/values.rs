@@ -399,7 +399,7 @@ impl HooksConfig {
     }
 }
 
-/// Session list sort order. No order reacts to session state, so rows hold still.
+/// Session list sort order. Only `LastActivity` reacts to session state; the others hold rows still.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -410,6 +410,8 @@ pub enum SortOrder {
     Custom,
     /// Creation time, newest on top.
     Newest,
+    /// Waiting sessions first, then running ones, then latest use (accessed, went idle or created), most recent on top.
+    LastActivity,
     Name,
 }
 
@@ -418,6 +420,7 @@ impl SortOrder {
         match self {
             SortOrder::Custom => "Custom",
             SortOrder::Newest => "Newest first",
+            SortOrder::LastActivity => "Last activity",
             SortOrder::Name => "Name",
         }
     }
@@ -427,6 +430,7 @@ impl SortOrder {
         match self {
             SortOrder::Custom => 'c',
             SortOrder::Newest => 'n',
+            SortOrder::LastActivity => 'l',
             SortOrder::Name => 'a',
         }
     }

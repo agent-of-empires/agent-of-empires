@@ -6009,7 +6009,6 @@ mod tests {
             ("oldest", "manual"),
             ("oldest", "org"),
             ("attention", "status"),
-            ("last_activity", "manual"),
             ("a_z", "org"),
             ("z_a", "status"),
         ] {
@@ -6030,6 +6029,8 @@ mod tests {
         assert_eq!(state.group_by, Some(GroupByMode::Group));
         let state: AppStateConfig = toml::from_str("sort_order = \"newest\"\n").unwrap();
         assert_eq!(state.sort_order, Some(SortOrder::Newest));
+        let state: AppStateConfig = toml::from_str("sort_order = \"last_activity\"\n").unwrap();
+        assert_eq!(state.sort_order, Some(SortOrder::LastActivity));
     }
 
     /// A blank or absent `default_image` is the automatic image; a request

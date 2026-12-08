@@ -2,6 +2,7 @@
 
 import type { Page, Route } from "@playwright/test";
 import { sessionResponse } from "./sessions";
+import type { SidebarView as ApiSidebarView } from "../../src/lib/api";
 
 export interface MockSessionInput {
   id: string;
@@ -49,7 +50,7 @@ export function workspaceId(s: { project_path: string; branch: string | null; id
 
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: ApiSidebarView["sort"];
   changed_by?: "tui" | "web" | "cli";
   web_plugin_sort?: string;
 }

@@ -183,7 +183,7 @@ pub(super) enum NamespaceIntent {
     Plain,
     ProfileCreated(String),
     ProfileDeleted(String),
-    /// `switch` turns the sort to Custom once a move under Name or Newest first commits
+    /// `switch` turns the sort to Custom once a move under any sort but Custom commits
     /// the order on screen with it.
     ReorderSession {
         id: String,

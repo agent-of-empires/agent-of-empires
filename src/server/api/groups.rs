@@ -1014,7 +1014,7 @@ pub(crate) fn same_sibling_order(stored: &[crate::session::Group], base: &[Strin
 
 /// The shared order write a moved reorder makes once its membership commits.
 enum OrderPlacement {
-    /// The order a move under Name or Newest first showed, and its Repository header order
+    /// The order a move under any sort but Custom showed, and its Repository header order
     /// when it froze that too.
     Frozen(Vec<String>, Option<Vec<String>>),
     /// The carried workspace at the edge of the destination it entered, in the stored order

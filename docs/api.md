@@ -468,7 +468,7 @@ Change the one sidebar grouping and sort the Daemon owns. The body is
 ```json
 {
   "group_by": "project" | "group",
-  "sort": "custom" | "newest" | "name",
+  "sort": "custom" | "newest" | "last_activity" | "name",
   "client": "tui" | "web",
   "web_plugin_sort": "Cost" | null
 }

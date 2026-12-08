@@ -1561,6 +1561,7 @@ mod workspace_ordering_tests {
             created_at: "2025-01-01T00:00:00Z".to_string(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             last_error: None,
             branch: branch.map(str::to_string),
             main_repo_path: None,

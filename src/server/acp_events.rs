@@ -511,7 +511,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         let mut canonical_changed = false;
         // Acquire `instances` once for both branches. Releases before
         // the (potentially blocking) sessions.json save.
-        let (profile_to_save, unread_profile, attested_profile) = {
+        let (profile_to_save, unread_profile, attested_profile, idle_stamp) = {
             let mut instances = state.instances.write().await;
             let Some(inst) = instances.iter_mut().find(|i| i.id == frame.session_id) else {
                 continue;
@@ -548,6 +548,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             // between. A future refactor that makes `apply_status_intent`
             // assign `status` more than once has to revisit this.
             let old_status = inst.status;
+            let idle_before = inst.last_idle_at;
             let retired = state.acp_supervisor.retired_through(&inst.id);
             let rolled_back_failure = live_worker
                 && status_update.is_some_and(|(_, projected)| {
@@ -579,7 +580,16 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             // write below stamps it, and the mirror is only allowed to show it
             // once that write has landed.
             let attested_profile = observed.as_ref().map(|_| inst.source_profile.clone());
-            (profile_to_save, unread_profile, attested_profile)
+            let idle_stamp = inst
+                .last_idle_at
+                .filter(|_| inst.last_idle_at != idle_before)
+                .map(|at| (at, inst.source_profile.clone()));
+            (
+                profile_to_save,
+                unread_profile,
+                attested_profile,
+                idle_stamp,
+            )
         };
         if canonical_changed {
             state.note_row_mutation();
@@ -611,6 +621,11 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         //
         // `persist_and_mirror_unread` owns the lock and commit-check ordering;
         // see its docstring for why both are load-bearing.
+        //
+        // The idle stamp is durable so a daemon restart keeps the Last activity rank. It rides
+        // the unread write when there is one; otherwise its own write runs off the listener,
+        // safe in any order because it only moves forward. The reload overlay keeps the larger
+        // in-memory value until it lands.
         if let Some(profile) = unread_profile {
             let lock = state.instance_lock(&frame.session_id).await;
             persist_and_mirror_unread(
@@ -619,13 +634,22 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 state.file_watch.clone(),
                 &frame.session_id,
                 profile,
+                idle_stamp.map(|(at, _)| at),
             )
             .await;
+        } else if let Some((at, profile)) = idle_stamp {
+            tokio::spawn(persist_last_idle_at(
+                state.file_watch.clone(),
+                frame.session_id.clone(),
+                profile,
+                at,
+            ));
         }
 
         // Persist `acp_session_id` to disk if the field changed.
         // Sync FS (file copy + JSON write) goes through spawn_blocking
         // so the runtime stays responsive under large session lists.
+
         if let Some(profile) = profile_to_save.or(attested_profile) {
             let session_id_for_log = frame.session_id.clone();
             let session_id_for_save = frame.session_id.clone();
@@ -1151,14 +1175,34 @@ fn commit_status_intent(
     }
     let prev = inst.status;
     inst.status = target;
-    let now = crate::time::Timestamp::now();
     // last_accessed_at is deliberately NOT stamped here (#3465 residual).
-    inst.idle_entered_at = if target == Status::Idle {
-        Some(now)
-    } else {
-        None
-    };
+    inst.set_idle_entry((target == Status::Idle).then(crate::time::Timestamp::now));
     Some(prev)
+}
+
+/// Write `at` into the row's `last_idle_at` on disk, never moving it back. Structured rows get no
+/// passive status patch, so without this a daemon restart drops the stamp.
+async fn persist_last_idle_at(
+    file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
+    id: String,
+    profile: String,
+    at: crate::time::Timestamp,
+) {
+    let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let storage = crate::session::Storage::new(&profile, file_watch)?;
+        storage.update(|all, _groups| {
+            if let Some(inst) = all.iter_mut().find(|i| i.id == id) {
+                inst.last_idle_at = inst.last_idle_at.max(Some(at));
+            }
+            Ok(())
+        })
+    })
+    .await;
+    match saved {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(target: "acp.event_listener", "save last_idle_at: {e}"),
+        Err(e) => tracing::warn!(target: "acp.event_listener", "save last_idle_at join error: {e}"),
+    }
 }
 
 /// Whether a structured row whose ACP status just moved should take the
@@ -1192,13 +1236,14 @@ pub(super) fn should_mark_acp_unread(
 }
 
 /// Serialize the durable unread mark and its mirror with explicit unread edits.
-/// A missing disk row must never produce a live mark.
+/// A missing disk row must never produce a live mark. `last_idle_at` rides the same write.
 pub(super) async fn persist_and_mirror_unread(
     instances: &RwLock<Vec<Instance>>,
     instance_lock: &tokio::sync::Mutex<()>,
     file_watch: Arc<crate::file_watch::FileWatchService>,
     id: &str,
     profile: String,
+    last_idle_at: Option<crate::time::Timestamp>,
 ) -> bool {
     let _guard = instance_lock.lock().await;
     let persist_id = id.to_string();
@@ -1209,6 +1254,7 @@ pub(super) async fn persist_and_mirror_unread(
         move |instances| {
             if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
                 inst.mark_unread();
+                inst.last_idle_at = inst.last_idle_at.max(last_idle_at);
                 true
             } else {
                 false
@@ -1292,7 +1338,7 @@ pub(super) async fn recover_structured_unread_after_lag(
         };
         // Same snapshot-around-apply as the live path, so "the transition that
         // was actually applied" means the same thing in both.
-        let unread_profile = {
+        let (unread_profile, idle_stamp) = {
             let mut guard = instances.write().await;
             let Some(inst) = guard.iter_mut().find(|i| i.id == id) else {
                 continue;
@@ -1301,6 +1347,7 @@ pub(super) async fn recover_structured_unread_after_lag(
                 continue;
             }
             let old_status = inst.status;
+            let idle_before = inst.last_idle_at;
             let retired = service.acp_supervisor.retired_through(&id);
             if take_rolled_back_retry(
                 retry_starting,
@@ -1314,14 +1361,31 @@ pub(super) async fn recover_structured_unread_after_lag(
                 apply_status_intent(inst, StatusPolicy::Authoritative, projected, status_tx);
                 settle_retry_starting(retry_starting, inst, old_status);
             }
-            should_mark_acp_unread(inst, old_status, unread_enabled)
-                .then(|| inst.source_profile.clone())
+            (
+                should_mark_acp_unread(inst, old_status, unread_enabled)
+                    .then(|| inst.source_profile.clone()),
+                inst.last_idle_at
+                    .filter(|_| inst.last_idle_at != idle_before)
+                    .map(|at| (at, inst.source_profile.clone())),
+            )
         };
         if let Some(profile) = unread_profile {
             let lock = instance_lock_in(instance_locks, &id).await;
-            if persist_and_mirror_unread(instances, &lock, file_watch.clone(), &id, profile).await {
+            let idle_at = idle_stamp.map(|(at, _)| at);
+            if persist_and_mirror_unread(
+                instances,
+                &lock,
+                file_watch.clone(),
+                &id,
+                profile,
+                idle_at,
+            )
+            .await
+            {
                 marked += 1;
             }
+        } else if let Some((at, profile)) = idle_stamp {
+            persist_last_idle_at(file_watch.clone(), id, profile, at).await;
         }
     }
     marked
@@ -1769,6 +1833,7 @@ mod tests {
             crate::file_watch::FileWatchService::noop(),
             &id,
             "acp-unread-stale".to_string(),
+            None,
         )
         .await;
         assert!(!landed, "a no-op write must not report the mark as landed");
@@ -1788,6 +1853,7 @@ mod tests {
             crate::file_watch::FileWatchService::noop(),
             &id,
             owning.to_string(),
+            None,
         )
         .await;
         assert!(landed);
@@ -1798,6 +1864,35 @@ mod tests {
         assert!(
             instances.read().await[0].unread,
             "memory must mirror the committed mark"
+        );
+    }
+
+    /// A structured row's idle stamp reaches the stored row, and an older one never moves it back.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn persist_last_idle_at_writes_forward_only() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+
+        let profile = "acp-idle-stamp";
+        let mut inst = Instance::new("acp-session", "/tmp/acp");
+        inst.view = crate::session::View::Structured;
+        inst.source_profile = profile.to_string();
+        let id = inst.id.clone();
+        seed_profile_store(profile, vec![inst]);
+
+        let late = crate::time::Timestamp::now();
+        let early = late - crate::time::Duration::hours(1);
+        let noop = crate::file_watch::FileWatchService::noop;
+        persist_last_idle_at(noop(), id.clone(), profile.to_string(), late).await;
+        assert_eq!(
+            load_profile_row(profile, &id).unwrap().last_idle_at,
+            Some(late)
+        );
+        persist_last_idle_at(noop(), id.clone(), profile.to_string(), early).await;
+        assert_eq!(
+            load_profile_row(profile, &id).unwrap().last_idle_at,
+            Some(late)
         );
     }
 
@@ -1832,6 +1927,7 @@ mod tests {
             crate::file_watch::FileWatchService::noop(),
             &id,
             profile.to_string(),
+            None,
         )
         .await;
 
@@ -1922,9 +2018,15 @@ mod tests {
             "replay applies the missed Stopped"
         );
         assert!(missed.unread, "and marks the turn that ended unobserved");
+        let missed_disk = load_profile_row(profile, &missed_id).expect("row");
         assert!(
-            load_profile_row(profile, &missed_id).expect("row").unread,
+            missed_disk.unread,
             "the replayed mark must be durable, not memory-only"
+        );
+        assert!(missed.last_idle_at.is_some());
+        assert_eq!(
+            missed_disk.last_idle_at, missed.last_idle_at,
+            "the replayed idle entry is durable too"
         );
 
         assert!(
@@ -3831,6 +3933,7 @@ mod tests {
         use Status::{Creating, Deleting, Error, Idle, Running, Starting, Stopped, Waiting};
         use StatusPolicy::{Authoritative, Background, Heal, Launch};
         let user_touch = crate::time::Timestamp::now() - crate::time::Duration::seconds(60);
+        let idled = user_touch + crate::time::Duration::seconds(10);
         // (from, trashed, policy, target, want)
         let cases = [
             (Stopped, false, Heal, Idle, Idle),
@@ -3868,6 +3971,9 @@ mod tests {
             let mut inst = stopped_structured_instance();
             inst.status = from;
             inst.last_accessed_at = Some(user_touch);
+            if from == Idle {
+                inst.idle_entered_at = Some(idled);
+            }
             if trashed {
                 inst.trash();
             }
@@ -3876,6 +3982,11 @@ mod tests {
             assert_eq!(inst.last_accessed_at, Some(user_touch), "{case}");
             if want != from {
                 assert_eq!(inst.idle_entered_at.is_some(), want == Idle, "{case}");
+                if from == Idle {
+                    assert_eq!(inst.last_idle_at, Some(idled), "{case}");
+                } else {
+                    assert_eq!(inst.last_idle_at.is_some(), want == Idle, "{case}");
+                }
             }
         }
     }

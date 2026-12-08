@@ -605,6 +605,10 @@ pub struct Instance {
     /// different concept with a different type and lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_entered_at: Option<Timestamp>,
+    /// The latest transition into `Idle`, kept after the session leaves Idle. Only moves
+    /// forward; the Last activity sort reads it where `idle_entered_at` would reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_idle_at: Option<Timestamp>,
     /// The absolute agent program the last host launch ran, when native launch resolved it. It is
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
