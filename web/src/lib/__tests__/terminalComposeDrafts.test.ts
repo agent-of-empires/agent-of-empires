@@ -106,6 +106,18 @@ describe("terminalComposeDrafts", () => {
     );
   });
 
+  it("keeps a draft storage refused here when two of the other tab's earlier writes are announced after it", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    window.localStorage.setItem(key, "first");
+    window.localStorage.setItem(key, "second");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    expect(setComposeDraft(key, "a newer draft too long to store"), "kept in memory only").toBe(false);
+    for (const newValue of ["first", "second"]) window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+    expect(getComposeDraft(key), "neither late event replaces the newer draft").toBe("a newer draft too long to store");
+  });
+
   it("sweeping a gone Session dismisses its discard's Undo, which then can't write the draft back", () => {
     const key = composeDraftKey("gone", "agent", 0);
     setComposeDraft(key, "draft");
