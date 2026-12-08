@@ -2097,11 +2097,19 @@ pub(crate) mod test_support {
             reason: reason.into(),
         }
     }
+
+    /// Every field of a fold, with `updated_at` (the wall clock of the last
+    /// apply) cleared.
+    pub(crate) fn comparable(state: &super::AcpState) -> String {
+        let mut state = state.clone();
+        state.updated_at = crate::time::Timestamp::default();
+        format!("{state:?}")
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{chunk, prompt, stopped};
+    use super::test_support::{chunk, comparable, prompt, stopped};
     use super::*;
 
     fn fresh_state() -> AcpState {
@@ -4103,12 +4111,6 @@ mod tests {
                 let _ = state.apply_event(first + i as u64, event.clone());
             }
         };
-        let comparable = |state: &AcpState| {
-            let mut value: serde_json::Value =
-                serde_json::from_str(&state.to_checkpoint().unwrap()).unwrap();
-            value["state"]["updated_at"] = serde_json::Value::Null;
-            value
-        };
         let mut full = fresh_state();
         fold(&mut full, &events, 1);
         assert_eq!(full.sidebar_status(), Status::Waiting);
@@ -4118,7 +4120,6 @@ mod tests {
             let mut resumed = AcpState::from_checkpoint(&head.to_checkpoint().unwrap()).unwrap();
             fold(&mut resumed, &events[cut..], cut as u64 + 1);
             assert_eq!(comparable(&resumed), comparable(&full), "cut at {cut}");
-            assert_eq!(resumed.sidebar_phase, full.sidebar_phase, "cut at {cut}");
             assert_eq!(
                 resumed.armed_monitor.as_ref().map(|m| m.worked),
                 Some(true),

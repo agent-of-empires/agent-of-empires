@@ -333,19 +333,11 @@ pub fn hydrate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::state::test_support::{chunk, prompt, stopped};
+    use crate::acp::state::test_support::{chunk, comparable, prompt, stopped};
     use crate::acp::state::{AcpSessionId, AgentName};
 
     fn seed() -> AcpState {
         AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None)
-    }
-
-    /// The fold without `updated_at`, which is the wall clock of the last apply.
-    fn comparable(state: &AcpState) -> serde_json::Value {
-        let mut value: serde_json::Value =
-            serde_json::from_str(&state.to_checkpoint().unwrap()).unwrap();
-        value["state"]["updated_at"] = serde_json::Value::Null;
-        value
     }
 
     fn approval() -> Event {
