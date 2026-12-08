@@ -106,6 +106,8 @@ pub struct EventStore {
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(test)]
     floor_fails: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    through_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
 }
@@ -190,6 +192,8 @@ impl EventStore {
             retained_read_gate: Mutex::new(None),
             #[cfg(test)]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            through_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
         })
@@ -276,6 +280,13 @@ impl EventStore {
             "DROP TRIGGER fail_writes"
         };
         self.conn().execute_batch(sql).unwrap();
+    }
+
+    /// Make bounded replays (`replay_through`) fail while other reads keep working.
+    #[cfg(test)]
+    pub(crate) fn test_fail_through_reads(&self) {
+        self.through_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Append one event (a duplicate seq is ignored), then prune past the retention cap.
