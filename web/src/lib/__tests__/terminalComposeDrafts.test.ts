@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import {
   composeDraftKey,
@@ -9,7 +9,10 @@ import {
   useComposeDraftSaved,
 } from "../terminalComposeDrafts";
 
-afterEach(() => window.localStorage.clear());
+afterEach(() => {
+  vi.restoreAllMocks();
+  window.localStorage.clear();
+});
 
 describe("terminalComposeDrafts", () => {
   it("keeps a draft exactly as typed, per Session terminal, and drops one that is only whitespace", () => {
@@ -33,6 +36,29 @@ describe("terminalComposeDrafts", () => {
       window.dispatchEvent(new StorageEvent("storage", { key }));
     });
     expect(result.current, "cleared in another tab").toBe(false);
+  });
+
+  it("keeps a draft storage refuses in memory until a stored write or a sweep replaces it", () => {
+    const refused = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const [kept, swept] = [composeDraftKey("live", "agent", 0), composeDraftKey("gone", "agent", 0)];
+    const { result } = renderHook(() => useComposeDraftSaved(kept));
+    act(() => expect(setComposeDraft(kept, "unstored"), "not stored").toBe(false));
+    setComposeDraft(swept, "unstored too");
+    expect(getComposeDraft(kept)).toBe("unstored");
+    expect(result.current, "the Draft dot shows").toBe(true);
+
+    sweepOrphanComposeDrafts(new Set(["live"]));
+    expect(getComposeDraft(swept), "its Session is gone").toBe("");
+    refused.mockRestore();
+    expect(setComposeDraft(kept, "stored"), "storage works again").toBe(true);
+    expect(window.localStorage.getItem(kept)).toBe("stored");
+    act(() => {
+      window.localStorage.setItem(kept, "from another tab");
+      window.dispatchEvent(new StorageEvent("storage", { key: kept }));
+    });
+    expect(getComposeDraft(kept), "no stale memory copy shadows storage").toBe("from another tab");
   });
 
   it("sweeps only the drafts of Sessions that are gone, keeping every live and trashed one", () => {

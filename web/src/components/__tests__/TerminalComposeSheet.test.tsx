@@ -4,8 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
 
 afterEach(() => {
+  vi.restoreAllMocks();
   cleanup();
   window.localStorage.clear();
   toastBus.handler = null;
@@ -88,13 +90,61 @@ describe("TerminalComposeSheet", () => {
     expect(sheet.onClose).toHaveBeenCalledWith(false);
     expect(infoAction).toHaveBeenCalledWith("Draft discarded", "Undo", expect.any(Function));
     sheet.unmount();
-    expect(renderSheet("discard").text.value, "discarded").toBe("");
-    cleanup();
+    expect(getComposeDraft("discard"), "discarded").toBe("");
 
     undo!();
     const back = renderSheet("discard");
     expect(back.text.value).toBe(draft);
     expect([back.text.selectionStart, back.text.selectionEnd]).toEqual([draft.length, draft.length]);
+  });
+
+  it("drops a discard's Undo, toast and all, once the draft is written or Compose opens again, so it never replaces a newer draft", () => {
+    const undos: Array<() => boolean | void> = [];
+    const dismissed: Array<ReturnType<typeof vi.fn>> = [];
+    const infoAction = vi.fn((_message: string, _label: string, onAction: () => boolean | void) => {
+      undos.push(onAction);
+      const dismiss = vi.fn();
+      dismissed.push(dismiss);
+      return dismiss;
+    });
+    toastBus.handler = { infoAction } as unknown as ToastApi;
+    const first = renderSheet("stale-undo");
+    first.type("draft A");
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    first.unmount();
+    expect(dismissed[0], "still on offer").not.toHaveBeenCalled();
+
+    const second = renderSheet("stale-undo");
+    expect(dismissed[0], "reopening dismisses the toast").toHaveBeenCalled();
+    second.type("draft B");
+    fireEvent.click(screen.getByRole("button", { name: MINIMIZE }));
+    second.unmount();
+    undos[0]!();
+    expect(getComposeDraft("stale-undo"), "newer draft kept").toBe("draft B");
+
+    const third = renderSheet("stale-undo");
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    third.unmount();
+    setComposeDraft("stale-undo", "typed in another way");
+    expect(dismissed[1], "a write dismisses the toast").toHaveBeenCalled();
+    setComposeDraft("stale-undo", "");
+    undos[1]!();
+    expect(getComposeDraft("stale-undo"), "written since, though empty again").toBe("");
+  });
+
+  it("keeps a draft the browser won't store until a reload, and says so instead of Draft saved", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const sheet = renderSheet("unstored");
+    expect(screen.getByText(/^Draft saved/)).toBeTruthy();
+    sheet.type("not stored");
+    expect(screen.getByText(/^Draft kept until you reload/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: MINIMIZE }));
+    sheet.unmount();
+
+    expect(renderSheet("unstored").text.value).toBe("not stored");
+    expect(screen.getByText(/^Draft kept until you reload/)).toBeTruthy();
   });
 
   it("keeps the reason given at the refusal while Send still can't work, and drops it once Send would", () => {

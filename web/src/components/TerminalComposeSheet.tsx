@@ -3,7 +3,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BACKDROP, BUTTON_PRIMARY, INPUT, SHEET, SHEET_HANDLE } from "../lib/surfaces";
-import { getComposeDraft, setComposeDraft } from "../lib/terminalComposeDrafts";
+import { discardComposeDraft, openComposeDraft, setComposeDraft } from "../lib/terminalComposeDrafts";
 import { toastBus } from "../lib/toastBus";
 import { StrokeIcon } from "./icons";
 
@@ -29,8 +29,8 @@ interface Props {
 
 /**
  * A native textarea for writing a prompt with autocorrect, dictation, and long-press paste, delivered as one paste.
- * Return adds a line; only Send sends. Minimizing keeps the draft, a delivered Send clears it, and the bin discards it
- * with Undo. It is uncontrolled so a React re-render never rewrites text iOS dictation is still inserting.
+ * Return adds a line; Send, or Ctrl or Cmd+Enter, sends. Minimizing keeps the draft, a delivered Send clears it, and
+ * the bin discards it with Undo. It is uncontrolled so a React re-render never rewrites text iOS dictation is still inserting.
  */
 export function TerminalComposeSheet({
   draftKey,
@@ -44,7 +44,10 @@ export function TerminalComposeSheet({
 }: Props) {
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const [empty, setEmpty] = useState(() => !getComposeDraft(draftKey));
+  const [opened] = useState(() => openComposeDraft(draftKey));
+  const [empty, setEmpty] = useState(!opened.text);
+  // False once storage refuses the draft; it is then kept only until a reload.
+  const [stored, setStored] = useState(opened.stored);
   // The reason as it was at the refusal, kept until the text changes or Send becomes possible again.
   const [refused, setRefused] = useState<string | null>(null);
   // Only the change to sendable clears it: canSend is a snapshot, and a Send refused while it still reads true
@@ -89,10 +92,10 @@ export function TerminalComposeSheet({
   };
 
   const discard = () => {
-    const text = textRef.current?.value ?? "";
-    setComposeDraft(draftKey, "");
+    discardComposeDraft(draftKey, textRef.current?.value ?? "", (undo) =>
+      toastBus.handler?.infoAction("Draft discarded", "Undo", undo),
+    );
     onClose(false);
-    toastBus.handler?.infoAction("Draft discarded", "Undo", () => setComposeDraft(draftKey, text));
   };
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -154,12 +157,12 @@ export function TerminalComposeSheet({
         <textarea
           ref={textRef}
           aria-label="Message"
-          defaultValue={getComposeDraft(draftKey)}
+          defaultValue={opened.text}
           placeholder="Type, dictate, or long-press to paste"
           rows={2}
           onInput={(e) => {
             const value = e.currentTarget.value;
-            setComposeDraft(draftKey, value);
+            setStored(setComposeDraft(draftKey, value));
             setEmpty(!value.trim());
             setRefused(null);
             grow();
@@ -175,7 +178,9 @@ export function TerminalComposeSheet({
         )}
         {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}
         <div className="flex items-center gap-2" onMouseDown={(e) => e.preventDefault()}>
-          <span className="flex-1 min-w-0 text-xs text-text-dim">Draft saved · dictate with the keyboard’s mic</span>
+          <span className="flex-1 min-w-0 text-xs text-text-dim">
+            {stored ? "Draft saved" : "Draft kept until you reload"} · dictate with the keyboard’s mic
+          </span>
           <button type="button" disabled={readOnly || empty} className={BUTTON_PRIMARY} onClick={() => deliver(true)}>
             Send
           </button>
