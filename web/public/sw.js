@@ -302,20 +302,35 @@ function openTarget(target) {
   });
 }
 
+// The click's window interaction token expires ~10s after the last waitUntil, so the
+// POST gets a bounded wait; past that the session opens and the dashboard shows the
+// outcome, whatever the daemon ended up doing with the request.
+const ACTION_TIMEOUT_MS = 4000;
+
 // A button press resolves the approval or answer through the daemon, using the
 // signed token the notification carried. Only a refusal opens the session, so a
 // tap that already answered the agent does not steal focus.
 async function resolveAction(token, target) {
   let resolved = false;
+  const stalled = new Promise((resolve) => setTimeout(() => resolve(null), ACTION_TIMEOUT_MS));
   try {
-    const response = await fetch("/api/push/action", {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token }),
-    });
-    // 404 means another device already handled it; nothing left to open.
-    resolved = response.ok || response.status === 404;
+    const response = await Promise.race([
+      fetch("/api/push/action", {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token }),
+      }),
+      stalled,
+    ]);
+    // Only a tagged gone-target means another device already resolved it. A bare 404
+    // (push disabled, daemon restarted) answered nothing, so it falls back like a refusal.
+    const goneTarget =
+      response &&
+      response.status === 404 &&
+      response.headers &&
+      response.headers.get("aoe-error-code") === "pending_target_gone";
+    resolved = Boolean(response && (response.ok || goneTarget));
   } catch {
     resolved = false;
   }

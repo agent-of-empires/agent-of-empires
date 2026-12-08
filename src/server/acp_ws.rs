@@ -653,22 +653,10 @@ pub async fn trigger_approval_push(
     approval: &crate::acp::approvals::Approval,
     seq: u64,
 ) {
-    let approval_title = &approval.tool_call.name;
-    let destructive = approval.destructive;
-    let badge = if destructive {
-        "DESTRUCTIVE"
-    } else {
-        "approval"
-    };
     let title = format!("{} needs approval", session_id);
-    let body = if destructive {
-        format!("{badge}: {approval_title}")
-    } else {
-        approval_title.to_string()
-    };
+    let body = approval_body(approval);
     let tag = approval_tag(session_id);
-    let actions = approval_actions(state, session_id, approval);
-    send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
+    send_acp_push(state, session_id, false, |sub, url| AcpNotifyPayload {
         kind: "notify",
         title: title.clone(),
         body: body.clone(),
@@ -676,94 +664,111 @@ pub async fn trigger_approval_push(
         tag: tag.clone(),
         session_id: session_id.to_string(),
         seq,
-        actions: actions.clone(),
+        actions: approval_actions(state, session_id, approval, sub),
     })
     .await;
 }
 
-/// Inline Allow/Deny buttons for an approval. Destructive approvals and answer
-/// lists keep only tap-to-open: a lock-screen tap must not bypass the long-press
-/// guard or pick one of the agent's answers implicitly.
+/// The approval gate exists so a person reads what will run, and a lock screen is the only
+/// context a notification carries, so the body names the command or path.
+fn approval_body(approval: &crate::acp::approvals::Approval) -> String {
+    let name = &approval.tool_call.name;
+    let target = crate::acp::approvals::summarize_target(
+        &approval.tool_call.kind,
+        &approval.tool_call.args_preview,
+    );
+    let detail = if target.is_empty() {
+        approval.tool_call.args_preview.as_str()
+    } else {
+        target.as_str()
+    };
+    let body = if detail.trim().is_empty() {
+        name.clone()
+    } else {
+        format!("{name}: {detail}")
+    };
+    let body = if approval.destructive {
+        format!("DESTRUCTIVE: {body}")
+    } else {
+        body
+    };
+    push_body_snippet(&body)
+}
+
+/// Inline Allow/Deny buttons for an approval, minted once per device so a revoked one
+/// cannot redeem them. Destructive approvals, answer lists, plan approvals (whose text does
+/// not fit on a lock screen) and CityHall's shared sessions keep only tap-to-open.
 fn approval_actions(
     state: &AppState,
     session_id: &str,
     approval: &crate::acp::approvals::Approval,
+    sub: &super::push::Subscription,
 ) -> Vec<super::push::PushAction> {
-    use super::push::{ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use super::push::{device_id, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
     use crate::acp::approvals::ApprovalOptionKind;
     use crate::acp::protocol::ApprovalDecisionWire;
-    if approval.destructive || approval.choice {
+    if state.cityhall_mode
+        || approval.destructive
+        || approval.choice
+        || approval.plan.is_some()
+        || approval.options.is_empty()
+    {
         return Vec::new();
     }
     let Some(push) = state.push.as_ref() else {
         return Vec::new();
     };
-    let exp = crate::time::Timestamp::now().as_unix_secs() + ACTION_TOKEN_TTL_SECS;
-    let token = |decision, option_id| {
-        push.sign_action(&ActionPayload::Approval {
-            session: session_id.to_string(),
-            nonce: approval.nonce.0.clone(),
-            decision,
-            option_id,
-            exp,
-        })
-    };
-    let mut actions = Vec::new();
-    let mut push_action = |action: &str, title: String, decision, option_id| {
-        if let Some(token) = token(decision, option_id) {
-            actions.push(PushAction {
-                action: action.to_string(),
-                title,
-                token,
-            });
-        }
-    };
-    if approval.options.is_empty() {
-        push_action(
+    // "Allow" must mean allow once: an agent that lists `AllowAlways` first (gemini MCP sends
+    // `proceed_always_server` before `proceed_once`) would otherwise make one tap permanent.
+    let buttons = [
+        (
             "allow",
-            "Allow".to_string(),
             ApprovalDecisionWire::Allow,
-            None,
-        );
-        push_action("deny", "Deny".to_string(), ApprovalDecisionWire::Deny, None);
-        return actions;
-    }
-    if let Some(option) = approval.options.iter().find(|o| {
-        matches!(
-            o.kind,
-            ApprovalOptionKind::AllowOnce | ApprovalOptionKind::AllowAlways
-        )
-    }) {
-        let title = option.name.clone();
-        push_action(
-            "allow",
-            title,
-            ApprovalDecisionWire::Allow,
-            Some(option.option_id.clone()),
-        );
-    }
-    if let Some(option) = approval.options.iter().find(|o| {
-        matches!(
-            o.kind,
-            ApprovalOptionKind::RejectOnce | ApprovalOptionKind::RejectAlways
-        )
-    }) {
-        let title = option.name.clone();
-        push_action(
+            approval
+                .options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::AllowOnce),
+        ),
+        (
             "deny",
-            title,
             ApprovalDecisionWire::Deny,
-            Some(option.option_id.clone()),
-        );
-    }
-    actions
+            approval
+                .options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::RejectOnce),
+        ),
+    ];
+    let exp = crate::time::Timestamp::now().as_unix_secs() + ACTION_TOKEN_TTL_SECS;
+    buttons
+        .into_iter()
+        .filter_map(|(action, decision, option)| {
+            let option = option?;
+            let token = push.sign_action(&ActionPayload::Approval {
+                session: session_id.to_string(),
+                nonce: approval.nonce.0.clone(),
+                device: device_id(&sub.endpoint),
+                decision,
+                option_id: Some(option.option_id.clone()),
+                exp,
+            })?;
+            // A token this long would make the whole push too big for the service to accept.
+            if token.len() > super::push::MAX_ACTION_TOKEN_BYTES {
+                return None;
+            }
+            Some(PushAction {
+                action: action.to_string(),
+                title: option.name.clone(),
+                token,
+            })
+        })
+        .collect()
 }
 
 /// Retract a previously shown approval notification on every device once the approval is
 /// handled.
 pub async fn trigger_approval_clear_push(state: &AppState, session_id: &str, seq: u64) {
     let tag = approval_tag(session_id);
-    send_acp_push(state, session_id, true, |url| AcpClearPayload {
+    send_acp_push(state, session_id, true, |_sub, url| AcpClearPayload {
         kind: "clear",
         title: "Resolved",
         body: "Handled on another device",
@@ -797,8 +802,7 @@ pub async fn trigger_question_push(
     let title = format!("{} has a question", session_id);
     let body = push_body_snippet(&elicitation.message);
     let tag = question_tag(session_id);
-    let actions = question_actions(state, session_id, elicitation);
-    send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
+    send_acp_push(state, session_id, false, |sub, url| AcpNotifyPayload {
         kind: "notify",
         title: title.clone(),
         body: body.clone(),
@@ -806,7 +810,7 @@ pub async fn trigger_question_push(
         tag: tag.clone(),
         session_id: session_id.to_string(),
         seq,
-        actions: actions.clone(),
+        actions: question_actions(state, session_id, elicitation, sub),
     })
     .await;
 }
@@ -817,24 +821,34 @@ fn question_actions(
     state: &AppState,
     session_id: &str,
     elicitation: &crate::acp::elicitations::Elicitation,
+    sub: &super::push::Subscription,
 ) -> Vec<super::push::PushAction> {
-    use super::push::{ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use super::push::{device_id, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
     use crate::acp::elicitations::ElicitationFieldKind;
-    let Some(question) = elicitation.questions.first() else {
-        return Vec::new();
-    };
-    if elicitation.questions.len() != 1
-        || question.kind != ElicitationFieldKind::SingleSelect
-        || question.options.is_empty()
-        || question.options.len() > 2
-    {
+    if state.cityhall_mode {
         return Vec::new();
     }
     let Some(push) = state.push.as_ref() else {
         return Vec::new();
     };
+    // AskUserQuestion pairs every selectable question with a free-text `_custom` box, so the
+    // form has two fields for the common case. Count only the selectable ones.
+    let fields: Vec<&crate::acp::elicitations::ElicitationQuestion> = elicitation
+        .questions
+        .iter()
+        .filter(|field| !is_custom_companion(field, &elicitation.questions))
+        .collect();
+    let [question] = fields.as_slice() else {
+        return Vec::new();
+    };
+    if question.kind != ElicitationFieldKind::SingleSelect
+        || question.options.is_empty()
+        || question.options.len() > 2
+    {
+        return Vec::new();
+    }
     let exp = crate::time::Timestamp::now().as_unix_secs() + ACTION_TOKEN_TTL_SECS;
-    question
+    let actions: Vec<PushAction> = question
         .options
         .iter()
         .enumerate()
@@ -842,17 +856,41 @@ fn question_actions(
             let token = push.sign_action(&ActionPayload::Answer {
                 session: session_id.to_string(),
                 nonce: elicitation.nonce.0.clone(),
+                device: device_id(&sub.endpoint),
                 field: question.field_key.clone(),
                 value: option.value.clone(),
                 exp,
             })?;
+            // A token this long would make the whole push too big for the service to accept.
+            if token.len() > super::push::MAX_ACTION_TOKEN_BYTES {
+                return None;
+            }
             Some(PushAction {
                 action: format!("answer-{index}"),
                 title: action_title(&option.label),
                 token,
             })
         })
-        .collect()
+        .collect();
+    // Two buttons a truncation made identical are worse than none: the reader cannot tell
+    // which answer they are sending.
+    let mut titles: Vec<&str> = actions.iter().map(|a| a.title.as_str()).collect();
+    titles.sort_unstable();
+    if titles.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Vec::new();
+    }
+    actions
+}
+
+/// The `question_N_custom` free-text box the form parser pairs with `question_N`.
+fn is_custom_companion(
+    field: &crate::acp::elicitations::ElicitationQuestion,
+    all: &[crate::acp::elicitations::ElicitationQuestion],
+) -> bool {
+    field
+        .field_key
+        .strip_suffix("_custom")
+        .is_some_and(|base| all.iter().any(|other| other.field_key == base))
 }
 
 /// Notification action labels are one short line on a lock screen.
@@ -868,7 +906,7 @@ fn action_title(label: &str) -> String {
 /// Retract a previously shown question notification once the question is answered.
 pub async fn trigger_question_clear_push(state: &AppState, session_id: &str, seq: u64) {
     let tag = question_tag(session_id);
-    send_acp_push(state, session_id, true, |url| AcpClearPayload {
+    send_acp_push(state, session_id, true, |_sub, url| AcpClearPayload {
         kind: "clear",
         title: "Resolved",
         body: "Handled on another device",
@@ -925,7 +963,7 @@ fn push_body_snippet(s: &str) -> String {
 async fn send_acp_push<T, F>(state: &AppState, session_id: &str, silent: bool, make_payload: F)
 where
     T: Serialize,
-    F: Fn(String) -> T,
+    F: Fn(&super::push::Subscription, String) -> T,
 {
     let Some(push) = state.push.as_ref() else {
         return;
@@ -956,10 +994,17 @@ where
         if silent && !super::push::accepts_silent_push(&sub) {
             continue;
         }
+        // A device whose login session was revoked keeps its stored subscription only until
+        // the revoke path drops it; skip it either way.
+        if let Some(session) = sub.login_session.as_deref() {
+            if !state.login_manager.session_live(session).await {
+                continue;
+            }
+        }
         let Some(url) = super::push::build_push_url(&sub, &path) else {
             continue;
         };
-        super::push::deliver(push, &client, &sub, &make_payload(url), 60).await;
+        super::push::deliver(push, &client, &sub, &make_payload(&sub, url), 60).await;
     }
 }
 
@@ -2000,6 +2045,313 @@ mod tests {
         let snippet = push_body_snippet(&long);
         assert!(snippet.ends_with('…'));
         assert_eq!(snippet.chars().count(), 120 + 1);
+    }
+
+    use crate::acp::approvals::{Approval, ApprovalOption, ApprovalOptionKind};
+    use crate::acp::elicitations::{
+        Elicitation, ElicitationFieldKind, ElicitationOption, ElicitationQuestion,
+    };
+    use crate::acp::state::ToolCall;
+
+    fn action_test_state(
+        dir: &std::path::Path,
+        configure: impl FnOnce(&mut crate::server::state::AppState),
+    ) -> Arc<AppState> {
+        let push = crate::server::push::PushState::init(dir).unwrap();
+        crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+            state.push = Some(Arc::new(push));
+            state.push_enabled = true;
+            configure(state);
+        })
+    }
+
+    fn subscription(endpoint: &str) -> crate::server::push::Subscription {
+        crate::server::push::Subscription {
+            endpoint: endpoint.to_string(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [0u8; 32],
+            user_agent: "UA".into(),
+            created_at: crate::time::Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example.test".into(),
+            login_session: None,
+        }
+    }
+
+    fn option(id: &str, kind: ApprovalOptionKind) -> ApprovalOption {
+        ApprovalOption {
+            option_id: id.into(),
+            name: id.into(),
+            kind,
+        }
+    }
+
+    fn approval(options: Vec<ApprovalOption>) -> Approval {
+        Approval {
+            nonce: crate::acp::approvals::Nonce("n-1".into()),
+            tool_call: ToolCall {
+                id: "call-1".into(),
+                name: "Bash".into(),
+                kind: "execute".into(),
+                args_preview: r#"{"command":"cargo publish"}"#.into(),
+                prompt: None,
+                started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+            destructive: false,
+            choice: crate::acp::approvals::is_choice_list(&options),
+            options,
+            plan: None,
+            requested_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
+            resolved: None,
+        }
+    }
+
+    fn resolve(state: &AppState, token: &str) -> Option<crate::server::push::ActionRequest> {
+        state
+            .push
+            .as_ref()
+            .and_then(|push| push.verify_action(token))
+            .map(|payload| payload.into_request())
+    }
+
+    #[test]
+    fn approval_allow_means_allow_once_even_when_the_agent_lists_always_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let sub = subscription("https://p/a");
+        // gemini-mcp order: a permanent server grant comes before the one-shot option.
+        let approval = approval(vec![
+            option("proceed_always_server", ApprovalOptionKind::AllowAlways),
+            option("proceed_once", ApprovalOptionKind::AllowOnce),
+            option("cancel", ApprovalOptionKind::RejectOnce),
+        ]);
+        let actions = approval_actions(&state, "s1", &approval, &sub);
+        assert_eq!(
+            actions
+                .iter()
+                .map(|a| a.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["allow", "deny"]
+        );
+        assert_eq!(
+            resolve(&state, &actions[0].token),
+            Some(crate::server::push::ActionRequest::Permission {
+                nonce: "n-1".into(),
+                decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
+                option_id: Some("proceed_once".into()),
+            })
+        );
+        assert_eq!(
+            resolve(&state, &actions[1].token),
+            Some(crate::server::push::ActionRequest::Permission {
+                nonce: "n-1".into(),
+                decision: crate::acp::protocol::ApprovalDecisionWire::Deny,
+                option_id: Some("cancel".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn approval_buttons_need_a_one_shot_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let sub = subscription("https://p/a");
+        let always_only = approval(vec![option("always", ApprovalOptionKind::AllowAlways)]);
+        assert!(approval_actions(&state, "s1", &always_only, &sub).is_empty());
+
+        let reject_always = approval(vec![option("never", ApprovalOptionKind::RejectAlways)]);
+        assert!(approval_actions(&state, "s1", &reject_always, &sub).is_empty());
+    }
+
+    #[test]
+    fn guarded_approvals_keep_only_tap_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let sub = subscription("https://p/a");
+        let once = option("once", ApprovalOptionKind::AllowOnce);
+
+        let mut destructive = approval(vec![once.clone()]);
+        destructive.destructive = true;
+        assert!(approval_actions(&state, "s1", &destructive, &sub).is_empty());
+
+        // An option list that is really a set of answers is not an allow/deny.
+        let answers = approval(vec![
+            option("A", ApprovalOptionKind::AllowOnce),
+            option("B", ApprovalOptionKind::AllowOnce),
+        ]);
+        assert!(answers.choice);
+        assert!(approval_actions(&state, "s1", &answers, &sub).is_empty());
+
+        // A plan's text does not fit on a lock screen, so it stays tap-to-open.
+        let mut plan = approval(vec![once.clone()]);
+        plan.plan = Some("## Plan\n1. Do the thing".into());
+        assert!(approval_actions(&state, "s1", &plan, &sub).is_empty());
+
+        // No options at all: an inline button would cancel the request instead of answering.
+        assert!(approval_actions(&state, "s1", &approval(Vec::new()), &sub).is_empty());
+    }
+
+    #[test]
+    fn cityhall_sessions_get_no_approval_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |state| state.cityhall_mode = true);
+        let approval = approval(vec![option("once", ApprovalOptionKind::AllowOnce)]);
+        assert!(approval_actions(&state, "s1", &approval, &subscription("https://p/a")).is_empty());
+    }
+
+    #[test]
+    fn approval_body_names_the_command_it_asks_about() {
+        let mut approval = approval(vec![option("once", ApprovalOptionKind::AllowOnce)]);
+        assert_eq!(approval_body(&approval), "Bash: cargo publish");
+
+        approval.destructive = true;
+        assert_eq!(approval_body(&approval), "DESTRUCTIVE: Bash: cargo publish");
+
+        // No recognizable target: the raw preview still beats the tool name alone.
+        approval.tool_call.args_preview = "something to run".into();
+        assert_eq!(
+            approval_body(&approval),
+            "DESTRUCTIVE: Bash: something to run"
+        );
+    }
+
+    fn question(
+        field_key: &str,
+        kind: ElicitationFieldKind,
+        labels: &[&str],
+    ) -> ElicitationQuestion {
+        ElicitationQuestion {
+            field_key: field_key.into(),
+            title: None,
+            description: None,
+            required: true,
+            kind,
+            options: labels
+                .iter()
+                .map(|label| ElicitationOption {
+                    value: (*label).into(),
+                    label: (*label).into(),
+                    description: None,
+                    preview: None,
+                })
+                .collect(),
+            min_items: None,
+            max_items: None,
+            min_length: None,
+            max_length: None,
+            pattern: None,
+            format: None,
+            minimum: None,
+            maximum: None,
+            default: None,
+        }
+    }
+
+    fn elicitation(questions: Vec<ElicitationQuestion>) -> Elicitation {
+        Elicitation {
+            nonce: crate::acp::approvals::Nonce("n-2".into()),
+            message: "Which environment?".into(),
+            title: None,
+            description: None,
+            tool_call_id: None,
+            questions,
+            requested_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
+            resolved: None,
+        }
+    }
+
+    #[test]
+    fn question_buttons_ignore_the_paired_custom_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        // AskUserQuestion pairs every selectable question with a free-text box.
+        let form = elicitation(vec![
+            question(
+                "question_0",
+                ElicitationFieldKind::SingleSelect,
+                &["Staging", "Prod"],
+            ),
+            question("question_0_custom", ElicitationFieldKind::FreeText, &[]),
+        ]);
+        let actions = question_actions(&state, "s1", &form, &subscription("https://p/a"));
+        assert_eq!(
+            actions.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+            vec!["Staging", "Prod"]
+        );
+        assert_eq!(
+            resolve(&state, &actions[1].token),
+            Some(crate::server::push::ActionRequest::Answer {
+                nonce: "n-2".into(),
+                field: "question_0".into(),
+                value: "Prod".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn question_buttons_keep_only_one_or_two_answer_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let sub = subscription("https://p/a");
+
+        let three = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &["A", "B", "C"],
+        )]);
+        assert!(question_actions(&state, "s1", &three, &sub).is_empty());
+
+        // Two selectable questions are a form, not one question.
+        let two_questions = elicitation(vec![
+            question("question_0", ElicitationFieldKind::SingleSelect, &["A"]),
+            question("question_1", ElicitationFieldKind::SingleSelect, &["B"]),
+        ]);
+        assert!(question_actions(&state, "s1", &two_questions, &sub).is_empty());
+
+        let multi = elicitation(vec![question(
+            "pick",
+            ElicitationFieldKind::MultiSelect,
+            &["A", "B"],
+        )]);
+        assert!(question_actions(&state, "s1", &multi, &sub).is_empty());
+    }
+
+    #[test]
+    fn question_buttons_are_dropped_when_their_labels_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let shared = "Deploy the current release to the ";
+        let form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &[
+                &format!("{shared}staging cluster"),
+                &format!("{shared}production cluster"),
+            ],
+        )]);
+        // Truncation makes both titles identical, so no button may offer either.
+        assert!(question_actions(&state, "s1", &form, &subscription("https://p/a")).is_empty());
+    }
+
+    #[test]
+    fn question_buttons_drop_an_option_too_large_to_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let huge = "x".repeat(2_000);
+        let form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &["Short", &huge],
+        )]);
+        let actions = question_actions(&state, "s1", &form, &subscription("https://p/a"));
+        assert_eq!(
+            actions.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+            vec!["Short"]
+        );
     }
 
     /// Run: `cargo test --profile dev-release --lib bench_acp_stream -- --ignored --nocapture`.

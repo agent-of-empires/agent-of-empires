@@ -156,8 +156,9 @@ fn is_login_session_exempt(path: &str) -> bool {
         || path.starts_with("/plugins/")
         || path == "/api/login"
         || path == "/api/login/status"
-        // The signed token in the body is the credential; a service worker action
-        // carries no device binding.
+        // The signed token in the body is the credential: a service worker cannot present
+        // a device binding, so the handler binds the token to the device's stored
+        // subscription and to the login session that subscription belongs to.
         || path == "/api/push/action"
         || path == "/api/login/passkey/start"
         || path == "/api/login/passkey/finish"

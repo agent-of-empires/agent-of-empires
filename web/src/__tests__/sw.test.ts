@@ -27,7 +27,14 @@ function loadSw() {
     clients: { matchAll, claim: vi.fn(), openWindow: vi.fn() },
     registration: { showNotification, getNotifications, pushManager: { getSubscription } },
   };
-  vm.runInNewContext(swSource, { self, URL, fetch, caches: { keys: vi.fn(), delete: vi.fn() } });
+  vm.runInNewContext(swSource, {
+    self,
+    URL,
+    fetch,
+    // Resolved at call time so a test can install fake timers.
+    setTimeout: (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms),
+    caches: { keys: vi.fn(), delete: vi.fn() },
+  });
   return {
     handlers,
     showNotification,
@@ -217,13 +224,62 @@ describe("service worker notification click with focus-mode windows", () => {
     expect(openWindow).not.toHaveBeenCalled();
   });
 
-  it("opens the session when an action is refused or the request is gone", async () => {
-    for (const status of [500, 401]) {
+  it("opens the session when an action is refused", async () => {
+    for (const status of [500, 401, 403]) {
       const { handlers, fetch, matchAll, openWindow } = loadSw();
       fetch.mockResolvedValue({ ok: false, status });
       matchAll.mockResolvedValue([]);
       await clickAction(handlers, "https://aoe.test/session/s1", "allow", { allow: "allow-token" });
       expect(openWindow).toHaveBeenCalledWith("https://aoe.test/session/s1");
+    }
+  });
+
+  it("opens the session for a bare 404 that names no code", async () => {
+    const { handlers, fetch, matchAll, openWindow } = loadSw();
+    fetch.mockResolvedValue({ ok: false, status: 404, headers: { get: () => null } });
+    matchAll.mockResolvedValue([]);
+    await clickAction(handlers, "https://aoe.test/session/s1", "allow", { allow: "allow-token" });
+    expect(openWindow).toHaveBeenCalledWith("https://aoe.test/session/s1");
+  });
+
+  it("closes without opening when the request is already gone", async () => {
+    const { handlers, fetch, matchAll, openWindow } = loadSw();
+    fetch.mockResolvedValue({
+      ok: false,
+      status: 404,
+      headers: { get: (name: string) => (name === "aoe-error-code" ? "pending_target_gone" : null) },
+    });
+    await clickAction(handlers, "https://aoe.test/session/s1", "allow", { allow: "allow-token" });
+    expect(matchAll).not.toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+  });
+
+  it("opens the session when the request rejects", async () => {
+    const { handlers, fetch, matchAll, openWindow } = loadSw();
+    fetch.mockRejectedValue(new Error("offline"));
+    matchAll.mockResolvedValue([]);
+    await clickAction(handlers, "https://aoe.test/session/s1", "allow", { allow: "allow-token" });
+    expect(openWindow).toHaveBeenCalledWith("https://aoe.test/session/s1");
+  });
+
+  it("opens the session when the action request stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      const { handlers, fetch, matchAll, openWindow } = loadSw();
+      fetch.mockReturnValue(new Promise(() => {}));
+      matchAll.mockResolvedValue([]);
+      const pending: Promise<unknown>[] = [];
+      const event = {
+        notification: { close: vi.fn(), data: { url: "https://aoe.test/session/s1", actions: { allow: "t" } } },
+        action: "allow",
+        waitUntil: (p: Promise<unknown>) => pending.push(Promise.resolve(p)),
+      };
+      for (const fn of handlers.get("notificationclick") ?? []) fn(event);
+      await vi.advanceTimersByTimeAsync(4000);
+      await Promise.all(pending);
+      expect(openWindow).toHaveBeenCalledWith("https://aoe.test/session/s1");
+    } finally {
+      vi.useRealTimers();
     }
   });
 

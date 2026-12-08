@@ -1085,6 +1085,7 @@ pub async fn logout_handler(
 ) -> axum::response::Response {
     if let Some(session_id) = extract_login_session(&request) {
         state.login_manager.invalidate_session(&session_id).await;
+        drop_push_subscriptions(&state, Some(&session_id)).await;
         // Read off the request, not an extractor: a missing peer stamp must
         // not fail the logout before the session is invalidated.
         let addr = match request
@@ -1140,10 +1141,23 @@ pub async fn devices_handler(
     )
 }
 
+/// Drop the push subscriptions a signed-out or revoked device registered, so it stops
+/// receiving pushes and the action tokens it already holds stop resolving.
+async fn drop_push_subscriptions(state: &AppState, session: Option<&str>) {
+    let Some(push) = state.push.as_ref() else {
+        return;
+    };
+    let dropped = push.store.drop_login_session(session).await;
+    if dropped > 0 {
+        tracing::info!(target: "auth.passphrase", dropped, "dropped push subscriptions for signed-out devices");
+    }
+}
+
 /// POST /api/login/logout-all
 pub async fn logout_all_handler(State(state): State<Arc<AppState>>) -> axum::response::Response {
     let count = state.login_manager.logout_all().await;
     tracing::info!(target: "auth.passphrase", count, "signed out all devices");
+    drop_push_subscriptions(&state, None).await;
 
     let mut response = Json(serde_json::json!({ "ok": true, "count": count })).into_response();
     response.headers_mut().insert(
@@ -1164,6 +1178,9 @@ pub async fn revoke_session_handler(
     let is_self = extract_login_session(&request).as_deref() == Some(id.as_str());
     let revoked = state.login_manager.revoke_session(&id).await;
     tracing::info!(target: "auth.passphrase", revoked, is_self, "revoked device session");
+    if revoked {
+        drop_push_subscriptions(&state, Some(&id)).await;
+    }
 
     let mut response = Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response();
     if is_self && revoked {
