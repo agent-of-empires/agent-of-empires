@@ -45,14 +45,16 @@ export function safeSetItem(key: string, value: string): boolean {
   }
 }
 
-export function safeRemoveItem(key: string): void {
+/** Whether the key is gone: true without storage, false when storage refuses the removal. */
+export function safeRemoveItem(key: string): boolean {
   const storage = getStorage();
-  if (!storage) return;
+  if (!storage) return true;
   try {
     storage.removeItem(key);
     notifySync(key, null);
+    return true;
   } catch {
-    // private mode or storage disabled; non-fatal
+    return false;
   }
 }
 

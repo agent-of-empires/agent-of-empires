@@ -443,9 +443,9 @@ export function useLiveTerminal(
     [read],
   );
 
-  /** Like `sendPaste`, but never queued (`sendNow`). */
+  /** Like `sendPaste` with Enter, but never queued (`sendNow`). */
   const submitPaste = useCallback(
-    (text: string, submit: boolean) => sendNow(encodeControl({ type: "paste", text, submit })),
+    (text: string) => sendNow(encodeControl({ type: "paste", text, submit: true })),
     [sendNow],
   );
 

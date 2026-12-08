@@ -180,6 +180,8 @@ pub struct AppState {
     /// bearer). `None` when neither `mcp.enabled` nor an installed `mcp.serve` plugin needs it,
     /// or the secret failed to load. Present does not mean `/mcp` is mounted.
     pub mcp_session_secret: Option<Arc<super::session_credential::McpSessionSecret>>,
+    /// Always loaded, unlike `mcp_session_secret`; `None` only when loading failed.
+    pub mcp_oauth_proxy_secret: Option<Arc<super::session_credential::McpSessionSecret>>,
     pub passkey_manager: Arc<super::passkeys::PasskeyManager>,
     pub rate_limiter: Arc<RateLimiter>,
     pub behind_tunnel: bool,
@@ -340,6 +342,8 @@ pub struct AppState {
     /// The Tier 1 plugin worker host. `None` in test harnesses that do not
     /// stand up a host; `Some` in a live daemon.
     pub plugin_host: Option<Arc<crate::plugin::host::PluginHost>>,
+    pub mcp_auth: Arc<crate::server::mcp_auth::LoginManager>,
+    pub mcp_callback_base: Option<String>,
     /// Tracks in-flight web plugin install / update / uninstall jobs so the
     /// dashboard can tail their host-side log. In-memory; see
     /// `api::plugins::PluginJobRegistry`.

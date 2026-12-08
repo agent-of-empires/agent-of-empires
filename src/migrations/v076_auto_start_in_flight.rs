@@ -1,4 +1,4 @@
-//! Migration v075: give every stored auto start switch a per-Project in-flight
+//! Migration v076: give every stored auto start switch a per-Project in-flight
 //! limit. Earlier builds only stored the per-refresh cap, so existing switches
 //! get the default limit.
 
@@ -40,7 +40,7 @@ fn run_in(app_dir: &std::path::Path) -> Result<()> {
          ADD COLUMN in_flight INTEGER NOT NULL DEFAULT {DEFAULT_IN_FLIGHT};"
     ))?;
     info!(
-        target: "migrations.v075",
+        target: "migrations.v076",
         "added the in-flight limit to {} auto start switch(es)",
         count_switches(&conn)?
     );

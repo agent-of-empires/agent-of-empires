@@ -2806,6 +2806,10 @@ pub struct McpConfig {
         summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
     )]
     pub enabled: bool,
+
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[setting(skip)]
+    pub toggles: crate::session::mcp::mcp_toggle::McpToggles,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
@@ -4495,6 +4499,30 @@ impl Config {
         Self::load_via(&read_file)
     }
 
+    /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
+    pub fn load_mcp_toggles() -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+        let table = Self::load_raw_table()?;
+        let Some(mcp) = table.get("mcp") else {
+            return Ok(Default::default());
+        };
+        let Some(mcp) = mcp.as_table() else {
+            anyhow::bail!("[mcp] in config.toml is not a table");
+        };
+        match mcp.get("toggles") {
+            None => Ok(Default::default()),
+            Some(toggles) => toggles
+                .clone()
+                .try_into()
+                .map_err(|error: toml::de::Error| {
+                    let error = anyhow::Error::new(error);
+                    match config_path() {
+                        Ok(path) => error.context(crate::session::LoadSource(path)),
+                        Err(_) => error,
+                    }
+                }),
+        }
+    }
+
     pub(crate) fn load_via(read: ReadFile) -> Result<Self> {
         let table = Self::load_raw_table_via(read)?;
         let mut config: Config = table.try_into().map_err(|error: toml::de::Error| {
@@ -6148,6 +6176,33 @@ mod tests {
         assert_eq!(saved_image().as_deref(), Some("my/img:1"));
         update_config(|config| config.sandbox.default_image = None).unwrap();
         assert_eq!(saved_image(), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mcp_toggles_survive_load_and_save() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        fs::create_dir_all(get_app_dir().unwrap()).unwrap();
+        fs::write(
+            config_path().unwrap(),
+            "[mcp.toggles]\ndocs = false\n\"plugin:acme.tools/docs\" = false\n",
+        )
+        .unwrap();
+        let expected: crate::session::mcp::mcp_toggle::McpToggles = [
+            ("docs".to_string(), false),
+            ("plugin:acme.tools/docs".to_string(), false),
+        ]
+        .into();
+
+        update_config(|config| config.default_profile = "x".to_string()).unwrap();
+        assert_eq!(Config::load().unwrap().mcp.toggles, expected);
+
+        update_config(|config| config.mcp.toggles.clear()).unwrap();
+        let raw: toml::Table = fs::read_to_string(config_path().unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!raw["mcp"].as_table().unwrap().contains_key("toggles"));
     }
 
     #[test]

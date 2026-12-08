@@ -83,6 +83,39 @@ pub(super) fn resolve_create_fork_seed(
             parent_acp_session_id: parent_id.to_string(),
         });
     }
+    let (index, parent) = elect_fork_parent(parent_id, parents)?;
+    crate::session::fork::terminal_fork_seed(
+        Some(parent),
+        crate::session::capture::generate_session_uuid(),
+        parents[index].is_sandboxed(),
+    )
+    .map_err(|denied| (denied, Some(index)))
+}
+
+pub(super) fn fork_from_parent_toggles(
+    parent_id: &str,
+    structured: bool,
+    parents: &[crate::session::Instance],
+) -> crate::session::mcp::mcp_toggle::McpToggles {
+    let parent = if structured {
+        parents
+            .iter()
+            .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
+            .min_by(|a, b| a.id.cmp(&b.id))
+    } else {
+        elect_fork_parent(parent_id, parents)
+            .ok()
+            .map(|(index, _)| &parents[index])
+    };
+    parent
+        .map(|row| row.mcp_toggles.clone())
+        .unwrap_or_default()
+}
+
+fn elect_fork_parent<'a>(
+    parent_id: &str,
+    parents: &'a [crate::session::Instance],
+) -> Result<(usize, crate::session::ForkParentRef<'a>), ForkDenial> {
     // The candidate is the conversation the row carries, which for a pinned row
     // is the pinned id, not the one `agent_session_id` still names, so the id is
     // read off the candidate. A row carrying another id, or none of its own, is
@@ -127,12 +160,7 @@ pub(super) fn resolve_create_fork_seed(
     if disagreeing {
         return Err((crate::session::ForkDenied::NoParentSession, Some(index)));
     }
-    crate::session::fork::terminal_fork_seed(
-        Some(parent),
-        crate::session::capture::generate_session_uuid(),
-        parents[index].is_sandboxed(),
-    )
-    .map_err(|denied| (denied, Some(index)))
+    Ok((index, parent))
 }
 
 pub(super) fn create_body_has_conflicting_sources(body: &CreateSessionBody) -> bool {
@@ -1955,6 +1983,7 @@ pub(crate) async fn create_session_with(
     // later. The builder applies the seed: a structured seed forces the
     // structured view and sets the one-shot `fork_pending`/`import_pending`
     // markers; a terminal seed pre-pins the child id and the Fork intent.
+    let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
     let mut fork_seed = match body
         .fork_from
         .as_deref()
@@ -2003,7 +2032,14 @@ pub(crate) async fn create_session_with(
                 }
             };
             match resolve_create_fork_seed(parent_id, structured, &parents) {
-                Ok(seed) => Some(seed),
+                Ok(seed) => {
+                    fork_toggles = if structured {
+                        fork_from_parent_toggles(parent_id, true, &state.instances.read().await)
+                    } else {
+                        fork_from_parent_toggles(parent_id, false, &parents)
+                    };
+                    Some(seed)
+                }
                 // The remedy carries the id of the row the refusal is about, so
                 // it runs as printed. A refusal naming no row admits no remedy,
                 // so the requested id stands in for both.
@@ -2046,6 +2082,14 @@ pub(crate) async fn create_session_with(
                 Err(response) => return response,
             },
         );
+        fork_toggles = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == source_id)
+            .map(|row| row.mcp_toggles.clone())
+            .unwrap_or_default();
     }
 
     let initial_turn = initial_turn.or(body
@@ -2122,6 +2166,7 @@ pub(crate) async fn create_session_with(
         import_acp_session_id: body.import_acp_session_id,
         import_binding,
         fork_seed,
+        mcp_toggles: fork_toggles,
         session_id: None,
         progress: Some(Arc::clone(&progress)),
     };

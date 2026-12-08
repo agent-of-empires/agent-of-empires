@@ -514,6 +514,15 @@ impl Instance {
         Path::new(launch_repo.map_or(&self.project_path, |repo| &repo.worktree_path))
     }
 
+    /// The path a registered Project is keyed by: the launch repo's main checkout for a
+    /// workspace, else [`Self::repo_path`].
+    pub(crate) fn project_registry_path(&self) -> &str {
+        match self.workspace_info.as_ref().and_then(|w| w.repos.first()) {
+            Some(repo) => &repo.main_repo_path,
+            None => self.repo_path(),
+        }
+    }
+
     /// Repo hooks run where their config lives; global and profile hooks run in the
     /// session directory.
     pub(crate) fn hook_workdir(&self, from_repo: bool) -> &Path {

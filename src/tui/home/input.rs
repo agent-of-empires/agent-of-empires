@@ -2026,6 +2026,11 @@ impl HomeView {
             self.press_dialog_key(key);
             return true;
         }
+        if let Some(dialog) = &mut self.mcp_login_dialog {
+            let key = dialog.handle_click(col, row);
+            self.press_dialog_key(key);
+            return true;
+        }
         if let Some(dialog) = &mut self.new_group_dialog {
             let key = dialog.handle_click(col, row);
             self.press_dialog_key(key);
@@ -2949,6 +2954,24 @@ impl HomeView {
             return None;
         }
 
+        if let Some(dialog) = &mut self.mcp_login_dialog {
+            match dialog.handle_key(key) {
+                DialogResult::Continue => {}
+                DialogResult::Cancel => {
+                    dialog.abandon();
+                    self.mcp_login_dialog = None;
+                }
+                DialogResult::Submit(crate::tui::dialogs::McpLoginRequest::CopyLink) => {
+                    if let Some(url) = dialog.url().map(crate::cli::mcp::printable) {
+                        crate::tui::clipboard::copy_to_clipboard(&url);
+                        self.flash_status("copied the login link");
+                    }
+                }
+                DialogResult::Submit(request) => dialog.dispatch(request),
+            }
+            return None;
+        }
+
         if let Some(dialog) = &mut self.new_group_dialog {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
@@ -3582,6 +3605,7 @@ impl HomeView {
                     | ActionId::Plugins
                     | ActionId::Skills
                     | ActionId::SandboxLogin
+                    | ActionId::McpLogin
                     | ActionId::Update
                     | ActionId::ToggleArchive
                     | ActionId::Delete
@@ -3737,6 +3761,11 @@ impl HomeView {
                 self.skills_manager_dialog = Some(crate::tui::dialogs::SkillsManagerDialog::new());
             }
             ActionId::SandboxLogin => self.open_sandbox_login(),
+            ActionId::McpLogin => {
+                self.mcp_login_dialog = Some(crate::tui::dialogs::McpLoginDialog::open(
+                    self.active_profile.clone(),
+                ));
+            }
             ActionId::Restart => self.open_restart_dialog(),
             ActionId::Update => return self.run_update(update_info),
             ActionId::ToggleArchive => {
@@ -7036,6 +7065,9 @@ impl HomeView {
         if let Some(dialog) = &mut self.sandbox_login_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
+        if let Some(dialog) = &mut self.mcp_login_dialog {
+            overlay_changed |= dialog.handle_hover(col, row);
+        }
         if let Some(dialog) = &mut self.new_group_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
@@ -7260,6 +7292,10 @@ impl HomeView {
             return;
         }
         if let Some(ref mut dialog) = self.sandbox_login_dialog {
+            dialog.handle_paste(text);
+            return;
+        }
+        if let Some(ref mut dialog) = self.mcp_login_dialog {
             dialog.handle_paste(text);
             return;
         }
@@ -8080,6 +8116,10 @@ impl HomeView {
             return;
         }
         if let Some(ref mut dialog) = self.sandbox_login_dialog {
+            dialog.handle_paste(&s);
+            return;
+        }
+        if let Some(ref mut dialog) = self.mcp_login_dialog {
             dialog.handle_paste(&s);
             return;
         }

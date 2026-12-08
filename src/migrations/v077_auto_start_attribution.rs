@@ -1,4 +1,4 @@
-//! Migration v076: attribute the Sessions a build without attribution started.
+//! Migration v077: attribute the Sessions a build without attribution started.
 //! Nothing recorded which kind auto started a Session, so an upgrade would count
 //! none of the ones already running. Adopt them once from the attempt ledger: a
 //! link whose item it shows as tried and not failed. An adopted row has no
@@ -72,7 +72,7 @@ fn run_in(app_dir: &std::path::Path) -> Result<()> {
     )?;
     if attributed > 0 {
         info!(
-            target: "migrations.v076",
+            target: "migrations.v077",
             "attributed {attributed} Session(s) that earlier auto start runs created"
         );
     }

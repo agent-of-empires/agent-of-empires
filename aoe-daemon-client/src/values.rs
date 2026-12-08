@@ -6,6 +6,8 @@ use serde::{de, Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
+pub type McpToggles = BTreeMap<String, bool>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuxiliaryTarget {
@@ -189,6 +191,8 @@ pub struct ProjectOverrides {
     /// Plugin settings declared `per_project`, keyed by plugin id then setting key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_settings: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_toggles: McpToggles,
 }
 
 impl ProjectOverrides {
@@ -198,6 +202,7 @@ impl ProjectOverrides {
             && self.sandbox_enabled.is_none()
             && self.default_tool.is_none()
             && self.plugin_settings.is_empty()
+            && self.mcp_toggles.is_empty()
     }
 
     /// Set (`Some`) or clear (`None`) one plugin setting, dropping emptied plugin entries.
@@ -238,6 +243,7 @@ pub struct ProjectPatch {
     /// Absent preserves the override; present None restores inheritance.
     pub default_tool: Option<Option<String>>,
     pub plugin_settings: BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>,
+    pub mcp_toggles: BTreeMap<String, Option<bool>>,
 }
 
 impl Serialize for ProjectPatch {
@@ -254,6 +260,8 @@ impl Serialize for ProjectPatch {
             default_tool: Option<&'a Option<String>>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             plugin_settings: &'a BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            mcp_toggles: &'a BTreeMap<String, Option<bool>>,
         }
         #[derive(Serialize)]
         struct Body<'a> {
@@ -268,13 +276,15 @@ impl Serialize for ProjectPatch {
             || self.smart_rename.is_some()
             || self.sandbox_enabled.is_some()
             || self.default_tool.is_some()
-            || !self.plugin_settings.is_empty())
+            || !self.plugin_settings.is_empty()
+            || !self.mcp_toggles.is_empty())
         .then_some(Overrides {
             worktree_enabled: self.worktree_enabled.as_ref(),
             smart_rename: self.smart_rename.as_ref(),
             sandbox_enabled: self.sandbox_enabled.as_ref(),
             default_tool: self.default_tool.as_ref(),
             plugin_settings: &self.plugin_settings,
+            mcp_toggles: &self.mcp_toggles,
         });
         Body {
             default_base_branch: self.base_branch.as_ref(),
@@ -514,4 +524,41 @@ where
     }
 
     deserializer.deserialize_any(Visitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_overrides_mcp_toggles_serde() {
+        let empty = serde_json::to_value(ProjectOverrides::default()).unwrap();
+        assert_eq!(empty, serde_json::json!({}));
+
+        let overrides = ProjectOverrides {
+            mcp_toggles: [("docs".to_string(), false)].into(),
+            ..Default::default()
+        };
+        assert!(!overrides.is_empty());
+        let json = serde_json::to_value(&overrides).unwrap();
+        assert_eq!(json, serde_json::json!({"mcp_toggles": {"docs": false}}));
+        let back: ProjectOverrides = serde_json::from_value(json).unwrap();
+        assert_eq!(back, overrides);
+    }
+
+    #[test]
+    fn project_patch_serializes_mcp_toggle_sets_and_clears() {
+        let patch = ProjectPatch {
+            mcp_toggles: [
+                ("docs".to_string(), Some(false)),
+                ("gone".to_string(), None),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            serde_json::json!({"overrides": {"mcp_toggles": {"docs": false, "gone": null}}})
+        );
+    }
 }

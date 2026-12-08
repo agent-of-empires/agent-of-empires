@@ -414,6 +414,59 @@ pub async fn update_session_notifications(
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 
+pub(crate) async fn set_session_mcp_toggle(
+    state: &Arc<AppState>,
+    id: String,
+    key: String,
+    enabled: Option<bool>,
+) -> axum::response::Response {
+    let unknown = || {
+        api_error_with_code_header(
+            crate::daemon::ApiErrorCode::SessionNotFound,
+            "Session not found",
+        )
+    };
+    let namespace = state.profile_namespace.read().await;
+    let lock = state.instance_lock(&id).await;
+    let _guard = lock.lock().await;
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return unknown();
+        };
+        inst.source_profile.clone()
+    };
+    let persist_id = id.clone();
+    let committed = commit_profile_update_with_refusal(
+        state,
+        profile,
+        "mcp toggle update",
+        move |instances| {
+            let inst = instances
+                .iter_mut()
+                .find(|i| i.id == persist_id)
+                .ok_or_else(unknown)?;
+            match enabled {
+                Some(enabled) => {
+                    inst.mcp_toggles.insert(key, enabled);
+                }
+                None => {
+                    inst.mcp_toggles.remove(&key);
+                }
+            }
+            Ok(())
+        },
+        None,
+    )
+    .await;
+    if let Err(response) = committed {
+        return response;
+    }
+    drop(_guard);
+    drop(namespace);
+    crate::server::runtime::session_mutation_response(state, &id, None::<()>).await
+}
+
 fn diff_base_refusal(error: DiffBaseUpdateError) -> axum::response::Response {
     use crate::daemon::ApiErrorCode;
     match error {
