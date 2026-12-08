@@ -38,8 +38,8 @@ The Daemon prints a URL carrying an auth token and opens it in your default brow
 
 When a poll expires, the dashboard aborts its request and shows the server as
 unreachable while retaining the last session list and workspace order. A later
-successful poll restores the online state; **Try again** on the banner reloads
-at once. An installed dashboard that loads with no connection shows the last
+successful poll restores the online state; **Try again** on the banner retries
+at once, without reloading the page, as does the network coming back. An installed dashboard that loads with no connection shows the last
 copy of the app it fetched, with that banner, or a page with **Try again** if it
 has none yet. When only the live status stream is down and the Daemon still answers,
 the header says **Live updates are delayed** instead: the session list keeps

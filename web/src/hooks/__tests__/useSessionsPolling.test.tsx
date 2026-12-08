@@ -190,6 +190,32 @@ describe("useSessions polling", () => {
     await settle(1);
     expect(fetchSessions).toHaveBeenCalledTimes(2);
   });
+
+  it("retry drops a hanging read and reads now, and the dropped read's deadline and late answer never land", async () => {
+    const hung = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => hung.promise)
+      .mockResolvedValueOnce(envelope(["fresh"], 3n))
+      .mockImplementation(() => new Promise(() => {}));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => result.current.retry());
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+    await act(async () => hung.resolve(envelope(["stale"], 9n)));
+    expect(ids(result)).toEqual(["fresh"]);
+
+    // Past the dropped read's deadline, before the next poll's own.
+    await settle(DEADLINE + 1);
+    expect(result.current.error).toBe(false);
+    expect(isServerDown()).toBe(false);
+  });
 });
 
 describe("connectivity independently of canonical admission", () => {

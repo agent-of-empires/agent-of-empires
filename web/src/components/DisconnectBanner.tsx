@@ -1,9 +1,21 @@
+import { useEffect, useRef } from "react";
 import type { ConnectionBannerState } from "../hooks/useConnectionBanner";
+import { useOnline } from "../hooks/useOnline";
 import { StrokeIcon } from "./icons";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 /** Full-width banner shown when the Daemon is unreachable. */
-export function DisconnectBanner({ state }: { state: ConnectionBannerState }) {
+export function DisconnectBanner({
+  state,
+  onRetry,
+  onOnline,
+}: {
+  state: ConnectionBannerState;
+  /** Try again: retry now instead of waiting for the next poll. */
+  onRetry?: () => void;
+  /** The network came back while the banner shows. */
+  onOnline?: () => void;
+}) {
   if (state === "reconnected") {
     return (
       <div
@@ -17,6 +29,16 @@ export function DisconnectBanner({ state }: { state: ConnectionBannerState }) {
       </div>
     );
   }
+  return <DownBanner onRetry={onRetry} onOnline={onOnline} />;
+}
+
+function DownBanner({ onRetry, onOnline }: { onRetry?: () => void; onOnline?: () => void }) {
+  const online = useOnline();
+  const wasOnline = useRef(online);
+  useEffect(() => {
+    if (!wasOnline.current && online) onOnline?.();
+    wasOnline.current = online;
+  }, [online, onOnline]);
 
   return (
     <div
@@ -24,9 +46,8 @@ export function DisconnectBanner({ state }: { state: ConnectionBannerState }) {
       className="bg-status-error/10 border-b border-status-error/30 px-4 py-2 flex items-center justify-center gap-2 text-[13px] text-status-error animate-fade-in"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-status-error animate-pulse shrink-0" />
-      <span>{navigator.onLine === false ? "Offline. Reconnecting…" : "Daemon unreachable. Reconnecting…"}</span>
-      {/* The list polls every few seconds on its own; this is for whoever would rather not wait. */}
-      <button type="button" onClick={() => window.location.reload()} className={`${BUTTON_INLINE} ml-1 -my-1`}>
+      <span>{online ? "Daemon unreachable. Reconnecting…" : "Offline. Reconnecting…"}</span>
+      <button type="button" onClick={onRetry} className={`${BUTTON_INLINE} ml-1 -my-1`}>
         Try again
       </button>
     </div>

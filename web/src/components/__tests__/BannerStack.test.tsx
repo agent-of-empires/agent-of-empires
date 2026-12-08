@@ -201,6 +201,25 @@ describe("BannerStack", () => {
     expect(retry).toHaveBeenCalledTimes(1);
   });
 
+  it("passes the Disconnected banner's Try again and a returning network to their handlers", () => {
+    try {
+      forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+      let online = false;
+      vi.spyOn(navigator, "onLine", "get").mockImplementation(() => online);
+      const retry = vi.fn();
+      const onOnline = vi.fn();
+      render(<BannerStack onRetryConnection={retry} onConnectionOnline={onOnline} />);
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      expect(retry).toHaveBeenCalledTimes(1);
+      online = true;
+      act(() => window.dispatchEvent(new Event("online")));
+      expect(onOnline).toHaveBeenCalledTimes(1);
+      expect(retry).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("re-checks both updates once on reconnect, and a new bundle replaces the stale offer", async () => {
     fetchUpdateStatus.mockResolvedValue(status());
     fetchAbout.mockResolvedValue(about("index-PageBuild.js"));
