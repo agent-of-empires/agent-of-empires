@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import {
   composeDraftKey,
+  discardComposeDraft,
   getComposeDraft,
   setComposeDraft,
   sweepOrphanComposeDrafts,
@@ -59,6 +60,21 @@ describe("terminalComposeDrafts", () => {
       window.dispatchEvent(new StorageEvent("storage", { key: kept }));
     });
     expect(getComposeDraft(kept), "no stale memory copy shadows storage").toBe("from another tab");
+  });
+
+  it("sweeping a gone Session dismisses its discard's Undo, which then can't write the draft back", () => {
+    const key = composeDraftKey("gone", "agent", 0);
+    setComposeDraft(key, "draft");
+    let undo = () => {};
+    const dismiss = vi.fn();
+    discardComposeDraft(key, "draft", (u) => {
+      undo = u;
+      return dismiss;
+    });
+    sweepOrphanComposeDrafts(new Set(["live"]));
+    expect(dismiss).toHaveBeenCalled();
+    undo();
+    expect(window.localStorage.getItem(key)).toBeNull();
   });
 
   it("sweeps only the drafts of Sessions that are gone, keeping every live and trashed one", () => {

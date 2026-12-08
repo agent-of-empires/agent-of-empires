@@ -1,9 +1,14 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BACKDROP, BUTTON_PRIMARY, INPUT, SHEET, SHEET_HANDLE } from "../lib/surfaces";
-import { discardComposeDraft, openComposeDraft, setComposeDraft } from "../lib/terminalComposeDrafts";
+import {
+  discardComposeDraft,
+  markComposeDraftOpened,
+  readComposeDraft,
+  setComposeDraft,
+} from "../lib/terminalComposeDrafts";
 import { toastBus } from "../lib/toastBus";
 import { StrokeIcon } from "./icons";
 
@@ -44,7 +49,7 @@ export function TerminalComposeSheet({
 }: Props) {
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const [opened] = useState(() => openComposeDraft(draftKey));
+  const [opened] = useState(() => readComposeDraft(draftKey));
   const [empty, setEmpty] = useState(!opened.text);
   // False once storage refuses the draft; it is then kept only until a reload.
   const [stored, setStored] = useState(opened.stored);
@@ -68,6 +73,8 @@ export function TerminalComposeSheet({
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
   useFocusTrap(() => dialogRef.current);
   const swipe = useSwipeToClose(dialogRef, () => onClose(false));
+
+  useEffect(() => markComposeDraftOpened(draftKey), [draftKey]);
 
   // With the opener's flushSync this runs inside the tap, so iOS raises the keyboard.
   useLayoutEffect(() => {

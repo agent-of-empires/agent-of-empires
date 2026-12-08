@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
+import { ToastBusBridge, ToastProvider } from "../Toasts";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import { getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
 
@@ -130,6 +132,38 @@ describe("TerminalComposeSheet", () => {
     setComposeDraft("stale-undo", "");
     undos[1]!();
     expect(getComposeDraft("stale-undo"), "written since, though empty again").toBe("");
+  });
+
+  it("dismisses a live discard toast when Compose opens, after the render rather than during it, under StrictMode", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const app = (open: boolean) => (
+      <StrictMode>
+        <ToastProvider>
+          <ToastBusBridge />
+          {open && (
+            <TerminalComposeSheet
+              readOnly={false}
+              draftKey="strict"
+              title="api"
+              bottomInset={0}
+              onSubmit={() => true}
+              notSentReason=""
+              canSend
+              onClose={() => {}}
+            />
+          )}
+        </ToastProvider>
+      </StrictMode>
+    );
+    const { rerender } = render(app(true));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "gone soon" } });
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    rerender(app(false));
+    expect(screen.getByText("Draft discarded")).toBeTruthy();
+
+    rerender(app(true));
+    expect(screen.queryByText("Draft discarded"), "opening dismissed it").toBeNull();
+    expect(errors.mock.calls.flat().join(" ")).not.toMatch(/Cannot update a component/);
   });
 
   it("keeps a draft the browser won't store until a reload, and says so instead of Draft saved", () => {

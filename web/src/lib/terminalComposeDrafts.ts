@@ -24,13 +24,14 @@ function subscribe(cb: () => void): () => void {
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them.
 const unstored = new Map<string, string>();
-// Bumped by every write and every opening of the sheet, so a discard's Undo can tell it is stale.
-const versions = new Map<string, number>();
+// A fresh token on every write and every opening of the sheet, so a discard's Undo can tell it is stale. Tokens
+// rather than counts, so dropping a key's entry can't let an old Undo match a later one.
+const versions = new Map<string, object>();
 // Dismisses the Undo toast of the key's last discard, once that Undo no longer applies.
 const undoDismissers = new Map<string, () => void>();
 
 function bump(key: string): void {
-  versions.set(key, (versions.get(key) ?? 0) + 1);
+  versions.set(key, {});
   const dismiss = undoDismissers.get(key);
   undoDismissers.delete(key);
   dismiss?.();
@@ -52,10 +53,15 @@ export function setComposeDraft(key: string, text: string): boolean {
   return stored;
 }
 
-/** Marks the draft as opened in the sheet, so an Undo from before then no longer applies; whether storage holds it. */
-export function openComposeDraft(key: string): { text: string; stored: boolean } {
-  bump(key);
+/** The draft and whether storage holds it, read without side effects so a render can call it. */
+export function readComposeDraft(key: string): { text: string; stored: boolean } {
   return { text: getComposeDraft(key), stored: !unstored.has(key) };
+}
+
+/** Marks the draft as opened in the sheet, so an Undo from before then no longer applies. Dismisses that Undo's toast,
+ *  another component's state, so call it from an effect. */
+export function markComposeDraftOpened(key: string): void {
+  bump(key);
 }
 
 /**
@@ -97,12 +103,16 @@ export function sweepOrphanComposeDrafts(activeSessionIds: ReadonlySet<string>):
   } catch {
     // Storage unreadable: only the in-memory drafts below can be swept.
   }
-  for (const key of unstored.keys()) {
+  // In-memory drafts, and discarded ones whose Undo is still on offer, have no stored key.
+  for (const key of new Set([...unstored.keys(), ...undoDismissers.keys()])) {
     if (!activeSessionIds.has(sessionOf(key))) stale.push(key);
   }
   for (const key of stale) {
     safeRemoveItem(key);
     unstored.delete(key);
+    // A gone Session's discard Undo must not write its draft back: invalidate it, dismiss its toast, forget the key.
+    bump(key);
+    versions.delete(key);
   }
   if (stale.length > 0) for (const cb of listeners) cb();
 }
