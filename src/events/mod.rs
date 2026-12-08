@@ -353,6 +353,7 @@ pub fn prune_retention(
     }
 }
 
+/// `try_scan` that logs a failure and returns no rows.
 pub fn scan(
     conn: &Connection,
     schema: &Schema,
@@ -361,6 +362,21 @@ pub fn scan(
     order: Order,
     limit: Option<usize>,
 ) -> Vec<(u64, String)> {
+    try_scan(conn, schema, topic, bound, order, limit).unwrap_or_else(|e| {
+        warn!(target: "events", "scan for {topic}: {e}");
+        Vec::new()
+    })
+}
+
+/// A row-level error fails the page: a partial page would break the caller's cursor arithmetic.
+pub fn try_scan(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    bound: SeqBound,
+    order: Order,
+    limit: Option<usize>,
+) -> rusqlite::Result<Vec<(u64, String)>> {
     // Clamp before the cast so a `u64::MAX` cursor does not wrap negative.
     let (predicate, mut values) = match bound {
         SeqBound::After(v) => ("seq > ?", vec![v]),
@@ -379,13 +395,7 @@ pub fn scan(
          WHERE session_id = ? AND {predicate}
          ORDER BY seq {order_sql}{limit_sql}"
     );
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(target: "events", "prepare scan for {topic}: {e}");
-            return Vec::new();
-        }
-    };
+    let mut stmt = conn.prepare(&sql)?;
     let map_row = |row: &rusqlite::Row| {
         let seq: i64 = row.get(0)?;
         let json: String = row.get(1)?;
@@ -399,56 +409,91 @@ pub fn scan(
             .into_iter()
             .map(|v| Value::Integer(i64::try_from(v).unwrap_or(i64::MAX))),
     );
-    let rows = stmt.query_map(params_from_iter(args), map_row);
-    let rows = match rows {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(target: "events", "query scan for {topic}: {e}");
-            return Vec::new();
-        }
-    };
-    let mut out = Vec::new();
-    for row in rows {
-        match row {
-            Ok(pair) => out.push(pair),
-            Err(e) => warn!(target: "events", "row error: {e}"),
-        }
-    }
-    out
+    let rows = stmt.query_map(params_from_iter(args), map_row)?.collect();
+    rows
 }
 
 pub fn highest_seq(conn: &Connection, schema: &Schema, topic: &str) -> u64 {
-    match conn
-        .query_row(
-            &format!(
-                "SELECT MAX(seq) FROM {} WHERE session_id = ?1",
-                schema.events_table()
-            ),
-            params![topic],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()
-    {
-        Ok(Some(Some(max))) => max as u64,
-        _ => 0,
-    }
+    try_highest_seq(conn, schema, topic).unwrap_or(0)
+}
+
+pub fn try_highest_seq(conn: &Connection, schema: &Schema, topic: &str) -> rusqlite::Result<u64> {
+    let max: Option<i64> = conn.query_row(
+        &format!(
+            "SELECT MAX(seq) FROM {} WHERE session_id = ?1",
+            schema.events_table()
+        ),
+        params![topic],
+        |row| row.get(0),
+    )?;
+    Ok(max.map_or(0, |max| max as u64))
 }
 
 pub fn lowest_seq(conn: &Connection, schema: &Schema, topic: &str) -> Option<u64> {
-    match conn
+    try_lowest_seq(conn, schema, topic).unwrap_or(None)
+}
+
+pub fn try_lowest_seq(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+) -> rusqlite::Result<Option<u64>> {
+    let min: Option<i64> = conn.query_row(
+        &format!(
+            "SELECT MIN(seq) FROM {} WHERE session_id = ?1",
+            schema.events_table()
+        ),
+        params![topic],
+        |row| row.get(0),
+    )?;
+    Ok(min.map(|m| m as u64))
+}
+
+/// Lowest seq a forward cursor can resume from without a gap. Retention keeps pinned rows,
+/// so the first non-pinned row marks where the pruned history ends. Returns 1 when every
+/// seq below it is still stored. When only pinned rows remain it is the lowest stored seq, or
+/// one past the head if the seqs have a hole. Its queries read one snapshot only when the
+/// caller holds a read transaction on `conn`.
+pub fn replay_floor(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    pinned_prefixes: &[&str],
+) -> rusqlite::Result<Option<u64>> {
+    let events = schema.events_table();
+    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
+    let mut bind: Vec<Value> = vec![Value::Text(topic.to_owned())];
+    bind.extend(patterns.into_iter().map(Value::Text));
+    let first_unpinned: Option<i64> = conn
         .query_row(
             &format!(
-                "SELECT MIN(seq) FROM {} WHERE session_id = ?1",
-                schema.events_table()
+                "SELECT seq FROM {events} WHERE session_id = ? {clauses} ORDER BY seq LIMIT 1"
             ),
-            params![topic],
-            |row| row.get::<_, Option<i64>>(0),
+            params_from_iter(bind),
+            |row| row.get(0),
         )
-        .optional()
-    {
-        Ok(Some(Some(m))) => Some(m as u64),
-        _ => None,
-    }
+        .optional()?;
+    let Some(first) = first_unpinned else {
+        // Only pinned rows remain; a seq hole means retention pruned unpinned rows between them.
+        let (count, lowest, highest): (i64, Option<i64>, Option<i64>) = conn.query_row(
+            &format!("SELECT COUNT(*), MIN(seq), MAX(seq) FROM {events} WHERE session_id = ?1"),
+            params![topic],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        return match lowest.zip(highest) {
+            Some((lowest, highest)) if count != highest - lowest + 1 => {
+                Ok(Some(highest as u64 + 1))
+            }
+            _ => try_lowest_seq(conn, schema, topic),
+        };
+    };
+    // Only pinned rows can sit below `first`, so this count stays small.
+    let below: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM {events} WHERE session_id = ?1 AND seq < ?2"),
+        params![topic, first],
+        |row| row.get(0),
+    )?;
+    Ok(Some(if below == first - 1 { 1 } else { first as u64 }))
 }
 
 pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> {

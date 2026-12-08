@@ -17,6 +17,15 @@ pub struct SpecialTitlesWire {
     pub workflow_names: Vec<String>,
 }
 
+/// Choices that ask for typed text, matched on the client's frame: picking one with Enter opens a
+/// phone's keyboard.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FreeTextOptionsWire {
+    /// The marker drawn before the highlighted option.
+    pub selected: String,
+    pub labels: Vec<String>,
+}
+
 /// The client-facing agent profile, sent on each session as `agent_profile`.
 /// The fullscreen probe declaration, lifecycle and one-shot banner patterns are not part of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -46,6 +55,7 @@ pub struct AgentProfileWire {
     /// The regex comes from a plugin, so clients bound the path they run it over.
     pub memory_path_bounded: bool,
     pub mobile_monitor_only: bool,
+    pub free_text_options: Option<FreeTextOptionsWire>,
     /// Result of the profile's fullscreen probe, evaluated by the daemon.
     pub fullscreen: bool,
 }
@@ -74,6 +84,7 @@ impl Default for AgentProfileWire {
             memory_path_regex: Default::default(),
             memory_path_bounded: Default::default(),
             mobile_monitor_only: Default::default(),
+            free_text_options: Default::default(),
             fullscreen: Default::default(),
         }
     }
@@ -663,6 +674,229 @@ pub struct CreateProjectBody {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "crate::ProjectOverrides::is_empty")]
     pub overrides: crate::ProjectOverrides,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToggleTarget {
+    Global,
+    Profile,
+    Project,
+    Session,
+}
+
+impl McpToggleTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Profile => "profile",
+            Self::Project => "project",
+            Self::Session => "session",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToggleLayer {
+    Session,
+    Project,
+    Profile,
+    Global,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPluginListStatus {
+    Offered,
+    NoAnswer,
+    NotRunning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleList {
+    pub rows: Vec<McpToggleRow>,
+    pub plugins: Vec<McpPluginListing>,
+    #[serde(default)]
+    pub layers_unreadable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPluginListing {
+    pub plugin_id: String,
+    pub status: McpPluginListStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleRow {
+    pub key: String,
+    pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub builtin: bool,
+    pub enabled: bool,
+    pub decided_by: McpToggleLayer,
+    pub shadowed_by: Option<String>,
+    pub unknown: bool,
+    pub plugin_status: Option<McpPluginListStatus>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loses_collision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<McpToggleInherited>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<McpToggleInherited>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleInherited {
+    pub enabled: bool,
+    pub decided_by: McpToggleLayer,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpToggleQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToggleWrite {
+    pub key: String,
+    /// Required; `null` resets the key to inherit.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpLoginStart {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_mode: Option<McpRedirectRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRedirectRequest {
+    Paste,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRedirectMode {
+    Daemon,
+    Paste,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct McpLoginStarted {
+    pub attempt_id: String,
+    pub authorization_url: String,
+    pub redirect_mode: McpRedirectMode,
+}
+
+impl std::fmt::Debug for McpLoginStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpLoginStarted")
+            .field("redirect_mode", &self.redirect_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct McpLoginComplete {
+    pub attempt_id: String,
+    pub redirect_url: String,
+}
+
+impl std::fmt::Debug for McpLoginComplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("McpLoginComplete { <redacted> }")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginCompleted {
+    pub id: String,
+    pub server: String,
+    pub provenance: String,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginAttemptState {
+    Pending,
+    LoggedIn,
+    Failed,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginAttemptStatus {
+    pub status: McpLoginAttemptState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginSummary {
+    pub id: String,
+    pub server: String,
+    pub provenance: String,
+    pub project: Option<String>,
+    pub resource_origin: String,
+    pub needs_login: bool,
+    pub expires_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginList {
+    pub logins: Vec<McpLoginSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginSupport {
+    Required,
+    NotRequired,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginAction {
+    LogIn,
+    LogInAgain,
+    CheckLogin,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLogoutResult {
+    pub revocation_failed: bool,
 }
 
 #[derive(Serialize, Deserialize)]

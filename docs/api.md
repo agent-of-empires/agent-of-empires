@@ -131,6 +131,103 @@ as it does other non-allowlisted POST routes, including over the owner socket.
 MCP POST requests remain tracked runtime work: shutdown interrupts them, and a
 long-running request can delay draining. No request is replayed automatically.
 
+## MCP server login
+
+These endpoints log the Daemon in to an http MCP server that asks for OAuth. An `sse` server, a stdio
+server and a server with a static `Authorization` header have no login and are refused
+with `mcp_server_unsupported`.
+A login belongs to one server definition: its provenance, name and URL, and for a
+server from a project's `.mcp.json` also that project's root, so each project has
+its own login. The Daemon
+registers a client at the server, runs the authorization code flow with PKCE, stores
+the tokens in `mcp_auth.json` in the app directory and refreshes them. No response
+carries a token, an authorization code, a PKCE verifier or a client secret.
+
+| Endpoint | What it does |
+| --- | --- |
+| `POST /api/mcp/auth/start` | Body `{"server", "profile"?, "project"?, "agent"?, "provenance"?, "redirect_mode"?}`; `"redirect_mode": "paste"` makes the login a paste login whatever Daemon URL the Daemon knows. Resolves `server` in the effective MCP set of `agent` (a server switched off by a toggle included) (default: the profile's default tool) for `profile` (default: the Daemon's) and the registered `project` path (without it, no project's servers are considered), and starts a login: `{"attempt_id", "authorization_url", "redirect_mode"}`. Open `authorization_url` in a browser. At most 5 starts per minute per Daemon. |
+| `POST /api/mcp/auth/complete` | Body `{"attempt_id", "redirect_url"}`: the address the browser was sent to after the login. Exchanges the code, calls the server once with the new token and stores the login unless the server rejects it: `{"id", "server", "provenance", "verified"}`. `verified` is false when the server could not be reached; the login is stored anyway. The exchange finishes and its outcome is recorded even when the request is dropped. Tokens of a login the server rejects, and those of an earlier login it replaces, are revoked in the background when the server offers revocation. An answer whose `iss` names another authorization server is refused. |
+| `GET /api/mcp/auth/callback?code=&state=` | The browser's landing page in `daemon` mode. Needs no Daemon credentials in any auth mode: the authorization server's redirect carries none, and the single-use `state` of a pending `daemon`-mode attempt is the credential. Completes the login whose `state` matches, then answers `200` with a fixed HTML page that repeats nothing from the request. After a stored login the page is a zero-delay `<meta http-equiv="refresh">` to the dashboard's relative `/settings/mcp` (a page navigation, not an HTTP redirect; the dashboard's `SameSite=Strict` cookies may still be withheld on that hop, so the dashboard signs the tab in itself, and under `--auth=passphrase` the daemon sends such a hard page load through `/login`) plus a link; a failure answers a short plain page with the matching status. All carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy that allows no scripts or framing. A request that lacks `state` or `code`, or whose `state` belongs to no attempt of the last 10 minutes, counts as a failed authentication for the client's address and leads to the usual lockout. A valid `state` with `error=` and no `code` (the user refused) ends the attempt and is not counted; a reload after the attempt finished shows its outcome again and is not counted either, and a reload while the code exchange still runs answers `202` with a page that reloads itself every 2 seconds. |
+| `GET /api/mcp/auth/attempts/{attempt_id}` | The state of a login attempt this Client started: `{"status": "pending" \| "logged_in" \| "failed" \| "expired" \| "cancelled", "verified"?, "error"?}`. `verified` comes with `logged_in`; `error` is the `AoE-Error-Code` of a failed or expired attempt. A Client in `daemon` mode polls this until the browser has come back. Unknown or long-finished attempts are `404` `mcp_login_not_found`. |
+| `DELETE /api/mcp/auth/attempts/{attempt_id}` | Withdraws a pending attempt (`204`): a browser that comes back for it later stores nothing. A Client calls it when the user cancels. Unknown or finished attempts are `404` `mcp_login_not_found`. Needs a read-write Daemon and, like start, an elevated session when login is enabled; the dashboard ignores a refusal, so an attempt it could not withdraw expires after 10 minutes. |
+| `GET /api/mcp/auth?project=&profile=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at"}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
+| `DELETE /api/mcp/auth/{id}` | Logs out: revokes the tokens when the server offers revocation and removes the login. `{"revocation_failed"}`; the login is removed either way. |
+
+Each row of `GET /api/mcp/servers` whose server can log in carries `loginId`: the
+`id` its login has or would have in `GET /api/mcp/auth`. The id covers the
+provenance, name and canonical URL, so a login made for an earlier URL of that
+server does not match the row. `GET /api/mcp/servers?profile=<name>` resolves the set of
+that profile instead of the Daemon's, so a Client showing another profile lists the
+servers its login start resolves.
+
+Rows of both `effective` and `disabled` servers that can log in (aoe-owned http
+servers without a static `Authorization` header) also say what a Client should offer:
+`loginAction` is `log_in`, `log_in_again`, `check_login` or `none`, and Clients render it
+instead of deciding themselves. A stored login always gives `log_in_again`, without any
+probe. Otherwise the list only reports what an earlier check found: it never sends a probe
+and never waits for one. A server nobody has checked yet is `unknown` with
+`loginSupportReason` `not_checked` and `loginAction` `check_login`. A check is one
+unauthenticated `POST` to the configured URL that sends no token or credential and follows
+no redirect, run on request by `refresh=true` or by a login start, with the same
+discovery a login would run, under the same URL policy. If the server answers that `POST`
+with an `Mcp-Session-Id` header, the Daemon closes the session it opened with a `DELETE` to
+the same URL (best effort, same policy). `loginSupport` is `required`
+(`401` with protected resource metadata discovery accepts; `loginAction` `log_in`),
+`not_required` (the server answered with a success status and no `401`; `none`) or `unknown` (`check_login`).
+Any other non-`401` status (`403`, `405`, `500` and so on) leaves support `unknown`. An `unknown` row carries `loginSupportReason`: `not_checked` (never checked; ask with
+`refresh=true`), `pending` (a requested check has not finished; ask again shortly), `timeout`, `unreachable`, `blocked_url`, `no_metadata` or
+`unexpected_response`; nothing of the response is forwarded. Answers are cached per login
+id for 1 hour (5 minutes for `unknown`), probes of one server share a single request, at most 4
+run at once, each is cut off after 5 seconds. A shown answer stays until a check replaces
+it. `GET /api/mcp/servers?refresh=true` checks every eligible server that was never
+checked, whose answer is `unknown`, or whose answer is older than its cache time, and waits
+at most 2 seconds for the probes; an `unknown` answer is asked again at most once a second per
+server. `refresh=true&only=<loginId>` checks just the server with that `loginId`; every other
+row answers from the cache and is not probed. A row whose check is still running reads
+`unknown` with `loginSupportReason` `pending` until it finishes. The probe is a read: it needs no elevation and is
+not in the elevated route table, and the list, probe included, is refused in CityHall mode
+like the rest of the MCP surface.
+
+`redirect_mode` is `daemon` when the authorization server sends the browser to
+`<Daemon URL>/api/mcp/auth/callback`, and `paste` when it sends it to
+`http://127.0.0.1:1/callback`, where nothing answers. The Daemon URL is the Daemon's
+own tunnel URL, else its first `https` `--allowed-origin`, else, behind
+`--behind-proxy`, `https://` plus the first `--allowed-host` entry that is a name (not
+`localhost` or an IP literal; a port other than 443 is kept), else its loopback address
+for a loopback or wildcard bind (not behind `--behind-proxy`); it never comes from the
+request. The mode is `daemon` whenever such a URL is
+known, in every auth mode, and `paste` otherwise, when the request asks for it, or when
+the Daemon URL is a loopback address and the request comes from another address (a
+browser on another device cannot reach this host's loopback). In
+both modes, posting the browser's final address to `POST /api/mcp/auth/complete`
+completes the login, so `paste` stays a fallback for a browser that cannot reach the
+Daemon URL. A `paste` attempt never completes through the callback. An attempt expires
+after 10 minutes and ends at its fifth wrong answer.
+
+When several layers define the name, start logs in the effective definition, the one
+sessions use; a request that names another provenance is refused. Only servers aoe
+owns can log in: the global and profile `mcp.json`, a trusted project's `.mcp.json`. A
+server whose effective definition comes from an agent's own config is refused, and
+agent-native definitions are never listed logins. Start, complete and delete need a read-write
+Daemon and an elevated session when login is enabled; the callback needs a
+read-write Daemon and nothing else. Every route is refused in CityHall mode. Errors carry
+`AoE-Error-Code`:
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400` | `mcp_server_unsupported` | The server is a stdio server, or its URL is not http or https |
+| `400` | `mcp_server_not_owned` | The effective definition comes from an agent's own config; the body's `agent` names the agent |
+| `400` | `mcp_project_required` | The request names the `project-local` provenance without a `project` |
+| `400` | `mcp_login_invalid` | The redirect URL is not the login's redirect address or its `state` does not match, or the login id is not 64 lowercase hex characters |
+| `404` | `mcp_server_not_found` | No effective server has that name, or that name and provenance |
+| `404` | `project_not_found` | `project` is not a registered project, or its root cannot be read |
+| `404` | `profile_not_found` | `profile` is not an existing profile |
+| `404` | `mcp_login_not_found` | No pending attempt with that id, or no stored login with that id |
+| `409` | `mcp_server_no_login_needed` | Discovery at start found that the server answers without asking for a login |
+| `410` | `mcp_login_expired` | The attempt is older than 10 minutes |
+| `429` | `mcp_login_rate_limited` | More than 5 starts in a minute |
+| `502` | `mcp_auth_failed` | Discovery, registration or the code exchange failed, the user refused, the server's OAuth metadata named a private or link-local address literal for a server that is not on one, or the server answered the new token with `401` or `403` (nothing is stored; an earlier login stays) |
+
 ## Skills
 
 AoE discovers Agent Skills packages from its managed store and supported
@@ -278,6 +375,8 @@ rejects symlinks, special files, packages over 64 MiB, individual files over
 32 MiB, more than 1,024 files, and directory nesting deeper than 16 levels.
 
 Native clients classify errors from the status and one `AoE-Error-Code` response header, never from the body. A missing, repeated, unknown or status-inconsistent value means "generic status". Plain HTTP from a non-loopback peer gets `426 tls_required` before authentication unless the bind sets `--dangerously-allow-plaintext-remote`.
+
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. A mismatched dashboard stays connecting until the update banner offers a reload.
 
 ## Plugin lifecycle
 

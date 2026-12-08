@@ -1201,6 +1201,87 @@ fn agent_profile_requires_api_35() {
 }
 
 #[test]
+fn agent_profile_free_text_options_need_api_38_and_are_bounded() {
+    let with = |options: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nfree_text_options = {options}\n"),
+        )
+    };
+    let ok = with(r#"{ selected = "❯", labels = ["Type something.", "No, and tell me"] }"#);
+    let m = parse(38, &ok);
+    let options = m.agent_integrations[0].profile.as_ref().unwrap();
+    let options = options.free_text_options.as_ref().unwrap();
+    assert_eq!(options.selected, "❯");
+    assert_eq!(options.labels, ["Type something.", "No, and tell me"]);
+    let errors = invalid(37, &ok);
+    assert!(
+        errors.iter().any(|e| e.contains(
+            "agent_integrations[0].profile.free_text_options requires api_version >= 38"
+        )),
+        "api_version 37 must refuse free_text_options: {errors:?}"
+    );
+
+    let long = "x".repeat(129);
+    let many = (0..9)
+        .map(|n| format!("\"a{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        // A blank label would start every option; a padded one would match none.
+        (
+            r#"{ selected = ">", labels = [" "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = [" a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = "", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (
+            r#"{ selected = "abcde", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (
+            r#"{ selected = "> ", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (r#"{ selected = ">", labels = [] }"#.to_string(), "labels"),
+        (
+            format!(r#"{{ selected = ">", labels = [{many}] }}"#),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a", "a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            format!(r#"{{ selected = ">", labels = ["{long}"] }}"#),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a\u001b"] }"#.to_string(),
+            "labels",
+        ),
+    ];
+    for (options, field) in cases {
+        let errors = invalid(38, &with(&options));
+        let want = format!("agent_integrations[0].profile.free_text_options.{field} must");
+        assert!(
+            errors.iter().any(|e| e.contains(&want)),
+            "{options}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_profile_is_validated() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let with_regex = |regex: &str| {
@@ -1789,7 +1870,7 @@ const ACP: &str = "[agent_integrations.acp]\n\
     [agent_integrations.acp.proxy]\n\
     command = \"bin/proxy\"\n\
     protocol_version = 1\n\
-    primitive_schema_version = 2\n\
+    primitive_schema_version = 3\n\
     [agent_integrations.acp.adapter]\n\
     upstream_package = \"@example/acp\"\n\
     upstream_pin = \"1.2.3\"\n\
@@ -1855,7 +1936,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
-        ("primitive_schema_version = 2", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),

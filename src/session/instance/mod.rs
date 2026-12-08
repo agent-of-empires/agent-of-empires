@@ -936,6 +936,9 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_on_error: Option<bool>,
 
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
+
     /// External work-queue dispatcher completion callback: an HTTP POST
     /// fires here when this session transitions to Idle, Waiting, or Error.
     /// Set only at session-create time via `CreateSessionBody.callback_url`;

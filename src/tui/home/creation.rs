@@ -159,9 +159,6 @@ impl HomeView {
             ));
             return Err(Box::new(request));
         }
-        // Consumed: later sessions follow the tool, which is what an explicit
-        // choice on the dialog means.
-        self.first_session_agent = None;
         self.pending_creation = Some(PendingCreation {
             request,
             daemon_id: None,

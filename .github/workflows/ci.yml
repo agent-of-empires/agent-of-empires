@@ -8,6 +8,8 @@ on:
   # checks at all.
   pull_request:
   merge_group:
+  # Lets the release gate re-run this workflow on a tagged commit.
+  workflow_dispatch:
 
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
@@ -419,7 +421,12 @@ jobs:
             fi
           fi
           # A git failure fails this job, which makes the builds run.
-          files=$(git diff --name-only "$BASE"...HEAD)
+          # The empty tree is not a commit, so `...` needs a merge base it lacks.
+          if [ "$BASE" = "$(git hash-object -t tree /dev/null)" ]; then
+            files=$(git diff --name-only "$BASE" HEAD)
+          else
+            files=$(git diff --name-only "$BASE"...HEAD)
+          fi
           changed() {
             if grep -qE "$1" <<<"$files"; then
               echo true
@@ -462,6 +469,8 @@ jobs:
       - uses: $/.github/actions/install-nix
       - name: Build default package
         run: nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default
+      - name: Run built binary
+        run: nix run .#packages.x86_64-linux.default -- --version
 
   nix-build-web:
     name: Nix Build Web

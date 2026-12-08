@@ -33,7 +33,7 @@ import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
   isActiveAgent,
   useBackgroundAgentsFor,
-  useBackgroundTaskIds,
+  useBackgroundTasksContext,
   useOpenBackgroundAgentsPane,
   useWorkflowRun,
   workflowPhases,
@@ -192,7 +192,7 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
   const openPane = useOpenBackgroundAgentsPane();
   const args = useToolArgs(tool);
   const script = pickStr(args, "script");
-  const live = workflowRunning(run, useBackgroundTaskIds(), agents);
+  const live = workflowRunning(run, useBackgroundTasksContext(), agents);
   const running = agents.filter(isActiveAgent).length;
   const status = callStatus === "ok" && live ? "running" : callStatus;
   const [open, setOpen] = useToolCardExpansion(status);

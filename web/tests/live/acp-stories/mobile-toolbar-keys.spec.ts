@@ -110,7 +110,9 @@ while True:
     const latched = await ctrl.getAttribute("aria-pressed");
     await expect(input).not.toBeFocused();
     expect(await page.evaluate(() => document.activeElement instanceof HTMLTextAreaElement)).toBe(false);
-    await page.getByRole("button", { name: "Message story-mobile-keys", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to story-mobile-keys" })
+      .click();
     await expect(input).toBeFocused();
     await page.keyboard.type("c");
     expect(await received()).toEqual(Buffer.from("\rc"));
@@ -186,7 +188,7 @@ while True:
   });
 
   await test.step("dragging the joystick up sends Arrow up", async () => {
-    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
+    const pad = page.locator("[data-arrow-joystick]");
     await expect(pad).toBeVisible({ timeout: 15_000 });
     const box = (await pad.boundingBox())!;
     const cx = box.x + box.width / 2;

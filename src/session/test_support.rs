@@ -616,7 +616,7 @@ pub(crate) fn install_zeta_acp_plugin(extra: &str) {
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 2\n{extra}"
+             protocol_version = 1\nprimitive_schema_version = 3\n{extra}"
         ),
     );
 }

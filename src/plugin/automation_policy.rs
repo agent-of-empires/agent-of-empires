@@ -340,7 +340,7 @@ mod tests {
              [agent_integrations.acp]\nid = \"{id}\"\ndisplay_name = \"Acp\"\n\
              failure_policy = \"refuse\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 2\n{modes}"
+             protocol_version = 1\nprimitive_schema_version = 3\n{modes}"
         );
         crate::plugin::LoadedPlugin {
             manifest: toml::from_str(&manifest).unwrap(),

@@ -133,6 +133,11 @@ async fn sensitive_routes_are_blocked() {
             r#"{"transport":"stdio","command":"c"}"#,
         ),
         (Method::DELETE, "/api/mcp/servers/x", ""),
+        (
+            Method::PUT,
+            "/api/mcp/toggles/global",
+            r#"{"key":"x","enabled":false}"#,
+        ),
         (Method::POST, "/api/skills", r#"{"directory":"review"}"#),
         (
             Method::PUT,
@@ -288,6 +293,7 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/skills", ""),
         (Method::GET, "/api/skills/claude-user/review", ""),
         (Method::GET, "/api/mcp/servers?agent=claude", ""),
+        (Method::GET, "/api/mcp/toggles", ""),
         (Method::GET, "/api/plugins", ""),
         (Method::GET, "/plugin-icons/x", ""),
         (Method::GET, "/api/plugins/commands", ""),
@@ -520,7 +526,10 @@ async fn acp_ws_still_upgrades_for_an_owned_structured_session() {
     let state = build_test_app_state_cityhall(vec![structured_session("own")]);
     let app = build_router_for_test(state);
     let resp = app
-        .oneshot(ws_upgrade_request("/sessions/own/acp/ws"))
+        .oneshot(ws_upgrade_request(&format!(
+            "/sessions/own/acp/ws?projection=web&protocol={}",
+            agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION
+        )))
         .await
         .unwrap();
     assert_eq!(
