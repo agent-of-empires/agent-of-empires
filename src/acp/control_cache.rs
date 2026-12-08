@@ -17,7 +17,7 @@ struct Cached {
     state: AcpState,
     /// Highest seq folded in.
     last_seq: u64,
-    /// `last_seq` when a checkpoint was last taken or the fold hydrated.
+    /// Seq of the last checkpoint taken, restored or written.
     checkpointed_seq: u64,
     checkpoint_due: bool,
 }
@@ -184,22 +184,24 @@ impl ControlStateCache {
         lock(&self.marks).remove(session_id);
     }
 
-    /// The session's control state, running `hydrate` on a miss.
+    /// The session's control state, running `hydrate` on a miss. `hydrate`
+    /// returns the fold, its last seq, and the seq of the checkpoint it
+    /// restored or wrote (0 for none).
     pub fn get_or_hydrate(
         &self,
         session_id: &str,
-        hydrate: impl FnOnce() -> (AcpState, u64),
+        hydrate: impl FnOnce() -> (AcpState, u64, u64),
     ) -> AcpState {
         let slot = self.slot(session_id);
         let mut guard = lock(&slot);
         if let Some(cached) = guard.as_ref() {
             return cached.state.clone();
         }
-        let (state, last_seq) = hydrate();
+        let (state, last_seq, checkpointed_seq) = hydrate();
         *guard = Some(Cached {
             state: state.clone(),
             last_seq,
-            checkpointed_seq: last_seq,
+            checkpointed_seq,
             checkpoint_due: false,
         });
         state
@@ -238,15 +240,16 @@ pub fn checkpoint_through(
 
 /// Fold a session from its checkpoint plus the events after it, or from the
 /// whole log when there is no usable checkpoint. Returns the fold, the last seq
-/// read, and the sidebar status at `mark` if the fold passed through it. A
-/// replay from the start or a long tail leaves a checkpoint behind.
+/// read, the seq of the checkpoint it restored or wrote (0 for none), and the
+/// sidebar status at `mark` if the fold passed through it. A replay from the
+/// start or a long tail leaves a checkpoint behind.
 pub fn hydrate(
     store: &EventStore,
     session_id: &str,
     agent: AgentName,
     model: Option<String>,
     mark: Option<u64>,
-) -> (AcpState, u64, Option<Status>) {
+) -> (AcpState, u64, u64, Option<Status>) {
     let restored = store.load_checkpoint(session_id).and_then(|stored| {
         let state = parse_checkpoint(&stored)
             // Agent switches are logged, so a differing agent means the
@@ -311,17 +314,20 @@ pub fn hydrate(
     } else {
         replayed > 0
     };
+    let mut checkpointed = since;
     if write {
         match state.to_checkpoint() {
             Ok(json) => {
-                store.write_checkpoint(session_id, last_seq, state.sidebar_status(), &json);
+                if store.write_checkpoint(session_id, last_seq, state.sidebar_status(), &json) {
+                    checkpointed = last_seq;
+                }
             }
             Err(e) => {
                 tracing::warn!(target: "acp.control_fold", session = %session_id, "serialize checkpoint: {e}")
             }
         }
     }
-    (state, last_seq, at_mark)
+    (state, last_seq, checkpointed, at_mark)
 }
 
 #[cfg(test)]
@@ -406,7 +412,7 @@ mod tests {
             );
 
             let before = store.rows_read();
-            let (state, last_seq, _) = hydrate(&store, "s-1", claude(), None, None);
+            let (state, last_seq, _, _) = hydrate(&store, "s-1", claude(), None, None);
             let rows = store.rows_read() - before;
             assert_eq!(last_seq, head, "cap {cap}");
             assert_eq!(
@@ -429,7 +435,7 @@ mod tests {
     #[test]
     fn a_checkpoint_falls_due_at_turn_end_or_after_an_interval_of_events() {
         let cache = ControlStateCache::new();
-        cache.get_or_hydrate("s-1", || (seed(), 0));
+        cache.get_or_hydrate("s-1", || (seed(), 0, 0));
         cache.apply_if_cached("s-1", 1, &prompt("go"));
         assert!(cache.take_due_checkpoint("s-1").is_none());
         cache.apply_if_cached("s-1", 2, &stopped("end_turn"));
@@ -444,6 +450,32 @@ mod tests {
         cache.apply_if_cached("s-1", 2 + CHECKPOINT_INTERVAL, &prompt("go"));
         let due = cache.take_due_checkpoint("s-1").expect("interval reached");
         assert_eq!(due.last_seq, 2 + CHECKPOINT_INTERVAL);
+    }
+
+    #[test]
+    fn a_hydrated_fold_counts_the_next_interval_from_its_checkpoint() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let claude = || AgentName("claude".into());
+        for seq in 1..=CHECKPOINT_INTERVAL + 2 {
+            store.record("s-1", seq, &prompt("go")).unwrap();
+            if seq == CHECKPOINT_INTERVAL {
+                hydrate(&store, "s-1", claude(), None, None);
+            }
+        }
+        let cache = ControlStateCache::new();
+        cache.get_or_hydrate("s-1", || {
+            let (state, last_seq, checkpointed, _) = hydrate(&store, "s-1", claude(), None, None);
+            (state, last_seq, checkpointed)
+        });
+        for seq in CHECKPOINT_INTERVAL + 3..2 * CHECKPOINT_INTERVAL {
+            cache.apply_if_cached("s-1", seq, &prompt("go"));
+        }
+        assert!(cache.take_due_checkpoint("s-1").is_none());
+        cache.apply_if_cached("s-1", 2 * CHECKPOINT_INTERVAL, &prompt("go"));
+        let due = cache
+            .take_due_checkpoint("s-1")
+            .expect("an interval past the checkpoint");
+        assert_eq!(due.last_seq, 2 * CHECKPOINT_INTERVAL);
     }
 
     #[test]
@@ -463,7 +495,7 @@ mod tests {
         }
         let counted = |model: Option<String>| {
             let before = store.rows_read();
-            let (state, last_seq, _) = hydrate(&store, "s-1", claude(), model, None);
+            let (state, last_seq, _, _) = hydrate(&store, "s-1", claude(), model, None);
             (state, last_seq, store.rows_read() - before)
         };
 
@@ -544,7 +576,7 @@ mod tests {
         let mut hydrated = 0;
         let state = cache.get_or_hydrate("s-1", || {
             hydrated += 1;
-            (seed(), 0)
+            (seed(), 0, 0)
         });
         assert!(!state.turn_active);
         assert_eq!(hydrated, 1);
@@ -559,12 +591,12 @@ mod tests {
         };
         cache.get_or_hydrate("s-1", || {
             hydrate_count();
-            (seed(), 0)
+            (seed(), 0, 0)
         });
         cache.apply_if_cached("s-1", 1, &prompt("go"));
         let state = cache.get_or_hydrate("s-1", || {
             hydrate_count();
-            (seed(), 0)
+            (seed(), 0, 0)
         });
         assert!(state.turn_active, "the live fold reached the reader");
 
@@ -574,7 +606,7 @@ mod tests {
         cache.apply_if_cached("s-1", 3, &stopped("end_turn"));
         let state = cache.get_or_hydrate("s-1", || {
             hydrate_count();
-            (seed(), 0)
+            (seed(), 0, 0)
         });
         assert!(!state.turn_active);
         assert_eq!(state.pending_approvals.len(), 1);
@@ -591,7 +623,7 @@ mod tests {
     fn apply_if_cached_reports_the_status_after_its_own_event() {
         let cache = ControlStateCache::new();
         assert_eq!(cache.apply_if_cached("s-1", 1, &prompt("go")), None);
-        cache.get_or_hydrate("s-1", || (seed(), 0));
+        cache.get_or_hydrate("s-1", || (seed(), 0, 0));
         assert_eq!(
             cache.apply_if_cached("s-1", 1, &prompt("go")),
             Some(Status::Running)
@@ -624,7 +656,7 @@ mod tests {
         ];
         for (name, first, second, still_cached) in cases {
             let cache = ControlStateCache::new();
-            cache.get_or_hydrate("s-1", || (seed(), first - 1));
+            cache.get_or_hydrate("s-1", || (seed(), first - 1, 0));
             cache.apply_if_cached("s-1", first, &prompt("go"));
             cache.apply_if_cached("s-1", second, &stopped("end_turn"));
             assert_eq!(cache.is_hydrated("s-1"), still_cached, "{name}");

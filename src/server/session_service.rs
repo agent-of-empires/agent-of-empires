@@ -2628,12 +2628,12 @@ impl SessionService {
         tokio::task::spawn_blocking(move || {
             let mark = cache.unresolved_mark(&sid);
             cache.get_or_hydrate(&sid, || {
-                let (state, last_seq, at_mark) =
+                let (state, last_seq, checkpointed, at_mark) =
                     crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark);
                 if let (Some(seq), Some(status)) = (mark, at_mark) {
                     cache.resolve_mark(&sid, seq, status);
                 }
-                (state, last_seq)
+                (state, last_seq, checkpointed)
             })
         })
         .await

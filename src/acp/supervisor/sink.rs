@@ -598,7 +598,7 @@ mod tests {
         let (sink, store, _rx, _tmp) = channel_sink();
         sink.persister
             .control_cache
-            .get_or_hydrate("s-1", || (crate::acp::state::AcpState::default(), 0));
+            .get_or_hydrate("s-1", || (crate::acp::state::AcpState::default(), 0, 0));
         assert!(sink.publish_persisted("s-1", 1, &prompt("go")));
         assert!(store.load_checkpoint("s-1").is_none());
         assert!(sink.publish_persisted("s-1", 2, &stopped("end_turn")));
@@ -612,7 +612,7 @@ mod tests {
         let (sink, store, _rx, _tmp) = channel_sink();
         sink.persister
             .control_cache
-            .get_or_hydrate("s-1", || (crate::acp::state::AcpState::default(), 0));
+            .get_or_hydrate("s-1", || (crate::acp::state::AcpState::default(), 0, 0));
         let rename = |from: &str, to: &str| {
             store
                 .hold_writer()
