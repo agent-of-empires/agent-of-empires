@@ -605,6 +605,8 @@
       "specs": [
         "tests/live-terminal-compose.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
+        "src/lib/__tests__/terminalComposeDrafts.test.ts",
+        "src/hooks/__tests__/useOrphanSweep.test.tsx",
         "src/components/__tests__/LiveTerminalView.compose.test.tsx",
         "src/components/__tests__/LiveTerminalView.composeReconnect.test.tsx",
         "src/hooks/useLiveTerminal.test.ts",
@@ -622,6 +624,8 @@
         "web/src/components/live-terminal/ForwardScrollbar.tsx",
         "web/src/lib/forwardScrollbar.ts",
         "web/src/components/TerminalComposeSheet.tsx",
+        "web/src/lib/terminalComposeDrafts.ts",
+        "web/src/hooks/useSwipeToClose.ts",
         "web/src/components/LiveTerminalView.tsx",
         "web/src/components/MobileTerminalToolbar.tsx",
         "web/src/components/ArrowJoystick.tsx",
@@ -633,7 +637,7 @@
         "web/src/lib/arrowJoystick.ts",
         "web/src/components/TerminalTypingBar.tsx"
       ],
-      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; the default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds. A row stored before the default changed that still equals the old default follows the new one, once."
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. If storage refuses the draft, the sheet keeps it until a reload and says so. The default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds. A row stored before the default changed that still equals the old default follows the new one, once."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
