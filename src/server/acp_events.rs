@@ -144,9 +144,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                     skipped,
                     "broadcast lagged; status and acp_session_id may briefly desync"
                 );
-                let pending: Vec<String> =
-                    lock_boot_seeds(&state.boot_seeds).keys().cloned().collect();
-                for id in pending {
+                for id in deferred_sessions_past_boot(&state).await {
                     seed_boot_status(&state, &id).await;
                 }
                 let recovered = recover_structured_unread_after_lag(
@@ -156,6 +154,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                     state.file_watch.clone(),
                     &state.status_tx,
                     &state.retry_starting,
+                    &state.boot_seeds,
                 )
                 .await;
                 if recovered > 0 {
@@ -842,6 +841,28 @@ fn boot_seed_head(seeds: &BootSeeds, id: &str) -> Option<u64> {
     lock_boot_seeds(seeds).get(id).map(|(_, head)| *head)
 }
 
+/// Deferred sessions whose logs grew past their boot heads. Only these can have
+/// had a frame dropped by a lag; the rest stay with the seed task.
+async fn deferred_sessions_past_boot(state: &AppState) -> Vec<String> {
+    let pending: Vec<(String, u64)> = lock_boot_seeds(&state.boot_seeds)
+        .iter()
+        .map(|(id, (_, head))| (id.clone(), *head))
+        .collect();
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let store = Arc::clone(&state.acp_event_store);
+    tokio::task::spawn_blocking(move || {
+        pending
+            .into_iter()
+            .filter(|(id, head)| store.highest_seq(id) > *head)
+            .map(|(id, _)| id)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Apply a deferred session's boot seed, once: the sidebar status as of its
 /// boot head, as the boot seed would have written it.
 ///
@@ -1426,6 +1447,7 @@ pub(super) async fn recover_structured_unread_after_lag(
     file_watch: Arc<crate::file_watch::FileWatchService>,
     status_tx: &broadcast::Sender<StatusChange>,
     retry_starting: &RetryStarting,
+    boot_seeds: &BootSeeds,
 ) -> usize {
     let ids: Vec<String> = instances
         .read()
@@ -1437,6 +1459,10 @@ pub(super) async fn recover_structured_unread_after_lag(
     let unread_enabled = crate::session::unread_enabled();
     let mut marked = 0usize;
     for id in ids {
+        // Still deferred means no frame of it was dropped.
+        if boot_seed_head(boot_seeds, &id).is_some() {
+            continue;
+        }
         let fold = service.fold_control_state(&id).await;
         if fold.last_seq == 0 {
             continue;
@@ -2064,6 +2090,7 @@ mod tests {
             crate::file_watch::FileWatchService::noop(),
             &status_tx,
             &state.retry_starting,
+            &state.boot_seeds,
         )
         .await;
 
@@ -2183,6 +2210,7 @@ mod tests {
                 crate::file_watch::FileWatchService::noop(),
                 &status_tx,
                 &state.retry_starting,
+                &state.boot_seeds,
             )
             .await;
 
@@ -2943,6 +2971,7 @@ mod tests {
                 crate::file_watch::FileWatchService::noop(),
                 &state.status_tx,
                 &state.retry_starting,
+                &state.boot_seeds,
             )
             .await;
 
@@ -3016,6 +3045,7 @@ mod tests {
                 crate::file_watch::FileWatchService::noop(),
                 &state.status_tx,
                 &state.retry_starting,
+                &state.boot_seeds,
             )
             .await;
             let mut seen = Vec::new();
@@ -4357,6 +4387,60 @@ mod tests {
             assert_eq!(row.status, Status::Idle);
             let rows = store.rows_read() - before;
             assert!(rows <= log, "{checkpoint:?}: read {rows} rows of {log}");
+        }
+    }
+
+    /// Lag recovery folds only the deferred sessions whose logs moved past
+    /// their boot heads; the quiet ones stay with the seed task.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn lag_recovery_leaves_quiet_deferred_sessions_to_the_seed_task() {
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::set_unread_enabled(true);
+        let profile = "acp-deferred-lag";
+        let rows: Vec<Instance> = (0..20)
+            .map(|_| {
+                let mut inst = stopped_structured_instance();
+                inst.source_profile = profile.to_string();
+                inst.status = Status::Idle;
+                inst
+            })
+            .collect();
+        seed_profile_store(profile, rows.clone());
+        let ids: Vec<String> = rows.iter().map(|i| i.id.clone()).collect();
+        let state = test_support::build_test_app_state(rows);
+        for id in &ids {
+            for seq in 1..=20 {
+                state
+                    .acp_event_store
+                    .record(id, seq, &prompt("go"))
+                    .unwrap();
+            }
+        }
+        seed_acp_statuses(state.clone()).await.abort();
+        let (active, quiet) = ids.split_first().unwrap();
+        let frame = publish_live(&state, active, 21, stopped("end_turn"));
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        await_subscribed(&state).await;
+        state.acp_events_tx.send(frame).unwrap();
+        // Overflow the channel so the Stopped frame is dropped.
+        for seq in 1..=8 {
+            let frame = publish_live(&state, "other", seq, chunk("..."));
+            state.acp_events_tx.send(frame).unwrap();
+        }
+        let row = await_row(&state, active, |i| i.unread, "the turn end marks unread").await;
+        listener.abort();
+        let _ = listener.await;
+        assert_eq!(row.status, Status::Idle);
+        let pending = lock_boot_seeds(&state.boot_seeds).clone();
+        for id in quiet {
+            assert!(
+                pending.contains_key(id),
+                "a quiet session was seeded inline"
+            );
+            assert!(!state.acp_control_cache.is_hydrated(id));
         }
     }
 
