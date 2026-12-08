@@ -1,23 +1,43 @@
 import type { FreeTextOptions } from "./agentProfile";
+import { cellWidth } from "./liveTermLines";
 
 const NUMBER = /^\d+\.\s+/;
 
 const BORDERED = /^\s*│.*│\s*$/;
-const FRAME_EDGE = /^\s*[╭┌╰└├]/;
+const FRAME_EDGE = /^\s*[╭┌╰└├].*[╮┐╯┘┤]\s*$/;
 
-/** The rows inside a box: a run of rows with a border at both ends that is two rows or more, or meets a frame edge.
- *  A lone bordered row is matched as drawn, since a `│` marker and a label ending in `│` look the same. */
+/** The terminal columns of a row's first and last non-space cells. */
+function edges(row: string): string {
+  let col = 0;
+  let first = -1;
+  let last = -1;
+  for (const ch of row) {
+    if (ch !== " ") {
+      if (first < 0) first = col;
+      last = col;
+    }
+    col += cellWidth(ch);
+  }
+  return `${first}:${last}`;
+}
+
+/** The rows inside a box: a run of rows bordered at both ends in the same two columns that is two rows or more, or
+ *  meets a frame edge spanning those columns. Any other bordered row is matched as drawn, since a `│` marker and a
+ *  label ending in `│` look like borders. */
 function boxedRows(rows: readonly string[]): ReadonlySet<number> {
   const boxed = new Set<number>();
+  const framedBy = (row: string | undefined, at: string) =>
+    row !== undefined && FRAME_EDGE.test(row) && edges(row) === at;
   for (let start = 0; start < rows.length;) {
-    let end = start;
-    while (end < rows.length && BORDERED.test(rows[end]!)) end++;
-    if (end === start) {
+    if (!BORDERED.test(rows[start]!)) {
       start++;
       continue;
     }
-    const framed = FRAME_EDGE.test(rows[start - 1] ?? "") || FRAME_EDGE.test(rows[end] ?? "");
-    if (end - start >= 2 || framed) for (let i = start; i < end; i++) boxed.add(i);
+    const at = edges(rows[start]!);
+    let end = start + 1;
+    while (end < rows.length && BORDERED.test(rows[end]!) && edges(rows[end]!) === at) end++;
+    if (end - start >= 2 || framedBy(rows[start - 1], at) || framedBy(rows[end], at))
+      for (let i = start; i < end; i++) boxed.add(i);
     start = end;
   }
   return boxed;

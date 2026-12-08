@@ -82,7 +82,8 @@ describe("highlightsFreeTextOption", () => {
     expect(highlightsFreeTextOption(rows, CLAUDE, wrapped)).toBe(match);
   });
 
-  // A box is a run of two or more rows bordered at both ends, or one meeting a frame edge; any other row is matched as drawn.
+  // A box is a run of rows bordered at both ends in the same columns, two or more or meeting a frame edge spanning
+  // them; any other row is matched as drawn.
   it.each([
     { case: "a border marker on an unboxed row", rows: ["  1. Yes", "│ 2. Type something"], match: true },
     {
@@ -114,7 +115,17 @@ describe("highlightsFreeTextOption", () => {
     },
     {
       case: "on a lone row inside a frame, with its borders removed",
-      rows: ["╭──────────────────────╮", "│ │ 2. Enter name│      │", "╰──────────────────────╯"],
+      rows: ["╭───────────────────────╮", "│ │ 2. Enter name│      │", "╰───────────────────────╯"],
+      match: true,
+    },
+    {
+      case: "on rows whose right edges differ, matched as drawn",
+      rows: ["│ 1. Yes│", "│ 2. Enter name│"],
+      match: true,
+    },
+    {
+      case: "on a lone row beside a frame edge of another width, matched as drawn",
+      rows: ["╭──────╮", "│ 2. Enter name│"],
       match: true,
     },
     {
