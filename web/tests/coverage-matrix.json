@@ -4160,8 +4160,17 @@
       "id": "acp.elicitation-card",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/AskUserQuestionCard.test.tsx", "src/lib/acpTypes.test.ts"],
-      "components": ["web/src/components/acp/AskUserQuestionCard.tsx", "web/src/lib/acpTypes.ts"]
+      "specs": [
+        "src/components/acp/AskUserQuestionCard.test.tsx",
+        "src/components/acp/UrlElicitationCard.test.tsx",
+        "tests/acp-url-elicitation.spec.ts",
+        "src/lib/acpTypes.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/AskUserQuestionCard.tsx",
+        "web/src/components/acp/UrlElicitationCard.tsx",
+        "web/src/lib/acpTypes.ts"
+      ]
     },
     {
       "id": "acp.elicitation",
