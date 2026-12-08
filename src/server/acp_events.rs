@@ -128,28 +128,46 @@ fn log_frame(frame: &crate::acp::protocol::AcpBroadcastFrame) {
     }
 }
 
+/// One pending approval or question, by the nonce that identifies it.
+#[derive(Clone, Copy)]
+enum PendingRequest<'a> {
+    Approval(&'a crate::acp::approvals::Nonce),
+    Elicitation(&'a crate::acp::approvals::Nonce),
+}
+
+impl PendingRequest<'_> {
+    fn is_pending(self, fold: &crate::acp::state::AcpState) -> bool {
+        match self {
+            Self::Approval(nonce) => fold.pending_approvals.iter().any(|a| a.nonce == *nonce),
+            Self::Elicitation(nonce) => fold.pending_elicitations.iter().any(|e| e.nonce == *nonce),
+        }
+    }
+}
+
 /// Whether a delayed approval or question push should still go out after the
-/// configured response window. Hydrates the live control fold before waiting,
-/// so retention pruning during the window cannot make a cold fold read an
-/// unanswered request as resolved, then checks the request's own nonce against
-/// the fold after the wait. Stops waiting when the daemon starts shutting down,
-/// so the drain is not held past its cleanup deadline.
+/// configured response window. Retention pins attention request and resolve
+/// rows, so the post-wait fold reads the request's own pending state even when
+/// the cache was cold. Stops waiting when the daemon starts shutting down, so
+/// the drain is not held past its cleanup deadline.
 async fn response_window_allows(
     state: &AppState,
     session_id: &str,
-    wait_secs: u64,
-    still_pending: impl FnOnce(&crate::acp::state::AcpState) -> bool,
+    wait: Duration,
+    request: PendingRequest<'_>,
 ) -> bool {
-    if wait_secs == 0 {
+    if wait.is_zero() {
         return true;
     }
+    // Warm the live fold so the post-wait check reads memory. Correctness does
+    // not depend on this: retention pins the request and resolve rows, so a cold
+    // fold after the wait would still see the request.
     let _ = state.session_service.fold_control_state(session_id).await;
     tokio::select! {
-        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+        _ = tokio::time::sleep(wait) => {}
         _ = state.runtime.work.shutdown.cancelled() => return false,
     }
     let fold = state.session_service.fold_control_state(session_id).await;
-    still_pending(&fold)
+    request.is_pending(&fold)
 }
 
 pub(super) async fn acp_event_listener(state: Arc<AppState>) {
@@ -260,19 +278,18 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             let destructive = approval.destructive;
             let nonce = approval.nonce.clone();
             let seq = frame.seq;
-            let wait = state.web_config.notify_wait_for_response_secs;
+            let wait = Duration::from_secs(state.web_config.notify_wait_for_response_secs);
             state
                 .runtime
                 .work
                 .spawn("server.acp_attention_push", async move {
-                    let pending_nonce = nonce.clone();
-                    let deliver =
-                        response_window_allows(&state_for_push, &session_id, wait, move |fold| {
-                            fold.pending_approvals
-                                .iter()
-                                .any(|a| a.nonce == pending_nonce)
-                        })
-                        .await;
+                    let deliver = response_window_allows(
+                        &state_for_push,
+                        &session_id,
+                        wait,
+                        PendingRequest::Approval(&nonce),
+                    )
+                    .await;
                     if !deliver {
                         return;
                     }
@@ -313,19 +330,18 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             let question = elicitation.message.clone();
             let nonce = elicitation.nonce.clone();
             let seq = frame.seq;
-            let wait = state.web_config.notify_wait_for_response_secs;
+            let wait = Duration::from_secs(state.web_config.notify_wait_for_response_secs);
             state
                 .runtime
                 .work
                 .spawn("server.acp_attention_push", async move {
-                    let pending_nonce = nonce.clone();
-                    let deliver =
-                        response_window_allows(&state_for_push, &session_id, wait, move |fold| {
-                            fold.pending_elicitations
-                                .iter()
-                                .any(|e| e.nonce == pending_nonce)
-                        })
-                        .await;
+                    let deliver = response_window_allows(
+                        &state_for_push,
+                        &session_id,
+                        wait,
+                        PendingRequest::Elicitation(&nonce),
+                    )
+                    .await;
                     if !deliver {
                         return;
                     }
@@ -4307,61 +4323,140 @@ mod tests {
         state.acp_control_cache.apply_if_cached(id, seq, event);
     }
 
-    /// The window must judge the request it was scheduled for, not the session:
-    /// A answered while B is still pending must not push A's stale alert.
-    #[tokio::test(start_paused = true)]
-    async fn response_window_guards_its_own_approval_request() {
+    /// Poll the cold cache until the helper's initial fold lands. The predicate,
+    /// not a fixed sleep, decides when the request is captured, and the deadline
+    /// bounds a failed capture.
+    async fn await_hydrated(state: &AppState, id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !state.acp_control_cache.is_hydrated(id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the response window never hydrated the fold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The window must judge the request it was scheduled for, and it must re-read
+    /// the fold after the wait: A answered during the wait is suppressed while B,
+    /// still pending, still delivers.
+    #[tokio::test]
+    async fn response_window_rechecks_an_approval_answered_during_the_wait() {
+        use crate::acp::approvals::Nonce;
+
         let state = test_support::build_test_app_state(vec![]);
         let id = "s-window-approval";
-        record_and_fold(&state, id, 1, &approval_requested("a"));
-        record_and_fold(&state, id, 2, &approval_requested("b"));
-        state.session_service.fold_control_state(id).await;
-        record_and_fold(&state, id, 3, &approval_resolved("a"));
+        state
+            .acp_event_store
+            .record(id, 1, &approval_requested("a"))
+            .expect("record");
+        state
+            .acp_event_store
+            .record(id, 2, &approval_requested("b"))
+            .expect("record");
+        assert!(!state.acp_control_cache.is_hydrated(id));
 
+        let a = Nonce("a".into());
         let state_for_task = state.clone();
-        let answered = tokio::spawn(async move {
-            response_window_allows(&state_for_task, id, 1, |fold| {
-                fold.pending_approvals.iter().any(|a| a.nonce.0 == "a")
-            })
+        let waiting = tokio::spawn(async move {
+            response_window_allows(
+                &state_for_task,
+                id,
+                Duration::from_secs(1),
+                PendingRequest::Approval(&a),
+            )
             .await
         });
-        assert!(!answered.await.expect("task"), "answered approval pushed");
+        await_hydrated(&state, id).await;
+        record_and_fold(&state, id, 3, &approval_resolved("a"));
+        assert!(
+            !waiting.await.expect("task"),
+            "an answer during the window must suppress the push"
+        );
 
-        let pending = response_window_allows(&state, id, 1, |fold| {
-            fold.pending_approvals.iter().any(|a| a.nonce.0 == "b")
-        })
+        let b = Nonce("b".into());
+        let pending = response_window_allows(
+            &state,
+            id,
+            Duration::from_millis(20),
+            PendingRequest::Approval(&b),
+        )
         .await;
         assert!(pending, "still-pending approval was suppressed");
 
-        record_and_fold(&state, id, 4, &approval_resolved("b"));
-        let immediate = response_window_allows(&state, id, 0, |_| false).await;
+        let answered = Nonce("answered".into());
+        let immediate = response_window_allows(
+            &state,
+            id,
+            Duration::ZERO,
+            PendingRequest::Approval(&answered),
+        )
+        .await;
         assert!(immediate, "0 must deliver without waiting or checking");
     }
 
-    /// Same contract for questions: only the answered request's push is dropped.
-    #[tokio::test(start_paused = true)]
-    async fn response_window_guards_its_own_question_request() {
+    /// Same contract for questions: only the answered request's push is dropped,
+    /// including an answer that lands inside the window.
+    #[tokio::test]
+    async fn response_window_rechecks_a_question_answered_during_the_wait() {
+        use crate::acp::approvals::Nonce;
+
         let state = test_support::build_test_app_state(vec![]);
         let id = "s-window-question";
-        record_and_fold(&state, id, 1, &elicitation_requested("e-a"));
-        record_and_fold(&state, id, 2, &elicitation_requested("e-b"));
-        state.session_service.fold_control_state(id).await;
-        record_and_fold(&state, id, 3, &elicitation_resolved("e-a"));
+        state
+            .acp_event_store
+            .record(id, 1, &elicitation_requested("e-a"))
+            .expect("record");
+        state
+            .acp_event_store
+            .record(id, 2, &elicitation_requested("e-b"))
+            .expect("record");
 
+        let e_a = Nonce("e-a".into());
         let state_for_task = state.clone();
-        let answered = tokio::spawn(async move {
-            response_window_allows(&state_for_task, id, 1, |fold| {
-                fold.pending_elicitations.iter().any(|e| e.nonce.0 == "e-a")
-            })
+        let waiting = tokio::spawn(async move {
+            response_window_allows(
+                &state_for_task,
+                id,
+                Duration::from_secs(1),
+                PendingRequest::Elicitation(&e_a),
+            )
             .await
         });
-        assert!(!answered.await.expect("task"), "answered question pushed");
+        await_hydrated(&state, id).await;
+        record_and_fold(&state, id, 3, &elicitation_resolved("e-a"));
+        assert!(
+            !waiting.await.expect("task"),
+            "an answer during the window must suppress the question push"
+        );
 
-        let pending = response_window_allows(&state, id, 1, |fold| {
-            fold.pending_elicitations.iter().any(|e| e.nonce.0 == "e-b")
-        })
+        let e_b = Nonce("e-b".into());
+        let pending = response_window_allows(
+            &state,
+            id,
+            Duration::from_millis(20),
+            PendingRequest::Elicitation(&e_b),
+        )
         .await;
         assert!(pending, "still-pending question was suppressed");
+    }
+
+    /// An approval nonce must not answer a question lookup, or vice versa: the
+    /// listener passes the kind its event names.
+    #[test]
+    fn pending_request_checks_only_its_own_fold_field() {
+        use crate::acp::approvals::Nonce;
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+
+        let mut fold = AcpState::new(AcpSessionId("s".into()), AgentName("agent".into()), None);
+        fold.apply_event(1, approval_requested("a")).unwrap();
+        fold.apply_event(2, elicitation_requested("e")).unwrap();
+        let a = Nonce("a".into());
+        let e = Nonce("e".into());
+        assert!(PendingRequest::Approval(&a).is_pending(&fold));
+        assert!(!PendingRequest::Elicitation(&a).is_pending(&fold));
+        assert!(PendingRequest::Elicitation(&e).is_pending(&fold));
+        assert!(!PendingRequest::Approval(&e).is_pending(&fold));
     }
 
     /// `RuntimeWork::drain` joins these tasks; a wait that ignores shutdown holds
@@ -4373,9 +4468,16 @@ mod tests {
         record_and_fold(&state, id, 1, &approval_requested("a"));
         state.session_service.fold_control_state(id).await;
 
+        let a = crate::acp::approvals::Nonce("a".into());
         let state_for_task = state.clone();
         let waiting = tokio::spawn(async move {
-            response_window_allows(&state_for_task, id, 600, |_| true).await
+            response_window_allows(
+                &state_for_task,
+                id,
+                Duration::from_secs(600),
+                PendingRequest::Approval(&a),
+            )
+            .await
         });
         state.runtime.work.shutdown.cancel();
         assert!(
@@ -4384,10 +4486,12 @@ mod tests {
         );
     }
 
-    /// Retention can prune the request row inside the window; the live fold keeps
-    /// it pending, so the push must still fire.
-    #[tokio::test(start_paused = true)]
+    /// Retention pins unanswered attention requests, so a cold fold after the
+    /// window still sees them even when the cap pruned the surrounding history.
+    #[tokio::test]
     async fn retention_pruning_during_the_window_does_not_read_as_answered() {
+        use crate::acp::approvals::Nonce;
+
         let store = std::sync::Arc::new(
             crate::acp::event_store::EventStore::temporary_for_test(2).expect("event store"),
         );
@@ -4400,25 +4504,73 @@ mod tests {
             |_| {},
             |supervisor| supervisor,
         );
-        let id = "s-window-prune";
-        record_and_fold(&state, id, 1, &approval_requested("a"));
-        // Hydrate while the request is still in the log, as the listener's status
-        // projection does on the same event.
-        state.session_service.fold_control_state(id).await;
-        record_and_fold(&state, id, 2, &crate::acp::state::test_support::chunk("x"));
-        record_and_fold(&state, id, 3, &crate::acp::state::test_support::chunk("y"));
-        assert!(
+
+        let approval_id = "s-window-prune-approval";
+        state
+            .acp_event_store
+            .record(approval_id, 1, &approval_requested("a"))
+            .expect("record");
+        state
+            .acp_event_store
+            .record(approval_id, 2, &crate::acp::state::test_support::chunk("x"))
+            .expect("record");
+        state
+            .acp_event_store
+            .record(approval_id, 3, &crate::acp::state::test_support::chunk("y"))
+            .expect("record");
+        assert!(!state.acp_control_cache.is_hydrated(approval_id));
+        assert_eq!(
             state
                 .acp_event_store
-                .unresolved_approval_nonces(id)
-                .is_empty(),
-            "precondition: retention pruned the unanswered request"
+                .unresolved_approval_nonces(approval_id),
+            [Nonce("a".into())],
+            "retention must pin the unanswered request"
+        );
+        let a = Nonce("a".into());
+        let approval_delivers = response_window_allows(
+            &state,
+            approval_id,
+            Duration::from_millis(20),
+            PendingRequest::Approval(&a),
+        )
+        .await;
+        assert!(
+            approval_delivers,
+            "pruning must not suppress an unanswered approval"
         );
 
-        let deliver = response_window_allows(&state, id, 1, |fold| {
-            fold.pending_approvals.iter().any(|a| a.nonce.0 == "a")
-        })
+        let question_id = "s-window-prune-question";
+        state
+            .acp_event_store
+            .record(question_id, 1, &elicitation_requested("e"))
+            .expect("record");
+        state
+            .acp_event_store
+            .record(question_id, 2, &crate::acp::state::test_support::chunk("x"))
+            .expect("record");
+        state
+            .acp_event_store
+            .record(question_id, 3, &crate::acp::state::test_support::chunk("y"))
+            .expect("record");
+        assert!(!state.acp_control_cache.is_hydrated(question_id));
+        assert_eq!(
+            state
+                .acp_event_store
+                .unresolved_elicitation_nonces(question_id),
+            [Nonce("e".into())],
+            "retention must pin the unanswered question"
+        );
+        let e = Nonce("e".into());
+        let question_delivers = response_window_allows(
+            &state,
+            question_id,
+            Duration::from_millis(20),
+            PendingRequest::Elicitation(&e),
+        )
         .await;
-        assert!(deliver, "pruning must not suppress an unanswered request");
+        assert!(
+            question_delivers,
+            "pruning must not suppress an unanswered question"
+        );
     }
 }
