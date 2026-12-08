@@ -2568,14 +2568,9 @@ function AppContent({
                     ? { id: MAIN_VIEW_IDS.agentPanel, role: "tabpanel", "aria-labelledby": MAIN_VIEW_IDS.agentTab }
                     : {})}
                 >
-                  {activeSession?.status === "Creating" ? (
-                    <CreatingSessionView
-                      sessionId={activeSession.id}
-                      idempotencyKey={activeSession.idempotency_key}
-                      onDelete={caps.readOnly ? undefined : handleDeleteSession}
-                    />
-                  ) : activeSession?.view === "structured" ? (
+                  {activeSession?.view === "structured" ? (
                     <StructuredSessionStack
+                      onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       active={!fileShown}
                       activeSessionId={activeSessionId!}
                       sessions={sessions.filter((session) => session.view === "structured")}
@@ -2627,6 +2622,7 @@ function AppContent({
                   ) : (
                     <TerminalSessionStack
                       readOnly={caps.readOnly}
+                      onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       activeSessionId={activeSessionId!}
                       sessions={sessions.filter((session) => session.view !== "structured")}
                       persistent={webSettings.persistentTerminals}

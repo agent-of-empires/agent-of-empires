@@ -1,5 +1,4 @@
 import { StructuredSessionStack } from "./StructuredSessionStack";
-import { CreatingSessionView } from "./CreatingSessionView";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
 import { shellLabel } from "../lib/pairedShells";
@@ -176,14 +175,9 @@ export function MobileMainPane({
       )}
       <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden">
         <div className={layerClass(view === "agent")} inert={view !== "agent"}>
-          {activeSession?.status === "Creating" ? (
-            <CreatingSessionView
-              sessionId={activeSession.id}
-              idempotencyKey={activeSession.idempotency_key}
-              onDelete={onDeleteSession}
-            />
-          ) : activeSession?.view === "structured" ? (
+          {activeSession?.view === "structured" ? (
             <StructuredSessionStack
+              onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
               sessions={sessions.filter((session) => session.view === "structured")}
@@ -228,6 +222,7 @@ export function MobileMainPane({
             <div className="home-indicator-clearance flex-1 flex flex-col min-h-0 overflow-hidden">
               <TerminalSessionStack
                 readOnly={readOnly}
+                onDeleteCreating={onDeleteSession}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
                 sessions={sessions.filter((session) => session.view !== "structured")}
