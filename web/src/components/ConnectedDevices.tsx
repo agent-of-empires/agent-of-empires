@@ -1,4 +1,7 @@
 import { useEffect, useState } from "react";
+import { CAPTION } from "../lib/surfaces";
+import { CONNECTED_DEVICES_ROW } from "./settings/settingsSearchRows";
+
 import { fetchDevices, revokeDevice, signOutAllDevices, type DeviceSession } from "../lib/api";
 
 /** Parse a raw user-agent string into a short "Browser + OS" label. */
@@ -46,7 +49,9 @@ function isInactive(iso: string): boolean {
 }
 
 const Heading = () => (
-  <h3 className="font-mono text-sm uppercase tracking-widest text-text-muted mb-4">Connected Devices</h3>
+  <h3 className={CAPTION} data-settings-anchor={CONNECTED_DEVICES_ROW.id}>
+    {CONNECTED_DEVICES_ROW.label}
+  </h3>
 );
 
 export function ConnectedDevices() {

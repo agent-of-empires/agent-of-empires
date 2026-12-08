@@ -1,6 +1,7 @@
 import { useContext } from "react";
+import { useReportFeatureOnce } from "../../hooks/useReportFeatureOnce";
 import { Play } from "lucide-react";
-import { dismissSuggestion } from "../../lib/api";
+import { dismissSuggestion, restoreSuggestion } from "../../lib/api";
 import { failureText, lockTitle, shortRef, STALE_REASON, startMenuFor } from "../../lib/suggestionPlan";
 import { SidebarCompactContext } from "../../lib/sidebarCompact";
 import { toastBus } from "../../lib/toastBus";
@@ -42,6 +43,10 @@ export function SidebarSuggestions({
   const [expanded, toggleExpanded] = usePersistedFlag("aoe-sidebar-suggested-expanded", false);
   const ctrl = useSuggestions(onPrepare, onOpenSession, (s) => !s.prefs.sidebar);
   const { snapshot, offline, notice } = ctrl;
+  useReportFeatureOnce(
+    "suggest_from_sidebar",
+    Boolean(snapshot?.prefs.sidebar && snapshot.items.some((item) => !item.dismissed && !item.started_session)),
+  );
 
   if (!snapshot?.prefs.sidebar) return null;
   // A started suggestion is a Session already listed under its Project.
@@ -130,11 +135,16 @@ function SuggestedRows({
   const { busy, failures, start } = ctrl;
 
   const dismiss = async (item: SuggestionItem) => {
-    if (!(await ctrl.act(suggestionKey(item), () => dismissSuggestion(item.provider_id, item.id, true)))) return;
+    if (
+      !(await ctrl.act(suggestionKey(item), () =>
+        dismissSuggestion(item.provider_id, item.id, "trigger", item.trigger),
+      ))
+    )
+      return;
     toastBus.handler?.infoAction?.(
       `Dismissed \u201c${item.title}\u201d`,
       "Undo",
-      () => void ctrl.act(suggestionKey(item), () => dismissSuggestion(item.provider_id, item.id, false)),
+      () => void ctrl.act(suggestionKey(item), () => restoreSuggestion(item.provider_id, item.id)),
     );
   };
 

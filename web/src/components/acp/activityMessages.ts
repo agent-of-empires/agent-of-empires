@@ -8,7 +8,7 @@ import type { ThreadMessageLike } from "@assistant-ui/react";
 import { hasTodoArrayArgsText, parseJsonObject } from "../../lib/acpArgs";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
-import { type AgentProfile, DEFAULT_AGENT_PROFILE, isSubagentToolName } from "../../lib/agentProfiles";
+import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile";
 
 /** Synthetic part for a subagent Task with its child tool calls. */
 export const SUBAGENT_TASK_NAME = "_aoe_subagent_task";
@@ -17,9 +17,8 @@ export const TOOL_GROUP_NAME = "_aoe_tool_group";
 /** Synthetic part for a folded run of todo snapshots. */
 export const TODO_GROUP_NAME = "_aoe_todo_group";
 
-/** Two in a row stay inline; three or more fold. */
+/** Fewer than three items (calls plus thoughts) in a row stay inline; three or more fold, given two calls. */
 const TOOL_GROUP_MIN_RUN = 3;
-const TOOL_GROUP_MAX_RUN = 10;
 
 /** React key for the fold point: the last `/clear` id, "none" before one, "all" when unfolded. */
 export function clearFoldGeneration(rows: readonly ActivityRow[], showClearedTurns: boolean): string {
@@ -121,11 +120,12 @@ export function activityToThreadMessages(
         ),
         ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
       ];
-      pushUser(
-        row,
-        parts.length > 0 ? parts : [{ type: "text", text: "" }],
-        withCustom("originPlugin", row.originPlugin),
-      );
+      pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
+        metadata:
+          row.originPlugin || row.originSession
+            ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession } }
+            : undefined,
+      });
       continue;
     }
     // Structured payloads ride on metadata so the user card renders without parsing text.
@@ -347,7 +347,7 @@ function collapseSubagents(parts: DraftPart[], routedChildren: ToolPart[], profi
       out.push(subagentPart(p, [], true));
     } else if (childrenByParent.has(p.toolCallId)) {
       out.push(subagentPart(p, childrenByParent.get(p.toolCallId)!));
-    } else if (isSubagentToolName(argString(p.argsText, "_aoe_raw_tool_name"), profile)) {
+    } else if (profile.subagent_tool_names.includes(argString(p.argsText, "_aoe_raw_tool_name") ?? "")) {
       out.push(subagentPart(p, []));
     } else {
       out.push(p);
@@ -356,47 +356,82 @@ function collapseSubagents(parts: DraftPart[], routedChildren: ToolPart[], profi
   return out;
 }
 
-/** Fold runs of 3+ consecutive tool calls between text into groups, splitting
- *  generic runs into chunks of at most TOOL_GROUP_MAX_RUN. Group ids anchor on
- *  each chunk's first child so a growing run keeps its cards and expand state.
- *  With `tail`, the trailing run stays flat until later content or the end of
- *  the turn closes it, so cards the reader has open do not fold away mid-run. */
+/** Thinking inside a group, placed before the child at index `before`; `before` equal to the child count means after the last one. */
+export interface GroupReasoning {
+  before: number;
+  text: string;
+}
+
+/** Fold every stretch of consecutive tool calls and thinking between text into
+ *  one group, however long. The generic group carries the thinking as
+ *  `reasoning`, so it renders where it happened, before, between or after the
+ *  calls. Group ids anchor on the first call so a growing stretch keeps its
+ *  cards and expand state. With `tail`, the trailing stretch stays flat until
+ *  later content or the end of the turn closes it, so cards the reader has
+ *  open do not fold away mid-turn. A todo update or sub-agent card stays inline
+ *  and splits the stretch; each side folds on its own. */
 function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean, tail: boolean): DraftPart[] {
   const out: DraftPart[] = [];
-  let run: ToolPart[] = [];
-  const group = (toolName: string, prefix: string, children: ToolPart[]) =>
+  let run: DraftPart[] = [];
+  const group = (toolName: string, prefix: string, children: ToolPart[], reasoning?: GroupReasoning[]) =>
     out.push({
       type: "tool-call",
       toolCallId: `${prefix}-${children[0]!.toolCallId}`,
       toolName,
-      argsText: JSON.stringify({ children: children.map(childPayload) }),
+      argsText: JSON.stringify({ children: children.map(childPayload), ...(reasoning?.length ? { reasoning } : {}) }),
     });
   const flushRun = (closed: boolean) => {
+    const tools = run.filter((p): p is ToolPart => p.type === "tool-call");
+    const isTodo = (p: ToolPart) => isTodoWriteArgsText(p.argsText, todosEnabled);
     if (!closed) {
       out.push(...run);
-      run = [];
-      return;
-    }
-    const isTodo = (p: ToolPart) => isTodoWriteArgsText(p.argsText, todosEnabled);
-    if (run.length >= TOOL_GROUP_MIN_RUN && run.every(isTodo)) {
-      group(TODO_GROUP_NAME, "todogroup", run);
-    } else if (
-      run.length >= TOOL_GROUP_MIN_RUN &&
-      // A todo update among real work, or a subagent card, stays inline.
-      !run.some((p) => isTodo(p) || p.toolName === SUBAGENT_TASK_NAME)
-    ) {
-      for (let i = 0; i < run.length; i += TOOL_GROUP_MAX_RUN) {
-        const chunk = run.slice(i, i + TOOL_GROUP_MAX_RUN);
-        if (chunk.length >= TOOL_GROUP_MIN_RUN) group(TOOL_GROUP_NAME, "group", chunk);
-        else out.push(...chunk);
+    } else if (tools.length >= TOOL_GROUP_MIN_RUN && tools.every(isTodo)) {
+      let todos: ToolPart[] = [];
+      const flushTodos = () => {
+        if (todos.length >= TOOL_GROUP_MIN_RUN) group(TODO_GROUP_NAME, "todogroup", todos);
+        else out.push(...todos);
+        todos = [];
+      };
+      for (const p of run) {
+        if (p.type === "tool-call") {
+          todos.push(p);
+        } else {
+          flushTodos();
+          out.push(p);
+        }
       }
+      flushTodos();
     } else {
-      out.push(...run);
+      let segment: DraftPart[] = [];
+      const foldSegment = () => {
+        const calls = segment.filter((p): p is ToolPart => p.type === "tool-call");
+        if (calls.length >= 2 && segment.length >= TOOL_GROUP_MIN_RUN) {
+          const reasoning: GroupReasoning[] = [];
+          let before = 0;
+          for (const p of segment) {
+            if (p.type === "tool-call") before++;
+            else if (p.type === "reasoning") reasoning.push({ before, text: p.text });
+          }
+          group(TOOL_GROUP_NAME, "group", calls, reasoning);
+        } else {
+          out.push(...segment);
+        }
+        segment = [];
+      };
+      for (const p of run) {
+        if (p.type === "tool-call" && (p.toolName === SUBAGENT_TASK_NAME || isTodo(p))) {
+          foldSegment();
+          out.push(p);
+        } else {
+          segment.push(p);
+        }
+      }
+      foldSegment();
     }
     run = [];
   };
   for (const part of parts) {
-    if (part.type === "tool-call") {
+    if (part.type === "tool-call" || part.type === "reasoning") {
       run.push(part);
     } else {
       flushRun(true);

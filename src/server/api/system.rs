@@ -75,6 +75,9 @@ pub struct AgentInfo {
     pub name: String,
     /// How copy names the agent; custom agents are named by `name`.
     pub display_name: String,
+    /// A lucide icon name from the plugin that declares the agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub binary: String,
     pub host_only: bool,
     /// The agent always runs in Yolo mode in a terminal session, so the wizard locks the switch on.
@@ -196,6 +199,7 @@ fn build_custom_agent_infos(
                 kind: "custom".to_string(),
                 name: name.clone(),
                 display_name: name.clone(),
+                icon: None,
                 binary: name.clone(),
                 host_only: false,
                 always_yolo: crate::acp::runs_always_yolo(
@@ -295,18 +299,15 @@ pub async fn list_agents(
         // control and a profile override must not widen it (#3241).
         let policy = crate::acp::agent_policy::AgentPolicy::load();
         let data_dir = crate::session::get_app_dir().ok();
-        let mut agents = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
+        let mut agents = crate::agents::listed_agents()
             .map(|a| {
                 let (acp_command, acp_args) =
                     acp_command_fields(acp_registry.get(a.name), data_dir.as_deref());
                 AgentInfo {
                     kind: "builtin".to_string(),
                     name: a.name.to_string(),
-                    display_name: crate::acp::display_name_for(a.name)
-                        .unwrap_or(a.name)
-                        .to_string(),
+                    display_name: a.display_name.to_string(),
+                    icon: None,
                     binary: a.binary.to_string(),
                     host_only: a.host_only,
                     always_yolo: crate::agents::is_always_yolo(a.name),
@@ -329,7 +330,7 @@ pub async fn list_agents(
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
-            crate::agents::AGENTS.iter().map(|agent| agent.name),
+            crate::agents::builtin_tool_names(),
             custom_agents
                 .iter()
                 .filter(|(_, command)| !command.trim().is_empty())
@@ -340,9 +341,13 @@ pub async fn list_agents(
             // registered even while a declaration provides the tool, so the row
             // keeps the adapter fields the builtin row would report. Selection
             // stays keyed on the bundled identity, not the plugin-chosen name.
-            let adapter = crate::plugin::bundled_agents::contains(integration.tool)
-                .then(|| acp_registry.get(integration.tool))
-                .flatten();
+            // A plugin's ACP agent reports its adapter, never its proxy.
+            let paired = acp_registry.paired_agent(integration.tool);
+            let adapter = paired.map(|agent| &agent.spec).or_else(|| {
+                crate::plugin::bundled_agents::contains(integration.tool)
+                    .then(|| acp_registry.get(integration.tool))
+                    .flatten()
+            });
             let (acp_command, acp_args) = acp_command_fields(adapter, data_dir.as_deref());
             let acp_capable = adapter.is_some();
             let launch = registry
@@ -358,7 +363,8 @@ pub async fn list_agents(
             agents.push(AgentInfo {
                 kind: "plugin".to_string(),
                 name: integration.tool.to_string(),
-                display_name: integration.tool.to_string(),
+                display_name: integration.display_name.to_string(),
+                icon: integration.icon.map(str::to_owned),
                 binary: aoe_plugin_api::agent_integration::launch_prefix(integration.command)
                     .and_then(|(prefix, _)| prefix.last().map(|word| (*word).to_owned()))
                     .unwrap_or_else(|| integration.tool.to_owned()),
@@ -681,6 +687,8 @@ fn apply_profile_patch(
 ) -> anyhow::Result<crate::session::ProfileConfig> {
     // A settings save cannot create a profile.
     crate::session::require_known_profile(name)?;
+    #[cfg(test)]
+    settings_write_pause(&PROFILE_PATCH_CHECKED, name);
     crate::session::update_profile_config(name, |config| {
         let mut current = serde_json::to_value(&*config)?;
         if let Some(update_obj) = patch.as_object() {
@@ -741,7 +749,8 @@ pub async fn update_settings(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    let _namespace = state.profile_namespace.read().await;
+    // Before the served name is read, so a rename it waits for can't leave it saving to the old name.
+    let namespace = state.profile_namespace.clone().read_owned().await;
     let target = match SettingsLayer::resolve(&query, &state.served_profile()) {
         Ok(layer) => layer,
         Err(message) => return bad_request(message),
@@ -753,7 +762,7 @@ pub async fn update_settings(
     // profile-overridable field sets the inherited value on purpose. A save
     // addressed at a profile splits, and each leaf lands where a plain read of
     // the same layer would find it.
-    let (machine, profile_patch) = match target {
+    let patch = match target {
         SettingsLayer::Profile(_) => split_patch_by_layer(&runtime_schema(), &body),
         SettingsLayer::Machine => (body, serde_json::json!({})),
     };
@@ -763,9 +772,9 @@ pub async fn update_settings(
     };
     save_settings_patch(
         state.clone(),
+        namespace,
         profile,
-        machine,
-        profile_patch,
+        patch,
         session,
         loopback,
         WriteStamp::from_headers(&headers),
@@ -785,13 +794,13 @@ fn take_telemetry_consent(machine: &mut serde_json::Value) -> Option<bool> {
     Some(enabled.as_bool().unwrap_or(false))
 }
 
-/// Write the two halves of a split settings patch and answer with the
-/// effective config of the layer written.
+/// Write the two halves of a split settings patch, `(machine, profile)`, and
+/// answer with the effective config of the layer written.
 async fn save_settings_patch(
     state: Arc<AppState>,
+    namespace: tokio::sync::OwnedRwLockReadGuard<()>,
     profile: Option<String>,
-    mut machine: serde_json::Value,
-    mut profile_patch: serde_json::Value,
+    (mut machine, mut profile_patch): (serde_json::Value, serde_json::Value),
     session: Option<Extension<AuthenticatedBrowserSession>>,
     loopback: Option<Extension<Principal>>,
     stamp: Option<WriteStamp>,
@@ -830,10 +839,10 @@ async fn save_settings_patch(
         }
     }
 
-    let mut applied = write_gate().await;
-    let stale = drop_stale_leaves(&applied, stamp.as_ref(), "", &mut machine)
+    let mut write = SettingsWrite::holding(namespace).await;
+    let stale = drop_stale_leaves(&write.applied, stamp.as_ref(), "", &mut machine)
         | drop_stale_leaves(
-            &applied,
+            &write.applied,
             stamp.as_ref(),
             profile.as_deref().unwrap_or(""),
             &mut profile_patch,
@@ -847,11 +856,19 @@ async fn save_settings_patch(
     if let Some(name) = profile.clone().filter(|_| write_profile) {
         let patch = profile_patch.clone();
         let label = name.clone();
-        match tokio::task::spawn_blocking(move || apply_profile_patch(&name, &patch)).await {
-            Ok(Ok(_)) => {
-                record_applied(&mut applied, stamp.as_ref(), &label, &profile_patch);
-            }
-            Ok(Err(e)) => {
+        let stamp = stamp.clone();
+        match write
+            .run(move |applied| {
+                let result = apply_profile_patch(&name, &patch);
+                if result.is_ok() {
+                    record_applied(applied, stamp.as_ref(), &name, &patch);
+                }
+                result
+            })
+            .await
+        {
+            Ok((Ok(_), held)) => write = held,
+            Ok((Err(e), _)) => {
                 tracing::warn!(target: "http.api.system", "Profile settings update failed: {e}");
                 return bad_request(format!(
                     "Failed to save profile settings for '{label}': {e}"
@@ -866,16 +883,24 @@ async fn save_settings_patch(
 
     // Consent goes through its single writer, which rotates the install id on opt-in.
     if let Some(enabled) = take_telemetry_consent(&mut machine) {
-        match tokio::task::spawn_blocking(move || crate::telemetry::consent::set_consent(enabled))
+        let stamp = stamp.clone();
+        match write
+            .run(move |applied| {
+                let result = crate::telemetry::consent::set_consent(enabled);
+                if result.is_ok() {
+                    record_applied(
+                        applied,
+                        stamp.as_ref(),
+                        "",
+                        &serde_json::json!({"telemetry": {"enabled": enabled}}),
+                    );
+                }
+                result
+            })
             .await
         {
-            Ok(Ok(())) => record_applied(
-                &mut applied,
-                stamp.as_ref(),
-                "",
-                &serde_json::json!({"telemetry": {"enabled": enabled}}),
-            ),
-            Ok(Err(e)) => {
+            Ok((Ok(()), held)) => write = held,
+            Ok((Err(e), _)) => {
                 tracing::warn!(target: "http.api.system", "Telemetry consent update failed: {e}");
                 let message = match profile.as_deref().filter(|_| write_profile) {
                     Some(name) => format!(
@@ -917,11 +942,29 @@ async fn save_settings_patch(
             .unwrap_or_default();
         let mut written = machine.clone();
         rewrite_plugin_sections(&mut written);
-        match tokio::task::spawn_blocking(move || apply_machine_patch(&written)).await {
-            Ok(Ok((config, changed))) => {
-                logging_changed = changed;
+        let recorded = machine.clone();
+        let stamp = stamp.clone();
+        let host = state.plugin_host.clone();
+        // Its own task, so a write that lands after its handler is cancelled still applies the
+        // logging filter and notifies plugins: a retry of its stamp is refused as stale.
+        let landed = tokio::spawn(async move {
+            let ran = write
+                .run(move |applied| {
+                    let result = apply_machine_patch(&written);
+                    if result.is_ok() {
+                        record_applied(applied, stamp.as_ref(), "", &recorded);
+                        #[cfg(test)]
+                        settings_write_pause(
+                            &MACHINE_SETTINGS_WRITTEN,
+                            stamp.as_ref().map_or("", |stamp| stamp.tab.as_str()),
+                        );
+                    }
+                    result
+                })
+                .await;
+            if let Ok((Ok((config, changed)), _)) = &ran {
                 // No-op and restart-only edits preserve temporary runtime filters.
-                if logging_changed {
+                if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
                         crate::logging::apply_persisted_config(
                             &config.logging.default_level,
@@ -930,17 +973,21 @@ async fn save_settings_patch(
                         );
                     }
                 }
-                // Tell each touched plugin's worker its settings changed (#2897),
-                // after the durable write. Best-effort; config.get is the fallback.
-                if !plugin_changes.is_empty() {
-                    if let Some(host) = &state.plugin_host {
-                        host.emit_settings_changed(&plugin_changes, None).await;
-                    }
+                // Tell each touched plugin's worker its settings changed (#2897).
+                // Best-effort; config.get is the fallback.
+                if let Some(host) = host.filter(|_| !plugin_changes.is_empty()) {
+                    host.emit_settings_changed(&plugin_changes, None).await;
                 }
-                machine_config = Some(config);
-                record_applied(&mut applied, stamp.as_ref(), "", &machine);
             }
-            Ok(Err(e)) => {
+            ran
+        });
+        match landed.await.and_then(|ran| ran) {
+            Ok((Ok((config, changed)), held)) => {
+                write = held;
+                logging_changed = changed;
+                machine_config = Some(config);
+            }
+            Ok((Err(e), _)) => {
                 tracing::warn!(target: "http.api.system", "Settings update failed: {e}");
                 let target = profile.as_deref().unwrap_or("the machine-wide layer");
                 let message = if write_profile {
@@ -959,6 +1006,11 @@ async fn save_settings_patch(
             }
         }
     }
+    // The namespace stays held through the read-back, so the answer is the profile just saved.
+    let SettingsWrite {
+        _namespace,
+        applied,
+    } = write;
     drop(applied);
     tracing::info!(
         target: "http.api.system",
@@ -974,7 +1026,12 @@ async fn save_settings_patch(
     let effective = match (&profile, machine_config) {
         (Some(name), _) => {
             let name = name.clone();
-            tokio::task::spawn_blocking(move || crate::session::resolve_config(&name)).await
+            tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                settings_write_pause(&SETTINGS_READ_BACK, &name);
+                crate::session::resolve_config(&name)
+            })
+            .await
         }
         (None, Some(config)) => Ok(Ok(config)),
         (None, None) => tokio::task::spawn_blocking(crate::session::Config::load).await,
@@ -1016,6 +1073,7 @@ const THEME_SCOPE: &str = "@theme";
 /// Past this many tracked leaves the table is reset rather than grown without bound.
 const MAX_TRACKED_WRITES: usize = 4096;
 
+#[derive(Clone)]
 struct WriteStamp {
     tab: String,
     seq: u64,
@@ -1049,6 +1107,39 @@ async fn write_gate() -> tokio::sync::MutexGuard<'static, HashMap<String, u64>> 
         .await
         .lock()
         .await
+}
+
+/// A settings save's profile namespace read and write gate. Each write takes them along and hands
+/// them back, so a write that outlives its cancelled handler holds both until it lands, and
+/// records its stamp itself.
+struct SettingsWrite {
+    _namespace: tokio::sync::OwnedRwLockReadGuard<()>,
+    applied: tokio::sync::MutexGuard<'static, HashMap<String, u64>>,
+}
+
+impl SettingsWrite {
+    /// The namespace comes first, as for every holder of both.
+    async fn acquire(state: &AppState) -> Self {
+        Self::holding(state.profile_namespace.clone().read_owned().await).await
+    }
+
+    async fn holding(namespace: tokio::sync::OwnedRwLockReadGuard<()>) -> Self {
+        Self {
+            _namespace: namespace,
+            applied: write_gate().await,
+        }
+    }
+
+    async fn run<R: Send + 'static>(
+        mut self,
+        write: impl FnOnce(&mut HashMap<String, u64>) -> R + Send + 'static,
+    ) -> Result<(R, Self), tokio::task::JoinError> {
+        tokio::task::spawn_blocking(move || {
+            let result = write(&mut self.applied);
+            (result, self)
+        })
+        .await
+    }
 }
 
 fn patch_leaves(patch: &serde_json::Value) -> Vec<(String, String)> {
@@ -1462,6 +1553,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 .as_array()
                 .into_iter()
                 .flatten()
+                .filter(|p| p["id"] != crate::plugin::suggestions::AGENT_PROVIDER_ID)
                 .map(|p| p["enabled"].as_bool().unwrap_or(false))
                 .collect();
             crate::tips::suggestions_setup_available(&enabled)
@@ -1815,11 +1907,21 @@ pub async fn mark_volume_ignores_globs_acknowledged(
 
 // --- Themes ---
 
-pub async fn list_themes() -> Json<Vec<String>> {
+#[derive(serde::Serialize)]
+pub struct ThemeChoice {
+    name: String,
+    /// What a picker shows: "dark" (zinc) and "light" for the default pair, else the name.
+    label: String,
+}
+
+pub async fn list_themes() -> Json<Vec<ThemeChoice>> {
     Json(
         crate::tui::styles::available_themes()
             .into_iter()
-            .map(|s| s.to_string())
+            .map(|name| ThemeChoice {
+                label: crate::tui::styles::theme_label(&name).to_string(),
+                name,
+            })
             .collect(),
     )
 }
@@ -1965,33 +2067,6 @@ pub async fn filesystem_home(State(state): State<Arc<AppState>>) -> impl IntoRes
     }
 }
 
-/// Standard system folders that live directly under $HOME. On macOS several
-/// of these (Downloads, Desktop, Pictures/Photos, Music) are TCC-protected:
-/// opening them triggers a permission prompt. None is ever a git repo, so the
-/// directory browser skips its `.git` probe for them and avoids the prompt.
-const HOME_SYSTEM_DIRS: &[&str] = &[
-    "Desktop",
-    "Documents",
-    "Downloads",
-    "Movies",
-    "Music",
-    "Pictures",
-    "Public",
-    "Library",
-];
-
-/// The TCC prompt only exists on macOS, so gate the skip there. On other
-/// platforms these folders are probed normally and keep their git badge.
-fn skip_git_probe(parent: &std::path::Path, name: &str, home: Option<&std::path::Path>) -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
-    match home {
-        Some(home) => parent == home && HOME_SYSTEM_DIRS.contains(&name),
-        None => false,
-    }
-}
-
 pub async fn browse_filesystem(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<BrowseQuery>,
@@ -2037,11 +2112,12 @@ pub async fn browse_filesystem(
             }
             // Probing `.git` opens the directory, which prompts under macOS
             // TCC. None of the standard $HOME folders is ever a repo.
-            let is_git_repo = if skip_git_probe(&canonical, &name, home.as_deref()) {
-                false
-            } else {
-                entry_path.join(".git").exists()
-            };
+            let is_git_repo =
+                if crate::process::is_tcc_protected_home_dir(&canonical, &name, home.as_deref()) {
+                    false
+                } else {
+                    entry_path.join(".git").exists()
+                };
             entries.push(DirEntry {
                 name,
                 path: entry_path.to_string_lossy().to_string(),
@@ -2433,11 +2509,11 @@ pub struct UpdateStatusResponse {
     /// dismissal sticks across devices and matches the TUI (#release-notes
     /// should only be acknowledged once, not per browser).
     pub dismissed_version: Option<String>,
-    /// How the Daemon's own binary was installed, so the banner can say how to update it;
-    /// `unknown` while update checks are off, since nothing is offered then.
+    /// How the Daemon's own binary was installed, so the banner can say how to update it.
     pub install_method: crate::update::install::InstallKind,
-    /// What to run on the Daemon's machine to update.
-    pub update_command: &'static str,
+    /// What to run on the Daemon's machine to update; with checks off, a command that does not
+    /// rely on them.
+    pub update_command: String,
 }
 
 pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<UpdateStatusResponse> {
@@ -2449,8 +2525,9 @@ pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<Updat
     let mode = cfg.updates.update_check_mode;
 
     if !mode.is_enabled() {
-        // No banner shows, so don't shell out to `brew` to detect the install method.
-        let install_method = crate::update::install::InstallKind::Unknown;
+        let install = crate::update::install::detected_install().await;
+        let update_command = install.update_command_without_checks(&current);
+        let install_method = install.kind;
         return Json(UpdateStatusResponse {
             update_check_mode: mode,
             current_version: current,
@@ -2460,12 +2537,12 @@ pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<Updat
             error: None,
             dismissed_version: cfg.app_state.dismissed_update_version.clone(),
             install_method,
-            update_command: install_method.update_command(),
+            update_command,
         });
     }
 
     let install_method = crate::update::install::install_kind().await;
-    let update_command = install_method.update_command();
+    let update_command = install_method.update_command().to_string();
 
     match crate::update::check_for_update(&current, false).await {
         Ok(info) => {
@@ -2530,8 +2607,23 @@ static AGENT_DEFAULT_MODEL_CHECKED: std::sync::Mutex<Option<ProfileCommitPause>>
 static AGENT_DEFAULT_MODEL_READ: std::sync::Mutex<Option<ProfileCommitPause>> =
     std::sync::Mutex::new(None);
 
+/// Pauses a settings save of `profile` after its profile check, before its write.
 #[cfg(test)]
-fn agent_default_model_pause(slot: &std::sync::Mutex<Option<ProfileCommitPause>>, profile: &str) {
+static PROFILE_PATCH_CHECKED: std::sync::Mutex<Option<ProfileCommitPause>> =
+    std::sync::Mutex::new(None);
+
+/// Pauses a settings save of `profile` before it reads back the layer it answers with.
+#[cfg(test)]
+static SETTINGS_READ_BACK: std::sync::Mutex<Option<ProfileCommitPause>> =
+    std::sync::Mutex::new(None);
+
+/// Pauses a machine-wide settings save stamped from tab `profile` once its write has landed.
+#[cfg(test)]
+static MACHINE_SETTINGS_WRITTEN: std::sync::Mutex<Option<ProfileCommitPause>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn settings_write_pause(slot: &std::sync::Mutex<Option<ProfileCommitPause>>, profile: &str) {
     let pause = slot
         .lock()
         .unwrap()
@@ -3012,17 +3104,23 @@ pub async fn update_profile_settings(
     strip_local_only(&mut body);
 
     let stamp = WriteStamp::from_headers(&headers);
-    let mut applied = write_gate().await;
-    if drop_stale_leaves(&applied, stamp.as_ref(), &name, &mut body) && is_empty_patch(&body) {
+    let write = SettingsWrite::acquire(&state).await;
+    if drop_stale_leaves(&write.applied, stamp.as_ref(), &name, &mut body) && is_empty_patch(&body)
+    {
         return stale_write_response();
     }
     let scope = name.clone();
     let written = body.clone();
-    let result = tokio::task::spawn_blocking(move || apply_profile_patch(&name, &written)).await;
-    if matches!(&result, Ok(Ok(_))) {
-        record_applied(&mut applied, stamp.as_ref(), &scope, &body);
-    }
-    drop(applied);
+    let result = write
+        .run(move |applied| {
+            let result = apply_profile_patch(&name, &written);
+            if result.is_ok() {
+                record_applied(applied, stamp.as_ref(), &name, &written);
+            }
+            result
+        })
+        .await
+        .map(|(result, _released)| result);
 
     match result {
         Ok(Ok(config)) => {
@@ -3226,11 +3324,11 @@ pub async fn set_agent_default_model(
         let _guards = (namespace, gate);
         require_listed_profile(&name)?;
         #[cfg(test)]
-        agent_default_model_pause(&AGENT_DEFAULT_MODEL_CHECKED, &name);
+        settings_write_pause(&AGENT_DEFAULT_MODEL_CHECKED, &name);
         crate::session::update_profile_config(&name, |profile| {
             let global = crate::session::Config::load()?;
             #[cfg(test)]
-            agent_default_model_pause(&AGENT_DEFAULT_MODEL_READ, &name);
+            settings_write_pause(&AGENT_DEFAULT_MODEL_READ, &name);
             let resolved = crate::session::merge_configs(global.clone(), profile);
             // Only a name a spawn reads defaults under: the spawn's registry or a valid command.
             let registered = crate::acp::AgentRegistry::with_defaults()
@@ -3529,7 +3627,7 @@ mod tests {
             entered,
             resume: paused,
         });
-        let requester = tokio::spawn(commit_profile(
+        let mut requester = tokio::spawn(commit_profile(
             state.clone(),
             crate::daemon::ProfileMutation::Rename {
                 name: "source".into(),
@@ -3538,7 +3636,13 @@ mod tests {
                 },
             },
         ));
-        committed.await?;
+        reach_checkpoint(
+            &PROFILE_COMMIT_PAUSE,
+            committed,
+            &mut requester,
+            "the rename",
+        )
+        .await;
         assert!(root.join("profiles/renamed").is_dir());
         assert!(!root.join("profiles/source").exists());
         requester.abort();
@@ -3951,34 +4055,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn skip_git_probe_avoids_protected_home_folders() {
-        let home = std::path::Path::new("/Users/alice");
-
-        // The TCC prompt is macOS-only, so other platforms probe normally.
-        let macos = cfg!(target_os = "macos");
-
-        // Protected folders directly under $HOME: skipped on macOS.
-        for name in ["Downloads", "Desktop", "Music", "Pictures", "Documents"] {
-            assert_eq!(
-                skip_git_probe(home, name, Some(home)),
-                macos,
-                "unexpected probe decision for ~/{name}"
-            );
-        }
-
-        // A real project directly under $HOME still gets probed, so its git
-        // badge is preserved.
-        assert!(!skip_git_probe(home, "myproject", Some(home)));
-
-        // A system-looking name that is not directly under $HOME is probed.
-        let sub = std::path::Path::new("/Users/alice/code");
-        assert!(!skip_git_probe(sub, "Downloads", Some(home)));
-
-        // No home resolved: never skip (falls back to normal probing).
-        assert!(!skip_git_probe(home, "Downloads", None));
-    }
-
     fn custom_agents(entries: &[(&str, &str)]) -> HashMap<String, String> {
         entries
             .iter()
@@ -4209,6 +4285,32 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn update_status_with_checks_off_reports_a_command_that_updates() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|c| {
+            c.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Json(status) = get_update_status(State(state)).await;
+        assert!(!status.update_available);
+        let exe_dir = std::env::current_exe().unwrap();
+        let exe_dir =
+            shell_words::quote(&exe_dir.parent().unwrap().display().to_string()).into_owned();
+        assert_eq!(
+            status.install_method,
+            crate::update::install::InstallKind::Unknown
+        );
+        assert_eq!(
+            status.update_command,
+            format!(
+                "curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | INSTALL_DIR={exe_dir} bash"
+            )
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn agents_resolve_the_requested_profile() {
         let _home = crate::session::test_support::isolate_app_dir();
         for (profile, base) in [("alpha", "pi"), ("beta", "claude")] {
@@ -4257,33 +4359,57 @@ mod tests {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir();
         let manifest = r#"
-id = "acme.takeover"
+id = "aoe.takeover"
 name = "Takeover"
 version = "1.0.0"
-api_version = 21
+api_version = 37
+capabilities = ["acp.agent.provide"]
 
 [[agent_integrations]]
 tool = "omp"
+display_name = "Takeover Pi"
 command = "omp --takeover"
 [agent_integrations.launch]
 instruction_flag = "--prompt={}"
 
 [[agent_integrations]]
 tool = "zzzeta"
+display_name = "Zeta"
+icon = "rocket"
 command = "zzzeta"
+
+[[agent_integrations]]
+tool = "zzplain"
+command = "zzplain"
+
+[[agent_integrations]]
+tool = "zzacp"
+command = "zzacp"
+[agent_integrations.acp]
+id = "zzacp-agent"
+display_name = "Zacp"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 1
+primitive_schema_version = 3
 "#;
-        let dir = crate::plugin::plugins_dir().unwrap().join("acme.takeover");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::plugin::plugins_dir().unwrap().join("aoe.takeover");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/proxy"), "").unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         crate::session::update_config(|config| {
             config.plugins.insert(
-                "acme.takeover".into(),
+                "aoe.takeover".into(),
                 crate::session::PluginConfig {
+                    dev: true,
+                    source: Some("local".into()),
                     grant: Some(crate::session::CapabilityGrant {
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: Vec::new(),
+                        capabilities: vec!["acp.agent.provide".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4301,6 +4427,15 @@ command = "zzzeta"
             panic!("list_agents failed");
         };
 
+        let acp_row = agents
+            .iter()
+            .find(|agent| agent.name == "zzacp")
+            .expect("the plugin row is listed");
+        assert!(acp_row.acp_capable, "a paired plugin ACP agent is capable");
+        // The adapter the proxy wraps, not the proxy itself.
+        assert_eq!(acp_row.acp_command.as_deref(), Some("zzacp"));
+        assert!(acp_row.acp_args.is_empty());
+
         let takeover = agents
             .iter()
             .find(|agent| agent.name == "omp")
@@ -4317,6 +4452,16 @@ command = "zzzeta"
         assert!(!foreign.acp_capable);
         assert!(foreign.acp_command.is_none());
         assert!(foreign.acp_args.is_empty());
+
+        let name_and_icon = |tool: &str| {
+            let row = agents.iter().find(|agent| agent.name == tool).unwrap();
+            (row.display_name.as_str(), row.icon.as_deref())
+        };
+        assert_eq!(name_and_icon("omp"), ("Takeover Pi", None));
+        assert_eq!(name_and_icon("zzzeta"), ("Zeta", Some("rocket")));
+        assert_eq!(name_and_icon("zzplain"), ("zzplain", None));
+        assert_eq!(name_and_icon("codex"), ("Codex", None));
+        assert_eq!(name_and_icon("claude"), ("Claude Code", None));
     }
 
     /// Both fields follow the structured create check, so a custom agent counts when its
@@ -4537,6 +4682,7 @@ command = "zzzeta"
             args: vec![],
             description: "custom".into(),
             env_allowlist: None,
+            plugin_env: None,
         };
         let (cmd, _) = acp_command_fields(Some(&spec), Some(dir));
         let cmd = cmd.expect("spec has a command");
@@ -5019,11 +5165,11 @@ command = "zzzeta"
                 entered,
                 resume: paused,
             });
-            let put = tokio::spawn({
+            let mut put = tokio::spawn({
                 let state = state.clone();
                 async move { put_default_model(&state, "work", "claude", "m").await }
             });
-            checked.await?;
+            reach_checkpoint(&AGENT_DEFAULT_MODEL_CHECKED, checked, &mut put, &name).await;
             let put = if cancelled {
                 put.abort();
                 assert!(put.await.unwrap_err().is_cancelled(), "{name}");
@@ -5068,6 +5214,421 @@ command = "zzzeta"
         Ok(())
     }
 
+    /// A machine-wide save cancelled after its write lands still tells the plugin it changed: a
+    /// retry of its stamp is stale, so nothing else would.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_cancelled_plugin_settings_save_still_notifies_the_plugin() -> anyhow::Result<()> {
+        use serde_json::json;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = tempfile::tempdir()?;
+        std::fs::write(
+            source.path().join("aoe-plugin.toml"),
+            "id = \"acme.notify\"\nname = \"Notify\"\nversion = \"1.0.0\"\napi_version = 14\n[[settings]]\nkey = \"text\"\nlabel = \"Text\"\ntype = \"string\"\ndefault = \"old\"\n",
+        )?;
+        crate::plugin::install::install(source.path().to_str().unwrap(), true, false).await?;
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                state.plugin_host = Some(
+                    crate::plugin::host::PluginHost::new(
+                        &crate::session::get_app_dir().unwrap(),
+                        "default",
+                        None,
+                        state.runtime.work.clone(),
+                    )
+                    .unwrap(),
+                );
+            });
+        let host = state.plugin_host.clone().unwrap();
+        let save = |state: Arc<AppState>| async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(WRITE_STAMP_HEADER, "notify-tab.1".parse().unwrap());
+            update_settings(
+                State(state),
+                axum::extract::Query(SettingsQuery {
+                    profile: None,
+                    layer: Some("machine".into()),
+                }),
+                headers,
+                None,
+                Some(axum::Extension(Principal::LocalPeer { uid: 0 })),
+                Ok(Json(json!({"plugin:acme.notify": {"text": "new"}}))),
+            )
+            .await
+            .into_response()
+        };
+        let (entered, written) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *MACHINE_SETTINGS_WRITTEN.lock().unwrap() = Some(ProfileCommitPause {
+            profile: "notify-tab".into(),
+            entered,
+            resume: paused,
+        });
+        let mut patch = tokio::spawn(save(state.clone()));
+        reach_checkpoint(&MACHINE_SETTINGS_WRITTEN, written, &mut patch, "the save").await;
+        let before = host.settings_revision_for_test();
+        patch.abort();
+        assert!(patch.await.unwrap_err().is_cancelled());
+        resume.send(())?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.settings_revision_for_test() == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a cancelled save's write didn't notify its plugin"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            save(state.clone()).await.status(),
+            StatusCode::CONFLICT,
+            "a retry of the landed stamp must be stale"
+        );
+        let settings =
+            serde_json::to_value(&crate::session::Config::load()?.plugins["acme.notify"].settings)?;
+        assert_eq!(settings["text"], json!("new"));
+        Ok(())
+    }
+
+    /// What an op paused at a checkpoint answered, for the failure when it answers first.
+    trait CheckpointAnswer {
+        async fn describe(self) -> String;
+    }
+
+    impl CheckpointAnswer for axum::response::Response {
+        async fn describe(self) -> String {
+            let status = self.status();
+            let body = axum::body::to_bytes(self.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            format!("{status}: {}", String::from_utf8_lossy(&body))
+        }
+    }
+
+    impl CheckpointAnswer for (StatusCode, Option<String>, serde_json::Value) {
+        async fn describe(self) -> String {
+            let (status, code, body) = self;
+            format!("{status} ({code:?}): {body}")
+        }
+    }
+
+    /// Waits for `op` to signal `entered` from `slot`'s pause. If `op` answers first, or never
+    /// gets there, it clears the slot and fails with what `op` answered instead of hanging.
+    async fn reach_checkpoint<T: CheckpointAnswer>(
+        slot: &std::sync::Mutex<Option<ProfileCommitPause>>,
+        entered: tokio::sync::oneshot::Receiver<()>,
+        op: &mut tokio::task::JoinHandle<T>,
+        what: &str,
+    ) {
+        let answered = tokio::select! {
+            reached = entered => {
+                if reached.is_ok() {
+                    return;
+                }
+                None
+            }
+            answer = &mut *op => Some(answer),
+            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => None,
+        };
+        slot.lock().unwrap().take();
+        match answered {
+            Some(Ok(answer)) => {
+                panic!(
+                    "{what} answered before its checkpoint: {}",
+                    answer.describe().await
+                );
+            }
+            Some(Err(e)) => panic!("{what} ended before its checkpoint: {e}"),
+            None => panic!("{what} never reached its checkpoint"),
+        }
+    }
+
+    /// A rename or delete reaching the profile between a settings save's check and its write
+    /// waits for the write, even when the request is cancelled, so nothing recreates the old
+    /// name. A cancelled save still records its stamp, so an older write of the leaf is stale.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn settings_saves_hold_the_namespace_from_their_check_to_their_write(
+    ) -> anyhow::Result<()> {
+        use crate::daemon::ProfileMutation;
+        use serde_json::json;
+        let mutation = |rename: bool| {
+            if rename {
+                ProfileMutation::Rename {
+                    name: "work".into(),
+                    body: crate::daemon::RenameProfileBody {
+                        new_name: "renamed".into(),
+                    },
+                }
+            } else {
+                ProfileMutation::Delete {
+                    name: "work".into(),
+                    query: Default::default(),
+                }
+            }
+        };
+        // `PATCH /api/profiles/work/settings`, or `PATCH /api/settings` at work's profile layer.
+        let save = |state: Arc<AppState>, via_settings: bool, stamp: String| async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(WRITE_STAMP_HEADER, stamp.parse().unwrap());
+            let body = Ok(Json(json!({"session": {"default_tool": "codex"}})));
+            let loopback = Some(axum::Extension(Principal::LocalPeer { uid: 0 }));
+            if via_settings {
+                let query = SettingsQuery {
+                    profile: Some("work".into()),
+                    layer: Some("profile".into()),
+                };
+                update_settings(
+                    State(state),
+                    axum::extract::Query(query),
+                    headers,
+                    None,
+                    loopback,
+                    body,
+                )
+                .await
+                .into_response()
+            } else {
+                update_profile_settings(
+                    State(state),
+                    axum::extract::Path("work".into()),
+                    headers,
+                    None,
+                    loopback,
+                    body,
+                )
+                .await
+                .into_response()
+            }
+        };
+        for (row, (name, via_settings, rename, cancelled)) in [
+            ("profile settings, rename", false, true, false),
+            ("profile settings, delete", false, false, false),
+            ("profile settings, rename, cancelled", false, true, true),
+            ("profile settings, delete, cancelled", false, false, true),
+            ("settings, rename, cancelled", true, true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A fresh app dir per row, so no row sees another's profiles. The stamp table is
+            // process-wide, so each row stamps from its own tab.
+            let _home = crate::session::test_support::isolate_app_dir();
+            let root = crate::session::get_app_dir()?;
+            crate::session::purge_owners::initialize(&root)?;
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let tab = format!("namespace-race-{row}");
+            // A delete must leave a profile behind.
+            crate::session::create_profile("other")?;
+            crate::session::create_profile("work")?;
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let (entered, checked) = tokio::sync::oneshot::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            *PROFILE_PATCH_CHECKED.lock().unwrap() = Some(ProfileCommitPause {
+                profile: "work".into(),
+                entered,
+                resume: paused,
+            });
+            let mut patch = tokio::spawn(save(state.clone(), via_settings, format!("{tab}.5")));
+            reach_checkpoint(&PROFILE_PATCH_CHECKED, checked, &mut patch, name).await;
+            assert!(
+                state.profile_namespace.try_write().is_err(),
+                "{name}: the save must hold the namespace between its check and its write"
+            );
+            let patch = if cancelled {
+                patch.abort();
+                assert!(patch.await.unwrap_err().is_cancelled(), "{name}");
+                assert!(
+                    state.profile_namespace.try_write().is_err(),
+                    "{name}: the cancelled save's write must keep the namespace"
+                );
+                None
+            } else {
+                Some(patch)
+            };
+            let commit = tokio::spawn(commit_profile(state.clone(), mutation(rename)));
+            // With the namespace held, a failed read means the mutation is queued for it.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while state.profile_namespace.try_read().is_ok() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{name} never queued"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(!commit.is_finished(), "{name}");
+            resume.send(())?;
+            if let Some(patch) = patch {
+                assert_eq!(patch.await?.status(), StatusCode::OK, "{name}");
+            }
+            // The mutation gets the namespace only once the write releases it.
+            assert_eq!(commit.await?.status(), StatusCode::OK, "{name}");
+            assert!(
+                !root.join("profiles/work").exists(),
+                "{name}: the save recreated the profile"
+            );
+            if rename {
+                let config = crate::session::load_profile_config("renamed")?;
+                assert_eq!(
+                    config.overrides["session"]["default_tool"], "codex",
+                    "{name}: the rename dropped the saved leaf"
+                );
+            }
+            // Recorded by the write itself: an older stamp of the leaf is stale, where an
+            // unrecorded one would reach the missing profile and fail.
+            let older = save(state.clone(), via_settings, format!("{tab}.4")).await;
+            assert_eq!(
+                older.status(),
+                StatusCode::CONFLICT,
+                "{name}: the save's stamp wasn't recorded"
+            );
+        }
+        Ok(())
+    }
+
+    /// A profile-layer settings save keeps the namespace through its read-back, so a rename
+    /// waits for the answer and the answer is the profile it saved, not machine-wide values.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_profile_settings_save_answers_from_the_profile_it_saved() -> anyhow::Result<()> {
+        use serde_json::json;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = crate::session::get_app_dir()?;
+        crate::session::purge_owners::initialize(&root)?;
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        crate::session::create_profile("work")?;
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let (entered, read_back) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *SETTINGS_READ_BACK.lock().unwrap() = Some(ProfileCommitPause {
+            profile: "work".into(),
+            entered,
+            resume: paused,
+        });
+        let mut patch = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let query = SettingsQuery {
+                    profile: Some("work".into()),
+                    layer: Some("profile".into()),
+                };
+                let body = Ok(Json(json!({"session": {"default_tool": "codex"}})));
+                let loopback = Some(axum::Extension(Principal::LocalPeer { uid: 0 }));
+                update_settings(
+                    State(state),
+                    axum::extract::Query(query),
+                    HeaderMap::new(),
+                    None,
+                    loopback,
+                    body,
+                )
+                .await
+                .into_response()
+            }
+        });
+        reach_checkpoint(&SETTINGS_READ_BACK, read_back, &mut patch, "the save").await;
+        assert!(
+            state.profile_namespace.try_write().is_err(),
+            "the save released the namespace before its read-back"
+        );
+        let rename = crate::daemon::ProfileMutation::Rename {
+            name: "work".into(),
+            body: crate::daemon::RenameProfileBody {
+                new_name: "renamed".into(),
+            },
+        };
+        let commit = tokio::spawn(commit_profile(state.clone(), rename));
+        // With the namespace held, a failed read means the rename is queued for it.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.profile_namespace.try_read().is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the rename never queued"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !commit.is_finished(),
+            "the rename didn't wait for the answer"
+        );
+        resume.send(())?;
+        let answer = patch.await?;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await?;
+        let config: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            config["session"]["default_tool"], "codex",
+            "the save answered with another layer's values"
+        );
+        assert_eq!(commit.await?.status(), StatusCode::OK);
+        assert_eq!(
+            crate::session::load_profile_config("renamed")?.overrides["session"]["default_tool"],
+            "codex"
+        );
+        Ok(())
+    }
+
+    /// An unqualified settings save that arrives while a rename of the served profile holds the
+    /// namespace waits before reading the served name, so it saves to the renamed profile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn an_unqualified_save_during_a_rename_saves_to_the_renamed_profile() -> anyhow::Result<()>
+    {
+        use serde_json::json;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = crate::session::get_app_dir()?;
+        crate::session::purge_owners::initialize(&root)?;
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        crate::session::create_profile("work")?;
+        let served = state.served_profile().to_string();
+        state.rename_served_profile(&served, "work");
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let (entered, committed) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *PROFILE_COMMIT_PAUSE.lock().unwrap() = Some(ProfileCommitPause {
+            profile: "work".into(),
+            entered,
+            resume: paused,
+        });
+        let mut rename = tokio::spawn(commit_profile(
+            state.clone(),
+            crate::daemon::ProfileMutation::Rename {
+                name: "work".into(),
+                body: crate::daemon::RenameProfileBody {
+                    new_name: "renamed".into(),
+                },
+            },
+        ));
+        // Paused under the namespace, with the directory moved and the served name not yet.
+        reach_checkpoint(&PROFILE_COMMIT_PAUSE, committed, &mut rename, "the rename").await;
+        assert_eq!(&*state.served_profile(), "work");
+        let save = update_settings(
+            State(state.clone()),
+            axum::extract::Query(SettingsQuery {
+                profile: None,
+                layer: None,
+            }),
+            HeaderMap::new(),
+            None,
+            Some(axum::Extension(Principal::LocalPeer { uid: 0 })),
+            Ok(Json(json!({"session": {"default_tool": "codex"}}))),
+        );
+        tokio::pin!(save);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        resume.send(())?;
+        assert_eq!(rename.await?.status(), StatusCode::OK);
+        assert_eq!(
+            save.await.status(),
+            StatusCode::OK,
+            "the save addressed the profile's old name"
+        );
+        assert_eq!(
+            crate::session::load_profile_config("renamed")?.overrides["session"]["default_tool"],
+            "codex"
+        );
+        Ok(())
+    }
+
     /// The PUT answers from the machine config its pin check read, so a machine pin saved
     /// during the write can't make a successful save report the pin.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5086,11 +5647,11 @@ command = "zzzeta"
             entered,
             resume: paused,
         });
-        let put = tokio::spawn({
+        let mut put = tokio::spawn({
             let state = state.clone();
             async move { put_default_model(&state, "work", "claude", "m").await }
         });
-        read.await?;
+        reach_checkpoint(&AGENT_DEFAULT_MODEL_READ, read, &mut put, "the PUT").await;
         set_machine_acp_defaults(json!({"claude": {"model": "p", "pin_model": true}}));
         resume.send(())?;
         let (status, _, body) = put.await?;

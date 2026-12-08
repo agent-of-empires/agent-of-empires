@@ -1,15 +1,16 @@
 # Development
 
-Install Rust and tmux. Node.js and npm are needed only for the web dashboard.
+Install Rust, tmux, and cargo-nextest (`cargo install cargo-nextest --locked`).
+Node.js and npm are needed only for the web dashboard.
 
 ```sh
 cargo build                         # debug: TUI + daemon, no Node
 cargo build --release               # shipping build with LTO
 cargo build --profile dev-release   # optimized, without LTO
 cargo build --features web          # include the web dashboard
-cargo test
-cargo fmt
-cargo clippy
+cargo nextest run --workspace
+cargo fmt --all
+cargo clippy --workspace
 ```
 
 Local dashboard end-to-end tests on Linux require `bubblewrap`, `iproute2`, and
@@ -22,6 +23,13 @@ The core-rest CI leg requires the scoped cancellation case to run with
 `AOE_REQUIRE_SCOPED_TESTS=1`; any setup path that skips it must fail. Local runs
 may skip the scoped case when no usable user manager exists; unscoped
 cancellation still runs.
+
+The aoe-agent contract test needs `npm ci` in `acp-worker/aoe-agent` and skips
+without it. Set `AOE_REQUIRE_AOE_AGENT_TESTS=1` in a job that installs those
+dependencies to fail instead of skip.
+
+CI sets `AOE_REQUIRE_TOOLS=1`: a test that would skip for a missing required tool
+such as tmux, node, jq, python3, curl, perl or the ACP shim fails instead. Local runs keep skipping.
 
 The process-inspection executor test is ignored by default on Linux because it
 requires Python 3 and private user, mount and PID namespaces. Run it explicitly
@@ -63,16 +71,16 @@ AOE_TERMINAL_TRACE=1 cargo run
 aoe logs
 ```
 
-`cargo xtask dev` runs a dashboard-enabled debug backend on 8081 and Vite with HMR on 5173; `--watch` rebuilds and restarts the backend when Rust inputs change, leaving the previous backend running if a rebuild fails.
+`cargo xtask dev` runs a `--features web` debug backend on 8081, embedding `web/dist` without rebuilding it, and Vite with HMR on 5173; `--watch` rebuilds and restarts the backend when Rust inputs change, leaving the previous backend running if a rebuild fails.
 
 Use explicit dotted tracing area targets so per-target logging overrides affect
-native and dashboard failures consistently. Every `target:` root used in `src/`
-must be listed in `DEFAULT_TARGET_ROOTS` in `src/logging.rs`; a unit test
-enforces it, and an unlisted root only reaches the file at `warn` and above.
-Dependency crates log at `warn` regardless of `default_level`. Clearing one override in
+native and dashboard failures consistently. Every explicit tracing target in
+`src/` or `aoe-daemon-client/src/` must have a root listed in `DEFAULT_TARGET_ROOTS`
+in `src/logging.rs`. A unit test checks both trees. Targets outside the default
+roots log at `warn` and above unless overridden. Clearing one override in
 Settings > Logging restores inheritance without clearing other targets.
 
-Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace. Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
+Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace (runners pick up filter changes within about 10 s). Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
 
 Debug builds are isolated from installed release state:
 
@@ -87,7 +95,7 @@ Debug also uses an app-directory tmux socket, which `AOE_TMUX_SOCKET` overrides.
 
 ## Build cache across worktrees
 
-Each worktree has its own `target/`. Developers with many worktrees can opt into [kache](https://github.com/kunobi-ninja/kache), which shares dependency artifacts through a local content-addressed store. It is optional locally; CI uses it through `.github/actions/kache`, and Nix and release builds do not use it.
+Each worktree has its own `target/`. Developers with many worktrees can opt into [kache](https://github.com/kunobi-ninja/kache), which shares dependency artifacts through a local content-addressed store. It is optional locally; CI uses it through `.github/actions/kache`, where merge-queue jobs are read-only (kache v2.0.0 applies the PR cache prefix only to `pull_request`), and Nix and release builds do not use it.
 
 ```sh
 cargo binstall kache
@@ -113,4 +121,4 @@ Maintainer keys can only read and write `maint/`, so CI never consumes artifacts
 
 ## Demo recordings
 
-`web/scripts/record-tui-demo.mjs` produces `docs/assets/demo.gif`, and `web/scripts/record-web-demo.mjs` the desktop and mobile dashboard GIFs. Each documents its dependencies and setup in its file header. To record a PR's change for review, use the `record-pr-demo` agent skill in `.claude/skills/record-pr-demo/`.
+`web/scripts/record-tui-demo.mjs` produces `docs/assets/demo.gif`, `web/scripts/record-web-demo.mjs` the desktop and mobile dashboard GIFs, and `web/scripts/combine-showcase-videos.sh` one video of every Playwright spec. Each documents its dependencies and setup in its file header. To record a PR's change for review, use the `record-pr-demo` agent skill in `.claude/skills/record-pr-demo/`.

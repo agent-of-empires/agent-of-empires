@@ -195,11 +195,15 @@ impl Instance {
                 }
                 None => stored,
             };
-            // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume.
+            // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
+            // a container's store counts only when it is a host directory.
             let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)
                 && execution.map_or_else(
                     || !self.is_sandboxed(),
-                    |execution| execution.inputs.container.is_none(),
+                    |execution| {
+                        execution.inputs.container.is_none()
+                            || execution.binding.filesystem == "host"
+                    },
                 )
                 && !self.agent_session_binding.as_ref().is_some_and(|binding| {
                     binding.session_id == stored
@@ -213,12 +217,20 @@ impl Instance {
                 })
                 && match execution {
                     Some(execution) => execution.binding.stores.first().is_some_and(|root| {
-                        crate::session::capture::claude_host_transcript_confirmed_absent(
-                            execution.inputs.cwd.to_str().unwrap_or(&self.project_path),
-                            &stored,
-                            &[],
-                            Some(root),
-                        )
+                        if execution.inputs.container.is_some() {
+                            execution.inputs.cwd.to_str().is_some_and(|cwd| {
+                                crate::session::capture::claude_transcript_confirmed_absent_in(
+                                    root, cwd, &stored,
+                                )
+                            })
+                        } else {
+                            crate::session::capture::claude_host_transcript_confirmed_absent(
+                                execution.inputs.cwd.to_str().unwrap_or(&self.project_path),
+                                &stored,
+                                &[],
+                                Some(root),
+                            )
+                        }
                     }),
                     None => crate::session::capture::claude_host_transcript_confirmed_absent(
                         &self.project_path,
@@ -562,6 +574,7 @@ impl Instance {
             _ if self.capture_reads_hook_sidecar() => super::execution::hook_session_observation(
                 &self.id,
                 self.active_execution.as_ref(),
+                self.sandbox_launch.as_ref(),
                 None,
             )?,
             SessionCaptureBackend::Pi => self.pi_published_conversation(false)?,
@@ -671,6 +684,7 @@ impl Instance {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn terminal_context_resume_cached(&self) -> TerminalContextResume {
         let mut resolved = None;
         self.terminal_context_resume_cached_with(|| {
@@ -678,8 +692,8 @@ impl Instance {
         })
     }
 
-    /// [`Self::terminal_context_resume_cached`] with the profile config resolved
-    /// by the caller, so a projection resolves once per profile.
+    /// The cached terminal resume answer, with the profile config resolved by the caller so a
+    /// projection resolves once per profile.
     pub(crate) fn terminal_context_resume_cached_with<'a>(
         &self,
         profile_config: impl FnOnce() -> &'a ResumeProfileConfig,
@@ -917,6 +931,11 @@ impl Instance {
                 .resolve(generation)
                 .expect("the unknown generation bailed above");
             anyhow::ensure!(
+                !(self.is_sandboxed() && agent.fork_host_only),
+                "{} forks only on the host, so a sandboxed session cannot fork it",
+                agent.name
+            );
+            anyhow::ensure!(
                 agent.can_fork_in(self.is_sandboxed()),
                 "{} mints the forked conversation id, and AoE can capture that id only in a sandbox",
                 agent.name
@@ -936,10 +955,18 @@ impl Instance {
                 );
                 return Ok(false);
             }
-            let child_id = self
-                .agent_session_id
-                .as_deref()
-                .context("fork child seed is missing")?;
+            // Every minting strategy ignores `child_id` in `build_fork_flags`, so
+            // the throwaway id never reaches the agent; it only satisfies the
+            // builder for a pending fork with no seed.
+            let placeholder;
+            let child_id = match self.agent_session_id.as_deref() {
+                Some(id) => id,
+                None if fork_strategy.mints_child() => {
+                    placeholder = crate::session::capture::generate_session_uuid();
+                    &placeholder
+                }
+                None => anyhow::bail!("fork child seed is missing"),
+            };
             let fork_part = build_fork_flags(agent.name, &from, child_id, generation);
             anyhow::ensure!(
                 !fork_part.is_empty(),
@@ -1282,6 +1309,31 @@ mod tests {
             format!("claude --resume {parent} --fork-session --session-id {child}")
         );
         assert_eq!(inst.agent_session_id.as_deref(), Some(child));
+    }
+
+    #[test]
+    fn pending_minting_fork_relaunches_from_the_parent_without_a_seed() {
+        let parent = "parent-1111-2222-3333-444444444444";
+        let mut inst = tool_instance("codex", "/tmp/x");
+        inst.agent_session_id = None;
+        inst.resume_intent = ResumeIntent::Fork {
+            from: parent.to_string(),
+        };
+        let mut cmd = "codex".to_string();
+        inst.apply_session_flags(
+            &mut cmd,
+            crate::agents::get_agent("codex"),
+            None,
+            &super::execution::AgentLaunchContext::host(
+                inst.default_selector_agent(),
+                inst.default_selector_agent()
+                    .and_then(|agent| inst.host_agent_command(agent, None))
+                    .as_ref(),
+            ),
+            &mut inst.conversation_state(),
+        )
+        .unwrap();
+        assert_eq!(cmd, format!("codex fork {parent}"));
     }
 
     #[test]
@@ -1816,7 +1868,7 @@ work-opencode = "opencode"
     #[serial(hook_base)]
     fn daemon_backfills_legacy_capture_and_scoped_publications_without_writes_on_misses() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         const PROFILE: &str = "daemon-finished-capture";
@@ -1865,12 +1917,14 @@ work-opencode = "opencode"
                         },
                         capture: Some(CaptureContext::Hooks(sidecar)),
                         container: None,
+                        container_cwd: None,
                     });
                 } else if !published {
                     std::fs::remove_file(directory.join("session_id")).unwrap();
                 }
                 let session = inst.tmux_session().unwrap();
                 let owned = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+                crate::tmux::test_helpers::settle_server();
                 for args in [
                     vec!["new-session", "-d", "-s", owned.name(), "sleep 60"],
                     vec![

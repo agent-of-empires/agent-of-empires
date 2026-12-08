@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, type RefObject } from "react";
 import { useSnapshotStore } from "./useSnapshotStore";
 import { listen } from "./domEvents";
 import { isIOS } from "../lib/platform";
+import { raisesKeyboard } from "../lib/editingFocus";
 
 interface MobileKeyboardSnapshot {
   isMobile: boolean;
@@ -10,6 +11,14 @@ interface MobileKeyboardSnapshot {
 }
 
 const RESUME_SETTLE_MS = 500;
+/** By time, not frames: a 120 Hz screen runs a keyboard animation in twice the frames. */
+const POLL_STABLE_MS = 150;
+const POLL_MAX_MS = 1500;
+
+/** A soft keyboard is only up for a focused editable; an iframe's focus is inside it, so it may be one. */
+function mayHaveSoftKeyboard(el: Element | null): boolean {
+  return el instanceof HTMLIFrameElement || raisesKeyboard(el);
+}
 
 /**
  * `releaseOnResume` names an input with no visible tap target of its own: iOS can drop the keyboard on an app switch
@@ -27,8 +36,6 @@ export function useMobileKeyboard(releaseOnResume?: RefObject<HTMLElement | null
   );
 
   const rafRef = useRef(0);
-  const stableCountRef = useRef(0);
-  const lastOcclusionRef = useRef(0);
   const fullHeightRef = useRef(0);
 
   useEffect(() => {
@@ -56,47 +63,48 @@ export function useMobileKeyboard(releaseOnResume?: RefObject<HTMLElement | null
 
     const measure = () => {
       const currentVvH = vv.height;
+      const focused = document.activeElement;
+      const editing = mayHaveSoftKeyboard(focused);
 
-      if (currentVvH > fullHeightRef.current - 50) {
+      // With no keyboard possible the viewport is whole, so a baseline inflated by one odd reading cannot outlive it.
+      if (!editing) fullHeightRef.current = Math.max(window.innerHeight, currentVvH);
+      else if (currentVvH > fullHeightRef.current - 50) {
         fullHeightRef.current = Math.max(fullHeightRef.current, currentVvH);
       }
 
       const totalOcclusion = fullHeightRef.current - currentVvH;
-      const open = totalOcclusion > 100;
+      const open = editing && totalOcclusion > 100;
 
       const padding = open ? Math.max(0, window.innerHeight - currentVvH - safeBottom) : 0;
 
       // Remembered per focus so a hardware keyboard, which never occludes, is not mistaken for a lost one.
-      const focused = document.activeElement;
       if (open) softKeyboardFor = focused;
       else if (softKeyboardFor !== focused) softKeyboardFor = null;
 
       if (open !== lastOpen || padding !== lastPadding) {
         lastOpen = open;
         lastPadding = padding;
-        stableCountRef.current = 0;
         update({ keyboardOpen: open, keyboardHeight: padding });
       }
 
       return totalOcclusion;
     };
 
-    const MAX_POLL_FRAMES = 20;
-    const STABLE_THRESHOLD = 3;
+    // Viewport events can stop before a keyboard animation does, so the last height is polled for.
     const startPolling = () => {
       cancelAnimationFrame(rafRef.current);
-      stableCountRef.current = 0;
-      let frameCount = 0;
-      const poll = () => {
-        frameCount++;
+      let startedAt: number | null = null;
+      // Against the interval's first sample, so a slow slide under 1 px a frame still counts as movement.
+      let stableSince = 0;
+      let stableOcclusion = Number.NaN;
+      const poll = (now: number) => {
+        startedAt ??= now;
         const occlusion = measure();
-        if (Math.abs(occlusion - lastOcclusionRef.current) < 1) {
-          stableCountRef.current++;
-        } else {
-          stableCountRef.current = 0;
+        if (!(Math.abs(occlusion - stableOcclusion) < 1)) {
+          stableSince = now;
+          stableOcclusion = occlusion;
         }
-        lastOcclusionRef.current = occlusion;
-        if (stableCountRef.current < STABLE_THRESHOLD && frameCount < MAX_POLL_FRAMES) {
+        if (now - stableSince < POLL_STABLE_MS && now - startedAt < POLL_MAX_MS) {
           rafRef.current = requestAnimationFrame(poll);
         }
       };
@@ -123,15 +131,13 @@ export function useMobileKeyboard(releaseOnResume?: RefObject<HTMLElement | null
     };
 
     const handleFocusIn = (e: Event) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-        startPolling();
-      }
+      if (mayHaveSoftKeyboard(e.target as Element | null)) startPolling();
     };
 
     // WebKit's page-deactivation replay fires focusout with activeElement unchanged; only a real blur ends the focus.
     const handleFocusOut = () => {
       if (document.activeElement !== softKeyboardFor) softKeyboardFor = null;
+      startPolling();
     };
 
     let orientTimer: ReturnType<typeof setTimeout> | null = null;

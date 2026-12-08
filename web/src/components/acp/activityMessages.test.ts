@@ -10,7 +10,7 @@ import {
   type TranscriptRow,
   transcriptRowToActivity,
 } from "../../lib/acpTypes";
-import { resolveAgentProfile } from "../../lib/agentProfiles";
+import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import {
   activityToThreadMessages,
   clearFoldGeneration,
@@ -255,27 +255,132 @@ describe("tool-call grouping", () => {
     expect(toolParts(four)[0]!.toolCallId).toBe(id);
   });
 
-  it("splits a long run into chunks of at most 10 whose ids hold as the run grows", () => {
-    const shape = (n: number) =>
-      toolParts(readRun("t", n)).map((p) =>
-        p.toolName === TOOL_GROUP_NAME
-          ? [
-              p.toolCallId,
-              payload(p)
-                .children.map((c: Part) => c.toolCallId)
-                .join(),
-            ]
-          : [p.toolCallId],
+  it.each([10, 11, 15, 25, 50])("folds a run of %i calls into one group", (n) => {
+    const parts = toolParts(readRun("t", n));
+    expect(parts.map((p) => p.toolCallId)).toEqual(["group-t1"]);
+    expect(payload(parts[0]!).children).toHaveLength(n);
+  });
+
+  // T = tool call, h = thinking. Calls and thinking fold together: 3+ items with 2+ calls make one group.
+  it.each<[string, string, string[], [number, string][]?]>([
+    ["thinking between calls", "T h T", [TOOL_GROUP_NAME, "text"], [[1, "h1"]]],
+    ["thinking before calls", "h T T", [TOOL_GROUP_NAME, "text"], [[0, "h1"]]],
+    [
+      "separate thoughts between the same two calls",
+      "T h h T",
+      [TOOL_GROUP_NAME, "text"],
+      [
+        [1, "h1"],
+        [1, "h2"],
+      ],
+    ],
+    ["thinking after calls", "T T h", [TOOL_GROUP_NAME, "text"], [[2, "h1"]]],
+    [
+      "thinking everywhere",
+      "h T h T h",
+      [TOOL_GROUP_NAME, "text"],
+      [
+        [0, "h1"],
+        [1, "h2"],
+        [2, "h3"],
+      ],
+    ],
+    [
+      "a long mixed stretch",
+      "h T T h T T T h T h",
+      [TOOL_GROUP_NAME, "text"],
+      [
+        [0, "h1"],
+        [2, "h2"],
+        [5, "h3"],
+        [6, "h4"],
+      ],
+    ],
+    ["two calls stay inline", "T T", ["read", "read", "text"]],
+    ["one call and thinking stay inline", "T h", ["read", "reasoning", "text"]],
+    ["thinking then one call stays inline", "h T", ["reasoning", "read", "text"]],
+    ["thinking alone stays inline", "h", ["reasoning", "text"]],
+  ])("folds calls and thinking together: %s", (_label, shape, expected, reasoning) => {
+    let calls = 0;
+    let thoughts = 0;
+    const rows = shape
+      .split(" ")
+      .map((s) =>
+        s === "T"
+          ? toolStart(`t${++calls}`)
+          : row(`th${++thoughts}`, "thinking", `h${thoughts}`, { messageStart: true }),
       );
-    const ids = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `t${from + i}`).join();
-    expect(shape(10)).toEqual([["group-t1", ids(1, 10)]]);
-    // A tail below the fold threshold stays inline until it grows into a group.
-    expect(shape(22)).toEqual([["group-t1", ids(1, 10)], ["group-t11", ids(11, 20)], ["t21"], ["t22"]]);
-    expect(shape(25)).toEqual([
-      ["group-t1", ids(1, 10)],
-      ["group-t11", ids(11, 20)],
-      ["group-t21", ids(21, 25)],
-    ]);
+    const parts = assistantParts([...rows, message("Done.", "m-close")]);
+    expect(parts.map((p) => p.toolName ?? p.type)).toEqual(expected);
+    if (reasoning) {
+      expect(payload(parts[0]!).children).toHaveLength(calls);
+      expect(payload(parts[0]!).reasoning).toEqual(reasoning.map(([before, text]) => ({ before, text })));
+    }
+  });
+
+  // Todo snapshots fold only between thoughts, so each thought keeps its place relative to the updates.
+  it.each<[string, string, string[]]>([
+    ["thoughts between single updates", "d h d h d", ["think", "reasoning", "think", "reasoning", "think", "text"]],
+    ["a fold on each side of a thought", "d d d h d d d", [TODO_GROUP_NAME, "reasoning", TODO_GROUP_NAME, "text"]],
+    ["a thought before a fold", "h d d d", ["reasoning", TODO_GROUP_NAME, "text"]],
+    ["a thought after a fold", "d d d h", [TODO_GROUP_NAME, "reasoning", "text"]],
+    ["a short run beside a fold", "d h d d d", ["think", "reasoning", TODO_GROUP_NAME, "text"]],
+  ])("keeps thinking in order among todo updates: %s", (_label, shape, expected) => {
+    let updates = 0;
+    let thoughts = 0;
+    const rows = shape
+      .split(" ")
+      .map((s) => (s === "d" ? todo(`td${++updates}`) : row(`th${++thoughts}`, "thinking", `h${thoughts}`)));
+    const parts = assistantParts([...rows, message("Done.", "m-close")]);
+    expect(parts.map((p) => p.toolName ?? p.type)).toEqual(expected);
+  });
+
+  // A todo update or sub-agent card stays inline and splits the stretch; each side folds on its own.
+  it.each<[string, string, string[]]>([
+    ["thinking around a todo update", "T T T T h d h T T T T", [TOOL_GROUP_NAME, "think", TOOL_GROUP_NAME, "text"]],
+    [
+      "two todo updates among long runs",
+      "T T T T h T T T T h d h T T T T",
+      [TOOL_GROUP_NAME, "think", TOOL_GROUP_NAME, "text"],
+    ],
+    ["a sub-agent card", "T T T T h s h T T T T", [TOOL_GROUP_NAME, SUBAGENT_TASK_NAME, TOOL_GROUP_NAME, "text"]],
+    ["a side too short to fold", "T d T T T", ["read", "think", TOOL_GROUP_NAME, "text"]],
+    ["a todo update at the edge", "d T T T", ["think", TOOL_GROUP_NAME, "text"]],
+  ])("folds each side of a todo update or sub-agent card: %s", (_label, shape, expected) => {
+    let n = 0;
+    const rows = shape.split(" ").flatMap((s) => {
+      const id = `x${++n}`;
+      if (s === "T") return [toolStart(id)];
+      if (s === "d") return [todo(id)];
+      if (s === "s")
+        return [
+          toolStart(id, { name: "Task", kind: "think", args_preview: JSON.stringify({ description: "go" }) }),
+          child(`${id}-c`, id),
+        ];
+      return [row(id, "thinking", `h${n}`, { messageStart: true })];
+    });
+    const parts = assistantParts([...rows, message("Done.", "m-close")]);
+    expect(parts.map((p) => p.toolName ?? p.type)).toEqual(expected);
+  });
+
+  it("anchors the group id on the first call, however much thinking leads", () => {
+    const parts = assistantParts([
+      row("th1", "thinking", "a"),
+      ...readRun("t", 3),
+      row("th2", "thinking", "b"),
+      message("Done.", "m-close"),
+    ]).filter((p) => p.type === "tool-call");
+    expect(parts.map((p) => p.toolCallId)).toEqual(["group-t1"]);
+  });
+
+  it("keeps thinking in place while the run is still open", () => {
+    const parts = activityToThreadMessages(
+      [user(), toolStart("t1"), row("th1", "thinking", "Hmm."), toolStart("t2"), toolStart("t3")],
+      true,
+    )
+      .filter((m) => m.role === "assistant")
+      .flatMap((m) => m.content as Part[]);
+    expect(parts.map((p) => p.toolName ?? p.type)).toEqual(["read", "reasoning", "read", "read"]);
   });
 
   it("gives text-split runs distinct ids", () => {
@@ -465,7 +570,7 @@ describe("subagents", () => {
         false,
         false,
         true,
-        resolveAgentProfile(toolKey),
+        profileFor(toolKey),
       )
         .flatMap((m) => m.content as Part[])
         .filter((p) => p.type === "tool-call");
@@ -480,15 +585,10 @@ describe("subagents", () => {
       expect(p.parent.argsText).toContain("_aoe_raw_tool_name");
     });
 
-    it("keeps it inline in a run that would otherwise fold", () => {
+    it("stays its own card beside a run that folds", () => {
       let state = emptyAcpState();
       for (const id of ["b1", "b2", "b3"]) state = apply(state, { Append: start(id, "bash", "execute") });
-      expect(names(partsFor(taskRows(state), "opencode"))).toEqual([
-        "execute",
-        "execute",
-        "execute",
-        SUBAGENT_TASK_NAME,
-      ]);
+      expect(names(partsFor(taskRows(state), "opencode"))).toEqual([TOOL_GROUP_NAME, SUBAGENT_TASK_NAME]);
     });
 
     it("does not classify the tool for an agent that does not declare it", () => {

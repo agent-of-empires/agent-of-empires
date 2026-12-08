@@ -1,31 +1,16 @@
-// Fallback list of tools with an ACP server; mirror src/acp/agent_registry.rs.
-export const ACP_CAPABLE_TOOLS: ReadonlySet<string> = new Set([
-  "claude",
-  "opencode",
-  "gemini",
-  "codex",
-  "vibe",
-  "pi",
-  "omp",
-  "kimi",
-  "prime-agent",
-]);
-
-/** Prefer the server's `acp_capable`; the static set covers the window before agents load. */
-export function isAcpCapable(tool: string, flag: boolean | undefined): boolean {
-  if (typeof flag === "boolean") return flag;
-  return ACP_CAPABLE_TOOLS.has(tool);
+/** The server's `acp_capable` flag; false until agents load. */
+export function isAcpCapable(flag: boolean | undefined): boolean {
+  return flag === true;
 }
 
 /** Capable and allowed by `[acp] allowed_agents`. Only an explicit `false` denies, so older servers stay usable.
  *  `acp_create_ready: true` counts as capable, since a repository alias can make an agent ACP-capable. */
 export function isAcpEligible(
-  tool: string,
   agent: { acp_capable?: boolean; acp_allowed?: boolean; acp_create_ready?: boolean } | undefined,
 ): boolean {
   if (agent?.acp_allowed === false) return false;
   if (agent?.acp_create_ready === true) return true;
-  return isAcpCapable(tool, agent?.acp_capable);
+  return isAcpCapable(agent?.acp_capable);
 }
 
 /** The Daemon would refuse a structured create for a missing adapter. Only an explicit
@@ -40,9 +25,21 @@ export function acpAdapterMissing(
 
 /** Structured view can be chosen: eligible, and its adapter is not known to be missing. */
 export function structuredAvailable(
-  tool: string,
   agent: { acp_capable?: boolean; acp_allowed?: boolean; acp_create_ready?: boolean } | undefined,
   launch: { sandboxEnabled: boolean; commandOverride: string },
 ): boolean {
-  return isAcpEligible(tool, agent) && !acpAdapterMissing(agent, launch);
+  return isAcpEligible(agent) && !acpAdapterMissing(agent, launch);
+}
+
+export type StructuredBlock = "not_allowed" | "no_command" | "no_adapter" | "adapter_missing";
+
+/** Why Structured view can't be chosen, or null when it can. `eligible` and `adapterMissing` are the wizard's own tests. */
+export function structuredBlock(
+  agent: { kind?: string; acp_allowed?: boolean } | undefined,
+  eligible: boolean,
+  adapterMissing: boolean,
+): StructuredBlock | null {
+  if (!eligible)
+    return agent?.acp_allowed === false ? "not_allowed" : agent?.kind === "custom" ? "no_command" : "no_adapter";
+  return adapterMissing ? "adapter_missing" : null;
 }

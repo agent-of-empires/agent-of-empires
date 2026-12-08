@@ -58,7 +58,7 @@ export function liveProps(over: Partial<MobileLiveTerminalProps> = {}): MobileLi
     clearCtrl: vi.fn(),
     inputRef: createRef<HTMLTextAreaElement>(),
     onInputFocusChange: vi.fn(),
-    bottomAlign: true,
+    chatStyle: true,
     keyboardOpen: false,
     ...over,
   };

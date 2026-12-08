@@ -96,8 +96,26 @@ const requestCases: RequestCase[] = [
   ],
   [
     "PUT /api/workspace-ordering",
-    () => api.updateWorkspaceOrdering(["a", "b"]),
-    { body: { order: ["a", "b"] }, result: true },
+    () => api.updateWorkspaceOrdering({ repositories: ["/r"] }),
+    { body: { repositories: ["/r"] }, respond: runtimeJson({}), result: { receipt: cursor } },
+  ],
+  [
+    "PATCH /api/sidebar-view",
+    () => api.updateSidebarView({ sort: "name" }),
+    {
+      body: { sort: "name", client: "web" },
+      respond: runtimeJson({ group_by: "project", sort: "name" }),
+      result: { receipt: cursor },
+    },
+  ],
+  [
+    "POST /api/groups",
+    () => api.createGroup("default", "work/api", ["s1"]),
+    {
+      body: { profile: "default", path: "work/api", sessions: ["s1"] },
+      respond: json({ ok: true }),
+      result: { ok: true },
+    },
   ],
   ["POST /api/sessions/s1/terminal?index=0", () => api.ensureTerminal("s1"), { result: { ok: true } }],
   ["POST /api/sessions/s1/container-terminal?index=2", () => api.ensureTerminal("s1", 2, true)],
@@ -178,7 +196,11 @@ const requestCases: RequestCase[] = [
     () => api.getProfileSettings("my work"),
     { respond: json({ description: "x" }), result: { description: "x" } },
   ],
-  ["GET /api/themes", () => api.fetchThemes(), { respond: json(["empire"]), result: ["empire"] }],
+  [
+    "GET /api/themes",
+    () => api.fetchThemes(),
+    { respond: json([{ name: "empire", label: "empire" }]), result: [{ name: "empire", label: "empire" }] },
+  ],
   ["GET /api/themes/My%20Theme", () => api.fetchResolvedTheme("My Theme")],
   ["GET /api/theme/current", () => api.fetchCurrentTheme()],
   [
@@ -253,6 +275,19 @@ const requestCases: RequestCase[] = [
     { respond: json({ view: "structured" }), result: { view: "structured" } },
   ],
   ["POST /api/sessions/a%2Fb/acp/disable", () => api.acpDisable("a/b")],
+  [
+    "POST /api/sessions/s-1/acp/disable",
+    () => api.acpDisable("s-1", "fresh", { context: "starts_fresh", reason: "no_conversation_yet" }),
+    { body: { conversation: "fresh", expected: { context: "starts_fresh", reason: "no_conversation_yet" } } },
+  ],
+  [
+    "GET /api/sessions/a%2Fb/acp/terminal-check",
+    () => api.acpTerminalCheck("a/b"),
+    {
+      respond: json({ context: "continues", reason: null, agent: "claude", container: null }),
+      result: { ok: true, data: { context: "continues", reason: null, agent: "claude", container: null } },
+    },
+  ],
   [
     "POST /api/sessions/s1/queue",
     () =>
@@ -520,6 +555,8 @@ const requestCases: RequestCase[] = [
   ],
   ["GET /api/mcp/servers", () => api.fetchMcpServers()],
   ["GET /api/mcp/servers?agent=my%20agent", () => api.fetchMcpServers("my agent")],
+  ["GET /api/mcp/servers?refresh=true", () => api.fetchMcpServers(undefined, true)],
+  ["GET /api/mcp/servers?refresh=true&only=docs%2F1", () => api.fetchMcpServers(undefined, "docs/1")],
   [
     "POST /api/mcp/servers/a%2Fb/resolve",
     () => api.resolveMcpConflict("a/b", "claude", "aoe", "fp"),
@@ -597,6 +634,11 @@ const requestCases: RequestCase[] = [
   ["GET /api/plugins", () => api.fetchPlugins(), { respond: json(plugins), result: plugins }],
   ["GET /api/plugins/commands", () => api.fetchPluginCommands()],
   ["GET /api/plugins/ui-state", () => api.fetchPluginUiState()],
+  [
+    "GET /api/plugins/p/panes/q?session_id=s1",
+    () => api.fetchPluginPane("p", "q", "s1"),
+    { respond: json({ blocks: [] }), result: { blocks: [] } },
+  ],
   [
     "POST /api/plugins/commands/plugin.a.b/invoke",
     () => api.invokePluginCommand("plugin.a.b", "s1"),
@@ -690,11 +732,42 @@ const requestCases: RequestCase[] = [
     { body: { fingerprint: "fp" }, result: { kind: "ok" } },
   ],
   ["POST /api/sandbox/image-pull", () => api.pullSandboxImage(), { result: { ok: true } }],
+  // The accepted reply names the image the Daemon pulled, which may be a default changed since the click.
+  [
+    "POST /api/sandbox/image-pull",
+    () => api.pullSandboxImage(),
+    { respond: json({ image: "sb:2", pull: { state: "running" } }, 202), result: { ok: true, image: "sb:2" } },
+  ],
   // A refusal carries the Daemon's reason for the banner to show.
   [
     "POST /api/sandbox/image-pull",
     () => api.pullSandboxImage(),
     { respond: json({ message: "pulls are off" }, 403), result: { ok: false, message: "pulls are off" } },
+  ],
+  // The cancel's reply carries the pull's new state, so the banner shows the outcome without waiting for a poll.
+  [
+    "POST /api/sandbox/image-pull/cancel",
+    () => api.cancelSandboxImagePull("sb:1"),
+    {
+      body: { image: "sb:1" },
+      respond: json({ image: "sb:1", pull: { state: "cancelled" } }),
+      result: { ok: true, pull: { state: "cancelled" } },
+    },
+  ],
+  [
+    // A reply about another image says nothing about this one's pull.
+    "POST /api/sandbox/image-pull/cancel",
+    () => api.cancelSandboxImagePull("sb:1"),
+    { body: { image: "sb:1" }, respond: json({ image: "sb:2", pull: { state: "cancelled" } }), result: { ok: true } },
+  ],
+  [
+    "POST /api/sandbox/image-pull/cancel",
+    () => api.cancelSandboxImagePull("sb:1"),
+    {
+      body: { image: "sb:1" },
+      respond: json({ message: "pulls are off" }, 403),
+      result: { ok: false, message: "pulls are off" },
+    },
   ],
   [
     "POST /api/sandbox/image-dismiss",
@@ -831,7 +904,12 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["fetchSessions", () => api.fetchSessions(), null],
   ["fetchProjects", () => api.fetchProjects({ profile: "work" }), null],
   ["searchConversations", () => api.searchConversations("q"), []],
-  ["updateWorkspaceOrdering", () => api.updateWorkspaceOrdering([]), false],
+  [
+    "updateWorkspaceOrdering",
+    () => api.updateWorkspaceOrdering({ order: [] }),
+    { receipt: null, failure: "uncertain" },
+  ],
+  ["updateSidebarView", () => api.updateSidebarView({ sort: "custom" }), { receipt: null, failure: "uncertain" }],
   ["getSessionFileContents", () => api.getSessionFileContents("s1", "a"), null],
   ["fetchThemes", () => api.fetchThemes(), []],
   ["fetchAcpAgents", () => api.fetchAcpAgents(), []],
@@ -858,6 +936,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["fetchProfileAgents", () => api.fetchProfileAgents("work"), null],
   ["pullSandboxImage", () => api.pullSandboxImage(), { ok: false }],
   ["dismissSandboxImage", () => api.dismissSandboxImage("sha256:new"), false],
+  ["cancelSandboxImagePull", () => api.cancelSandboxImagePull("sb:1"), { ok: false }],
 ];
 
 describe("failure fallbacks", () => {
@@ -866,6 +945,38 @@ describe("failure fallbacks", () => {
     expect(await call()).toEqual(fallback);
     offline();
     expect(await call()).toEqual(fallback);
+  });
+});
+
+describe("shared sidebar writes", () => {
+  it.each([
+    ["a stale base", () => api.updateWorkspaceOrdering({ order: [] }), json({}, 409), "conflict"],
+    ["a refusal", () => api.updateSidebarView({ sort: "name" }), json({}, 422), "rejected"],
+    ["no receipt", () => api.updateSidebarView({ sort: "name" }), json({}), "uncertain"],
+    [
+      "a Group at its edge",
+      () => api.reorderGroup({ profile: "p", path: "g" }, "up", []),
+      json({ status: "at_edge" }),
+      "rejected",
+    ],
+  ])("report %s", async (_name, call, response, failure) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await call()).toEqual({ receipt: null, failure });
+  });
+});
+
+describe("createGroup", () => {
+  it("reports the refusal's status and error code, and a network failure as status 0", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 400, headers: { "AoE-Error-Code": "group_sessions_required" } }),
+    );
+    expect(await api.createGroup("default", "g", [])).toEqual({
+      ok: false,
+      status: 400,
+      code: "group_sessions_required",
+    });
+    offline();
+    expect(await api.createGroup("default", "g", ["s1"])).toEqual({ ok: false, status: 0, code: null });
   });
 });
 
@@ -1041,14 +1152,34 @@ describe("acpDisable", () => {
     });
   });
 
-  it("surfaces recovery guidance from a refusal", async () => {
+  it("sends no body without a conversation or an expected plan", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    await api.acpDisable("s-1");
+    expect(lastCall().init?.body).toBeUndefined();
+    expect(lastCall().init?.headers).toBeUndefined();
+  });
+
+  it("sends the expected plan alone when the server picks the conversation", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;
+    await api.acpDisable("s-1", undefined, expected);
+    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
+    expect(JSON.parse(lastCall().init?.body as string)).toEqual({ expected });
+  });
+
+  it("surfaces recovery guidance and the error code from a refusal", async () => {
     fetchSpy.mockResolvedValueOnce(
-      new Response("Run set-session-id --store /path to pin the native store", { status: 409 }),
+      new Response("Run set-session-id --store /path to pin the native store", {
+        status: 409,
+        headers: { "AoE-Error-Code": "conversation_not_bound" },
+      }),
     );
-    expect(await api.acpDisable("s-1")).toEqual({
+    expect(await api.acpDisable("s-1", "continue")).toEqual({
       ok: false,
       message: "Run set-session-id --store /path to pin the native store",
+      code: "conversation_not_bound",
     });
+    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
   });
 
   it("returns a message-less failure for an empty or unreachable response", async () => {
@@ -1056,6 +1187,17 @@ describe("acpDisable", () => {
     expect(await api.acpDisable("s-1")).toEqual({ ok: false });
     offline();
     expect(await api.acpDisable("s-1")).toEqual({ ok: false });
+  });
+});
+
+describe("acpTerminalCheck", () => {
+  it("returns the server message for a refused or unreachable check", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response("This Session isn't in Structured view", { status: 409 }));
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false, message: "This Session isn't in Structured view" });
+    fetchSpy.mockResolvedValueOnce(empty(500));
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
+    offline();
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
   });
 });
 
@@ -1412,6 +1554,42 @@ describe("createSession errors", () => {
     expect(url).toBe("/api/suggestions/presets?provider_id=acme.sugg&criterion=assigned");
     expect(init?.method).toBe("DELETE");
     expect(init?.body).toBeUndefined();
+  });
+
+  describe("startSuggestions", () => {
+    const items = [
+      { provider_id: "acme.sugg", id: "i1" },
+      { provider_id: "acme.sugg", id: "i2" },
+    ];
+
+    it("posts once and reads each item's status and body like a single start", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            results: [
+              { ...items[0], status: 201, body: { session_id: "s1", title: "Fix it" } },
+              { ...items[1], status: 400, body: { error: "no_project" } },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+      expect(await api.startSuggestions(items)).toEqual([
+        { kind: "started", sessionId: "s1", title: "Fix it" },
+        { kind: "no_project" },
+      ]);
+      const [url, init] = fetchSpy.mock.calls.at(-1)!;
+      expect(url).toBe("/api/suggestions/start-batch");
+      expect(JSON.parse(init?.body as string)).toEqual({ items });
+    });
+
+    it("answers every item with the error when the request itself fails", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "read_only", message: "Read-only mode" }), { status: 403 }),
+      );
+      const results = await api.startSuggestions(items);
+      expect(results.map((r) => r.kind)).toEqual(["error", "error"]);
+    });
   });
 
   describe("startSuggestion", () => {
@@ -2011,6 +2189,14 @@ describe("restartSession", () => {
     offline();
     expect(await api.restartSession("s1")).toEqual({ ok: false });
   });
+
+  it("sends only the chosen tool as the JSON body", async () => {
+    fetchSpy.mockResolvedValueOnce(empty());
+    expect(await api.restartSession("s1", { tool: "codex" })).toEqual({ ok: true });
+    const { url, init } = lastCall();
+    expect(url).toBe("/api/sessions/s1/restart");
+    expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ tool: "codex" }) });
+  });
 });
 
 describe("account switching", () => {
@@ -2045,20 +2231,6 @@ describe("account switching", () => {
       ok: false,
       message: "Cannot switch. Nothing changed.",
     });
-  });
-});
-
-describe("restartSessionForUpdate", () => {
-  it("POSTs and reports success, the server message on a 409, and nothing when offline", async () => {
-    fetchSpy.mockResolvedValueOnce(empty());
-    expect(await api.restartSessionForUpdate("s1")).toEqual({ ok: true });
-    expect(lastCall()).toMatchObject({ url: "/api/sessions/s1/restart-for-update", init: { method: "POST" } });
-
-    fetchSpy.mockResolvedValueOnce(json({ error: "not_eligible", message: "Session is busy" }, 409));
-    expect(await api.restartSessionForUpdate("s1")).toEqual({ ok: false, message: "Session is busy" });
-
-    offline();
-    expect(await api.restartSessionForUpdate("s1")).toEqual({ ok: false });
   });
 });
 

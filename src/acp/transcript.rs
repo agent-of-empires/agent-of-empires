@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::elicitations::ElicitationAnswer;
 use super::state::{
-    notice_id, DiffComment, DiffPreview, Event, ToolCall, ToolOutputBlock, ARGS_CUT_MARKER,
+    notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event, ToolCall,
+    ToolOutputBlock, ARGS_CUT_MARKER,
 };
 use crate::daemon::PromptAttachmentRef;
 
@@ -39,6 +40,9 @@ pub struct TranscriptRow {
     /// Plugin that sent a `user_prompt` row; absent when the user typed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_plugin: Option<String>,
+    /// Session that sent a `user_prompt` row over MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
     /// Ids of other queued rows folded into a `user_prompt` row, so a client that
     /// only sees this row (snapshot or replay) still settles their optimistic rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -187,6 +191,8 @@ pub struct TranscriptModel {
     open_message_group: Option<String>,
     /// ACP message id of the last chunk that carried one.
     last_message_id: Option<String>,
+    /// This turn has Agent message text, so a quota notice after it starts its own message.
+    turn_has_message_text: bool,
     /// The thought counterparts of `open_message_group` and `last_message_id`.
     open_thought_group: Option<String>,
     last_thought_id: Option<String>,
@@ -249,6 +255,9 @@ impl TranscriptModel {
             return;
         }
         self.last_seq = seq;
+        if let Event::AgentMessageChunk { text, .. } = event {
+            self.turn_has_message_text |= !text.trim().is_empty();
+        }
         match event {
             Event::ToolCallStarted { tool_call }
                 if !self.elicitation_tool_ids.contains(&tool_call.id) =>
@@ -289,6 +298,7 @@ impl TranscriptModel {
             Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => {
                 self.last_message_id = None;
                 self.last_thought_id = None;
+                self.turn_has_message_text = false;
             }
             Event::Stopped { .. }
             | Event::AgentStartupError { .. }
@@ -323,13 +333,19 @@ impl TranscriptModel {
 
         match event {
             Event::AgentMessageChunk { text, message_id } => {
-                // Chunks without an id keep joining whatever message is open.
-                let message_start = message_id.is_some()
-                    && self.last_message_id.is_some()
-                    && self.last_message_id != *message_id;
+                // Chunks without an id keep joining whatever message is open, except a quota
+                // notice after Agent text, which would glue onto its last sentence. The matcher
+                // takes only a whole notice, so an ordinary chunk never splits.
+                let quota_notice =
+                    self.turn_has_message_text && rate_limit_from_agent_text(text).is_some();
+                let message_start = quota_notice
+                    || (message_id.is_some()
+                        && self.last_message_id.is_some()
+                        && self.last_message_id != *message_id);
                 if message_id.is_some() {
                     self.last_message_id = message_id.clone();
                 }
+                self.turn_has_message_text |= !text.trim().is_empty();
                 if message_start {
                     self.open_message_group = None;
                 }
@@ -383,6 +399,7 @@ impl TranscriptModel {
                 merged_prompt_ids,
                 synthesized,
                 origin_plugin,
+                origin_session,
                 ..
             } => {
                 self.begin_turn();
@@ -400,6 +417,7 @@ impl TranscriptModel {
                     let mut row = self.grouped_row(id, TranscriptRowKind::UserPrompt, text.clone());
                     row.attachments = attachments.clone();
                     row.origin_plugin = origin_plugin.clone();
+                    row.origin_session = origin_session.clone();
                     row.merged_prompt_ids = merged_prompt_ids.clone();
                     // A queue drain that failed after publishing retries with the same ids.
                     match self.rows.iter_mut().find(|r| r.id == row.id) {
@@ -938,6 +956,7 @@ impl TranscriptModel {
 
     fn begin_turn(&mut self) {
         self.last_message_id = None;
+        self.turn_has_message_text = false;
         self.last_thought_id = None;
         self.thought_start_pending = false;
         let steered_continuation = self.turn_active && self.steering;
@@ -968,6 +987,7 @@ impl TranscriptRow {
             output: Vec::new(),
             attachments: Vec::new(),
             origin_plugin: None,
+            origin_session: None,
             merged_prompt_ids: Vec::new(),
             diff_comments: None,
             elicitation_answers: Vec::new(),
@@ -1046,17 +1066,52 @@ pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: Tra
         rows.push(incoming);
         return;
     };
-    let row = &mut rows[idx];
-    if row.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
-        if let (Some(prev_tool), Some(inc_tool)) = (row.tool.as_ref(), incoming.tool.as_ref()) {
+    let row = merge_into(&rows[idx], incoming);
+    rows[idx] = row;
+}
+
+/// [`upsert_transcript_row`] for a whole snapshot: one id index for the rows
+/// already held, so merging N rows costs one scan instead of N. A connect
+/// replays the session's entire transcript, so the per-row scan made every
+/// structured mount quadratic in the session's length.
+pub(crate) fn merge_transcript_rows(
+    rows: &mut Vec<TranscriptRow>,
+    incoming: impl IntoIterator<Item = TranscriptRow>,
+) {
+    use std::collections::HashMap;
+
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        // `position` finds the first of a repeated id, so the index keeps it.
+        index.entry(row.id.clone()).or_insert(idx);
+    }
+    for incoming in incoming {
+        match index.get(incoming.id.as_str()).copied() {
+            // A repeated id, whether it was held already or earlier in this
+            // same batch, keeps its first position, as the per-row upsert does.
+            Some(idx) => rows[idx] = merge_into(&rows[idx], incoming),
+            None => {
+                index.insert(incoming.id.clone(), rows.len());
+                rows.push(incoming);
+            }
+        }
+    }
+}
+
+/// The row to store for `incoming`: itself, or an existing row updated from a
+/// repeated tool start, which carries richer data than the repeat does.
+fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
+    if prev.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
+        if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
             let merged = merge_tool_start(prev_tool, inc_tool);
+            let mut row = prev.clone();
             row.text = merged.name.clone();
             row.at = merged.started_at;
             row.tool = Some(merged);
-            return;
+            return row;
         }
     }
-    *row = incoming;
+    incoming
 }
 
 /// Replace the row with `row.id` by the server's full row, appending when absent.
@@ -1113,6 +1168,60 @@ mod tests {
         assert_eq!(
             merge_tool_start(&prev, &bookkeeping).prompt.as_deref(),
             Some("full prompt")
+        );
+    }
+
+    /// A batch merge is the per-row upsert the snapshot path used, in the same
+    /// order: repeats inside one batch and against rows already held land in
+    /// their first position, and a repeated tool start still merges.
+    #[test]
+    fn a_merged_snapshot_matches_upserting_each_row_in_turn() {
+        let start = |id: &str, prompt: Option<&str>| {
+            let mut row = TranscriptRow::new(
+                format!("start-{id}"),
+                format!("tool-{id}"),
+                TranscriptRowKind::ToolStart,
+                "Task".into(),
+            );
+            let mut call = tool(id, "Task");
+            call.prompt = prompt.map(str::to_owned);
+            row.tool = Some(call);
+            row
+        };
+        let message = |id: &str, text: &str| {
+            TranscriptRow::new(
+                id.into(),
+                format!("g-{id}"),
+                TranscriptRowKind::Message,
+                text.into(),
+            )
+        };
+
+        let mut held = vec![message("m-1", "one"), start("a", Some("full prompt"))];
+        let batch = vec![
+            message("m-1", "one, replaced"),
+            message("m-2", "two"),
+            start("a", None),
+            message("m-2", "two, again"),
+            message("m-3", "three"),
+        ];
+
+        let mut sequential = held.clone();
+        for row in batch.clone() {
+            upsert_transcript_row(&mut sequential, row);
+        }
+        merge_transcript_rows(&mut held, batch);
+
+        assert_eq!(held, sequential);
+        assert_eq!(
+            held.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["m-1", "start-a", "m-2", "m-3"],
+            "an id keeps the position it first landed in"
+        );
+        assert_eq!(
+            held[1].tool.as_ref().and_then(|t| t.prompt.as_deref()),
+            Some("full prompt"),
+            "a sparse repeat keeps the richer tool start"
         );
     }
 
@@ -1212,6 +1321,7 @@ mod tests {
                 detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                     expected: "1".into(),
                     received: "2".into(),
+                    install_command: None,
                 },
             },
             Event::AgentSwitched {
@@ -1599,6 +1709,7 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -1623,6 +1734,7 @@ mod tests {
                     prompt_id: prompt_id.map(Into::into),
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             );
@@ -1639,6 +1751,7 @@ mod tests {
                 prompt_id: Some("q1".into()),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         );
@@ -1653,6 +1766,7 @@ mod tests {
             prompt_id: Some("q1".into()),
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let deltas = m.apply_event(9, &retry);
@@ -1700,6 +1814,7 @@ mod tests {
             prompt_id: None,
             synthesized: true,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -1717,11 +1832,27 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: Some("cron".into()),
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
         m.apply_event(1, &ev);
         assert_eq!(m.rows()[0].origin_plugin.as_deref(), Some("cron"));
+
+        // So does a session-sent one.
+        let ev = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "child is done".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: Some("peer-1".into()),
+            origin: crate::daemon::PromptOrigin::Mcp,
+        };
+        let mut m = TranscriptModel::new();
+        m.apply_event(1, &ev);
+        assert_eq!(m.rows()[0].origin_session.as_deref(), Some("peer-1"));
     }
 
     #[test]
@@ -1983,6 +2114,65 @@ mod tests {
             let groups: HashSet<_> = messages.iter().map(|r| &r.group_id).collect();
             assert_eq!(groups.len() == 1, one_group, "{label}");
         }
+    }
+
+    #[test]
+    fn a_quota_notice_after_agent_text_starts_its_own_message() {
+        let chunk = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let said = || chunk("I'll merge it once it reports.", None);
+        let notice = "You've hit your session limit \u{b7} resets 4:40pm (UTC)";
+        // (events, message_start per message row)
+        let cases: [(Vec<Event>, Vec<bool>); 7] = [
+            (vec![said(), chunk(notice, None)], vec![false, true]),
+            (vec![said(), chunk(notice, Some("m-a"))], vec![false, true]),
+            (
+                vec![chunk("Done.", Some("m-a")), chunk(notice, Some("m-a"))],
+                vec![false, true],
+            ),
+            // Split after the clause: the clause starts the message and the rest joins it.
+            (
+                vec![
+                    said(),
+                    chunk("You've hit your session limit", None),
+                    chunk(" \u{b7} resets 4:40pm (UTC)", None),
+                ],
+                vec![false, true, false],
+            ),
+            // Split inside the clause: neither part is a whole notice, so nothing splits.
+            (
+                vec![
+                    said(),
+                    chunk("You've hit your ", None),
+                    chunk("session limit \u{b7} resets 4:40pm (UTC)", None),
+                ],
+                vec![false, false, false],
+            ),
+            // A notice that opens the turn has nothing to stand apart from.
+            (vec![chunk(notice, None)], vec![false]),
+            (
+                vec![said(), prompt("next"), chunk(notice, None)],
+                vec![false, false],
+            ),
+        ];
+        for (events, starts) in cases {
+            let label = format!("{events:?}");
+            let got: Vec<bool> = fold(events)
+                .rows()
+                .iter()
+                .filter(|r| r.kind == TranscriptRowKind::Message)
+                .map(|r| r.message_start)
+                .collect();
+            assert_eq!(got, starts, "{label}");
+        }
+
+        // A fold that starts after the Agent's text, as a reconnect's does, still sets it apart.
+        let mut m = TranscriptModel::new();
+        m.observe_prior(1, &said());
+        m.apply_event(2, &chunk(notice, None));
+        assert!(m.rows()[0].message_start);
     }
 
     /// #5088: thought chunks fold into `thinking` rows with their own groups,
@@ -2382,6 +2572,7 @@ mod tests {
                 detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                     expected: "1".into(),
                     received: "2".into(),
+                    install_command: None,
                 },
             },
             Event::AgentSwitched {
@@ -2419,6 +2610,7 @@ mod tests {
                 detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                     expected: "1".into(),
                     received: "2".into(),
+                    install_command: None,
                 },
             },
             Event::AgentSwitched {
@@ -2622,6 +2814,7 @@ mod tests {
                 detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                     expected: "1".into(),
                     received: "2".into(),
+                    install_command: None,
                 },
             },
             Event::AgentSwitched {

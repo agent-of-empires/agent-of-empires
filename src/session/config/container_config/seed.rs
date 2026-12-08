@@ -50,6 +50,7 @@ pub(super) struct NativeStateBoundary {
     patterns: Vec<(PathBuf, Arc<NativeRule>, StateOrigin)>,
     routes: Vec<(PathBuf, PathBuf)>,
     hermes: hermes::Scopes,
+    host_process_markers: &'static [&'static str],
 }
 
 impl NativeStateBoundary {
@@ -66,6 +67,7 @@ impl NativeStateBoundary {
             patterns: Vec::new(),
             routes: Vec::new(),
             hermes: hermes::Scopes::default(),
+            host_process_markers: &[],
         })
     }
 
@@ -79,11 +81,7 @@ impl NativeStateBoundary {
         mount: &AgentConfigMount,
     ) -> Result<Self> {
         let mut boundary = Self::for_source(source, destination)?;
-        if mount.tool_name == "hermes" {
-            hermes::register_source(&mut boundary, source)?;
-        } else {
-            boundary.add_root(source, mount)?;
-        }
+        boundary.add_seeded_source(source, mount)?;
         Ok(boundary)
     }
     pub(super) fn new(
@@ -103,11 +101,7 @@ impl NativeStateBoundary {
             let registered = crate::session::config::profile_config::resolve_config(&profile)?;
             boundary.add_declared_roots(&registered.session, home, mount)?;
         }
-        if mount.tool_name == "hermes" {
-            hermes::register_source(&mut boundary, source)?;
-        } else {
-            boundary.add_root(source, mount)?;
-        }
+        boundary.add_seeded_source(source, mount)?;
         boundary.add_path(home.join(".local/share/kiro-cli"));
         boundary.add_path(home.join(".hermes/heapdumps"));
         if let Ok(app_dir) = crate::session::get_app_dir() {
@@ -165,6 +159,15 @@ impl NativeStateBoundary {
         self.stopped_original = Some(self.source_root.path().to_path_buf());
         Ok(self)
     }
+    fn add_seeded_source(&mut self, source: &Path, mount: &AgentConfigMount) -> Result<()> {
+        self.host_process_markers = mount.host_process_markers;
+        if mount.tool_name == "hermes" {
+            hermes::register_source(self, source)
+        } else {
+            self.add_root(source, mount)
+        }
+    }
+
     fn add_declared_roots(
         &mut self,
         config: &SessionConfig,
@@ -1097,6 +1100,15 @@ impl ResourceCopy<'_> {
         discovery_links: bool,
     ) -> Result<()> {
         for name in entries {
+            if self
+                .guard
+                .boundary
+                .host_process_markers
+                .iter()
+                .any(|marker| name == *marker)
+            {
+                continue;
+            }
             let input = relative.join(&name);
             let spelling = source.path().join(&input);
             let Some(canonical) =
@@ -2748,6 +2760,63 @@ mod tests {
             fs::read(native.join("state.db-wal")).unwrap(),
             b"FOREIGN_NATIVE_CONTEXT"
         );
+    }
+
+    #[test]
+    fn live_process_markers_are_neither_copied_nor_guarded() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let active = temporary.path().join("active");
+        let version = source.join("plugins/cache/p/p/abc123");
+        fs::create_dir_all(version.join(".in_use")).unwrap();
+        fs::create_dir_all(version.join("skills/s")).unwrap();
+        fs::create_dir_all(&active).unwrap();
+        fs::write(version.join("plugin.json"), b"{}").unwrap();
+        fs::write(version.join("skills/s/SKILL.md"), b"# skill").unwrap();
+        let marker = version.join(".in_use/4242");
+        fs::write(&marker, b"").unwrap();
+        fs::write(source.join("plugins/.last_inuse_sweep"), b"").unwrap();
+        let mount = AGENT_CONFIG_MOUNTS
+            .iter()
+            .find(|mount| mount.tool_name == "claude")
+            .unwrap();
+        let boundary = NativeStateBoundary::for_fixture(&source, &active, mount).unwrap();
+        seed_directory(
+            &source.join("plugins"),
+            &AnchoredDir::open(&active).unwrap(),
+            Path::new("plugins"),
+            &boundary,
+            true,
+            ReadAccess::default(),
+        )
+        .unwrap();
+        let copied = active.join("plugins/cache/p/p/abc123");
+        assert_eq!(fs::read(copied.join("plugin.json")).unwrap(), b"{}");
+        assert_eq!(
+            fs::read(copied.join("skills/s/SKILL.md")).unwrap(),
+            b"# skill"
+        );
+        assert!(!copied.join(".in_use").exists());
+        assert!(!active.join("plugins/.last_inuse_sweep").exists());
+
+        let plugins = open_canonical_dir(&source.join("plugins")).unwrap();
+        let mut copy = ResourceCopy {
+            guard: guard::ReadGuard::new(&boundary, ReadAccess::default()).unwrap(),
+            ancestors: HashSet::new(),
+        };
+        copy.guard.record_directory(&plugins).unwrap();
+        let stage = boundary
+            .private_stage
+            .anchor
+            .create_child(Path::new("walk"))
+            .unwrap();
+        let entries = plugins.read_dir(Path::new(""), usize::MAX).unwrap();
+        copy.entries(&plugins, Path::new(""), &stage, entries, false)
+            .unwrap();
+        fs::remove_file(&marker).unwrap();
+        fs::remove_dir(version.join(".in_use")).unwrap();
+        fs::write(source.join("plugins/.last_inuse_sweep"), b"swept").unwrap();
+        copy.guard.validate().unwrap();
     }
 
     #[test]

@@ -30,7 +30,7 @@ impl RunnerIdentity {
             birth_fingerprint: record
                 .runner_identity
                 .as_ref()
-                .map(|identity| identity.fingerprint()),
+                .map(crate::process::process_birth_fingerprint),
         }
     }
 
@@ -41,7 +41,7 @@ impl RunnerIdentity {
                 == record
                     .runner_identity
                     .as_ref()
-                    .map(|identity| identity.fingerprint())
+                    .map(crate::process::process_birth_fingerprint)
     }
     pub fn disowns_record(&self, record: &crate::process::worker_registry::WorkerRecord) -> bool {
         !self.matches_record(record.pid, record.generation)
@@ -51,7 +51,7 @@ impl RunnerIdentity {
                     record
                         .runner_identity
                         .as_ref()
-                        .map(|identity| identity.fingerprint()),
+                        .map(crate::process::process_birth_fingerprint),
                 )
                 .is_some_and(|(expected, current)| expected != current)
     }
@@ -120,6 +120,16 @@ pub struct WorkerStart {
     pub started_at: Timestamp,
 }
 
+fn report_exit(
+    status: std::io::Result<std::process::ExitStatus>,
+    exited: &tokio::sync::watch::Sender<Option<String>>,
+) {
+    let _ = exited.send(Some(match status {
+        Ok(status) => status.to_string(),
+        Err(error) => format!("wait failed: {error}"),
+    }));
+}
+
 /// Authority token for one epoch of one session.
 #[derive(Debug, Clone)]
 pub struct Lease {
@@ -156,6 +166,8 @@ struct Construction {
     idle_baseline_ms: std::sync::atomic::AtomicI64,
     /// Prompts admitted to this epoch; an idle stop observed before one is void.
     admissions: std::sync::atomic::AtomicU64,
+    /// Admitted prompts whose publication has not settled yet.
+    unsettled_admissions: std::sync::atomic::AtomicU64,
     /// A rate limit rejecting this launch belongs to its caller, which reads it from the error.
     defers_rate_limit_rejection: std::sync::atomic::AtomicBool,
 }
@@ -182,6 +194,7 @@ impl Default for Construction {
                 crate::time::Timestamp::now().as_millis(),
             ),
             admissions: std::sync::atomic::AtomicU64::new(0),
+            unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -211,6 +224,17 @@ pub(crate) struct AdapterRetirementRoute {
     pub(crate) retired: std::sync::atomic::AtomicBool,
 }
 
+/// Holds an admission unsettled until its prompt's publication ends.
+pub(crate) struct AdmissionGuard(Arc<Construction>);
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        self.0
+            .unsettled_admissions
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 impl Lease {
     /// When this epoch was admitted or last became running, in ms since the Unix epoch.
     pub(crate) fn idle_baseline_ms(&self) -> i64 {
@@ -225,11 +249,32 @@ impl Lease {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether an admitted prompt is still being published. Read after
+    /// [`Self::admissions`]: an admission that count missed fails a stop
+    /// observed with it, and one it saw is either settled or reported here.
+    pub(crate) fn has_unsettled_admission(&self) -> bool {
+        self.construction
+            .unsettled_admissions
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+
     #[cfg(test)]
     pub(crate) fn test_backdate_idle_baseline(&self, ms: i64) {
         self.construction
             .idle_baseline_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The closing `Stopped` reason a stop asked for, published or not.
+    #[cfg(test)]
+    pub(crate) fn test_stop_reason(&self) -> Option<String> {
+        self.construction
+            .stop_completion
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|debt| debt.reason.clone())
     }
 
     /// An attach observes the original runner until installation or an explicit stop.
@@ -366,6 +411,7 @@ impl Lease {
         &self,
         mut child: tokio::process::Child,
         identity: RunnerIdentity,
+        exited: tokio::sync::watch::Sender<Option<String>>,
     ) {
         {
             let mut runner = self
@@ -378,7 +424,7 @@ impl Lease {
         }
         if identity.birth_fingerprint.is_some() {
             tokio::spawn(async move {
-                let _ = child.wait().await;
+                report_exit(child.wait().await, &exited);
             });
             return;
         }
@@ -399,7 +445,7 @@ impl Lease {
                     .map(|birth| RunnerIdentity {
                         pid: identity.pid,
                         generation: identity.generation,
-                        birth_fingerprint: Some(birth.fingerprint()),
+                        birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
                     })
                     .is_some_and(|candidate| owner.commit_owned_child_attestation(candidate));
                 let _ = reply.send(attested);
@@ -407,8 +453,22 @@ impl Lease {
                     break;
                 }
             }
-            let _ = child.wait().await;
+            report_exit(child.wait().await, &exited);
         });
+    }
+
+    /// Forget a runner this construction already tore down, so it can launch another.
+    pub(crate) fn release_torn_down_runner(&self) {
+        *self
+            .construction
+            .runner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        *self
+            .construction
+            .spawn_attestor
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     pub(crate) async fn attest_runner(&self) -> bool {
@@ -1449,18 +1509,22 @@ impl LifecycleTable {
 
     /// Count a prompt against the running epoch and restart its idle clock,
     /// since the prompt is not stored yet. Under the table lock so an idle
-    /// stop's check cannot interleave with it.
-    pub(crate) fn note_admission(&self, session_id: &str) {
-        if let Some((lease, _)) = self.running(session_id) {
-            lease.construction.idle_baseline_ms.fetch_max(
-                crate::time::Timestamp::now().as_millis(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            lease
-                .construction
-                .admissions
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        }
+    /// stop's check cannot interleave with it. Hold the guard until the
+    /// publication settles.
+    pub(crate) fn note_admission(&self, session_id: &str) -> Option<AdmissionGuard> {
+        let (lease, _) = self.running(session_id)?;
+        let construction = &lease.construction;
+        construction.idle_baseline_ms.fetch_max(
+            crate::time::Timestamp::now().as_millis(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        construction
+            .unsettled_admissions
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        construction
+            .admissions
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Some(AdmissionGuard(Arc::clone(construction)))
     }
 
     pub fn phase(&self, session_id: &str) -> WorkerPhase {
@@ -1771,6 +1835,49 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_child_publishes_its_exit_status() {
+        for deferred in [false, true] {
+            let mut table = LifecycleTable::new(1);
+            let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "read _; exit 3"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            let stdin = child.stdin.take();
+            let birth_fingerprint = (!deferred).then(|| {
+                let birth = crate::process::process_birth_identity(pid)
+                    .unwrap()
+                    .expect("running child");
+                crate::process::process_birth_fingerprint(&birth)
+            });
+            let (exited, mut status) = tokio::sync::watch::channel(None);
+            lease.record_spawned_child(
+                child,
+                RunnerIdentity {
+                    birth_fingerprint,
+                    ..identity(pid, lease.epoch())
+                },
+                exited,
+            );
+            if deferred {
+                assert!(lease.attest_runner().await);
+            }
+            drop(stdin);
+            let status =
+                tokio::time::timeout(Duration::from_secs(10), status.wait_for(Option::is_some))
+                    .await
+                    .unwrap_or_else(|_| panic!("deferred={deferred}: no exit status"))
+                    .expect("status published before the sender drops")
+                    .clone()
+                    .unwrap();
+            assert!(status.contains('3'), "deferred={deferred}: {status}");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn system_control_keeps_a_leaderless_group_alive() {
         use std::os::unix::process::CommandExt;
@@ -1801,7 +1908,7 @@ mod tests {
             let identity = RunnerIdentity {
                 pid,
                 generation: 1,
-                birth_fingerprint: Some(birth.fingerprint()),
+                birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
             };
             control.with_guard(identity, |_| Ok(()))?;
             leader.kill()?;

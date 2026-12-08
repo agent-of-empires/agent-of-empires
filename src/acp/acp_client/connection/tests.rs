@@ -5,9 +5,12 @@ use super::prompt::{SelectProbe, SELECT_PROBE};
 use super::*;
 use crate::acp::acp_client::commands::PromptInput;
 use crate::acp::acp_client::reset::ResetSessionOutcome;
+use crate::acp::acp_client::CancelOutcome;
+use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
+use crate::acp::agent_compat::ProxyCompat;
 use crate::acp::approvals::ApprovalDecision;
 use crate::acp::fs_handler::FsPolicy;
-use crate::acp::state::{IntegrationLostReason, StartupErrorDetail, SubagentState};
+use crate::acp::state::{IntegrationLostReason, StartupErrorDetail, SubagentState, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
 use std::collections::HashMap;
@@ -15,6 +18,23 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 type SharedWrite = Arc<Mutex<tokio::io::DuplexStream>>;
+
+fn unconditional_cancel() -> (
+    ClientCmd,
+    oneshot::Receiver<Result<CancelOutcome, AcpError>>,
+) {
+    cancel_cmd(None)
+}
+
+fn cancel_cmd(
+    expect: Option<TurnIdentity>,
+) -> (
+    ClientCmd,
+    oneshot::Receiver<Result<CancelOutcome, AcpError>>,
+) {
+    let (respond_to, outcome) = oneshot::channel();
+    (ClientCmd::Cancel { expect, respond_to }, outcome)
+}
 
 async fn write_line(w: &SharedWrite, line: &str) {
     let mut guard = w.lock().await;
@@ -129,6 +149,8 @@ async fn cancel_under_flood() {
         ready_tx,
         profile: &crate::acp::agent_profiles::GEMINI,
         expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        adapter_compat: None,
         source_profile: None,
         default_effort: None,
         default_model_config: Default::default(),
@@ -136,6 +158,7 @@ async fn cancel_under_flood() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let connection =
         tokio::spawn(SELECT_PROBE.scope(probe, run_connection_task(transport, params)));
@@ -180,7 +203,7 @@ async fn cancel_under_flood() {
     })
     .await
     .expect("connection reaches the selection barrier");
-    cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+    cmd_tx.send(unconditional_cancel().0).await.unwrap();
     resume_tx.send(()).unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -266,6 +289,8 @@ async fn auth_events(mode: ConnectMode, reports: bool) -> Vec<bool> {
         ready_tx,
         profile: &crate::acp::agent_profiles::GEMINI,
         expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        adapter_compat: None,
         source_profile: None,
         default_effort: None,
         default_model_config: Default::default(),
@@ -273,6 +298,7 @@ async fn auth_events(mode: ConnectMode, reports: bool) -> Vec<bool> {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
@@ -334,6 +360,10 @@ struct FakeConnection {
     agent: tokio::task::JoinHandle<()>,
     /// Values of each `session/set_config_option` the agent received.
     set_options: Arc<Mutex<Vec<String>>>,
+    /// `session/cancel` notifications the agent has read.
+    cancels: Arc<std::sync::atomic::AtomicUsize>,
+    shutdown: tokio_util::sync::CancellationToken,
+    state: Arc<SessionState>,
     _cwd: tempfile::TempDir,
 }
 
@@ -351,8 +381,15 @@ async fn spawn_fake_connection_with(
     config_options: Option<&'static str>,
     on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
 ) -> FakeConnection {
-    let (ready, fake) =
-        spawn_fake_connection_raw(session_id, "", default_mode, config_options, on_prompt).await;
+    let (ready, fake) = spawn_fake_connection_raw(
+        session_id,
+        "",
+        default_mode,
+        config_options,
+        None,
+        on_prompt,
+    )
+    .await;
     ready.expect("handshake ok");
     fake
 }
@@ -364,18 +401,45 @@ async fn spawn_fake_connection_raw(
     init_extra: &'static str,
     default_mode: Option<&'static str>,
     config_options: Option<&'static str>,
+    proxy: Option<ProxySpec>,
+    on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
+) -> (Result<(), AcpError>, FakeConnection) {
+    spawn_fake_connection_inner(
+        session_id,
+        init_extra,
+        default_mode,
+        config_options,
+        proxy,
+        false,
+        on_prompt,
+    )
+    .await
+}
+
+/// With `close_after_init`, the one-slot event channel is full when the
+/// post-hello emit runs, so it blocks, and the agent closes its end right after
+/// the initialize reply: the transport closes before the connection is ready.
+async fn spawn_fake_connection_inner(
+    session_id: &'static str,
+    init_extra: &'static str,
+    default_mode: Option<&'static str>,
+    config_options: Option<&'static str>,
+    proxy: Option<ProxySpec>,
+    close_after_init: bool,
     on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
 ) -> (Result<(), AcpError>, FakeConnection) {
     let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
     let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
     let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
-    let (event_tx, event_rx) = mpsc::channel(64);
+    let (event_tx, event_rx) = mpsc::channel(if close_after_init { 1 } else { 64 });
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(1);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let pending_responders: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
     let (response_tx, responses) = mpsc::unbounded_channel();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let state = Arc::<SessionState>::default();
     let params = ConnectionParams {
         claude_home: None,
         event_tx,
@@ -398,6 +462,8 @@ async fn spawn_fake_connection_raw(
         ready_tx,
         profile: &crate::acp::agent_profiles::GEMINI,
         expected_agent: ExpectedAgent::Gemini,
+        adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
+        proxy,
         source_profile: None,
         default_effort: None,
         default_model_config: Default::default(),
@@ -405,15 +471,26 @@ async fn spawn_fake_connection_raw(
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: state.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
+        shutdown: shutdown.clone(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
     let reply_write = agent_write.clone();
     let set_options = Arc::new(Mutex::new(Vec::new()));
     let recorded = set_options.clone();
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancels_read = cancels.clone();
     let options_json = config_options.unwrap_or("[]");
+    // (agent side, harness side) of the initialize-reply handshake.
+    let (mut close_gate, harness_gate) = if close_after_init {
+        let (replied_tx, replied_rx) = oneshot::channel();
+        let (go_tx, go_rx) = oneshot::channel::<()>();
+        (Some((replied_tx, go_rx)), Some((replied_rx, go_tx)))
+    } else {
+        (None, None)
+    };
     let agent = tokio::spawn(async move {
         let mut lines = BufReader::new(agent_read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -438,6 +515,10 @@ async fn spawn_fake_connection_raw(
                     )]
                 }
                 Some("session/prompt") => on_prompt(id),
+                Some("session/cancel") => {
+                    cancels_read.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
                 None => {
                     let _ = response_tx.send(msg);
                     continue;
@@ -447,9 +528,38 @@ async fn spawn_fake_connection_raw(
             for reply in replies {
                 write_line(&reply_write, &reply).await;
             }
+            if let Some((replied, go)) = close_gate.take() {
+                let _ = replied.send(());
+                let _ = go.await;
+                let _ = reply_write.lock().await.shutdown().await;
+            }
         }
     });
-    let ready = ready_rx.await.expect("handshake completes");
+    let mut event_rx = event_rx;
+    let mut ready_rx = ready_rx;
+    let ready = if let Some((replied, go)) = harness_gate {
+        replied.await.expect("agent answers initialize");
+        // On the current-thread runtime these yields park the connection in
+        // its post-hello emit before the agent closes.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let _ = go.send(());
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        // Frees the blocked emits; the loss event is sent only after ready.
+        loop {
+            tokio::select! {
+                biased;
+                ready = &mut ready_rx => break ready,
+                _ = event_rx.recv() => {}
+            }
+        }
+    } else {
+        (&mut ready_rx).await
+    }
+    .expect("handshake completes");
     let fake = FakeConnection {
         event_rx,
         cmd_tx,
@@ -459,6 +569,9 @@ async fn spawn_fake_connection_raw(
         connection,
         agent,
         set_options,
+        cancels,
+        shutdown,
+        state,
         _cwd: temp,
     };
     (ready, fake)
@@ -466,62 +579,87 @@ async fn spawn_fake_connection_raw(
 
 /// A limit that ends an agent-initiated turn must end the connection, or the
 /// drain loop never drops the worker and the reaper skips it as still running
-/// (#4373).
+/// (#4373). The limit is a rejected window, or only the agent's text (#5990).
 #[tokio::test]
 async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
-    let mut fake = spawn_fake_connection("s-limit", |_| Vec::new()).await;
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !matches!(
-            fake.event_rx.recv().await.expect("connection remains open"),
-            Event::AcpSessionAssigned { .. }
-        ) {}
-    })
-    .await
-    .expect("session commits");
-
-    // Accounting for a turn nobody prompted, carrying a rejected window.
     let resets_at = crate::time::Timestamp::now().as_unix_secs() + 3600;
-    write_line(
-        &fake.agent_write,
-        &format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-limit","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{{"amount":0.1,"currency":"USD"}},"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}}}}}}}}}}}"#
+    let usage = |meta: &str| {
+        format!(
+            r#"{{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{{"amount":0.1,"currency":"USD"}}{meta}}}"#
+        )
+    };
+    let limit_text = r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"You've hit your 5-hour limit · resets 10pm (America/New_York)"}}"#;
+    // (name, updates, expected RateLimit resets_at and kind)
+    let cases = [
+        (
+            "rejected window",
+            vec![usage(&format!(
+                r#","_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}}}}}"#
+            ))],
+            Some(resets_at),
+            "five_hour",
         ),
-    )
-    .await;
-
-    // The idle grace is wall-clock, so the deadline covers it with margin.
-    let mut seen = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(event) = fake.event_rx.recv().await {
-            seen.push(event);
-        }
-    })
-    .await
-    .expect("the connection must end after parking, closing the event channel");
-    tokio::time::timeout(Duration::from_secs(10), fake.connection)
+        (
+            "limit text only",
+            vec![limit_text.to_string(), usage("")],
+            None,
+            "rate_limit",
+        ),
+    ];
+    for (name, updates, want_reset, want_kind) in cases {
+        let mut fake = spawn_fake_connection("s-limit", |_| Vec::new()).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                fake.event_rx.recv().await.expect("connection remains open"),
+                Event::AcpSessionAssigned { .. }
+            ) {}
+        })
         .await
-        .expect("connection task ends")
-        .expect("connection task does not panic");
+        .expect("session commits");
 
-    let limit = seen.iter().position(|e| {
-        matches!(e, Event::RateLimit { info } if info.resets_at.map(|t| t.as_unix_secs()) == Some(resets_at))
-    });
-    let stopped = seen
-        .iter()
-        .position(|e| matches!(e, Event::Stopped { reason } if reason == "rate_limited"));
-    assert!(
-        limit.is_some() && limit < stopped,
-        "RateLimit then Stopped(rate_limited) expected: {seen:?}"
-    );
-    // The rejected window travels on the event, so a later report for another window of the
-    // same account cannot replace this deadline in the account table.
-    assert!(
-        matches!(&seen[limit.unwrap()], Event::RateLimit { info } if info.kind == "five_hour"),
-        "the event names its window: {seen:?}"
-    );
-    fake.agent.abort();
-    let _ = fake.agent.await;
+        for update in updates {
+            write_line(
+                &fake.agent_write,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-limit","update":{update}}}}}"#
+                ),
+            )
+            .await;
+        }
+
+        // The idle grace is wall-clock, so the deadline covers it with margin.
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = fake.event_rx.recv().await {
+                seen.push(event);
+            }
+        })
+        .await
+        .expect("the connection must end after parking, closing the event channel");
+        tokio::time::timeout(Duration::from_secs(10), fake.connection)
+            .await
+            .expect("connection task ends")
+            .expect("connection task does not panic");
+
+        let limit = seen.iter().position(|e| {
+            matches!(e, Event::RateLimit { info } if info.resets_at.map(|t| t.as_unix_secs()) == want_reset)
+        });
+        let stopped = seen
+            .iter()
+            .position(|e| matches!(e, Event::Stopped { reason } if reason == "rate_limited"));
+        assert!(
+            limit.is_some() && limit < stopped,
+            "{name}: RateLimit then Stopped(rate_limited) expected: {seen:?}"
+        );
+        // The rejected window travels on the event, so a later report for another window of the
+        // same account cannot replace this deadline in the account table.
+        assert!(
+            matches!(&seen[limit.unwrap()], Event::RateLimit { info } if info.kind == want_kind),
+            "{name}: the event names its window: {seen:?}"
+        );
+        fake.agent.abort();
+        let _ = fake.agent.await;
+    }
 }
 
 /// A message typed in another Remote Control client arrives as a live
@@ -856,6 +994,311 @@ async fn rejected_prompt_keeps_the_connection_and_returns_the_text() {
     let _ = fake.agent.await;
 }
 
+/// Cancels the agent has read so far. The agent reads in order, so a config
+/// write sent after the cancels is read only once every earlier one is counted.
+async fn cancels_read(fake: &FakeConnection) -> usize {
+    let value = format!("probe-{}", fake.set_options.lock().await.len());
+    fake.cmd_tx
+        .send(ClientCmd::SetConfigOption {
+            config_id: "probe".into(),
+            value: value.clone(),
+            remember: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fake.set_options.lock().await.contains(&value) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the agent reads the probe");
+    fake.cancels.load(Ordering::SeqCst)
+}
+
+/// Sends a prompt and returns the identity its `TurnStarted` announced.
+async fn start_turn(fake: &mut FakeConnection) -> TurnIdentity {
+    fake.cmd_tx
+        .send(ClientCmd::Prompt(PromptInput::from(vec![
+            ContentBlock::Text(TextContent::new("work")),
+        ])))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::TurnStarted {
+                generation,
+                ordinal,
+            } = fake.event_rx.recv().await.expect("connection remains open")
+            {
+                return TurnIdentity {
+                    generation,
+                    ordinal,
+                };
+            }
+        }
+    })
+    .await
+    .expect("the turn announces itself")
+}
+
+async fn cancel_outcome(fake: &FakeConnection, expect: Option<TurnIdentity>) -> CancelOutcome {
+    let (cmd, outcome) = cancel_cmd(expect);
+    fake.cmd_tx.send(cmd).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), outcome)
+        .await
+        .expect("the cancel is answered")
+        .expect("the connection answers")
+        .expect("the cancel is not a write failure")
+}
+
+fn queued_events(fake: &mut FakeConnection) -> Vec<Event> {
+    std::iter::from_fn(|| fake.event_rx.try_recv().ok()).collect()
+}
+
+fn cancel_requests(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::CancelRequested { .. }))
+        .count()
+}
+
+/// Events a cancel leaves behind, whether it asked or ended the turn.
+fn cancel_traces(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::CancelRequested { .. } | Event::Stopped { .. }))
+        .count()
+}
+
+/// A cancel naming another turn is refused where it would execute: the agent
+/// hears nothing and the log gains nothing.
+#[tokio::test]
+async fn a_cancel_naming_another_turn_changes_nothing() {
+    let mut fake = spawn_fake_connection("s-stale", |_| Vec::new()).await;
+    let live = start_turn(&mut fake).await;
+    let other = TurnIdentity {
+        ordinal: live.ordinal + 1,
+        ..live
+    };
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(other)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// The first matching cancel acts; a repeat reports the cancel in progress
+/// without a second request or a second `session/cancel`. An unconditional
+/// cancel still resends.
+#[tokio::test]
+async fn a_repeated_matching_cancel_is_reported_and_not_resent() {
+    let mut fake = spawn_fake_connection("s-repeat", |_| Vec::new()).await;
+    let live = start_turn(&mut fake).await;
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Requested
+    );
+    assert_eq!(cancel_requests(&queued_events(&mut fake)), 1);
+    assert_eq!(cancels_read(&fake).await, 1);
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Cancelling
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 1);
+
+    assert_eq!(cancel_outcome(&fake, None).await, CancelOutcome::Requested);
+    assert_eq!(cancels_read(&fake).await, 2);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// With no turn, a conditional cancel is stale and emits nothing, where the
+/// unconditional one still ends the UI's turn with a synthetic `Stopped`.
+#[tokio::test]
+async fn an_idle_cancel_is_stale_only_when_conditional() {
+    let mut fake = spawn_fake_connection("s-idle", |_| Vec::new()).await;
+    let nobody = TurnIdentity {
+        generation: 0,
+        ordinal: 1,
+    };
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(nobody)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    assert_eq!(
+        cancel_outcome(&fake, None).await,
+        CancelOutcome::CancelledIdle
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            fake.event_rx.recv().await.expect("connection remains open"),
+            Event::Stopped { reason } if reason == "cancelled"
+        ) {}
+    })
+    .await
+    .expect("the idle cancel publishes a terminal");
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// A cancel naming a live agent-initiated turn after its terminal was claimed
+/// but before the tracker saw it end is stale: it neither reaches the agent nor
+/// adds a second terminal through the idle path.
+#[tokio::test]
+async fn a_cancel_after_the_terminal_was_claimed_is_stale() {
+    let mut fake = spawn_fake_connection("s-claimed", |_| Vec::new()).await;
+    write_line(
+        &fake.agent_write,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-claimed","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}}}"#,
+    )
+    .await;
+    let live = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::TurnStarted {
+                generation,
+                ordinal,
+            } = fake.event_rx.recv().await.expect("connection remains open")
+            {
+                return TurnIdentity {
+                    generation,
+                    ordinal,
+                };
+            }
+        }
+    })
+    .await
+    .expect("agent traffic opens a turn");
+    assert!(fake.state.terminal_claim.claim());
+    let _ = queued_events(&mut fake);
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// A terminal ends the turn that owned it, not whichever turn is live when it
+/// is published.
+#[tokio::test]
+async fn a_late_terminal_never_ends_a_newer_turn() {
+    let state = Arc::new(SessionState::default());
+    let (event_tx, _events) = mpsc::channel(16);
+    let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
+    let shared = Shared::new(
+        event_tx,
+        "late-terminal".into(),
+        &crate::acp::agent_profiles::CLAUDE,
+        lifecycle_tx,
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(
+            crate::acp::acp_client::session_identity::SessionIngress::new(Some(
+                "root".to_string().into(),
+            )),
+        ),
+        None,
+    );
+    let old = shared.start_turn().await;
+    let newer = shared.start_turn().await;
+
+    shared
+        .publish_terminal(Some(old), "agent_idle".into(), Vec::new())
+        .await;
+    assert_eq!(state.turns.current(), Some(newer));
+
+    shared
+        .publish_terminal(Some(newer), "agent_idle".into(), Vec::new())
+        .await;
+    assert_eq!(state.turns.current(), None);
+}
+
+/// A turn adopted while a cancel grace is armed stays cancelling, so a repeat
+/// named cancel does not resend `session/cancel`.
+#[tokio::test]
+async fn an_adopted_turn_keeps_the_armed_cancel_grace() {
+    let (event_tx, _events) = tokio::sync::mpsc::channel(16);
+    let (lifecycle_tx, _lifecycle) = tokio::sync::mpsc::channel(16);
+    let state = Arc::<SessionState>::default();
+    let shared = Shared::new(
+        event_tx,
+        "adopted".into(),
+        &crate::acp::agent_profiles::CLAUDE,
+        lifecycle_tx,
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(
+            crate::acp::acp_client::session_identity::SessionIngress::new(Some(
+                "root".to_string().into(),
+            )),
+        ),
+        None,
+    );
+    *shared.cancel_deadline.lock().unwrap() = Some(tokio::time::Instant::now());
+    let adopted = shared.start_turn().await;
+    assert_eq!(
+        state.turns.begin_cancel(Some(adopted)),
+        crate::acp::acp_client::CancelClaim::InProgress
+    );
+    *shared.cancel_deadline.lock().unwrap() = None;
+    let fresh = shared.start_turn().await;
+    assert_eq!(
+        state.turns.begin_cancel(Some(fresh)),
+        crate::acp::acp_client::CancelClaim::Proceed
+    );
+}
+
+/// A finished turn no longer answers to its identity.
+#[tokio::test]
+async fn a_finished_turn_is_stale() {
+    let mut fake = spawn_fake_connection("s-done", |id| {
+        vec![format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#
+        )]
+    })
+    .await;
+    let live = start_turn(&mut fake).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            fake.event_rx.recv().await.expect("connection remains open"),
+            Event::Stopped { .. }
+        ) {}
+    })
+    .await
+    .expect("the turn ends");
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
 /// A child cancel reaches the agent addressed to the child and only when the
 /// child announced `cancel`; the root turn's cancel stays a separate command.
 #[tokio::test]
@@ -940,6 +1383,8 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
         ready_tx,
         profile: &crate::acp::agent_profiles::CLAUDE,
         expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        adapter_compat: None,
         source_profile: None,
         default_effort: None,
         default_mode: None,
@@ -947,6 +1392,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
@@ -980,7 +1426,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
 
     // The root cancel is a sentinel: the agent reads in order, so everything
     // sent before it has been recorded once it shows up.
-    cmd_tx.send(ClientCmd::Cancel).await.unwrap();
+    cmd_tx.send(unconditional_cancel().0).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while !cancels.lock().unwrap().contains(&"root".to_string()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1082,6 +1528,8 @@ async fn reset_waits_for_a_running_subagent() {
         ready_tx,
         profile: &crate::acp::agent_profiles::CLAUDE,
         expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        adapter_compat: None,
         source_profile: None,
         default_effort: None,
         default_mode: None,
@@ -1089,6 +1537,7 @@ async fn reset_waits_for_a_running_subagent() {
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
+        state: Arc::default(),
     };
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
@@ -1235,8 +1684,93 @@ async fn child_approval_wait_does_not_stall_other_sessions() {
     let _ = tokio::join!(agent, connection);
 }
 
-const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":1}}}"#;
-const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":1}}}"#;
+const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
+const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":3}}}"#;
+
+const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
+
+fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
+    ProxySpec {
+        plugin_id: "p".into(),
+        command: "proxy".into(),
+        args: vec![],
+        failure_policy: ProxyFailurePolicy::Refuse,
+        display_name: "P".into(),
+        compat,
+        adapter: Default::default(),
+    }
+}
+
+/// A launched proxy must send a hello naming itself, in front of an adapter
+/// its compat accepts; each breach is an `InvalidProxyHello`. Without a launched
+/// proxy a hello is accepted as announced.
+#[tokio::test]
+async fn launched_proxy_hello_is_held_to_its_spec() {
+    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":3}}}"#;
+    let compat = |names: &[&str], req: Option<&str>| ProxyCompat {
+        agent_names: names.iter().map(|n| n.to_string()).collect(),
+        min_version: req.map(|r| r.parse().unwrap()),
+    };
+    let cases: [(&str, &str, Option<ProxySpec>, Option<&str>); 8] = [
+        (
+            "no hello",
+            "",
+            Some(proxy_spec(ProxyCompat::default())),
+            Some("sent no hello"),
+        ),
+        (
+            "other plugin",
+            other_plugin,
+            Some(proxy_spec(ProxyCompat::default())),
+            Some("names plugin `q`"),
+        ),
+        (
+            "any adapter",
+            GOOD_HELLO,
+            Some(proxy_spec(ProxyCompat::default())),
+            None,
+        ),
+        (
+            "compat met",
+            HELLO_WITH_INFO,
+            Some(proxy_spec(compat(&["claude-x"], Some("1.2.0")))),
+            None,
+        ),
+        (
+            "wrong name",
+            HELLO_WITH_INFO,
+            Some(proxy_spec(compat(&["other"], None))),
+            Some("`claude-x` is not supported"),
+        ),
+        (
+            "version too old",
+            HELLO_WITH_INFO,
+            Some(proxy_spec(compat(&[], Some("2.0.0")))),
+            Some("does not satisfy"),
+        ),
+        (
+            "no agent_info",
+            GOOD_HELLO,
+            Some(proxy_spec(compat(&["claude-x"], None))),
+            Some("no agent_info"),
+        ),
+        ("hello without a launched proxy", GOOD_HELLO, None, None),
+    ];
+    for (name, init_extra, proxy, refusal) in cases {
+        let (ready, fake) =
+            spawn_fake_connection_raw("s-v", init_extra, None, None, proxy, |_| vec![]).await;
+        match refusal {
+            None => assert!(ready.is_ok(), "{name}: {ready:?}"),
+            Some(needle) => assert!(
+                matches!(&ready, Err(AcpError::IncompatibleAgent(e))
+                    if matches!(&e.detail, StartupErrorDetail::InvalidProxyHello { reason } if reason.contains(needle))),
+                "{name}: {ready:?}"
+            ),
+        }
+        fake.agent.abort();
+        fake.connection.abort();
+    }
+}
 
 fn tool_call_frame(id: &str, aoe: &str) -> String {
     let meta = if aoe.is_empty() {
@@ -1254,7 +1788,8 @@ fn tool_call_frame(id: &str, aoe: &str) -> String {
 /// broken frame ends the integration.
 #[tokio::test]
 async fn proxy_hello_and_primitives_shape_the_event_stream() {
-    let (ready, fake) = spawn_fake_connection_raw("s-h", BAD_HELLO, None, None, |_| vec![]).await;
+    let (ready, fake) =
+        spawn_fake_connection_raw("s-h", BAD_HELLO, None, None, None, |_| vec![]).await;
     assert!(
         matches!(&ready, Err(AcpError::IncompatibleAgent(e))
             if matches!(e.detail, StartupErrorDetail::InvalidProxyHello { .. })),
@@ -1264,17 +1799,17 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
     fake.connection.abort();
 
     let (ready, mut fake) =
-        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, |_| vec![]).await;
+        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
     ready.expect("valid hello accepted");
     let frames = [
         tool_call_frame("t1", ""),
         // Tailer-emitted: waits for adapter frame 3.
-        tool_call_frame("t2", r#"{"v":1,"key":"k2","after_adapter_sequence":3}"#),
-        tool_call_frame("t3", r#"{"v":1,"key":"k3","ephemeral":true}"#),
-        tool_call_frame("t4", r#"{"v":1,"key":"k4"}"#),
-        tool_call_frame("t4-again", r#"{"v":1,"key":"k4"}"#),
+        tool_call_frame("t2", r#"{"v":3,"key":"k2","after_adapter_sequence":3}"#),
+        tool_call_frame("t3", r#"{"v":3,"key":"k3","ephemeral":true}"#),
+        tool_call_frame("t4", r#"{"v":3,"key":"k4"}"#),
+        tool_call_frame("t4-again", r#"{"v":3,"key":"k4"}"#),
         tool_call_frame("t5", ""),
-        tool_call_frame("t6", r#"{"v":1}"#),
+        tool_call_frame("t6", r#"{"v":3}"#),
     ];
     for frame in &frames {
         write_line(&fake.agent_write, frame).await;
@@ -1296,6 +1831,215 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
         lost,
         Some(IntegrationLostReason::ContractViolation { .. })
     ));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// Shed frames credit where they sit in the stream: an update anchored after
+/// adapter frame 2 releases after A2, and one anchored after 3 waits for the
+/// marker that stands for the shed A3.
+#[tokio::test]
+async fn shed_adapter_frames_credit_in_stream_order() {
+    let (ready, mut fake) =
+        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
+    ready.expect("valid hello accepted");
+    let shed = r#"{"jsonrpc":"2.0","method":"_aoe/adapter_frames_shed","params":{"count":1}}"#;
+    let frames = [
+        tool_call_frame("h3", r#"{"v":3,"key":"k3","after_adapter_sequence":3}"#),
+        tool_call_frame("h2", r#"{"v":3,"key":"k2","after_adapter_sequence":2}"#),
+        tool_call_frame("a1", ""),
+        tool_call_frame("a2", ""),
+        shed.to_string(),
+    ];
+    for frame in &frames {
+        write_line(&fake.agent_write, frame).await;
+    }
+    let mut started = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while started.len() < 4 {
+            if let Event::ToolCallStarted { tool_call } =
+                fake.event_rx.recv().await.expect("connection remains open")
+            {
+                started.push(tool_call.id);
+            }
+        }
+    })
+    .await
+    .expect("every frame is released");
+    assert_eq!(started, ["a1", "a2", "h2", "h3"]);
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// A proxy that exits after a valid hello but before the connection is ready
+/// is a lost integration; reporting it as a spawn failure would make the
+/// supervisor relaunch the session without the proxy.
+#[tokio::test]
+async fn proxy_lost_between_hello_and_ready_is_integration_lost() {
+    let (ready, mut fake) =
+        spawn_fake_connection_inner("s-w", GOOD_HELLO, None, None, None, true, |_| vec![]).await;
+    ready.expect("a proxy that passed its hello is not a launch failure");
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = fake.event_rx.recv().await {
+            events.push(event);
+        }
+    })
+    .await
+    .expect("connection ends once the agent closes");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::IntegrationLost {
+                reason: IntegrationLostReason::ProxyExited
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStartupError { .. })),
+        "{events:?}"
+    );
+}
+
+/// Closes the agent's end and returns every event the ended connection emitted.
+/// The channel closes only when the connection task is done, so none are missed.
+async fn close_agent_and_collect(fake: FakeConnection) -> Vec<Event> {
+    let FakeConnection {
+        mut event_rx,
+        agent,
+        agent_write,
+        connection,
+        ..
+    } = fake;
+    agent.abort();
+    let _ = agent.await;
+    drop(agent_write);
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = event_rx.recv().await {
+            events.push(event);
+        }
+    })
+    .await
+    .expect("connection ends once the agent closes");
+    connection.await.unwrap();
+    events
+}
+
+/// A proxied agent that closes its transport after the hello loses its
+/// integration; an agent that never proved it was proxied fails as before, and
+/// a close the daemon asked for emits neither.
+#[tokio::test]
+async fn closing_the_transport_after_a_hello_loses_the_integration() {
+    // (name, hello, daemon shut the connection down first, expect proxy_exited, expect startup error)
+    let cases = [
+        ("proxied", GOOD_HELLO, false, true, false),
+        ("no hello", "", false, false, true),
+        ("deliberate close", GOOD_HELLO, true, false, false),
+    ];
+    for (name, hello, deliberate, proxy_exited, startup_error) in cases {
+        let (ready, fake) =
+            spawn_fake_connection_raw("s-x", hello, None, None, None, |_| vec![]).await;
+        ready.expect(name);
+        if deliberate {
+            fake.shutdown.cancel();
+        }
+        let events = close_agent_and_collect(fake).await;
+        assert_eq!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::IntegrationLost {
+                    reason: IntegrationLostReason::ProxyExited
+                }
+            )),
+            proxy_exited,
+            "{name}: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::AgentStartupError { .. })),
+            startup_error,
+            "{name}: {events:?}"
+        );
+    }
+}
+
+/// A proxy's `ended` outcome reaches the folded task record unchanged.
+#[tokio::test]
+async fn a_failed_task_outcome_flows_through_the_primitive_into_state() {
+    use crate::acp::state::{AcpState, BackgroundTaskStatus};
+    let (ready, mut fake) =
+        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
+    ready.expect("valid hello accepted");
+    let frames = [
+        tool_call_frame(
+            "t1",
+            r#"{"v":3,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":60000}}"#,
+        ),
+        tool_call_frame(
+            "t2",
+            r#"{"v":3,"key":"k2","background_task":{"id":"b1","state":"ended","status":"failed","exit_code":2}}"#,
+        ),
+    ];
+    for frame in &frames {
+        write_line(&fake.agent_write, frame).await;
+    }
+    let mut state = AcpState::default();
+    let mut seq = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = fake.event_rx.recv().await.expect("connection remains open");
+            let finished = matches!(event, Event::BackgroundTaskFinished { .. });
+            seq += 1;
+            state.apply_event(seq, event).unwrap();
+            if finished {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the task finishes");
+    let task = state
+        .background_tasks
+        .iter()
+        .find(|t| t.task_id == "b1")
+        .expect("task recorded");
+    assert_eq!(
+        (task.status, task.exit_code),
+        (BackgroundTaskStatus::Failed, Some(2))
+    );
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// A task that never reports `ended` finishes when its lease lapses, from the
+/// idle tick alone with no further frames. The lease clock is wall time, so
+/// the ttl is real and the wait is a deadline-bounded event wait.
+#[tokio::test]
+async fn an_idle_tick_finishes_a_lapsed_background_task() {
+    let (ready, mut fake) =
+        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
+    ready.expect("valid hello accepted");
+    let aoe = r#"{"v":3,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":50}}"#;
+    write_line(&fake.agent_write, &tool_call_frame("t1", aoe)).await;
+
+    let mut order = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !matches!(order.last(), Some(&"finished")) {
+            match fake.event_rx.recv().await.expect("connection remains open") {
+                Event::BackgroundTaskStarted { .. } => order.push("started"),
+                Event::BackgroundTaskFinished { .. } => order.push("finished"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the idle tick finishes the lapsed task");
+    assert_eq!(order, ["started", "finished"]);
     fake.agent.abort();
     fake.connection.abort();
 }

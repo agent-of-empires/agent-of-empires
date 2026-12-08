@@ -75,6 +75,7 @@ impl QueueMirror {
             created_at: String::new(),
             origin_device: None,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         });
     }
@@ -123,6 +124,7 @@ mod tests {
             created_at: String::new(),
             origin_device: None,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         q.set_snapshot(vec![entry("b", 5, "second"), entry("a", 2, "first")]);

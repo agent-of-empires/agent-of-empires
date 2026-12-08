@@ -1,0 +1,104 @@
+[
+  {
+    "id": "0126000000000001",
+    "title": "alpha plain",
+    "terminal_scopes": null,
+    "project_path": "/placeholder/projects/alpha",
+    "group_path": "frontend",
+    "command": "claude",
+    "tool": "claude",
+    "yolo_mode": false,
+    "status": "idle",
+    "created_at": "2026-11-01T09:00:00Z",
+    "last_accessed_at": "2026-11-03T09:00:00Z",
+    "started_at": "2026-11-01T09:00:05Z",
+    "launch_executable": "claude",
+    "launch_resolved_executable": "/placeholder/bin/claude",
+    "favorited_at": "2026-11-02T09:00:00Z",
+    "sort_index": 0
+  },
+  {
+    "id": "0126000000000002",
+    "title": "alpha worktree",
+    "terminal_scopes": null,
+    "project_path": "/placeholder/worktrees/alpha-feature-x",
+    "group_path": "frontend",
+    "command": "claude",
+    "tool": "claude",
+    "yolo_mode": false,
+    "status": "idle",
+    "created_at": "2026-11-02T09:00:00Z",
+    "worktree_info": {
+      "branch": "feature-x",
+      "main_repo_path": "/placeholder/projects/alpha",
+      "managed_by_aoe": true,
+      "created_at": "2026-11-02T09:00:00Z",
+      "base_branch": "main"
+    },
+    "sort_index": 1
+  },
+  {
+    "id": "0126000000000003",
+    "title": "multi workspace",
+    "terminal_scopes": null,
+    "project_path": "/placeholder/workspaces/ws-branch",
+    "group_path": "multi",
+    "command": "claude",
+    "tool": "claude",
+    "yolo_mode": false,
+    "status": "idle",
+    "created_at": "2026-11-03T09:00:00Z",
+    "workspace_info": {
+      "branch": "ws-branch",
+      "workspace_dir": "/placeholder/workspaces/ws-branch",
+      "repos": [
+        {
+          "name": "alpha",
+          "source_path": "/placeholder/projects/alpha",
+          "branch": "ws-branch",
+          "worktree_path": "/placeholder/workspaces/ws-branch/alpha",
+          "main_repo_path": "/placeholder/projects/alpha",
+          "managed_by_aoe": true
+        },
+        {
+          "name": "beta",
+          "source_path": "/placeholder/projects/beta",
+          "branch": "ws-branch",
+          "worktree_path": "/placeholder/workspaces/ws-branch/beta",
+          "main_repo_path": "/placeholder/projects/beta",
+          "managed_by_aoe": true,
+          "branch_preexisting": true
+        }
+      ],
+      "created_at": "2026-11-03T09:00:00Z",
+      "cleanup_on_delete": true
+    }
+  },
+  {
+    "id": "0126000000000004",
+    "title": "old archived",
+    "terminal_scopes": null,
+    "project_path": "/placeholder/projects/alpha",
+    "group_path": "frontend",
+    "command": "claude",
+    "tool": "claude",
+    "yolo_mode": false,
+    "status": "idle",
+    "created_at": "2026-11-04T09:00:00Z",
+    "archived_at": "2026-11-05T09:00:00Z"
+  },
+  {
+    "id": "0126000000000005",
+    "title": "in the trash",
+    "terminal_scopes": null,
+    "project_path": "/placeholder/projects/beta",
+    "group_path": "",
+    "command": "claude",
+    "tool": "claude",
+    "yolo_mode": false,
+    "status": "idle",
+    "created_at": "2026-11-05T09:00:00Z",
+    "trashed_at": "2026-11-06T09:00:00Z",
+    "trash_lifecycle_id": "trash-0126000000000005"
+  }
+]

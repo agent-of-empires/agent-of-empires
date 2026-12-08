@@ -110,7 +110,7 @@ pub(super) fn background_task_started_from_value(v: &serde_json::Value) -> Optio
         "Bash" => Some(Event::BackgroundTaskStarted {
             task_id: tr.get("backgroundTaskId")?.as_str()?.to_string(),
             tool_call_id,
-            description: String::new(),
+            description: Some(String::new()),
             workflow: None,
             started_at: Some(crate::time::Timestamp::now()),
         }),
@@ -120,7 +120,7 @@ pub(super) fn background_task_started_from_value(v: &serde_json::Value) -> Optio
             Some(Event::BackgroundTaskStarted {
                 task_id: str_field("taskId")?.to_string(),
                 tool_call_id,
-                description: name.clone(),
+                description: Some(name.clone()),
                 workflow: Some(WorkflowLaunch {
                     run_id: str_field("runId")?.to_string(),
                     name,
@@ -151,6 +151,8 @@ pub(super) fn background_task_stopped_from_value(v: &serde_json::Value) -> Optio
     }
     Some(Event::BackgroundTaskFinished {
         task_id: tr.get("task_id")?.as_str()?.to_string(),
+        status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+        exit_code: None,
         ended_at: Some(crate::time::Timestamp::now()),
     })
 }
@@ -247,8 +249,17 @@ mod tests {
             "task_id": "b21uzuute",
         });
         match background_task_stopped_from_value(&update("TaskStop", stopped.clone())) {
-            Some(Event::BackgroundTaskFinished { task_id, ended_at }) => {
+            Some(Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                ended_at,
+                ..
+            }) => {
                 assert_eq!(task_id, "b21uzuute");
+                assert_eq!(
+                    status,
+                    Some(crate::acp::state::BackgroundTaskStatus::Stopped)
+                );
                 assert!(ended_at.is_some());
             }
             other => panic!("expected BackgroundTaskFinished, got {other:?}"),
@@ -301,7 +312,7 @@ mod tests {
             }) => {
                 assert_eq!(task_id, "wfgxmundi");
                 assert_eq!(tool_call_id.as_deref(), Some("toolu_1"));
-                assert_eq!(description, "acp-0991-issue-drafts");
+                assert_eq!(description.as_deref(), Some("acp-0991-issue-drafts"));
                 assert_eq!(
                     workflow,
                     Some(WorkflowLaunch {

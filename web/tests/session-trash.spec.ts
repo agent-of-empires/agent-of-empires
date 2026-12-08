@@ -33,6 +33,22 @@ test.describe("Session trash flow", () => {
     await expect(sessionRows(page).filter({ hasText: "story-trash" })).toBeVisible({ timeout: 10_000 });
   });
 
+  test("Trash rows come from the scoped trashed read, not the sidebar list", async ({ page }) => {
+    const handle = await installTrashMocks(page, [
+      { ...SESSION, trashed: false },
+      { id: "sess-gone", title: "story-gone", projectPath: "/tmp/gone", groupPath: "/tmp", trashed: true },
+    ]);
+    await page.goto("/");
+    await expect(trashToggle(page)).toBeVisible({ timeout: 10_000 });
+    await expect(sessionRows(page)).toHaveCount(1);
+    expect(handle.listScopes).not.toContain("trashed");
+    expect(handle.listScopes).toContain("untrashed");
+
+    await openTrash(page, 1);
+    await expect(trashRows(page).filter({ hasText: "story-gone" })).toBeVisible();
+    expect(handle.listScopes).toContain("trashed");
+  });
+
   test("Delete on a long-named trashed row opens a usable permanent-delete dialog", async ({ page }) => {
     const title = `story-trash-${"x".repeat(240)}`;
     const handle = await installTrashMocks(page, [{ ...SESSION, title, trashed: true }]);

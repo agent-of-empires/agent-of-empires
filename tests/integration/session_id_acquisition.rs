@@ -103,7 +103,7 @@ fn tmux_available() -> bool {
 #[serial]
 fn start_with_size_opts_returns_skipped_when_pane_preexists() {
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let _temp = IsolatedHome::new();
@@ -173,7 +173,7 @@ fn start_with_size_opts_returns_skipped_when_pane_preexists() {
 #[serial]
 fn start_with_size_opts_relaunches_a_dead_pane() {
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let temp = IsolatedHome::new();
@@ -242,7 +242,7 @@ fn start_with_size_opts_relaunches_a_dead_pane() {
 #[serial]
 fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let temp = IsolatedHome::new();
@@ -336,6 +336,7 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
 #[serial]
 fn fork_child_publication_confirms_preallocated_identity() {
     if !tmux_available() {
+        agent_of_empires::test_require::skip_or_fail("tmux not available");
         return;
     }
     let temp = IsolatedHome::new();

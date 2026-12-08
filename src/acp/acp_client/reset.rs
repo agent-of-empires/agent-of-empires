@@ -852,7 +852,7 @@ done
             .send(ClientCmd::ForceStop)
             .await
             .unwrap();
-        client.cancel_prompt().await.unwrap();
+        client.cancel_prompt(None).await.unwrap();
         let events = identity_events_until_stop(&mut client).await;
         assert!(events
             .iter()
@@ -961,6 +961,7 @@ done
                     attachments: vec![],
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 });
                 events.push(Event::AgentMessageChunk {

@@ -109,11 +109,7 @@ fn the_row_sits_directly_above_archived_and_trash() {
         (true, false, true),
         (true, true, true),
     ];
-    for group_by in [
-        GroupByMode::Manual,
-        GroupByMode::Project,
-        GroupByMode::Status,
-    ] {
+    for group_by in [GroupByMode::Group, GroupByMode::Project] {
         for (archived, collapsed, trashed) in cases {
             let case =
                 format!("{group_by:?} archived={archived} collapsed={collapsed} trashed={trashed}");
@@ -204,17 +200,21 @@ fn selecting_the_row_shows_the_list_in_the_preview_pane() {
     ] {
         assert!(text.contains(expected), "{expected:?}: {text}");
     }
+    assert!(
+        !text.contains("⇥  Browse"),
+        "Tab is not advertised twice: {text}"
+    );
     let row = env.view.cursor;
     env.view.handle_key(key(KeyCode::Char('k')), None);
     assert_ne!(env.view.cursor, row, "Home's list keeps the keys");
     assert!(!env.view.suggestions_pane_shown());
 }
 
-/// Enter or Right on the row moves the keys into the pane; Esc gives them back.
+/// Enter, Tab or Right on the row moves the keys into the pane; Esc gives them back.
 #[test]
 #[serial]
-fn enter_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
-    for focus in [KeyCode::Enter, KeyCode::Right] {
+fn enter_tab_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
+    for focus in [KeyCode::Enter, KeyCode::Tab, KeyCode::Right] {
         let mut env = create_test_env_with_sessions(1);
         env.view
             .suggestions_feed
@@ -251,6 +251,37 @@ fn enter_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
         env.view.handle_key(key(KeyCode::Char('k')), None);
         assert_ne!(env.view.cursor, row, "Home's list has the keys again");
     }
+}
+
+/// A remapped `activate` focuses the pane from the row, its hint names the new key,
+/// and bare Enter no longer does.
+#[test]
+#[serial]
+fn remapped_activate_focuses_the_pane() {
+    use crate::tui::home::keybinds;
+    let mut env = create_test_env_with_sessions(1);
+    let config = crate::session::Config {
+        keybinds: [("activate".to_string(), vec!["C-Enter".to_string()])].into(),
+        ..Default::default()
+    };
+    let (keymap, warnings) = keybinds::from_config(&config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    keybinds::install(keymap);
+    env.view
+        .suggestions_feed
+        .set_snapshot_for_test(snapshot(2, &[]));
+    env.view.rebuild_flat_items();
+    select_suggested_row(&mut env);
+
+    let text = render_home_to_string(&mut env.view, 140, 40);
+    assert!(text.contains("Ctrl+Enter browse"), "{text}");
+    assert!(!text.contains("↵ browse"), "{text}");
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(!env.view.suggestions_focused, "bare Enter is unbound");
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL), None);
+    assert!(env.view.suggestions_focused);
+    keybinds::install(keybinds::Keymap::default());
 }
 
 /// S (Ctrl+S in strict mode) moves the cursor to the Suggested row and
@@ -336,6 +367,73 @@ fn clicking_the_pane_focuses_it_and_clicking_the_list_returns() {
     env.view.handle_click(list.x + 2, session_row);
     assert!(!env.view.suggestions_focused);
     assert!(!env.view.suggestions_pane_shown());
+}
+
+/// The wheel over the shown pane reaches its view from Home: down then up move the
+/// selection, and over the detail it scrolls that text instead.
+#[test]
+#[serial]
+fn the_wheel_over_the_pane_moves_its_selection_and_scrolls_the_detail() {
+    let mut env = create_test_env_with_sessions(1);
+    let mut snap = snapshot(3, &[]);
+    snap["items"][0]["preview"] = (0..40)
+        .map(|i| format!("preview line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into();
+    env.view.suggestions_feed.set_snapshot_for_test(snap);
+    env.view.rebuild_flat_items();
+    select_suggested_row(&mut env);
+    render_home_to_string(&mut env.view, 140, 40);
+
+    let (list, detail, _, max) = {
+        let view = env.view.suggestions_view.as_ref().expect("the pane");
+        assert_eq!(view.selected_key(), Some(("gh".into(), "i0".into())));
+        view.wheel_state_for_test()
+    };
+    assert!(max > 0, "the detail is taller than its viewport");
+
+    let (list_x, list_y) = (list.x + 1, list.y + 1);
+    assert!(env.view.handle_scroll_down(list_x, list_y));
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i1".into())),
+        "down moves the pane's selection on"
+    );
+    assert!(env.view.handle_scroll_up(list_x, list_y));
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i0".into())),
+        "up moves it back"
+    );
+
+    assert!(env.view.handle_scroll_down(detail.x + 1, detail.y + 1));
+    assert_eq!(
+        env.view
+            .suggestions_view
+            .as_ref()
+            .unwrap()
+            .wheel_state_for_test()
+            .2,
+        3,
+        "down scrolls the detail"
+    );
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i0".into())),
+        "scrolling the detail leaves the selection"
+    );
+    assert!(env.view.handle_scroll_up(detail.x + 1, detail.y + 1));
+    assert_eq!(
+        env.view
+            .suggestions_view
+            .as_ref()
+            .unwrap()
+            .wheel_state_for_test()
+            .2,
+        0,
+        "up scrolls it back"
+    );
 }
 
 /// Moves the keys back to the list and the cursor onto the Session above the row.
@@ -635,6 +733,11 @@ fn enter_on_a_suggestion_with_no_linked_project_opens_the_prefilled_dialog() {
     assert_eq!(data.initial_prompt.as_deref(), Some("Prepared prompt"));
     assert!(data.worktree_enabled, "the preset's worktree row");
     assert!(data.yolo_mode, "the preset's yolo row");
+    assert_eq!(
+        data.extra_repo_paths,
+        ["/tmp/extra"],
+        "the repo's other mapped Projects"
+    );
 }
 
 #[test]
@@ -1046,19 +1149,6 @@ fn z_in_the_pane_dismisses_then_restores_within_the_undo_window() {
 
 #[test]
 #[serial]
-fn status_grouping_keeps_the_suggested_row() {
-    use crate::session::config::GroupByMode;
-    let mut env = create_test_env_with_sessions(1);
-    env.view
-        .suggestions_feed
-        .set_snapshot_for_test(snapshot(2, &[]));
-    env.view.group_by = GroupByMode::Status;
-    env.view.rebuild_flat_items();
-    assert_eq!(suggested_rows(&env).len(), 1);
-}
-
-#[test]
-#[serial]
 fn a_failed_background_load_keeps_the_snapshot_and_stays_quiet() {
     let mut env = create_test_env_with_sessions(1);
     env.view
@@ -1273,7 +1363,7 @@ fn the_suggestions_tip_signal_follows_the_daemon_snapshot() {
 fn an_undelivered_first_prompt_is_announced_once_per_failure() {
     let mut env = create_test_env_with_sessions(1);
     let instance = env.view.instances().next().unwrap().clone();
-    let mut row = crate::server::api::sessions::session_response_from_instance(&instance, false);
+    let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
     row.initial_prompt_error = Some("the agent was not ready".into());
     let announce = |env: &mut TestEnv, row: &crate::daemon::SessionResponse| {
         env.view.announce_prompt_failure(row);
@@ -1326,6 +1416,30 @@ fn an_undelivered_first_prompt_is_announced_once_per_failure() {
     let dialog = env.view.confirm_dialog.as_ref().expect("Copy is offered");
     assert_eq!(dialog.action(), "copy_undelivered_prompt");
     assert_eq!(env.view.undelivered_prompt.as_deref(), Some("fix the bug"));
+
+    // A suggestion's Session holds no turn locally, so its link's prompt is offered.
+    env.view.confirm_dialog = None;
+    env.view
+        .instances
+        .get_mut(&row.id)
+        .unwrap()
+        .pending_initial_turn = None;
+    let mut linked = snapshot(1, &[]);
+    linked["items"][0]["started_session"] = serde_json::json!({
+        "id": row.id, "status": "Idle", "started_via": "start",
+        "initial_prompt": "review the pull request"
+    });
+    env.view.suggestions_feed.set_snapshot_for_test(linked);
+    row.initial_prompt_error = None;
+    announce(&mut env, &row);
+    row.initial_prompt_error = Some("the agent was not ready".into());
+    announce(&mut env, &row);
+    let dialog = env.view.confirm_dialog.as_ref().expect("Copy is offered");
+    assert_eq!(dialog.action(), "copy_undelivered_prompt");
+    assert_eq!(
+        env.view.undelivered_prompt.as_deref(),
+        Some("review the pull request")
+    );
 }
 
 #[test]
@@ -1421,7 +1535,7 @@ fn blocked_on_folder_trust() -> (TestEnv, String, mpsc::Receiver<String>) {
     use crate::tui::session_feed::SessionFeedResult;
     let mut env = create_test_env_with_sessions(1);
     let instance = env.view.instances().next().unwrap().clone();
-    let mut row = crate::server::api::sessions::session_response_from_instance(&instance, false);
+    let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
     row.initial_prompt_error = Some("Claude Code is asking whether to trust this folder.".into());
     row.initial_prompt_error_code = Some("agent_folder_not_trusted".into());
     let rows = fixture_snapshot(vec![row], "test", "test", 5);
@@ -1601,4 +1715,162 @@ fn a_prepare_answer_is_applied_when_a_prompt_error_changes_in_the_same_poll() {
         assert!(Instant::now() < deadline, "the prepare answer was dropped");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+#[serial]
+fn marked_suggestions_start_in_one_daemon_call_and_say_how_many_started() {
+    let (mut env, requests) = expanded_env(3);
+    with_authenticated_local_project_registry(&mut env.view, |view| {
+        view.handle_key(key(KeyCode::Char(' ')), None);
+        view.handle_key(key(KeyCode::Char('j')), None);
+        view.handle_key(key(KeyCode::Char(' ')), None);
+        assert_eq!(
+            view.suggestions_view.as_ref().unwrap().notice.as_deref(),
+            Some("2 marked. Enter starts them.")
+        );
+        view.handle_key(key(KeyCode::Enter), None);
+    });
+    poll_until(&mut env, |env| {
+        pane_notice(env).is_some_and(|text| text == "Started 2.")
+    });
+    let starts: Vec<String> = requests
+        .try_iter()
+        .filter(|r| r.starts_with("start"))
+        .collect();
+    assert_eq!(
+        starts,
+        ["start-batch gh/i0 gh/i1"],
+        "one daemon call, and the unmarked one stays a suggestion"
+    );
+}
+
+#[test]
+#[serial]
+fn a_failed_start_in_a_batch_does_not_stop_the_rest() {
+    let (mut env, requests) = expanded_env_answering(3, StartAnswer::Failed("no sandbox".into()));
+    with_authenticated_local_project_registry(&mut env.view, |view| {
+        view.handle_key(key(KeyCode::Char(' ')), None);
+        view.handle_key(key(KeyCode::Char('j')), None);
+        view.handle_key(key(KeyCode::Char(' ')), None);
+        view.handle_key(key(KeyCode::Enter), None);
+    });
+    poll_until(&mut env, |env| {
+        pane_notice(env).is_some_and(|text| text == "2 could not start: no sandbox.")
+    });
+    let starts: Vec<String> = requests
+        .try_iter()
+        .filter(|r| r.starts_with("start"))
+        .collect();
+    assert_eq!(starts, ["start-batch gh/i0 gh/i1"]);
+}
+
+#[test]
+#[serial]
+fn a_batch_leaves_a_hooks_review_for_the_row_instead_of_opening_dialogs() {
+    let needs = StartAnswer::NeedsTrust {
+        commands: vec!["on create: npm ci".into()],
+        mcp_summaries: vec![],
+        fingerprint: serde_json::json!({ "hooks": "x" }),
+    };
+    let (mut env, _requests) = expanded_env_answering(2, needs);
+    with_authenticated_local_project_registry(&mut env.view, |view| {
+        view.handle_key(key(KeyCode::Char(' ')), None);
+        view.handle_key(key(KeyCode::Enter), None);
+    });
+    poll_until(&mut env, |env| {
+        pane_notice(env).is_some_and(|text| text.contains("need a hooks review"))
+    });
+    assert!(
+        env.view.confirm_dialog.is_none(),
+        "no review dialog from a batch"
+    );
+}
+
+fn auto_start_snapshot(auto_start: serde_json::Value) -> serde_json::Value {
+    let mut snap = snapshot(1, &[]);
+    snap["providers"][0]["sources"] =
+        serde_json::json!([{ "criterion": "assigned", "auto_start": auto_start }]);
+    snap["items"][0]["criterion"] = "assigned".into();
+    snap["items"][0]["start"] =
+        serde_json::json!({ "agent": "claude", "view": "terminal", "yolo": true });
+    snap
+}
+
+#[test]
+#[serial]
+fn auto_start_asks_first_says_who_wrote_the_text_and_mentions_yolo() {
+    let (mut env, requests) = expanded_env(1);
+    env.view
+        .suggestions_feed
+        .set_snapshot_for_test(auto_start_snapshot(serde_json::Value::Null));
+    with_authenticated_local_project_registry(&mut env.view, |view| {
+        view.handle_key(key(KeyCode::Char('a')), None);
+    });
+    let text = render_home_to_string(&mut env.view, 140, 50);
+    assert!(text.contains("Turn on auto start"), "{text}");
+    // The dialog wraps its text, so each phrase stays within one line.
+    assert!(text.contains("Auto start launches an agent"), "{text}");
+    assert!(text.contains("written"), "{text}");
+    assert!(text.contains("by others (issue and PR content)"), "{text}");
+    assert!(text.contains("no human"), "{text}");
+    assert!(text.contains("Right away"), "{text}");
+    assert!(text.contains("YOLO mode"), "{text}");
+    assert!(
+        !requests.try_iter().any(|r| r.starts_with("auto-start")),
+        "nothing is sent before the answer"
+    );
+    env.view.handle_key(key(KeyCode::Char('y')), None);
+    assert_eq!(next_request(&requests), "auto-start gh/assigned true");
+}
+
+/// The confirm grows with its message but cannot grow past the screen, so the
+/// copy must stay no longer than the wording it replaced: 48x18 still shows the
+/// whole question, YOLO note included.
+#[test]
+#[serial]
+fn the_auto_start_confirmation_fits_a_small_terminal() {
+    for yolo in [false, true] {
+        let (mut env, _requests) = expanded_env(1);
+        let mut snap = auto_start_snapshot(serde_json::Value::Null);
+        if !yolo {
+            snap["items"][0]["start"]["yolo"] = false.into();
+        }
+        env.view.suggestions_feed.set_snapshot_for_test(snap);
+        with_authenticated_local_project_registry(&mut env.view, |view| {
+            view.handle_key(key(KeyCode::Char('a')), None);
+        });
+        let text = render_home_to_string(&mut env.view, 48, if yolo { 21 } else { 18 });
+        assert!(text.contains("Turn it on"), "yolo={yolo}: {text}");
+        assert_eq!(text.contains("YOLO mode"), yolo, "yolo={yolo}: {text}");
+    }
+}
+
+#[test]
+#[serial]
+fn the_agent_kind_has_no_auto_start_key() {
+    let (mut env, requests) = expanded_env(1);
+    let mut snap = auto_start_snapshot(serde_json::Value::Null);
+    snap["providers"][0]["id"] = crate::plugin::suggestions::AGENT_PROVIDER_ID.into();
+    snap["items"][0]["provider_id"] = crate::plugin::suggestions::AGENT_PROVIDER_ID.into();
+    env.view.suggestions_feed.set_snapshot_for_test(snap);
+    with_authenticated_local_project_registry(&mut env.view, |view| {
+        view.handle_key(key(KeyCode::Char('a')), None);
+    });
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(requests.try_iter().next().is_none());
+}
+
+#[test]
+#[serial]
+fn auto_start_turns_off_without_asking() {
+    let (mut env, requests) = expanded_env(1);
+    env.view
+        .suggestions_feed
+        .set_snapshot_for_test(auto_start_snapshot(serde_json::json!({ "cap": 3 })));
+    with_authenticated_local_project_registry(&mut env.view, |view| {
+        view.handle_key(key(KeyCode::Char('a')), None);
+    });
+    assert!(env.view.confirm_dialog.is_none());
+    assert_eq!(next_request(&requests), "auto-start gh/assigned false");
 }

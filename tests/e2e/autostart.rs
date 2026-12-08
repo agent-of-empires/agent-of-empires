@@ -85,7 +85,7 @@ fn native_opt_out_refuses_to_open_and_reuses_existing_core() {
             "opt-out created a native listener"
         );
 
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         let original_pid = std::fs::read_to_string(app.join("serve.pid")).unwrap();
         h.spawn(args);
         h.wait_for_runtime_ready();
@@ -98,4 +98,35 @@ fn native_opt_out_refuses_to_open_and_reuses_existing_core() {
             serde_json::from_slice(&std::fs::read(app.join("serve.launch")).unwrap()).unwrap();
         assert_eq!(launch["core_only"], true, "the TUI changed exposure");
     }
+}
+
+/// `[serve] remote = true` reaches an autostart, which then refuses to start without a passphrase.
+#[test]
+#[parallel]
+fn autostart_with_remote_in_config_requires_a_passphrase() {
+    let mut h = TuiTestHarness::new_in_tmp("autostart_remote_config");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    let app = app_dir_in(h.home_path());
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("config.toml"),
+        "[mcp]\nenabled = true\n[serve]\nremote = true\n",
+    )
+    .unwrap();
+
+    let stderr = h.run_cli_err(&["acp", "status", "no-such-session"]);
+    assert!(stderr.contains("[serve] remote"), "{stderr}");
+    assert!(
+        !app.join("serve.pid").exists(),
+        "a refused start left a daemon"
+    );
+
+    h.set_env("AOE_SERVE_PASSPHRASE", "");
+    let stderr = h.run_cli_err(&["acp", "status", "no-such-session"]);
+    assert!(stderr.contains("[serve] remote"), "{stderr}");
+    assert!(
+        !app.join("serve.pid").exists(),
+        "an empty passphrase started a daemon"
+    );
 }

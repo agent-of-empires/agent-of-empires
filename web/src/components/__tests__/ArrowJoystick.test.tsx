@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { ArrowJoystick } from "../ArrowJoystick";
 import {
   JOYSTICK_FAST_REPEAT_MS,
@@ -14,17 +14,22 @@ import {
 
 const RIGHT = "\x1b[C";
 const UP = "\x1b[A";
+const DOWN = "\x1b[B";
+const LEFT = "\x1b[D";
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
-function mount() {
+function mount({ disabled = false } = {}) {
   vi.useFakeTimers();
   const onArrow = vi.fn<(sequence: string) => void>();
-  render(<ArrowJoystick onArrow={onArrow} />);
-  const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
+  const { container, rerender } = render(<ArrowJoystick onArrow={onArrow} disabled={disabled} />);
+  const pad = container.querySelector<HTMLElement>("[data-arrow-joystick]")!;
+  const capture = vi.fn();
+  pad.setPointerCapture = capture;
   const at = (dx: number, dy: number, pointerId = 1) => ({
     pointerId,
     isPrimary: true,
@@ -32,7 +37,10 @@ function mount() {
     clientY: 100 + dy,
   });
   return {
+    pad,
+    capture,
     onArrow,
+    setDisabled: (next: boolean) => rerender(<ArrowJoystick onArrow={onArrow} disabled={next} />),
     down: (pointerId = 1) => fireEvent.pointerDown(pad, at(0, 0, pointerId)),
     move: (dx: number, dy: number, pointerId = 1) => fireEvent.pointerMove(pad, at(dx, dy, pointerId)),
     up: (pointerId = 1) => fireEvent.pointerUp(pad, at(0, 0, pointerId)),
@@ -157,12 +165,11 @@ describe("ArrowJoystick", () => {
     j.down(1);
     j.move(30, 0);
     // No end event for pointer 1, and the next touch reuses its ID 60px left of the first.
-    const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
-    fireEvent.pointerDown(pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 100 });
+    fireEvent.pointerDown(j.pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 100 });
     j.wait(2000);
     expect(j.sent()).toEqual([RIGHT]);
     // 30px up from the new press, still left of the old origin.
-    fireEvent.pointerMove(pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 70 });
+    fireEvent.pointerMove(j.pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 70 });
     j.up(1);
     j.wait(2000);
     expect(j.sent()).toEqual([RIGHT, UP]);
@@ -194,8 +201,7 @@ describe("ArrowJoystick", () => {
     const j = mount();
     j.down(1);
     j.move(30, 0);
-    const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
-    fireEvent.pointerDown(pad, { pointerId: 2, isPrimary: false, clientX: 0, clientY: 0 });
+    fireEvent.pointerDown(j.pad, { pointerId: 2, isPrimary: false, clientX: 0, clientY: 0 });
     fireEvent.pointerUp(window, { pointerId: 2 });
     j.wait(JOYSTICK_FIRST_REPEAT_MS);
     expect(j.sent()).toEqual([RIGHT, RIGHT]);
@@ -215,12 +221,66 @@ describe("ArrowJoystick", () => {
     const onWindowTouch = vi.fn();
     window.addEventListener("touchstart", onWindowTouch);
     window.addEventListener("touchmove", onWindowTouch);
-    const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
-    fireEvent.touchStart(pad);
-    fireEvent.touchMove(pad);
+    fireEvent.touchStart(j.pad);
+    fireEvent.touchMove(j.pad);
     expect(onWindowTouch).not.toHaveBeenCalled();
     window.removeEventListener("touchstart", onWindowTouch);
     window.removeEventListener("touchmove", onWindowTouch);
+    expect(j.onArrow).not.toHaveBeenCalled();
+  });
+  it("sends nothing at 10px and the arrow at 13px, the dead zone's edge", () => {
+    const j = mount();
+    j.down();
+    j.move(10, 0);
+    expect(j.sent()).toEqual([]);
+    j.move(13, 0);
+    expect(j.sent()).toEqual([RIGHT]);
+  });
+
+  it("captures the pointer, so a drag that leaves the 48px pad keeps steering it", () => {
+    const j = mount();
+    j.down(7);
+    expect(j.capture).toHaveBeenCalledWith(7);
+  });
+
+  it("ends a hold in progress when it turns disabled, and sends nothing while disabled", () => {
+    const j = mount();
+    j.down();
+    j.move(30, 0);
+    act(() => j.setDisabled(true));
+    j.wait(2000);
+    expect(j.sent()).toEqual([RIGHT]);
+    j.up();
+    j.down();
+    j.move(0, -30);
+    j.wait(2000);
+    expect(j.sent()).toEqual([RIGHT]);
+  });
+});
+
+describe("ArrowJoystick arrow buttons", () => {
+  it("hides the pad from assistive tech and offers four arrow buttons, each sending its arrow once", () => {
+    const j = mount();
+    expect(j.pad.getAttribute("aria-hidden")).toBe("true");
+    const group = screen.getByRole("group", { name: "Arrow keys" });
+    for (const [name, seq] of [
+      ["Up", UP],
+      ["Down", DOWN],
+      ["Left", LEFT],
+      ["Right", RIGHT],
+    ] as const) {
+      j.onArrow.mockClear();
+      fireEvent.click(within(group).getByRole("button", { name }));
+      j.wait(2000);
+      expect(j.sent()).toEqual([seq]);
+    }
+  });
+
+  it("disabled buttons say so and send nothing", () => {
+    const j = mount({ disabled: true });
+    const up = screen.getByRole("button", { name: "Up" });
+    expect(up.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(up);
     expect(j.onArrow).not.toHaveBeenCalled();
   });
 });

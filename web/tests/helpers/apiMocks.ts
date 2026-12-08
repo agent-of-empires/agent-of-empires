@@ -24,7 +24,7 @@ export async function mockStaticApis(page: Page, overrides: Record<string, unkno
 /** The per-session no-ops: terminal attach, an empty diff, and silent sockets. */
 export async function mockSessionShellApis(page: Page) {
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
-  await page.route("**/api/sessions/*/terminal", (r) => r.fulfill({ status: 200, body: "" }));
+  await page.route("**/api/sessions/*/terminal*", (r) => r.fulfill({ status: 200, body: "" }));
   await page.route("**/api/sessions/*/diff/files", (r) =>
     r.fulfill({ json: { files: [], per_repo_bases: [], warning: null } }),
   );

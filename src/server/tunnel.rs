@@ -16,8 +16,10 @@ pub struct TunnelHandle {
     port: u16,
     kind: TunnelKind,
     cancel: CancellationToken,
-    /// Tailscale only: whether `/` on the Funnel port still routes to this daemon.
+    /// Tailscale and Tailnet: whether `/` on the watched port still routes to this daemon.
     funnel: Option<FunnelRoute>,
+    /// Tailnet only: removes the route if the handle is dropped without `shutdown`.
+    tailnet_route: Option<TailnetRouteGuard>,
 }
 
 struct FunnelRoute {
@@ -28,13 +30,18 @@ struct FunnelRoute {
     reach: tokio::sync::watch::Sender<FunnelReach>,
 }
 
-/// Whether the Funnel's `/` on its port still routes to this daemon, as the watcher last read it.
+/// Whether the watched route's `/` still routes to this daemon, as the watcher last read it.
+/// A Funnel's healthy state is `Ours`, a `--tailnet` route's is `Tailnet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunnelReach {
     Ours,
+    /// `/` routes here but the vhost is not on the public Funnel, so only the tailnet reaches it.
+    Tailnet,
+    /// A `--tailnet` route that routes here but has Funnel switched on, so the internet reaches it.
+    Public,
     /// `/` routes to another server.
     Lost,
-    /// `tailscale funnel status` was unreadable 3 times in a row.
+    /// The Tailscale status was unreadable 3 times in a row.
     Unknown,
 }
 
@@ -43,6 +50,8 @@ impl FunnelReach {
     pub fn marker(self) -> Option<&'static str> {
         match self {
             Self::Ours => None,
+            Self::Tailnet => Some("tailnet\n"),
+            Self::Public => Some("public\n"),
             Self::Lost => Some("lost\n"),
             Self::Unknown => Some("unknown\n"),
         }
@@ -53,6 +62,8 @@ impl FunnelReach {
     pub fn from_marker(contents: Option<&str>) -> Self {
         match contents.map(str::trim) {
             None => Self::Ours,
+            Some("tailnet") => Self::Tailnet,
+            Some("public") => Self::Public,
             Some("lost") => Self::Lost,
             Some(_) => Self::Unknown,
         }
@@ -62,15 +73,19 @@ impl FunnelReach {
 #[derive(Clone)]
 enum TunnelKind {
     Quick,
-    Named { tunnel_name: String },
+    Named {
+        tunnel_name: String,
+    },
     Tailscale,
+    /// A private `tailscale serve` route on :443, removed on shutdown.
+    Tailnet,
 }
 
 impl TunnelKind {
-    /// Cloudflare tunnels set `cf-connecting-ip`; Tailscale Funnel rewrites `x-forwarded-for`
-    /// but passes a caller's `cf-connecting-ip` through.
+    /// Cloudflare tunnels set `cf-connecting-ip`; Tailscale Funnel and Serve rewrite
+    /// `x-forwarded-for` but pass a caller's `cf-connecting-ip` through.
     fn sets_cf_connecting_ip(&self) -> bool {
-        !matches!(self, Self::Tailscale)
+        !matches!(self, Self::Tailscale | Self::Tailnet)
     }
 
     /// Short label for `serve.mode` and the TUI status bar.
@@ -78,6 +93,7 @@ impl TunnelKind {
         match self {
             Self::Quick | Self::Named { .. } => "tunnel",
             Self::Tailscale => "tailscale",
+            Self::Tailnet => "tailnet",
         }
     }
 }
@@ -91,7 +107,11 @@ impl TunnelHandle {
         self.kind.mode_label()
     }
 
-    /// Tailscale only: whether `/` on the Funnel port routes to this daemon, so its URL may be advertised.
+    pub fn is_tailnet(&self) -> bool {
+        matches!(self.kind, TunnelKind::Tailnet)
+    }
+
+    /// Tailscale and Tailnet: whether `/` on the watched port routes to this daemon, so its URL may be advertised.
     pub fn funnel_reach(&self) -> Option<tokio::sync::watch::Receiver<FunnelReach>> {
         self.funnel.as_ref().map(|route| route.reach.subscribe())
     }
@@ -150,6 +170,7 @@ impl TunnelHandle {
             kind: TunnelKind::Quick,
             cancel: CancellationToken::new(),
             funnel: None,
+            tailnet_route: None,
         })
     }
 
@@ -212,6 +233,7 @@ impl TunnelHandle {
             },
             cancel: CancellationToken::new(),
             funnel: None,
+            tailnet_route: None,
         })
     }
 
@@ -251,27 +273,7 @@ impl TunnelHandle {
         );
 
         // Pre-flight 1.
-        let caps = match check_funnel_capability(program).await {
-            Ok(caps) => {
-                if let Some(allowed) = funnel_port_refusal(&caps, https_port) {
-                    anyhow::bail!(
-                        "this tailnet allows Tailscale Funnel only on {allowed}, not port \
-                         {https_port}. Pass a --funnel-port it allows, change the `funnel` nodeAttr \
-                         at https://login.tailscale.com/admin/acls/file, or pass --no-tailscale to \
-                         use Cloudflare."
-                    );
-                }
-                caps
-            }
-            Err(e) => {
-                debug!(reason = %e, "spawn_tailscale: funnel cap check failed");
-                anyhow::bail!(
-                    "Tailscale Funnel is not enabled for this tailnet. \
-                     Enable it at https://login.tailscale.com/admin/acls/file \
-                     (add `funnel` to nodeAttrs), or pass --no-tailscale to use Cloudflare."
-                );
-            }
-        };
+        let caps = check_funnel_port(program, https_port).await?;
 
         // Held until this start succeeds or its reset ends; the guard owns it, so it's released
         // after the guard's own `off`. Another aoe daemon can't activate in between.
@@ -442,6 +444,106 @@ impl TunnelHandle {
                 https_port,
                 reach: tokio::sync::watch::Sender::new(FunnelReach::Ours),
             }),
+            tailnet_route: None,
+        })
+    }
+
+    /// Serve the local port at `https://<machine>.<tailnet>.ts.net` through `tailscale serve`, reachable
+    /// only inside the tailnet. Refuses unless :443 has no Serve or Funnel config at all.
+    pub async fn spawn_tailnet(local_port: u16) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let home =
+            dirs::home_dir().context("couldn't find the home directory for the Funnel lock")?;
+        Self::spawn_tailnet_with(
+            std::ffi::OsStr::new("tailscale"),
+            &funnel_lock_path(&home),
+            local_port,
+        )
+        .await
+    }
+
+    async fn spawn_tailnet_with(
+        program: &std::ffi::OsStr,
+        lock: &std::path::Path,
+        local_port: u16,
+    ) -> anyhow::Result<Self> {
+        const STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+        let host = tokio::time::timeout(STEP_TIMEOUT, tailscale_funnel_host(program))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "tailscale status timed out after {}s",
+                    STEP_TIMEOUT.as_secs()
+                )
+            })??;
+
+        // Held until this start finishes; declared before the guard so a failed start removes its route first.
+        let _lock = lock_funnel_starts(lock).await?;
+        let status = Command::new(program)
+            .args(["serve", "status", "--json"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let status = tokio::time::timeout(FUNNEL_STATUS_TIMEOUT, status).await;
+        if let Some(why) = tailnet_port_refusal(status.ok().and_then(|r| r.ok()).as_ref()) {
+            anyhow::bail!("{why}");
+        }
+
+        let target = format!("http://127.0.0.1:{local_port}");
+        info!("Running `tailscale serve --bg --https={TAILNET_HTTPS_PORT} {target}`");
+        // Port 443 was empty, so a start that fails or is cancelled removes whatever it left there.
+        // The guard then moves into the handle, so a later startup failure removes it too.
+        let mut guard = TailnetRouteGuard {
+            program: program.to_owned(),
+            port: local_port,
+            vhost: format!("{host}:{TAILNET_HTTPS_PORT}"),
+            armed: true,
+        };
+        let serve = Command::new(program)
+            .args([
+                "serve",
+                "--bg",
+                &format!("--https={TAILNET_HTTPS_PORT}"),
+                &target,
+            ])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let error = match tokio::time::timeout(STEP_TIMEOUT, serve).await {
+            Ok(Ok(out)) if out.status.success() => None,
+            Ok(Ok(out)) => Some(anyhow::anyhow!(
+                "tailscale serve exited with status {:?}: {}. Confirm HTTPS certificates are \
+                 enabled for your tailnet (https://login.tailscale.com/admin/dns).",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Ok(Err(e)) => Some(anyhow::anyhow!("failed to run tailscale serve: {e}")),
+            Err(_) => Some(anyhow::anyhow!(
+                "tailscale serve timed out after {}s; Tailscale Serve or HTTPS certificates may \
+                 not be enabled for your tailnet. Run `tailscale serve --bg --https={TAILNET_HTTPS_PORT} \
+                 {target}` manually to see its prompt.",
+                STEP_TIMEOUT.as_secs()
+            )),
+        };
+        if let Some(error) = error {
+            return Err(guard.fail(error).await);
+        }
+        let url = format!("https://{host}");
+        info!(url = %url, "Tailnet route established");
+
+        Ok(TunnelHandle {
+            child: None,
+            url,
+            port: local_port,
+            kind: TunnelKind::Tailnet,
+            cancel: CancellationToken::new(),
+            funnel: Some(FunnelRoute {
+                program: program.to_owned(),
+                host,
+                https_port: TAILNET_HTTPS_PORT,
+                reach: tokio::sync::watch::Sender::new(FunnelReach::Tailnet),
+            }),
+            tailnet_route: Some(guard),
         })
     }
 
@@ -451,6 +553,22 @@ impl TunnelHandle {
         self.cancel.cancel();
         // Brief yield to let the monitor task observe cancellation
         tokio::task::yield_now().await;
+
+        if let Some(mut route) = self.tailnet_route {
+            match route.remove().await {
+                Ok(true) => tracing::info!(target: "serve.tunnel", "Removed the tailnet route"),
+                Ok(false) => tracing::warn!(
+                    target: "serve.tunnel",
+                    "The tailnet route on :443 is no longer this daemon's, so it was left in place"
+                ),
+                Err(why) => tracing::warn!(
+                    target: "serve.tunnel",
+                    %why,
+                    "Couldn't remove the tailnet route; run `tailscale serve --https=443 off`"
+                ),
+            }
+            return;
+        }
 
         let Some(child_arc) = self.child else {
             tracing::info!(target: "serve.tunnel", "Tailscale Funnel handle released (Funnel config left in place)");
@@ -474,15 +592,24 @@ impl TunnelHandle {
     }
 
     /// Spawn a background task that monitors tunnel health and attempts one restart, or for
-    /// Tailscale, watches that `/` on the Funnel port still routes here.
+    /// Tailscale and Tailnet, watches that `/` on the watched port still routes here.
     pub fn spawn_health_monitor(&self) {
         if let Some(route) = &self.funnel {
-            tokio::spawn(watch_funnel(
+            let (host, port, https_port) = (route.host.clone(), self.port, route.https_port);
+            let watch = if self.is_tailnet() {
+                RouteWatch::Serve
+            } else {
+                RouteWatch::Funnel
+            };
+            tokio::spawn(watch_reach(
                 route.program.clone(),
-                route.host.clone(),
-                self.port,
-                route.https_port,
-                FUNNEL_WATCH_INTERVAL,
+                watch,
+                https_port,
+                watch.interval(),
+                move |status| match watch {
+                    RouteWatch::Funnel => root_is_ours(status, &host, port, https_port),
+                    RouteWatch::Serve => tailnet_reach(status, &host, port),
+                },
                 route.reach.clone(),
                 self.cancel.clone(),
             ));
@@ -591,7 +718,7 @@ async fn restart_tunnel(kind: &TunnelKind, port: u16) -> anyhow::Result<Child> {
                 .spawn()?;
             Ok(child)
         }
-        TunnelKind::Tailscale => {
+        TunnelKind::Tailscale | TunnelKind::Tailnet => {
             // Unreachable in practice.
             anyhow::bail!("restart_tunnel called for Tailscale; no child process exists")
         }
@@ -1026,6 +1153,163 @@ impl Drop for FunnelStartGuard {
     }
 }
 
+/// The HTTPS port `--tailnet` serves on.
+const TAILNET_HTTPS_PORT: u16 = 443;
+
+/// Why a start must not touch :443, from `tailscale serve status --json`: any Serve, Funnel or
+/// foreground config there, or a status that can't be read.
+fn tailnet_port_refusal(status: Option<&std::process::Output>) -> Option<String> {
+    let Some(parsed) = status
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+    else {
+        return Some(
+            "couldn't read `tailscale serve status --json`, so aoe can't tell whether starting \
+             would replace something on port 443. Check `tailscale serve status`."
+                .into(),
+        );
+    };
+    (config_on_port(&parsed, TAILNET_HTTPS_PORT) || foreground_on_port(&parsed, TAILNET_HTTPS_PORT))
+        .then(|| {
+            "port 443 on this node already has Tailscale Serve or Funnel config, which --tailnet \
+             won't replace. Check `tailscale serve status`; if a crashed aoe left it, run \
+             `tailscale serve --https=443 off`."
+                .into()
+        })
+}
+
+/// Whether :443 holds only this daemon's private route: one `/` proxy on exactly `vhost` to
+/// exactly `http://127.0.0.1:<port>` (one trailing `/` allowed), no Funnel.
+fn tailnet_route_is_ours(status: Option<&std::process::Output>, port: u16, vhost: &str) -> bool {
+    let Some(parsed) =
+        status.and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+    else {
+        return false;
+    };
+    let public = parsed
+        .get("AllowFunnel")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| {
+            m.iter()
+                .any(|(k, v)| on_port(k, TAILNET_HTTPS_PORT) && v.as_bool() == Some(true))
+        });
+    let target = format!("http://127.0.0.1:{port}");
+    let proxy_is_exact = parsed
+        .get("Web")
+        .and_then(|w| w.as_object())
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| on_port(key, TAILNET_HTTPS_PORT))
+        .all(|(key, cfg)| {
+            key == vhost
+                && cfg
+                    .pointer("/Handlers/~1/Proxy")
+                    .and_then(|p| p.as_str())
+                    .is_some_and(|proxy| proxy.strip_suffix('/').unwrap_or(proxy) == target)
+        });
+    !public
+        && proxy_is_exact
+        && funnel_ownership(status, port, TAILNET_HTTPS_PORT) == FunnelOwnership::Ours
+}
+
+/// One shared budget for reading the status and turning the route off. It must stay under the
+/// plugin reap window of the daemon's shutdown grace (4s of 5s), or a forced exit cuts the
+/// removal short.
+const TAILNET_REMOVE_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
+
+/// Turns off the :443 route when it is still this daemon's. Ok(false) means it was left alone;
+/// Err includes a status that can't be read or parsed, since the route's owner is then unknown, and a
+/// `budget` spent before the route is off.
+/// Blocking and bounded, so `Drop` can use it.
+fn remove_tailnet_route(
+    program: &std::ffi::OsStr,
+    port: u16,
+    vhost: &str,
+    budget: std::time::Duration,
+) -> Result<bool, String> {
+    let deadline = std::time::Instant::now() + budget;
+    let run = |args: &[&str]| {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        crate::process::run_with_timeout(
+            std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null()),
+            left,
+        )
+    };
+    let status = match run(&["serve", "status", "--json"]) {
+        Ok(Some(out)) if out.status.success() => out,
+        Ok(Some(out)) => return Err(format!("serve status exited {:?}", out.status.code())),
+        Ok(None) => return Err("serve status timed out".into()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if serde_json::from_slice::<serde_json::Value>(&status.stdout).is_err() {
+        return Err("serve status was not valid JSON".into());
+    }
+    if !tailnet_route_is_ours(Some(&status), port, vhost) {
+        return Ok(false);
+    }
+    match run(&["serve", &format!("--https={TAILNET_HTTPS_PORT}"), "off"]) {
+        Ok(Some(out)) if out.status.success() => Ok(true),
+        Ok(Some(out)) => Err(format!(
+            "exit {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Ok(None) => Err(format!("timed out after {}ms", budget.as_millis())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Removes the route `--tailnet` added unless `remove` or `fail` already did. It lives in the
+/// `TunnelHandle`, so any start that fails or is cancelled after the route exists, and a handle
+/// dropped without `shutdown`, take the route down through `Drop`.
+struct TailnetRouteGuard {
+    program: std::ffi::OsString,
+    port: u16,
+    /// The `host:443` key our route was created under; a route on another vhost is not ours.
+    vhost: String,
+    armed: bool,
+}
+
+impl TailnetRouteGuard {
+    /// Disarms, then removes the route if it is still this daemon's; see `remove_tailnet_route`.
+    async fn remove(&mut self) -> Result<bool, String> {
+        self.armed = false;
+        let (program, port, vhost) = (self.program.clone(), self.port, self.vhost.clone());
+        tokio::task::spawn_blocking(move || {
+            remove_tailnet_route(&program, port, &vhost, TAILNET_REMOVE_BUDGET)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("removal task failed: {e}")))
+    }
+
+    async fn fail(&mut self, error: anyhow::Error) -> anyhow::Error {
+        match self.remove().await {
+            Err(why) => anyhow::anyhow!(
+                "{error:#}. Couldn't remove the tailnet route ({why}); run `tailscale serve \
+                 --https=443 off`"
+            ),
+            Ok(_) => error,
+        }
+    }
+}
+
+impl Drop for TailnetRouteGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(why) =
+                remove_tailnet_route(&self.program, self.port, &self.vhost, TAILNET_REMOVE_BUDGET)
+            {
+                warn!(target: "serve.tunnel", %why, "Couldn't remove the tailnet route on drop; run `tailscale serve --https=443 off`");
+            }
+        }
+    }
+}
+
 /// What `tailscale funnel status --json` says about the Funnel port before a start.
 #[derive(Debug, PartialEq, Eq)]
 enum FunnelPreflight {
@@ -1171,17 +1455,19 @@ fn counts_as_live<T>(connect: Option<std::io::Result<T>>) -> bool {
 
 /// How often a started daemon re-reads `tailscale funnel status` for a takeover of `/` on the Funnel port.
 const FUNNEL_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often a started `--tailnet` daemon re-reads `tailscale serve status`.
+const TAILNET_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 const FUNNEL_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Whether `/` on `host`'s vhost on `https_port` routes to `port`, or None when the status can't
-/// be read. Only the advertised host counts: another vhost still routing here doesn't keep its
-/// URL working.
+/// How `host`'s vhost on `https_port` reaches `port`, or None when the status can't be read.
+/// Only the advertised host counts: another vhost still routing here doesn't keep its URL
+/// working. A route here without `AllowFunnel` for the vhost is tailnet-only.
 fn root_is_ours(
     status: Option<&std::process::Output>,
     host: &str,
     port: u16,
     https_port: u16,
-) -> Option<bool> {
+) -> Option<FunnelReach> {
     let parsed = status
         .filter(|out| out.status.success())
         .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())?;
@@ -1189,7 +1475,25 @@ fn root_is_ours(
         .get("Web")
         .and_then(|web| web.get(format!("{host}:{https_port}")))
         .and_then(|cfg| cfg.get("Handlers")?.get("/")?.get("Proxy")?.as_str());
-    Some(proxy.is_some_and(|proxy| routes_here(proxy, port)))
+    // The daemon speaks plain HTTP, so an https backend on its port is not this route.
+    let plain_http = |proxy: &str| {
+        proxy
+            .split_once("://")
+            .is_none_or(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+    };
+    if !proxy.is_some_and(|proxy| plain_http(proxy) && routes_here(proxy, port)) {
+        return Some(FunnelReach::Lost);
+    }
+    let public = parsed
+        .get("AllowFunnel")
+        .and_then(|allow| allow.get(format!("{host}:{https_port}")))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    Some(if public {
+        FunnelReach::Ours
+    } else {
+        FunnelReach::Tailnet
+    })
 }
 
 /// Whether a Funnel proxy target is the route this daemon writes, `127.0.0.1:<port>`.
@@ -1198,43 +1502,119 @@ fn routes_here(proxy: &str, port: u16) -> bool {
     authority.split(['/', '?', '#']).next() == Some(format!("127.0.0.1:{port}").as_str())
 }
 
+/// How `host`'s `:443` route reaches `port` for a `--tailnet` start. A route here is meant to be
+/// private, so Funnel switched on for it is `Public`.
+fn tailnet_reach(
+    status: Option<&std::process::Output>,
+    host: &str,
+    port: u16,
+) -> Option<FunnelReach> {
+    root_is_ours(status, host, port, TAILNET_HTTPS_PORT).map(|reach| match reach {
+        FunnelReach::Ours => FunnelReach::Public,
+        other => other,
+    })
+}
+
 /// Consecutive unreadable `tailscale funnel status` reads after which the Funnel URL is withdrawn.
 const FUNNEL_UNREADABLE_LIMIT: u32 = 3;
 
-/// The watcher's answer after one read of whether `/` is ours (None: unreadable), or None to keep
-/// the last one. `unreadable` counts the consecutive unreadable reads.
-fn next_reach(unreadable: &mut u32, ours: Option<bool>) -> Option<FunnelReach> {
-    let Some(ours) = ours else {
+/// The watcher's answer after one read (None: unreadable), or None to keep the last one.
+/// `unreadable` counts the consecutive unreadable reads.
+fn next_reach(unreadable: &mut u32, read: Option<FunnelReach>) -> Option<FunnelReach> {
+    let Some(read) = read else {
         *unreadable += 1;
         return (*unreadable >= FUNNEL_UNREADABLE_LIMIT).then_some(FunnelReach::Unknown);
     };
     *unreadable = 0;
-    Some(if ours {
-        FunnelReach::Ours
-    } else {
-        FunnelReach::Lost
-    })
+    Some(read)
 }
 
-/// Re-reads the Funnel until cancelled and publishes whether `/` on its port is still this daemon's.
-/// An unreadable status keeps the last answer until [`FUNNEL_UNREADABLE_LIMIT`] in a row.
-async fn watch_funnel(
+/// Which Tailscale route a watcher reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteWatch {
+    /// `tailscale funnel status`, for a public Funnel.
+    Funnel,
+    /// `tailscale serve status`, for a `--tailnet` route.
+    Serve,
+}
+
+impl RouteWatch {
+    fn status_args(self) -> [&'static str; 3] {
+        match self {
+            Self::Funnel => ["funnel", "status", "--json"],
+            Self::Serve => ["serve", "status", "--json"],
+        }
+    }
+
+    fn interval(self) -> std::time::Duration {
+        match self {
+            Self::Funnel => FUNNEL_WATCH_INTERVAL,
+            Self::Serve => TAILNET_WATCH_INTERVAL,
+        }
+    }
+
+    /// Serve reads at once; a Funnel waits one interval.
+    fn reads_first(self) -> bool {
+        self == Self::Serve
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Funnel => "Funnel",
+            Self::Serve => "Serve",
+        }
+    }
+
+    fn log_change(self, next: FunnelReach, https_port: u16) {
+        let name = self.name();
+        let [subcommand, ..] = self.status_args();
+        match (self, next) {
+            (Self::Funnel, FunnelReach::Ours) => {
+                info!(target: "serve.tunnel", https_port, "Tailscale Funnel routes to this daemon again; advertising its URL")
+            }
+            (Self::Funnel, FunnelReach::Tailnet) => {
+                warn!(target: "serve.tunnel", https_port, "Tailscale Funnel is off for this daemon's host; its URL is reachable from the tailnet only")
+            }
+            (Self::Serve, FunnelReach::Tailnet) => {
+                info!(target: "serve.tunnel", https_port, "Tailscale Serve routes to this daemon again; advertising its URL")
+            }
+            (Self::Serve, FunnelReach::Public) => {
+                error!(target: "serve.tunnel", https_port, "Tailscale Funnel was switched on for this --tailnet route; the dashboard is publicly reachable, so its URL is withdrawn. Turn it off with `tailscale funnel --https={https_port} off`")
+            }
+            (_, FunnelReach::Lost) => {
+                warn!(target: "serve.tunnel", https_port, "Tailscale {name} no longer routes to this daemon, so its URL is no longer advertised")
+            }
+            (_, FunnelReach::Unknown) => {
+                warn!(target: "serve.tunnel", https_port, "Tailscale hasn't answered `tailscale {subcommand} status` {FUNNEL_UNREADABLE_LIMIT} times in a row, so the {name} URL is no longer advertised until it does")
+            }
+            // Not produced by this watch's classifier.
+            (Self::Funnel, FunnelReach::Public) | (Self::Serve, FunnelReach::Ours) => {}
+        }
+    }
+}
+
+/// Re-reads the route until cancelled and publishes what `classify` makes of each status. An
+/// unreadable status keeps the last answer until [`FUNNEL_UNREADABLE_LIMIT`] in a row.
+async fn watch_reach(
     program: std::ffi::OsString,
-    host: String,
-    port: u16,
+    watch: RouteWatch,
     https_port: u16,
     every: std::time::Duration,
+    classify: impl Fn(Option<&std::process::Output>) -> Option<FunnelReach>,
     reach: tokio::sync::watch::Sender<FunnelReach>,
     cancel: CancellationToken,
 ) {
     let mut unreadable = 0;
+    let mut first = watch.reads_first();
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(every) => {}
-            _ = cancel.cancelled() => return,
+        if !std::mem::take(&mut first) {
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = cancel.cancelled() => return,
+            }
         }
         let status = Command::new(&program)
-            .args(["funnel", "status", "--json"])
+            .args(watch.status_args())
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output();
@@ -1242,24 +1622,11 @@ async fn watch_funnel(
             .await
             .ok()
             .and_then(Result::ok);
-        let Some(next) = next_reach(
-            &mut unreadable,
-            root_is_ours(status.as_ref(), &host, port, https_port),
-        ) else {
+        let Some(next) = next_reach(&mut unreadable, classify(status.as_ref())) else {
             continue;
         };
         if reach.send_if_modified(|advertised| std::mem::replace(advertised, next) != next) {
-            match next {
-                FunnelReach::Ours => {
-                    info!(target: "serve.tunnel", https_port, "Tailscale Funnel routes to this daemon again; advertising its URL")
-                }
-                FunnelReach::Lost => {
-                    warn!(target: "serve.tunnel", https_port, "Tailscale Funnel no longer routes to this daemon, so its URL is no longer advertised")
-                }
-                FunnelReach::Unknown => {
-                    warn!(target: "serve.tunnel", https_port, "Tailscale hasn't answered `tailscale funnel status` {FUNNEL_UNREADABLE_LIMIT} times in a row, so the Funnel URL is no longer advertised until it does")
-                }
-            }
+            watch.log_change(next, https_port);
         }
     }
 }
@@ -1414,6 +1781,57 @@ fn funnel_preflight_on(
          Funnel would make all of it public. Check `tailscale serve status` and move that config \
          off :{https_port} (or make it public yourself), or pass --no-tailscale to use Cloudflare."
     ))
+}
+
+/// Refuse a Funnel port the tailnet doesn't allow, or a tailnet without Funnel; returns the caps.
+pub(crate) async fn check_funnel_port(
+    program: &std::ffi::OsStr,
+    https_port: u16,
+) -> anyhow::Result<Vec<String>> {
+    match check_funnel_capability(program).await {
+        Ok(caps) => {
+            if let Some(allowed) = funnel_port_refusal(&caps, https_port) {
+                anyhow::bail!(
+                    "this tailnet allows Tailscale Funnel only on {allowed}, not port \
+                     {https_port}. Pass a --funnel-port it allows, change the `funnel` nodeAttr \
+                     at https://login.tailscale.com/admin/acls/file, or pass --no-tailscale to \
+                     use Cloudflare."
+                );
+            }
+            Ok(caps)
+        }
+        Err(e) => {
+            debug!(reason = %e, "check_funnel_port: funnel cap check failed");
+            anyhow::bail!(
+                "Tailscale Funnel is not enabled for this tailnet. \
+                 Enable it at https://login.tailscale.com/admin/acls/file \
+                 (add `funnel` to nodeAttrs), or pass --no-tailscale to use Cloudflare."
+            );
+        }
+    }
+}
+
+/// `check_funnel_port` against the installed `tailscale`, for callers that only need the verdict.
+pub(crate) async fn preflight_funnel_port(https_port: u16) -> anyhow::Result<()> {
+    check_funnel_port_within(std::ffi::OsStr::new("tailscale"), https_port, PROBE_TIMEOUT).await
+}
+
+/// `check_funnel_port` that gives up after `deadline`; dropping it kills the `tailscale` child.
+async fn check_funnel_port_within(
+    program: &std::ffi::OsStr,
+    https_port: u16,
+    deadline: std::time::Duration,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(deadline, check_funnel_port(program, https_port))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "`tailscale` didn't answer within {}s, so aoe couldn't check the Funnel port. \
+                 The running daemon was left untouched.",
+                deadline.as_secs_f32()
+            )
+        })?
+        .map(|_| ())
 }
 
 const FUNNEL_CAP_PREFIX: &str = "https://tailscale.com/cap/funnel-ports";
@@ -1802,6 +2220,7 @@ mod tests {
                 true,
             ),
             (TunnelKind::Tailscale, false),
+            (TunnelKind::Tailnet, false),
         ] {
             assert_eq!(
                 kind.sets_cf_connecting_ip(),
@@ -2001,7 +2420,7 @@ mod tests {
     }
 
     #[test]
-    fn root_is_ours_only_while_the_advertised_hosts_root_routes_to_this_port() {
+    fn the_route_classifiers_read_whether_the_advertised_host_routes_here_and_is_public() {
         let out = |code: i32, stdout: &str| {
             use std::os::unix::process::ExitStatusExt;
             std::process::Output {
@@ -2010,7 +2429,10 @@ mod tests {
                 stderr: Vec::new(),
             }
         };
+        use FunnelReach::*;
+        // Routes here, but no AllowFunnel entry: the Funnel is off.
         let ours = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"},"/blog":{"Proxy":"http://127.0.0.1:3000"}}}}}"#;
+        let funnel_on = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"node.ts.net:443":true}}"#;
         let taken =
             r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#;
         let other_port =
@@ -2019,14 +2441,30 @@ mod tests {
         let taken_elsewhere_ours = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"old.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
         let only_a_service_vhost =
             r#"{"Web":{"svc:aoe:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
+        let funnel_off = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"node.ts.net:443":false}}"#;
+        let funnel_elsewhere = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"other.ts.net:443":true}}"#;
+        let proxied = |to: &str| {
+            format!(r#"{{"Web":{{"node.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"{to}"}}}}}}}}}}"#)
+        };
+        let https_backend = proxied("https://127.0.0.1:8081");
+        let insecure_backend = proxied("https+insecure://127.0.0.1:8081");
+        let trailing_slash = proxied("http://127.0.0.1:8081/");
+        let no_root = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/blog":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
         let cases = [
-            (Some(out(0, ours)), Some(true)),
-            (Some(out(0, taken)), Some(false)),
-            (Some(out(0, taken_elsewhere_ours)), Some(false)),
-            (Some(out(0, only_a_service_vhost)), Some(false)),
-            (Some(out(0, other_port)), Some(false)),
-            (Some(out(0, "{}")), Some(false)),
-            (Some(out(1, ours)), None),
+            (Some(out(0, ours)), Some(Tailnet)),
+            (Some(out(0, funnel_on)), Some(Ours)),
+            (Some(out(0, no_root)), Some(Lost)),
+            (Some(out(0, &https_backend)), Some(Lost)),
+            (Some(out(0, &insecure_backend)), Some(Lost)),
+            (Some(out(0, &trailing_slash)), Some(Tailnet)),
+            (Some(out(0, funnel_off)), Some(Tailnet)),
+            (Some(out(0, funnel_elsewhere)), Some(Tailnet)),
+            (Some(out(0, taken)), Some(Lost)),
+            (Some(out(0, taken_elsewhere_ours)), Some(Lost)),
+            (Some(out(0, only_a_service_vhost)), Some(Lost)),
+            (Some(out(0, other_port)), Some(Lost)),
+            (Some(out(0, "{}")), Some(Lost)),
+            (Some(out(1, funnel_on)), None),
             (Some(out(0, "not json")), None),
             (None, None),
         ];
@@ -2036,16 +2474,22 @@ mod tests {
                 want,
                 "{status:?}"
             );
+            // A tailnet route is meant to be private, so a public one is a different answer.
+            assert_eq!(
+                tailnet_reach(status.as_ref(), "node.ts.net", 8081),
+                want.map(|reach| if reach == Ours { Public } else { reach }),
+                "{status:?}"
+            );
         }
     }
 
-    /// A fake `tailscale` whose `funnel status --json` prints `state` and counts its calls.
+    /// A fake `tailscale` that prints `state` for any arguments and logs each call's arguments.
     #[cfg(unix)]
     fn status_only_tailscale(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let fake = dir.join("tailscale");
         let script = format!(
-            "#!/bin/sh\necho x >> '{calls}'\ncat '{state}'\n",
+            "#!/bin/sh\necho \"$*\" >> '{calls}'\ncat '{state}'\n",
             calls = dir.join("calls").display(),
             state = dir.join("state").display(),
         );
@@ -2057,17 +2501,17 @@ mod tests {
     #[test]
     fn the_watcher_withdraws_only_after_consecutive_unreadable_reads() {
         use FunnelReach::*;
-        // (read: whether `/` is ours, None when unreadable; the answer published, None keeps it)
+        // (read, None when unreadable; the answer published, None keeps it)
         let reads = [
             (None, None),
             (None, None),
             (None, Some(Unknown)),
             (None, Some(Unknown)),
-            (Some(true), Some(Ours)),
+            (Some(Ours), Some(Ours)),
             // A readable answer resets the count.
             (None, None),
             (None, None),
-            (Some(false), Some(Lost)),
+            (Some(Lost), Some(Lost)),
             (None, None),
             (None, None),
             (None, Some(Unknown)),
@@ -2089,9 +2533,9 @@ mod tests {
         const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
         let dir = tempfile::tempdir().unwrap();
         let fake = status_only_tailscale(dir.path());
-        let route = |port: u16| {
+        let route = |port: u16, funnel: bool| {
             format!(
-                r#"{{"Web":{{"node.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}}}}"#
+                r#"{{"Web":{{"node.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}},"AllowFunnel":{{"node.ts.net:443":{funnel}}}}}"#
             )
         };
         let set_state = |body: &str| std::fs::write(dir.path().join("state"), body).unwrap();
@@ -2103,12 +2547,12 @@ mod tests {
         set_state("not json");
         let (tx, mut rx) = tokio::sync::watch::channel(FunnelReach::Ours);
         let cancel = CancellationToken::new();
-        let watcher = tokio::spawn(watch_funnel(
+        let watcher = tokio::spawn(watch_reach(
             fake.into_os_string(),
-            "node.ts.net".to_owned(),
-            8081,
+            RouteWatch::Funnel,
             443,
             std::time::Duration::from_millis(10),
+            |status| root_is_ours(status, "node.ts.net", 8081, 443),
             tx,
             cancel.clone(),
         ));
@@ -2121,23 +2565,117 @@ mod tests {
         .expect("repeated unreadable reads withdraw the URL")
         .unwrap();
         assert!(calls() >= FUNNEL_UNREADABLE_LIMIT as usize);
-        set_state(&route(8081));
+        set_state(&route(8081, true));
         tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Ours))
             .await
             .expect("a readable route of ours advertises it again")
             .unwrap();
 
-        set_state(&route(8080));
+        set_state(&route(8081, false));
+        tokio::time::timeout(
+            DEADLINE,
+            rx.wait_for(|reach| *reach == FunnelReach::Tailnet),
+        )
+        .await
+        .expect("a Funnel turned off is noticed")
+        .unwrap();
+        set_state(&route(8081, true));
+        tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Ours))
+            .await
+            .expect("a Funnel turned back on is advertised again")
+            .unwrap();
+
+        set_state(&route(8080, true));
         tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Lost))
             .await
             .expect("a takeover is noticed")
             .unwrap();
-        set_state(&route(8081));
+        set_state(&route(8081, true));
         tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Ours))
             .await
             .expect("a returned route is advertised again")
             .unwrap();
 
+        cancel.cancel();
+        tokio::time::timeout(DEADLINE, watcher)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The Serve watcher reads at once (its interval here is an hour), then follows the route.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_serve_watcher_reads_at_once_and_follows_funnel_and_takeovers() {
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let fake = status_only_tailscale(dir.path());
+        let route = |port: u16, funnel: bool| {
+            format!(
+                r#"{{"Web":{{"node.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}},"AllowFunnel":{{"node.ts.net:443":{funnel}}}}}"#
+            )
+        };
+        let set_state = |body: &str| std::fs::write(dir.path().join("state"), body).unwrap();
+        set_state(&route(8081, true));
+        let (tx, mut rx) = tokio::sync::watch::channel(FunnelReach::Tailnet);
+        let first = tokio::spawn(watch_reach(
+            fake.clone().into_os_string(),
+            RouteWatch::Serve,
+            443,
+            std::time::Duration::from_secs(3600),
+            |status| tailnet_reach(status, "node.ts.net", 8081),
+            tx,
+            CancellationToken::new(),
+        ));
+        tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Public))
+            .await
+            .expect("the first read does not wait an interval")
+            .unwrap();
+        first.abort();
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().next(), Some("serve status --json"));
+
+        // The state is still the public route, so the first read leaves Tailnet.
+        let (tx, mut rx) = tokio::sync::watch::channel(FunnelReach::Tailnet);
+        let cancel = CancellationToken::new();
+        let watcher = tokio::spawn(watch_reach(
+            fake.clone().into_os_string(),
+            RouteWatch::Serve,
+            443,
+            std::time::Duration::from_millis(10),
+            |status| tailnet_reach(status, "node.ts.net", 8081),
+            tx,
+            cancel.clone(),
+        ));
+        tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Public))
+            .await
+            .expect("a public route is noticed")
+            .unwrap();
+        for (state, want, why) in [
+            (
+                route(8081, false),
+                FunnelReach::Tailnet,
+                "Funnel turned off",
+            ),
+            (
+                route(8081, true),
+                FunnelReach::Public,
+                "Funnel switched on again",
+            ),
+            (route(8080, false), FunnelReach::Lost, "a takeover"),
+            (
+                "not json".to_owned(),
+                FunnelReach::Unknown,
+                "an unreadable status",
+            ),
+            (route(8081, false), FunnelReach::Tailnet, "the route back"),
+        ] {
+            set_state(&state);
+            tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == want))
+                .await
+                .unwrap_or_else(|_| panic!("{why} is not noticed"))
+                .unwrap();
+        }
         cancel.cancel();
         tokio::time::timeout(DEADLINE, watcher)
             .await
@@ -2698,6 +3236,32 @@ esac
         );
     }
 
+    /// A fake that answers gets a deadline no load can reach, so only a wedged one times out.
+    const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+    const WEDGE_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Runs `probe` with the deadline for `wedged`. A wedged fake sleeps 600s, so a probe that
+    /// returns in under a minute gave up at its deadline instead of waiting for the child, at
+    /// any machine load.
+    #[cfg(unix)]
+    fn bounded_probe<T>(
+        wedged: bool,
+        what: &str,
+        probe: impl FnOnce(std::time::Duration) -> T,
+    ) -> T {
+        let timeout = if wedged { WEDGE_BOUND } else { ANSWERS_WITHIN };
+        let started = std::time::Instant::now();
+        let got = probe(timeout);
+        let took = started.elapsed();
+        if wedged {
+            assert!(
+                (WEDGE_BOUND..std::time::Duration::from_secs(60)).contains(&took),
+                "{what}: took {took:?}"
+            );
+        }
+        got
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_wedged_tailscale_times_out_within_the_probe_bound() {
@@ -2726,34 +3290,20 @@ esac
             let fake = tmp.path().join(format!("tailscale-{i}"));
             std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let timeout = std::time::Duration::from_secs(1);
-            let started = std::time::Instant::now();
-            assert_eq!(
+            let wedged = probe == TailscaleProbe::TimedOut;
+            let sync = bounded_probe(wedged, &format!("sync: {body}"), |timeout| {
                 tailscale_probe_sync_with(
                     fake.as_os_str(),
                     timeout,
                     &tokio_util::sync::CancellationToken::new(),
-                ),
-                probe,
-                "sync: {body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "sync: {body}: took {:?}",
-                started.elapsed()
-            );
+                )
+            });
+            assert_eq!(sync, probe, "sync: {body}");
             // The Daemon's async probe gets the same bound.
-            let started = std::time::Instant::now();
-            assert_eq!(
-                runtime.block_on(tailscale_probe_with(fake.as_os_str(), timeout)),
-                probe,
-                "async: {body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "async: {body}: took {:?}",
-                started.elapsed()
-            );
+            let r#async = bounded_probe(wedged, &format!("async: {body}"), |timeout| {
+                runtime.block_on(tailscale_probe_with(fake.as_os_str(), timeout))
+            });
+            assert_eq!(r#async, probe, "async: {body}");
         }
     }
 
@@ -2779,21 +3329,14 @@ esac
             let fake = tmp.path().join(format!("tailscale-{i}"));
             std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let timeout = std::time::Duration::from_secs(1);
-            let started = std::time::Instant::now();
-            assert_eq!(
+            let got = bounded_probe(want == FunnelCapability::TimedOut, &body, |timeout| {
                 tailscale_funnel_cap_sync_with(
                     fake.as_os_str(),
                     timeout,
                     &tokio_util::sync::CancellationToken::new(),
-                ),
-                want,
-                "{body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "{body}"
-            );
+                )
+            });
+            assert_eq!(got, want, "{body}");
         }
     }
 
@@ -2811,6 +3354,7 @@ esac
             "tunnel",
         );
         assert_eq!(TunnelKind::Tailscale.mode_label(), "tailscale");
+        assert_eq!(TunnelKind::Tailnet.mode_label(), "tailnet");
     }
 
     #[test]
@@ -2859,8 +3403,10 @@ esac
     fn only_a_missing_funnel_marker_means_ours() {
         for (contents, want) in [
             (None, FunnelReach::Ours),
+            (Some("tailnet\n"), FunnelReach::Tailnet),
             (Some("lost\n"), FunnelReach::Lost),
             (Some("unknown\n"), FunnelReach::Unknown),
+            (Some("public\n"), FunnelReach::Public),
             (Some(""), FunnelReach::Unknown),
             (Some("garbage"), FunnelReach::Unknown),
         ] {
@@ -2895,23 +3441,29 @@ esac
         let parsed: serde_json::Value = serde_json::from_str(doc).unwrap();
         let status = out(doc);
         let live = |proxy: &str| proxy.ends_with(":8080");
-        // (https port, preflight refuses, ownership, root is ours, root proxies)
+        // (https port, preflight refuses, ownership, root's reach, root proxies)
         for (https, refuses, ownership, ours, proxies) in [
             (
                 443,
                 true,
                 FunnelOwnership::Changed,
-                false,
+                FunnelReach::Lost,
                 vec!["http://127.0.0.1:8080"],
             ),
             (
                 8443,
                 false,
                 FunnelOwnership::Ours,
-                true,
+                FunnelReach::Ours,
                 vec!["http://127.0.0.1:8081"],
             ),
-            (10000, false, FunnelOwnership::Gone, false, vec![]),
+            (
+                10000,
+                false,
+                FunnelOwnership::Gone,
+                FunnelReach::Lost,
+                vec![],
+            ),
         ] {
             let preflight = funnel_preflight(&parsed, 8081, https, &all_ports(), &live);
             assert_eq!(
@@ -3008,6 +3560,48 @@ esac
                 None => assert!(!why.contains("--funnel-port"), "{used:?} {caps:?}: {why}"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_funnel_port_check_refuses_before_anything_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        let script = |body: &str| {
+            std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let status = format!(r#"{{"Self":{{"CapMap":{{"{FUNNEL_CAP_PREFIX}?ports=443":null}}}}}}"#);
+        script(&format!("echo '{status}'"));
+        let check = |port| check_funnel_port(fake.as_os_str(), port);
+        assert_eq!(check(443).await.unwrap().len(), 1);
+        let refused = check(8443).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("allows Tailscale Funnel only on ports 443, not port 8443"),
+            "{refused}"
+        );
+        script("exit 1");
+        let off = check(443).await.unwrap_err().to_string();
+        assert!(off.starts_with("Tailscale Funnel is not enabled"), "{off}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_tailscale_fails_the_funnel_port_check_at_the_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let err =
+            check_funnel_port_within(fake.as_os_str(), 443, std::time::Duration::from_millis(200))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("didn't answer"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
@@ -3112,5 +3706,317 @@ esac
                 );
             }
         }
+    }
+
+    const TAILNET_ROUTE: &str = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
+
+    /// A fake `tailscale` for `--tailnet`: `serve status --json` prints the state file (`None`
+    /// makes it fail), `serve --bg` writes this daemon's route and then runs `bg_exit`, and
+    /// `serve --https=443 off` empties the state. Every call's arguments are logged.
+    #[cfg(unix)]
+    fn fake_tailnet(
+        dir: &std::path::Path,
+        state: Option<&str>,
+        bg_exit: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = dir.join("tailscale");
+        let state_file = dir.join("serve-state");
+        std::fs::write(&state_file, state.unwrap_or("{}")).unwrap();
+        let status = if state.is_some() {
+            format!("cat '{}'", state_file.display())
+        } else {
+            "exit 1".to_owned()
+        };
+        let route = TAILNET_ROUTE.replace("http://127.0.0.1:8081", "$4");
+        let script = r#"#!/bin/sh
+echo "$*" >> '@LOG@'
+case "$*" in
+  "status --json") echo '{"Self":{"DNSName":"node.ts.net."}}' ;;
+  "serve status --json") @STATUS@ ;;
+  "serve --bg "*)
+    echo "@ROUTE@" > '@STATE@'
+    @BG_EXIT@ ;;
+  "serve --https=443 off") echo '{}' > '@STATE@' ;;
+  *) exit 0 ;;
+esac
+"#
+        .replace("@LOG@", &dir.join("argv.log").display().to_string())
+        .replace("@STATUS@", &status)
+        .replace("@ROUTE@", &route.replace('"', "\\\""))
+        .replace("@STATE@", &state_file.display().to_string())
+        .replace("@BG_EXIT@", bg_exit);
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake
+    }
+
+    #[cfg(unix)]
+    async fn start_tailnet(
+        dir: &std::path::Path,
+        state: Option<&str>,
+        bg_exit: &str,
+    ) -> anyhow::Result<TunnelHandle> {
+        let fake = fake_tailnet(dir, state, bg_exit);
+        TunnelHandle::spawn_tailnet_with(fake.as_os_str(), &dir.join("lock"), 8081).await
+    }
+
+    #[cfg(unix)]
+    const SERVE_BG: &str = "serve --bg --https=443 http://127.0.0.1:8081";
+    #[cfg(unix)]
+    const SERVE_OFF: &str = "serve --https=443 off";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_empty_port_443_starts_a_private_serve_route_and_shutdown_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+        assert_eq!(handle.url, "https://node.ts.net");
+        assert_eq!(handle.mode_label(), "tailnet");
+        assert!(handle.is_stable_origin());
+        let calls = argv_log(dir.path());
+        assert!(calls.iter().any(|c| c == SERVE_BG), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.starts_with("funnel") && c != SERVE_OFF),
+            "{calls:?}"
+        );
+
+        // Still this daemon's route: shutdown removes it.
+        std::fs::write(dir.path().join("serve-state"), TAILNET_ROUTE).unwrap();
+        handle.shutdown().await;
+        assert_eq!(
+            argv_log(dir.path()).last().map(String::as_str),
+            Some(SERVE_OFF)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_leaves_a_route_that_is_no_longer_this_daemons() {
+        let public =
+            TAILNET_ROUTE.replace("}}}}}", "}}}},\"AllowFunnel\":{\"node.ts.net:443\":true}}");
+        let other = TAILNET_ROUTE.replace("8081", "9999");
+        for (what, changed) in [("another backend", other), ("made public", public)] {
+            let dir = tempfile::tempdir().unwrap();
+            let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+            std::fs::write(dir.path().join("serve-state"), &changed).unwrap();
+            handle.shutdown().await;
+            assert!(
+                !argv_log(dir.path()).iter().any(|c| c == SERVE_OFF),
+                "{what}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handle_dropped_without_shutdown_removes_its_route_unless_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+        std::fs::write(dir.path().join("serve-state"), TAILNET_ROUTE).unwrap();
+        drop(handle);
+        assert_eq!(
+            argv_log(dir.path()).last().map(String::as_str),
+            Some(SERVE_OFF)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("serve-state"))
+                .unwrap()
+                .trim(),
+            "{}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+        std::fs::write(
+            dir.path().join("serve-state"),
+            TAILNET_ROUTE.replace("8081", "9999"),
+        )
+        .unwrap();
+        drop(handle);
+        assert!(!argv_log(dir.path()).iter().any(|c| c == SERVE_OFF));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_removes_the_route_once_and_drop_does_not_repeat_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+        std::fs::write(dir.path().join("serve-state"), TAILNET_ROUTE).unwrap();
+        handle.shutdown().await;
+        let calls = argv_log(dir.path());
+        assert_eq!(calls.iter().filter(|c| *c == SERVE_OFF).count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_leaves_the_route_when_the_status_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+        // The fake's `cat` of the state file now fails.
+        std::fs::remove_file(dir.path().join("serve-state")).unwrap();
+        handle.shutdown().await;
+        assert!(!argv_log(dir.path()).iter().any(|c| c == SERVE_OFF));
+    }
+
+    #[cfg(unix)]
+    fn status_output(json: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: json.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_exact_proxy_target_is_a_route_aoe_may_remove() {
+        for (proxy, ours) in [
+            ("http://127.0.0.1:8081", true),
+            ("http://127.0.0.1:8081/", true),
+            ("http://127.0.0.1:8081/other", false),
+            ("http://127.0.0.1:8081?x=1", false),
+            ("https://127.0.0.1:8081", false),
+        ] {
+            let out = status_output(&TAILNET_ROUTE.replace("http://127.0.0.1:8081", proxy));
+            assert_eq!(
+                tailnet_route_is_ours(Some(&out), 8081, "node.ts.net:443"),
+                ours,
+                "{proxy}"
+            );
+        }
+
+        // The same backend under another vhost (a renamed node) is not ours.
+        for (vhost, ours) in [("node.ts.net:443", true), ("renamed.ts.net:443", false)] {
+            let out = status_output(&TAILNET_ROUTE.replace("node.ts.net:443", vhost));
+            assert_eq!(
+                tailnet_route_is_ours(Some(&out), 8081, "node.ts.net:443"),
+                ours,
+                "{vhost}"
+            );
+        }
+
+        // Funnel's check stays prefix-tolerant on the path.
+        let out = status_output(&TAILNET_ROUTE.replace("8081\"", "8081/other\""));
+        assert_eq!(
+            funnel_ownership(Some(&out), 8081, TAILNET_HTTPS_PORT),
+            FunnelOwnership::Ours
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unparsable_status_is_a_removal_failure_and_never_runs_off() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho 'not json'\n",
+            dir.path().join("argv.log").display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result = remove_tailnet_route(
+            fake.as_os_str(),
+            8081,
+            "node.ts.net:443",
+            std::time::Duration::from_secs(5),
+        );
+        let err = result.expect_err("an unparsable status must be an error");
+        assert!(err.contains("valid JSON"), "{err}");
+        assert_eq!(argv_log(dir.path()), ["serve status --json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_status_then_a_slow_off_share_one_removal_budget() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  "serve status --json") sleep 0.1; echo '{route}' ;;
+  "serve --https=443 off") exec sleep 30 ;;
+esac
+"#,
+            log = dir.path().join("argv.log").display(),
+            route = TAILNET_ROUTE,
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _diag = crate::test_diag::on_panic("tunnel removal budget", || {
+            format!("argv log: {:?}", argv_log(dir.path()))
+        });
+
+        // Each call alone fits a fixed per-call timeout; together they must not exceed the budget.
+        let budget = std::time::Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let result = remove_tailnet_route(fake.as_os_str(), 8081, "node.ts.net:443", budget);
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            elapsed < budget + std::time::Duration::from_secs(2),
+            "removal took {elapsed:?} for a {budget:?} budget"
+        );
+        assert_eq!(argv_log(dir.path()), ["serve status --json", SERVE_OFF]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_refuses_a_port_443_that_has_any_config_and_runs_nothing() {
+        let funnel = r#"{"AllowFunnel":{"node.ts.net:443":true}}"#;
+        let foreground = r#"{"Foreground":{"s":{"TCP":{"443":{"HTTPS":true}}}}}"#;
+        let cases = [
+            ("funnel", Some(funnel), "Serve or Funnel config"),
+            (
+                "identical route",
+                Some(TAILNET_ROUTE),
+                "Serve or Funnel config",
+            ),
+            ("foreground", Some(foreground), "Serve or Funnel config"),
+            ("unreadable", None, "couldn't read"),
+        ];
+        for (what, state, phrase) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let err = start_tailnet(dir.path(), state, "").await.err().unwrap();
+            assert!(format!("{err:#}").contains(phrase), "{what}: {err:#}");
+            let calls = argv_log(dir.path());
+            assert!(
+                calls.iter().all(|c| !c.starts_with("serve --")),
+                "{what}: {calls:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_start_removes_the_route_it_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = start_tailnet(dir.path(), Some("{}"), "exit 1")
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("tailscale serve exited"),
+            "{err:#}"
+        );
+        let calls = argv_log(dir.path());
+        assert_eq!(
+            calls.iter().filter(|c| *c == SERVE_OFF).count(),
+            1,
+            "{calls:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("serve-state"))
+                .unwrap()
+                .trim(),
+            "{}"
+        );
     }
 }

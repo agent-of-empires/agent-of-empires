@@ -61,6 +61,7 @@ fn spawn_config(
             args: vec![shim_path().to_string_lossy().to_string()],
             description: "provider-routing shim".into(),
             env_allowlist: None,
+            plugin_env: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -79,6 +80,9 @@ fn spawn_config(
         prior_conversation: false,
         generation: 0,
         artifact_dir: None,
+        proxy: None,
+        degraded: None,
+        adapter_compat: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -86,6 +90,7 @@ fn spawn_config(
         claude_store_pin: None,
         base_host_environment: vec![],
         provider_routing: routing_for(provider),
+        mcp_credentials: Default::default(),
     }
 }
 

@@ -357,6 +357,7 @@ fn plan_conversion(
                 // override across the conversion.
                 base_branch: wt.base_branch.clone(),
                 base_branch_override: instance.base_branch_override.clone(),
+                diff_base_generation: instance.diff_base_generation,
             },
             from: current,
         });
@@ -404,6 +405,7 @@ fn plan_conversion(
             // Same carry-forward as the MoveIn arm above: the session's own
             // override has no other home once it is a workspace member.
             base_branch_override: instance.base_branch_override.clone(),
+            diff_base_generation: instance.diff_base_generation,
         },
         create_branch: plan.create,
         base: plan.base,
@@ -676,6 +678,7 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         // attach-existing-branch repo has no base of its own.
         base_branch: plan.create.then(|| plan.base.clone()).flatten(),
         base_branch_override: None,
+        diff_base_generation: 0,
     };
 
     // The repo list the session ends up with: whatever it already had, then the
@@ -858,6 +861,26 @@ pub fn attach(
 #[error("project attachment metadata could not be persisted")]
 pub(crate) struct AttachPersistFailed;
 
+type DiffBaseState<'a> = (Option<&'a str>, u64, Vec<(&'a str, Option<&'a str>, u64)>);
+
+/// The diff-base override and generation of the session and each workspace repo.
+fn diff_base_state(inst: &super::Instance) -> DiffBaseState<'_> {
+    let repos = inst.workspace_info.iter().flat_map(|w| &w.repos);
+    (
+        inst.base_branch_override.as_deref(),
+        inst.diff_base_generation,
+        repos
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.base_branch_override.as_deref(),
+                    r.diff_base_generation,
+                )
+            })
+            .collect(),
+    )
+}
+
 pub(crate) fn attach_planned(
     storage: &dyn super::SessionStore,
     session_id: &str,
@@ -935,6 +958,12 @@ pub(crate) fn attach_planned(
             "'{}' now resumes a conversation bound to its current working directory; \
              conversion cannot be committed",
             inst.title
+        );
+        // `set-base` takes neither lock; installing the workspace built from
+        // `fresh` would revert a newer base and re-arm a consumed token.
+        anyhow::ensure!(
+            diff_base_state(inst) == diff_base_state(&fresh),
+            "diff base changed while preparing project attachment"
         );
         inst.workspace_info = Some(workspace);
         if converted {
@@ -1217,6 +1246,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             }],
             created_at: Timestamp::now(),
             cleanup_on_delete: true,
@@ -1362,6 +1392,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             }],
             created_at: Timestamp::now(),
             cleanup_on_delete: true,
@@ -1657,6 +1688,7 @@ mod tests {
             base_branch: Some("develop".to_string()),
         });
         inst.base_branch_override = Some("upstream/main".to_string());
+        inst.diff_base_generation = 4;
 
         let plan = plan(&inst, "attach-diff-base", &frontend, ExistingBranch::Refuse)
             .expect("the attach itself is valid");
@@ -1674,6 +1706,7 @@ mod tests {
             Some("upstream/main"),
             "the override the user picked must survive the conversion"
         );
+        assert_eq!(primary.diff_base_generation, 4);
 
         // The repo being attached has no base of its own to inherit: the
         // session's override applied to the session's checkout, not to it.
@@ -1684,6 +1717,96 @@ mod tests {
             .find(|r| r.name == "frontend")
             .expect("the attached repo is recorded");
         assert_eq!(added.base_branch_override, None);
+        assert_eq!(added.diff_base_generation, 0);
+    }
+
+    /// `set-base` takes neither attach lock, so it can commit between the load
+    /// and the commit. Installing the workspace built from the older row would
+    /// revert the newer base and re-arm its consumed token.
+    #[test]
+    #[serial_test::serial]
+    fn attach_refuses_when_the_diff_base_changed_mid_prepare() {
+        struct BumpsBeforeCommit(Storage);
+        impl crate::session::SessionStore for BumpsBeforeCommit {
+            fn storage(&self) -> &Storage {
+                &self.0
+            }
+            fn load(&self) -> anyhow::Result<Vec<Instance>> {
+                self.0.load()
+            }
+            fn check_available(&self) -> anyhow::Result<()> {
+                self.0.check_available()
+            }
+            fn configuration(
+                &self,
+                profile: Option<&str>,
+            ) -> anyhow::Result<crate::session::config::Config> {
+                self.0.configuration(profile)
+            }
+            fn commit(
+                &self,
+                mutation: &mut crate::session::SessionMutation<'_>,
+            ) -> anyhow::Result<()> {
+                self.0.update(|rows, _| {
+                    rows[0].diff_base_generation += 1;
+                    Ok(())
+                })?;
+                self.0.commit(mutation)
+            }
+            fn managed_capture_store_is_exclusive(
+                &self,
+                current: &Instance,
+                backend: crate::agents::SessionCaptureBackend,
+                current_store: &Path,
+            ) -> anyhow::Result<bool> {
+                self.0
+                    .managed_capture_store_is_exclusive(current, backend, current_store)
+            }
+            fn commit_sandbox_checkpoint(
+                &self,
+                checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<
+                    '_,
+                >,
+            ) -> anyhow::Result<()> {
+                self.0.commit_sandbox_checkpoint(checkpoint)
+            }
+            fn migrate_sandbox_store(
+                &self,
+                id: &str,
+                runtime: &crate::containers::ContainerRuntime,
+            ) -> anyhow::Result<()> {
+                self.0.migrate_sandbox_store(id, runtime)
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = isolated_profile(temp.path(), "attach-diff-race");
+        let backend = temp.path().join("src/backend");
+        let frontend = temp.path().join("src/frontend");
+        init_repo(&backend);
+        init_repo(&frontend);
+        let mut inst = Instance::new("Plain", backend.to_str().unwrap());
+        inst.diff_base_generation = 4;
+        let plan = plan(&inst, "attach-diff-race", &frontend, ExistingBranch::Refuse)
+            .expect("the attach itself is valid");
+        let storage = Storage::open_unwatched("attach-diff-race").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let racing = BumpsBeforeCommit(Storage::open_unwatched("attach-diff-race").unwrap());
+        let err = attach_planned(&racing, &inst.id, &inst, plan, None)
+            .expect_err("a base that moved mid-prepare must refuse the attach");
+        assert!(
+            format!("{err:#}").contains("diff base changed"),
+            "unexpected error: {err:#}"
+        );
+        let row = storage.load().unwrap().remove(0);
+        assert_eq!(row.diff_base_generation, 5, "the newer generation survives");
+        assert!(row.workspace_info.is_none());
     }
 
     #[test]

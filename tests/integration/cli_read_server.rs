@@ -210,7 +210,7 @@ async fn the_route_shares_the_daemon_credential_gate() {
             .expect("the credential accepted by daemon auth must admit the runtime read");
         let hello = socket.next().await.unwrap().unwrap().into_text().unwrap();
         let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
-        assert_eq!(hello["data"]["protocol_version"], 5);
+        assert_eq!(hello["data"]["protocol_version"], 6);
         assert_eq!(hello["data"]["local_owner"], false);
         assert_eq!(hello["data"]["owner"]["uid"], serde_json::Value::Null);
         socket.close(None).await.unwrap();
@@ -292,6 +292,198 @@ fn run_cli(
         exit: output.status.code().expect("normal child exit"),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> anyhow::Result<()> {
+    use agent_of_empires::server::{login::LoginManager, test_support};
+    use agent_of_empires::session::{Instance, APP_DIR_NAME_XDG};
+    use std::os::unix::ffi::OsStringExt;
+
+    let _daemon_home = TempAppDir::new();
+    let mut row = Instance::new("Selected session", "/no-local-checkout");
+    row.source_profile = "main".into();
+    row.base_branch_override = Some("old".into());
+    let state = test_support::build_test_app_state_with_policy_configured(
+        vec![row],
+        hosts(),
+        Vec::new(),
+        Some(TOKEN.into()),
+        |state| state.login_manager = Arc::new(LoginManager::new(Some("set-base test phrase"))),
+    );
+    test_support::seed_native_rows_for_test(&state).await;
+    let address = serve(state.clone()).await;
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let app = xdg.join(APP_DIR_NAME_XDG);
+    std::fs::create_dir_all(&app)?;
+    let schema = (agent_of_empires::migrations::current_schema_version() + 1).to_string();
+    let marker = app.join(".schema_version");
+    std::fs::write(&marker, &schema)?;
+    std::fs::write(app.join("remote-passphrase-sessions"), b"not a directory")?;
+
+    let run = |endpoint: OsString, authenticated| {
+        let home = home.path().to_path_buf();
+        let xdg = xdg.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_aoe"));
+            command
+                .current_dir(&home)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", xdg)
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("AOE_DAEMON_URL", endpoint)
+                .env("DO_NOT_TRACK", "1")
+                .env_remove("AGENT_OF_EMPIRES_PROFILE")
+                .args([
+                    "--no-autostart",
+                    "--profile",
+                    "main",
+                    "session",
+                    "set-base",
+                    "Selected session",
+                    "--clear",
+                ]);
+            if authenticated {
+                command
+                    .env("AOE_DAEMON_TOKEN", TOKEN)
+                    .env("AOE_DAEMON_PASSPHRASE", "set-base test phrase");
+            } else {
+                command
+                    .env_remove("AOE_DAEMON_TOKEN")
+                    .env_remove("AOE_DAEMON_PASSPHRASE");
+            }
+            command.output()
+        })
+    };
+    let invalid = run(OsString::from_vec(vec![0xff]), true).await??;
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("AOE_DAEMON_URL must be valid UTF-8"));
+
+    let app = axum::Router::new().route(
+        "/api/runtime",
+        axum::routing::get(|| async { (axum::http::StatusCode::BAD_GATEWAY, "offline\tprobe") }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let probe_address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let output = run(format!("http://{probe_address}").into(), false).await;
+    server.abort();
+    let output = output??;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("offlineprobe"), "{stderr:?}");
+    assert!(!stderr.contains('\t'), "{stderr:?}");
+
+    for (capability, health, read_only, message) in [
+        (
+            "cli_set_base",
+            serde_json::json!({"state": "healthy"}),
+            false,
+            "Daemon does not support strict set-base; upgrade the Daemon",
+        ),
+        (
+            "cli_set_base_selection",
+            serde_json::json!({"state": "degraded", "code": "profile_data", "profiles": ["main"]}),
+            false,
+            "Daemon runtime is not ready",
+        ),
+        (
+            "cli_set_base_selection",
+            serde_json::json!({"state": "healthy"}),
+            true,
+            "Daemon does not allow mutations",
+        ),
+    ] {
+        let mutations = !read_only && health["state"] == "healthy";
+        let app = axum::Router::new().route(
+            "/api/runtime",
+            axum::routing::get(move || async move {
+                (
+                    [
+                        (agent_of_empires::daemon::RUNTIME_EPOCH_HEADER, "probe"),
+                        (agent_of_empires::daemon::RUNTIME_REVISION_HEADER, "1"),
+                    ],
+                    axum::Json(serde_json::json!({
+                        "protocol_version": agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION,
+                        (capability): true,
+                        "epoch": "probe",
+                        "namespace": "test",
+                        "local_owner": false,
+                        "profiles": ["main"],
+                        "read_only": read_only,
+                        "cityhall_mode": false,
+                        "health": health,
+                        "interaction_capabilities": {
+                            "mutations": mutations, "native_interaction": false
+                        },
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let refused = run(format!("http://{address}").into(), true).await;
+        server.abort();
+        let refused = refused??;
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+    }
+
+    let output = run(format!("http://{address}").into(), true).await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        "✓ Cleared diff base override for 'Selected session'\n"
+    );
+    assert_eq!(std::fs::read_to_string(marker)?, schema);
+    let rows = test_support::load_instances_from_disk_for_test("main");
+    assert_eq!(rows[0].base_branch_override, None);
+    assert_eq!(rows[0].diff_base_generation, 1);
+    Ok(())
+}
+
+#[test]
+fn set_base_no_autostart_leaves_pending_local_migration_untouched() -> anyhow::Result<()> {
+    use agent_of_empires::session::APP_DIR_NAME_XDG;
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let app = xdg.join(APP_DIR_NAME_XDG);
+    let profile = app.join("profiles/main");
+    std::fs::create_dir_all(&profile)?;
+    std::fs::write(app.join(".schema_version"), "69")?;
+    let sessions = br#"[{"id":"s1","title":"old","favorited_at":null}]"#;
+    let file = profile.join("sessions.json");
+    std::fs::write(&file, sessions)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_aoe"))
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", xdg)
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .env("DO_NOT_TRACK", "1")
+        .env_remove("AOE_DAEMON_URL")
+        .env_remove("AGENT_OF_EMPIRES_PROFILE")
+        .args(["--no-autostart", "session", "set-base", "s1", "--clear"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon"));
+    assert_eq!(std::fs::read_to_string(app.join(".schema_version"))?, "69");
+    assert_eq!(std::fs::read(file)?, sessions);
+    Ok(())
 }
 
 #[tokio::test]

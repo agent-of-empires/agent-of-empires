@@ -7,12 +7,18 @@ import { Bot, ChevronDown, ChevronLeft, ChevronRight, Workflow } from "lucide-re
 import {
   useActivity,
   useBackgroundAgents,
-  useBackgroundShells,
   useBackgroundTasks,
+  useLifecycleRuns,
   useSubagents,
   useWorkflowRuns,
 } from "../../hooks/useAcpSession";
-import type { BackgroundAgent, BackgroundAgentStatus, SubagentRecord } from "../../lib/acpTypes";
+import {
+  shellTasks,
+  type BackgroundAgent,
+  type BackgroundAgentStatus,
+  type LifecycleRun,
+  type SubagentRecord,
+} from "../../lib/acpTypes";
 import { cancelSubagent } from "../../lib/api";
 import { reportError } from "../../lib/toastBus";
 import {
@@ -29,6 +35,7 @@ import { ShellDetailModal, ShellRow } from "./BackgroundShells";
 import { fromBackground } from "./subagents/model";
 import { StopSession, StopSubagent } from "./subagents/StopSession";
 import { SubagentDetail } from "./subagents/SubagentDetail";
+import { BUTTON_GHOST_SM, CAPTION_INLINE, ROW_CAPTION } from "../../lib/surfaces";
 
 type Entry =
   | { kind: "agent"; agent: BackgroundAgent }
@@ -77,7 +84,8 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
   const stopSession = readOnly ? null : sessionId;
   const backgroundTasks = useBackgroundTasks(sessionId);
   const workflowRuns = useWorkflowRuns(sessionId);
-  const shells = useBackgroundShells(sessionId);
+  const shells = useMemo(() => shellTasks(backgroundTasks), [backgroundTasks]);
+  const lifecycleRuns = useLifecycleRuns(sessionId);
   const [kind, setKind] = useState<Kind>("all");
   const [openShell, setOpenShell] = useState<string | null>(null);
   const closeShell = useCallback(() => setOpenShell(null), []);
@@ -113,9 +121,9 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
     [sessionId, agents, subagents, readOnly],
   );
 
-  if (agents.length === 0 && shells.length === 0) {
+  if (agents.length === 0 && shells.length === 0 && lifecycleRuns.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center px-4 text-center text-xs text-text-dim">
+      <div className="flex h-full items-center justify-center px-4 text-center text-[13px] leading-normal text-text-dim">
         No background work yet. Async <span className="font-mono">Task</span> sub-agents,{" "}
         <span className="font-mono">Workflow</span> runs and background shell commands show up here.
       </div>
@@ -149,10 +157,12 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
       ? isActiveAgent(entry.agent)
       : workflowRunning(workflowRuns[entry.agents[0]!.toolCallId], backgroundTasks, entry.agents);
   const all = showAgents ? entries(sorted, agents) : [];
-  const shellsBy = (finished: boolean) => (showShells ? shells.filter((s) => s.finished === finished).reverse() : []);
+  const shellsBy = (finished: boolean) =>
+    showShells ? shells.filter((s) => (s.status !== "running") === finished).reverse() : [];
+  const runs = showAgents ? lifecycleRuns : [];
   const groups = [
-    { label: "Running", shells: shellsBy(false), entries: all.filter(live) },
-    { label: "Recent", shells: shellsBy(true), entries: all.filter((e) => !live(e)) },
+    { label: "Running", runs, shells: shellsBy(false), entries: all.filter(live) },
+    { label: "Recent", runs: [], shells: shellsBy(true), entries: all.filter((e) => !live(e)) },
   ];
   const opened = shells.find((s) => s.taskId === openShell);
   const chip = (value: Kind, label: string) => (
@@ -161,7 +171,7 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
       type="button"
       aria-pressed={kind === value}
       onClick={() => setKind(value)}
-      className={`rounded px-1.5 py-0.5 text-[11px] ${kind === value ? "bg-surface-700 text-text-primary" : "text-text-dim hover:text-text-secondary"}`}
+      className={`h-6 max-md:h-9 cursor-pointer rounded-md px-2 text-[12px] transition-colors ${kind === value ? "bg-surface-700/70 text-text-primary" : "text-text-dim hover:text-text-secondary"}`}
     >
       {label}
     </button>
@@ -169,10 +179,8 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
 
   return (
     <div className="flex h-full flex-col overflow-y-auto">
-      <div className="flex flex-wrap items-center gap-2 border-b border-surface-700 px-3 py-1.5">
-        <span className="text-[11px] uppercase tracking-wider text-text-dim">
-          Background · {agents.length + shells.length}
-        </span>
+      <div className="flex flex-wrap items-center gap-2 border-b border-surface-700/50 px-3 py-1.5">
+        <span className={CAPTION_INLINE}>Background · {agents.length + shells.length + lifecycleRuns.length}</span>
         <span className="flex flex-1 items-center gap-0.5" role="group" aria-label="Filter background work">
           {agents.length > 0 &&
             shells.length > 0 && [
@@ -185,11 +193,14 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
       </div>
       {groups.map(
         (group) =>
-          group.shells.length + group.entries.length > 0 && (
-            <div key={group.label} className="border-b border-surface-700">
-              <div className="px-3 pt-1.5 text-[10px] uppercase tracking-wider text-text-dim">
-                {group.label} · {group.shells.length + group.entries.length}
+          group.runs.length + group.shells.length + group.entries.length > 0 && (
+            <div key={group.label} className="border-b border-surface-700/50">
+              <div className={ROW_CAPTION}>
+                {group.label} · {group.runs.length + group.shells.length + group.entries.length}
               </div>
+              {group.runs.map((r) => (
+                <LifecycleRunRow key={r.runId} run={r} />
+              ))}
               {group.shells.map((s) => (
                 <ShellRow key={s.taskId} shell={s} onOpen={setOpenShell} />
               ))}
@@ -256,7 +267,7 @@ function AgentDetailView({
   const NAV = "rounded p-1 text-text-dim hover:text-text-secondary disabled:opacity-30";
   return (
     <div className="flex h-full flex-col overflow-y-auto">
-      <div className="flex items-center gap-2 border-b border-surface-700 px-2 py-1.5 text-[11px] text-text-dim">
+      <div className="flex items-center gap-2 border-b border-surface-700/50 px-2 py-1.5 text-[12px] text-text-dim">
         <button type="button" onClick={onBack} className="inline-flex items-center gap-0.5 hover:text-text-secondary">
           <ChevronLeft className="h-3.5 w-3.5" />
           All background work
@@ -301,7 +312,7 @@ function AgentDetailView({
                       ?.scrollIntoView({ block: "center" }),
                   );
                 }}
-                className="text-[11px] text-text-dim hover:text-text-secondary"
+                className={BUTTON_GHOST_SM}
               >
                 Show in thread
               </button>
@@ -309,6 +320,41 @@ function AgentDetailView({
           }
         />
       </div>
+    </div>
+  );
+}
+
+/** A `_meta.aoe` workflow run: its label (else run id) and progress when the agent reports it. */
+function LifecycleRunRow({ run }: { run: LifecycleRun }) {
+  const { label, completed, total } = run.progress ?? {};
+  const count = completed == null ? null : total == null ? `${completed}` : `${completed}/${total}`;
+  const percent = completed != null && total ? Math.min(100, Math.round((completed / total) * 100)) : null;
+  return (
+    <div className="border-b border-surface-800 px-3 py-2">
+      <div className="flex items-center gap-2">
+        <StatusDot status="running" />
+        <Workflow className="h-3.5 w-3.5 shrink-0 text-text-dim" />
+        <span className="min-w-0 flex-1 truncate text-xs text-text-secondary" title={label || run.runId}>
+          {label || run.runId}
+        </span>
+        {count && <span className="shrink-0 text-[11px] tabular-nums text-text-dim">{count}</span>}
+      </div>
+      <span className="sr-only" role="status" aria-live="polite">
+        {label || run.runId}
+        {count ? ` ${count}` : ""}
+      </span>
+      {percent != null && (
+        <div
+          role="progressbar"
+          aria-label={label || run.runId}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={percent}
+          className="ml-9 mt-1.5 h-1 rounded bg-surface-700"
+        >
+          <div className="h-full rounded bg-status-running" style={{ width: `${percent}%` }} />
+        </div>
+      )}
     </div>
   );
 }
@@ -331,7 +377,7 @@ function WorkflowGroup({
   const [open, setOpen] = useState(true);
   const done = agents.filter((a) => !isActiveAgent(a)).length;
   return (
-    <div className="border-b border-surface-700">
+    <div className="border-b border-surface-700/50">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -351,7 +397,7 @@ function WorkflowGroup({
         workflowPhases(agents).map(({ phase, agents: phaseAgents }) => (
           <div key={phase} className="pl-3">
             {phase && (
-              <div className="px-3 pt-1 text-[10px] uppercase tracking-wider text-text-dim">
+              <div className={ROW_CAPTION}>
                 {phase} · {phaseAgents.filter((a) => !isActiveAgent(a)).length}/{phaseAgents.length}
               </div>
             )}
@@ -379,7 +425,7 @@ function AgentRow({
   const roster = findSubagent(subagents, agent.toolCallId);
   const stoppable = !!roster?.cancel_capable && !!sessionId && isActiveAgent(agent);
   return (
-    <div className="border-b border-surface-800">
+    <div className="border-b border-surface-700/30">
       <div className="flex flex-wrap items-center pr-2 hover:bg-surface-800">
         <button
           type="button"

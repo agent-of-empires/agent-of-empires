@@ -31,6 +31,8 @@ pub(crate) struct SessionProjection<'a> {
     pub agent_session_id: Option<&'a str>,
     pub parent_session_id: Option<&'a str>,
     pub worktree: Option<&'a WorktreeInfo>,
+    pub base_branch_override: Option<&'a str>,
+    pub diff_base_generation: u64,
     pub workspace_repos: &'a [WorkspaceRepo],
 }
 
@@ -58,6 +60,8 @@ impl<'a> SessionProjection<'a> {
             agent_session_id: inst.agent_session_id.as_deref(),
             parent_session_id: inst.parent_session_id.as_deref(),
             worktree: inst.worktree_info.as_ref(),
+            base_branch_override: inst.base_branch_override.as_deref(),
+            diff_base_generation: inst.diff_base_generation,
             workspace_repos: inst.all_repos(),
         }
     }

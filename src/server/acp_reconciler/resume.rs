@@ -236,7 +236,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                         target: "acp.supervisor",
                         session = %id,
                         old_build = %record.build_version,
-                        new_build = crate::build_info::BUILD_VERSION,
+                        new_build = crate::build_info::build_version(),
                         "adopting build-stale structured view worker to drain in-flight turn before respawn"
                     );
                 }
@@ -330,7 +330,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     target: "acp.supervisor",
                     session = %id,
                     old_build = %record.build_version,
-                    new_build = crate::build_info::BUILD_VERSION,
+                    new_build = crate::build_info::build_version(),
                     "respawning idle build-stale structured view worker on current binary"
                 );
                 if worker_registry::terminate_record_and_wait(record, ())
@@ -383,15 +383,41 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
     ResumeOutcome::SpawnFinished
 }
 
-async fn seed_in_flight_status(state: &AppState, id: &str) {
-    let Some(projected) =
-        crate::server::acp_events::folded_sidebar_status(&state.session_service, id).await
+pub(crate) async fn seed_in_flight_status(state: &AppState, id: &str) {
+    let fold = state.session_service.fold_control_state(id).await;
+    if fold.last_seq == 0 {
+        return;
+    }
+    let Some(newest) = crate::server::acp_events::status_evidence_seq(
+        &state.retry_starting,
+        &state.session_service,
+        id,
+        fold.last_seq,
+    )
+    .await
     else {
         return;
     };
     let mut instances = state.instances.write().await;
     if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-        crate::server::acp_events::apply_status_seed(inst, projected, &state.status_tx);
+        if !crate::server::acp_events::retired_before_retry(
+            &state.retry_starting,
+            inst,
+            newest,
+            state.acp_supervisor.retired_through(&inst.id),
+        ) {
+            let old_status = inst.status;
+            crate::server::acp_events::apply_status_seed(
+                inst,
+                fold.sidebar_status(),
+                &state.status_tx,
+            );
+            crate::server::acp_events::settle_retry_starting(
+                &state.retry_starting,
+                inst,
+                old_status,
+            );
+        }
     }
 }
 
@@ -520,17 +546,18 @@ async fn build_spawn_request(
             if let Some(blocked) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
                 tracing::warn!(target: "acp.supervisor", session = %target.id, "resume launch held: {blocked}");
                 service.sandbox_login.hold(&target.id, origin, blocked);
-                supervisor.publish_startup_error(&target.id, blocked.to_string());
+                supervisor.publish_login_required(&target.id, blocked);
                 return Err(PrepFailure::Reported);
             }
             let message = format!("sandbox container ensure failed: {e}");
             tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {message}");
-            let published = crate::server::api::publish_startup_error_if_current(
+            let published = crate::server::api::publish_startup_error_with_cause_if_current(
                 &state,
                 &target.id,
                 &target.source_profile,
                 target.lifecycle_generation,
                 message,
+                crate::session::SandboxLoginUnsupported::cause_of(&e),
             )
             .await;
             return Err(if published {
@@ -573,6 +600,7 @@ async fn build_spawn_request(
         seed_history_replay,
         prior_conversation,
         claude_store_pin,
+        proxy: None,
     })
 }
 
@@ -735,6 +763,35 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
 mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
+
+    /// #5921: the resume seed that moves a Retry's row out of `Starting` forgets its owner, as
+    /// the listener does, so no stale watermark is left behind.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_seed_that_leaves_starting_settles_the_retry() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("seed", "/tmp/aoe-5921-seed");
+        inst.view = crate::session::View::Structured;
+        inst.status = crate::session::Status::Error;
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let stopped = || crate::acp::Event::Stopped {
+            reason: "end_turn".into(),
+        };
+        state.acp_event_store.record(&id, 1, &stopped()).unwrap();
+        state.acp_supervisor.hydrate_seqs([(id.clone(), 1)]);
+        crate::server::acp_events::RetryStartingGuard::begin(&state, &id, 0)
+            .await
+            .expect("an Error row starts")
+            .disarm();
+        state.acp_event_store.record(&id, 2, &stopped()).unwrap();
+        seed_in_flight_status(&state, &id).await;
+        assert_ne!(
+            state.instances.read().await[0].status,
+            crate::session::Status::Starting
+        );
+        assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -983,6 +1040,7 @@ mod tests {
                 merged_prompt_ids: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             crate::acp::Event::AgentMessageChunk {
@@ -1168,6 +1226,7 @@ mod tests {
                     prompt_id: None,
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )
@@ -1282,6 +1341,7 @@ mod tests {
                 merged_prompt_ids: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::Stopped {

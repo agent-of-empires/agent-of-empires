@@ -28,6 +28,10 @@ pub struct Suggestion {
     pub source_url: String,
     pub source_ref: String,
     pub preview: String,
+    /// The provider's login for the item's author, such as a GitHub login;
+    /// untrusted provider text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     /// Opaque key (a repository, a team) the user can map to projects in core.

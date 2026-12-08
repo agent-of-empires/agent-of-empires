@@ -2,7 +2,14 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ActivityRow, BackgroundAgent, BackgroundShell, SubagentRecord, WorkflowRun } from "../../../lib/acpTypes";
+import type {
+  ActivityRow,
+  BackgroundAgent,
+  BackgroundTask,
+  LifecycleRun,
+  SubagentRecord,
+  WorkflowRun,
+} from "../../../lib/acpTypes";
 import { writeClipboard } from "../../../lib/clipboard";
 
 vi.mock("../../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
@@ -10,10 +17,11 @@ vi.mock("../../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedV
 // The panel reads the live list from the useAcpSession store; mock it so
 // the test drives the rendering purely from a fixed agent list.
 const agentsMock = vi.fn<() => BackgroundAgent[]>(() => []);
-const tasksMock = vi.fn<() => string[]>(() => []);
+const tasksMock = vi.fn<() => BackgroundTask[]>(() => []);
 const runsMock = vi.fn<() => Record<string, WorkflowRun>>(() => ({}));
 const subagentsMock = vi.fn<() => SubagentRecord[]>(() => []);
-const shellsMock = vi.fn<() => BackgroundShell[]>(() => []);
+const shellsMock = vi.fn<() => BackgroundTask[]>(() => []);
+const lifecycleMock = vi.fn<() => LifecycleRun[]>(() => []);
 const activityMock = vi.fn<() => ActivityRow[]>(() => []);
 const taskOutputMock = vi.fn();
 vi.mock("../../../lib/api", async (importActual) => ({
@@ -23,8 +31,8 @@ vi.mock("../../../lib/api", async (importActual) => ({
 vi.mock("../../../hooks/useAcpSession", () => ({
   useActivity: () => activityMock(),
   useBackgroundAgents: () => agentsMock(),
-  useBackgroundShells: () => shellsMock(),
-  useBackgroundTasks: () => tasksMock(),
+  useBackgroundTasks: () => [...shellsMock(), ...tasksMock()],
+  useLifecycleRuns: () => lifecycleMock(),
   useWorkflowRuns: () => runsMock(),
   useSubagents: () => subagentsMock(),
 }));
@@ -53,10 +61,19 @@ function agent(over: Partial<BackgroundAgent> = {}): BackgroundAgent {
 
 beforeEach(() => {
   shellsMock.mockReturnValue([]);
+  lifecycleMock.mockReturnValue([]);
 });
 
-function shell(over: Partial<BackgroundShell> = {}): BackgroundShell {
-  return { taskId: "bx1", command: "npm run dev", startedAt: null, endedAt: null, finished: false, ...over };
+function shell(over: Partial<BackgroundTask> = {}): BackgroundTask {
+  return {
+    taskId: "bx1",
+    command: "npm run dev",
+    status: "running",
+    exitCode: null,
+    startedAt: null,
+    endedAt: null,
+    ...over,
+  };
 }
 
 describe("BackgroundAgentsPanel shells", () => {
@@ -64,7 +81,7 @@ describe("BackgroundAgentsPanel shells", () => {
     agentsMock.mockReturnValue([]);
     shellsMock.mockReturnValue([
       shell(),
-      shell({ taskId: "bx0", command: "make build", finished: true, endedAt: new Date().toISOString() }),
+      shell({ taskId: "bx0", command: "make build", status: "completed", endedAt: new Date().toISOString() }),
     ]);
     const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
     const text = container.textContent ?? "";
@@ -75,6 +92,21 @@ describe("BackgroundAgentsPanel shells", () => {
     expect(text).not.toContain("Shells");
   });
 
+  it("groups a shell by its status, not by whether it has an end time", () => {
+    agentsMock.mockReturnValue([]);
+    shellsMock.mockReturnValue([
+      shell(),
+      shell({ taskId: "bx2", command: "make test", status: "failed", exitCode: 2 }),
+      shell({ taskId: "wf", command: "drafts", status: "completed", workflow: true }),
+    ]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const text = container.textContent ?? "";
+    expect(text).toContain("Running · 1");
+    expect(text).toContain("Recent · 1");
+    expect(text.indexOf("make test")).toBeGreaterThan(text.indexOf("Recent · 1"));
+    expect(text).not.toContain("drafts");
+  });
+
   it("groups shells and agents by Running and Recent, and filters them by kind", () => {
     agentsMock.mockReturnValue([
       agent(),
@@ -82,7 +114,7 @@ describe("BackgroundAgentsPanel shells", () => {
     ]);
     shellsMock.mockReturnValue([
       shell(),
-      shell({ taskId: "bx0", command: "make build", finished: true, endedAt: new Date().toISOString() }),
+      shell({ taskId: "bx0", command: "make build", status: "completed", endedAt: new Date().toISOString() }),
     ]);
     const { container, getByRole, rerender } = render(<BackgroundAgentsPanel sessionId="s-1" />);
     const text = () => container.textContent ?? "";
@@ -115,7 +147,7 @@ describe("BackgroundAgentsPanel shells", () => {
 
   it("opens the command and its output", async () => {
     agentsMock.mockReturnValue([]);
-    shellsMock.mockReturnValue([shell({ finished: true })]);
+    shellsMock.mockReturnValue([shell({ status: "completed" })]);
     taskOutputMock.mockResolvedValue({ exists: true, output: "listening on 3000", truncated: false });
     const { getByTitle } = render(<BackgroundAgentsPanel sessionId="s-1" />);
     fireEvent.click(getByTitle("Open command and output"));
@@ -126,7 +158,7 @@ describe("BackgroundAgentsPanel shells", () => {
 
   it("keeps an open shell dialog when the first background agent appears", async () => {
     agentsMock.mockReturnValue([]);
-    shellsMock.mockReturnValue([shell({ finished: true })]);
+    shellsMock.mockReturnValue([shell({ status: "completed" })]);
     taskOutputMock.mockResolvedValue({ exists: true, output: "listening on 3000", truncated: false });
     const view = render(<BackgroundAgentsPanel sessionId="s-1" />);
     fireEvent.click(view.getByTitle("Open command and output"));
@@ -140,7 +172,7 @@ describe("BackgroundAgentsPanel shells", () => {
 
   it("says when the output is not available", async () => {
     agentsMock.mockReturnValue([]);
-    shellsMock.mockReturnValue([shell({ finished: true })]);
+    shellsMock.mockReturnValue([shell({ status: "completed" })]);
     taskOutputMock.mockResolvedValue({ exists: false, output: "", truncated: false });
     const { getByTitle } = render(<BackgroundAgentsPanel sessionId="s-1" />);
     fireEvent.click(getByTitle("Open command and output"));
@@ -149,7 +181,7 @@ describe("BackgroundAgentsPanel shells", () => {
 });
 
 describe("BackgroundAgentsPanel shell dialog", () => {
-  const openShell = async (over: Partial<BackgroundShell> = {}, out = {}) => {
+  const openShell = async (over: Partial<BackgroundTask> = {}, out = {}) => {
     agentsMock.mockReturnValue([]);
     shellsMock.mockReturnValue([shell(over)]);
     taskOutputMock.mockResolvedValue({ exists: true, output: "line one", truncated: false, ...out });
@@ -162,7 +194,7 @@ describe("BackgroundAgentsPanel shell dialog", () => {
   };
 
   it("closes on Escape and on a backdrop click, returning focus to the launcher", async () => {
-    const { launcher } = await openShell({ finished: true });
+    const { launcher } = await openShell({ status: "completed" });
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
     expect(document.activeElement).toBe(dialog.firstElementChild);
     fireEvent.keyDown(window, { key: "Escape" });
@@ -175,7 +207,7 @@ describe("BackgroundAgentsPanel shell dialog", () => {
   });
 
   it("keeps Tab inside the dialog", async () => {
-    await openShell({ finished: true });
+    await openShell({ status: "completed" });
     const stops = [
       ...(document.querySelector('[role="dialog"]') as HTMLElement).querySelectorAll<HTMLElement>(
         "button, pre[tabindex]",
@@ -192,7 +224,7 @@ describe("BackgroundAgentsPanel shell dialog", () => {
   });
 
   it("toggles wrapping, flags a truncated tail and says when the command is unknown", async () => {
-    await openShell({ command: "", finished: true }, { truncated: true });
+    await openShell({ command: "", status: "completed" }, { truncated: true });
     expect(document.body.textContent).toContain("(command unavailable)");
     expect(document.body.textContent).toContain("Showing the end of a long output.");
     const pre = document.querySelector("pre[class*='max-h']") as HTMLElement;
@@ -238,7 +270,7 @@ describe("BackgroundAgentsPanel shell dialog", () => {
     vi.useFakeTimers();
     try {
       agentsMock.mockReturnValue([]);
-      shellsMock.mockReturnValue([shell({ finished: true })]);
+      shellsMock.mockReturnValue([shell({ status: "completed" })]);
       taskOutputMock.mockReset();
       taskOutputMock
         .mockResolvedValueOnce(null)
@@ -265,7 +297,7 @@ describe("BackgroundAgentsPanel shell dialog", () => {
     vi.useFakeTimers();
     try {
       agentsMock.mockReturnValue([]);
-      shellsMock.mockReturnValue([shell({ finished: true })]);
+      shellsMock.mockReturnValue([shell({ status: "completed" })]);
       taskOutputMock.mockReset();
       taskOutputMock.mockResolvedValue(null);
       const view = render(<BackgroundAgentsPanel sessionId="s-1" />);
@@ -297,7 +329,7 @@ describe("BackgroundAgentsPanel shell dialog", () => {
       await vi.advanceTimersByTimeAsync(2000);
       expect(taskOutputMock).toHaveBeenCalledTimes(2);
 
-      shellsMock.mockReturnValue([shell({ finished: true })]);
+      shellsMock.mockReturnValue([shell({ status: "completed" })]);
       view.rerender(<BackgroundAgentsPanel sessionId="s-1" />);
       await vi.advanceTimersByTimeAsync(0);
       const afterFinish = taskOutputMock.mock.calls.length;
@@ -350,7 +382,7 @@ describe("BackgroundAgentsPanel", () => {
       [...container.querySelectorAll("button")]
         .find((b) => b.textContent?.includes("issue-drafts"))!
         .querySelector("span")!.className;
-    tasksMock.mockReturnValue(["wfx"]);
+    tasksMock.mockReturnValue([shell({ taskId: "wfx", command: "issue-drafts" })]);
     const gap = render(<BackgroundAgentsPanel sessionId="s-1" />);
     expect(runDot(gap.container)).toContain("animate-pulse");
     gap.unmount();
@@ -792,5 +824,55 @@ describe("BackgroundAgentsPanel copy", () => {
     expect(writeClipboard).toHaveBeenLastCalledWith(prompt);
     fireEvent.click(getByRole("button", { name: "Copy report" }));
     expect(writeClipboard).toHaveBeenLastCalledWith("done");
+  });
+});
+
+describe("BackgroundAgentsPanel generic workflow runs", () => {
+  it.each<[string, LifecycleRun, string, string | null]>([
+    ["label with counts", { runId: "r1", progress: { label: "Indexing", completed: 1, total: 4 } }, "Indexing", "1/4"],
+    ["run id and no count without progress", { runId: "run-7", progress: null }, "run-7", null],
+    ["count without a total", { runId: "r2", progress: { label: "Scan", completed: 2 } }, "Scan", "2"],
+    ["run id for an empty label", { runId: "r3", progress: { label: "", completed: 0, total: 2 } }, "r3", "0/2"],
+  ])("shows %s", (_name, run, title, count) => {
+    agentsMock.mockReturnValue([]);
+    lifecycleMock.mockReturnValue([run]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const text = container.textContent ?? "";
+    expect(text).not.toContain("No background work yet");
+    expect(text).toContain("Running · 1");
+    expect(text).toContain(title);
+    expect(text).not.toMatch(/null|undefined/);
+    if (count) expect(text).toContain(count);
+    const bar = container.querySelector('[role="progressbar"]');
+    expect(bar === null).toBe(!run.progress?.total);
+  });
+
+  it("fills the bar to the completed share", () => {
+    lifecycleMock.mockReturnValue([{ runId: "r1", progress: { completed: 1, total: 4 } }]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const bar = container.querySelector('[role="progressbar"]');
+    expect(bar?.getAttribute("aria-valuenow")).toBe("25");
+    expect((bar?.firstElementChild as HTMLElement).style.width).toBe("25%");
+  });
+
+  it("announces progress changes in a polite status region", () => {
+    const run = (completed: number): LifecycleRun => ({
+      runId: "r1",
+      progress: { label: "Indexing", completed, total: 4 },
+    });
+    lifecycleMock.mockReturnValue([run(1)]);
+    const { getByRole, rerender } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status").textContent).toBe("Indexing 1/4");
+    lifecycleMock.mockReturnValue([run(2)]);
+    rerender(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status").textContent).toBe("Indexing 2/4");
+    expect(getByRole("status").getAttribute("aria-live")).toBe("polite");
+  });
+
+  it("carries the full label in the row title", () => {
+    const label = "Indexing a very long workflow label that the row truncates";
+    lifecycleMock.mockReturnValue([{ runId: "r1", progress: { label, completed: 1, total: 4 } }]);
+    const { getByTitle } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByTitle(label).textContent).toBe(label);
   });
 });

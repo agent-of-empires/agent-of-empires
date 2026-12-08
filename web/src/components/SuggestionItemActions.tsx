@@ -1,4 +1,5 @@
 import { startMenuFor } from "../lib/suggestionPlan";
+import { reportFeatureUse } from "../lib/featureUse";
 import { suggestionKey, type useSuggestions } from "../hooks/useSuggestions";
 import type { SuggestionItem, SuggestionPresetEntry, SuggestionsSnapshot } from "../lib/types";
 import { SuggestionActions } from "./SuggestionRow";
@@ -13,6 +14,8 @@ interface Props {
   presetOf: (providerId: string, criterion: string) => SuggestionPresetEntry | undefined;
   onOpenSession: (sessionId: string) => void;
   onToggleDismiss: () => void;
+  /** On a dismissed row: make the dismissal permanent. */
+  onDismissForever?: () => void;
   /** Opens Settings › Suggestions on this kind's preset; absent where Settings is out of reach. */
   onEditPreset?: (providerId: string, criterion: string) => void;
   /** A CityHall client cannot save the repo-to-Project link that "Start in…" makes. */
@@ -30,6 +33,7 @@ export function SuggestionItemActions({
   presetOf,
   onOpenSession,
   onToggleDismiss,
+  onDismissForever,
   onEditPreset,
   canLink = true,
 }: Props) {
@@ -50,6 +54,8 @@ export function SuggestionItemActions({
       failed={key in ctrl.failures}
       retryable={ctrl.failures[key]?.retryable !== false}
       onToggleDismiss={onToggleDismiss}
+      onDismissForever={onDismissForever}
+      permanent={item.dismissal === "item"}
       startIn={
         !linked && item.mapping_key
           ? {
@@ -72,7 +78,10 @@ export function SuggestionItemActions({
       started={
         item.started_session && {
           onOpen: () => onOpenSession(item.started_session!.id),
-          onStartAnother: () => void ctrl.startWithChanges(item, true),
+          onStartAnother: () => {
+            reportFeatureUse("suggest_start_another");
+            void ctrl.startWithChanges(item, true);
+          },
           providerName,
           sourceUrl: item.source_url,
         }

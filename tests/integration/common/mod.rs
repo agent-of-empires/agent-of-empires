@@ -9,6 +9,8 @@ use tempfile::TempDir;
 #[cfg(debug_assertions)]
 use tokio::process::Command;
 
+pub mod fake_oauth;
+
 /// Hermetic tmux socket shared by the lib and by raw `tmux` calls, and set on
 /// `AOE_TMUX_SOCKET` as a side effect. aoe caches the socket once per process,
 /// so the path is per-process (pid-named, never per test home) and `#[serial]`
@@ -29,8 +31,16 @@ pub fn shim_path() -> std::path::PathBuf {
 }
 
 /// `Ok(())` when the structured view shim can be spawned; otherwise a reason
-/// callers print before skipping.
+/// callers print before skipping. Panics instead under `AOE_REQUIRE_TOOLS=1`.
 pub fn shim_ready() -> Result<(), String> {
+    let ready = shim_check();
+    if let Err(reason) = &ready {
+        agent_of_empires::test_require::fail_if_required(reason);
+    }
+    ready
+}
+
+fn shim_check() -> Result<(), String> {
     shim_node()?;
     let shim = shim_path();
     if !shim.exists() {
@@ -98,6 +108,16 @@ pub fn setup_temp_home() -> TestHome {
     let temp = TempDir::new().unwrap();
     let env = set_temp_home(temp.path());
     TestHome { env, temp }
+}
+
+/// A temp home whose PATH holds no `docker`: v002 probes it, and the real
+/// daemon must never be touched. Restored on drop.
+pub fn hermetic_home() -> TestHome {
+    let mut home = setup_temp_home();
+    let empty_bin = home.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    home.env.set("PATH", empty_bin);
+    home
 }
 
 /// Restore environment before the caller drops its temporary directory.
@@ -195,6 +215,21 @@ pub async fn spawn_runner_with_shim(
     session_id: &str,
     env: &[(&str, String)],
 ) -> (PathBuf, RunnerGuard) {
+    let shim = [
+        shim_node().expect("shim prerequisite").to_str().unwrap(),
+        shim_path().to_str().unwrap(),
+    ]
+    .map(String::from);
+    spawn_runner(session_id, env, &shim).await
+}
+
+/// As [`spawn_runner_with_shim`], with `agent_argv` as everything after `--`.
+#[cfg(debug_assertions)]
+pub async fn spawn_runner(
+    session_id: &str,
+    env: &[(&str, String)],
+    agent_argv: &[String],
+) -> (PathBuf, RunnerGuard) {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let xdg = temp.path().join("xdg");
@@ -218,9 +253,8 @@ pub async fn spawn_runner_with_shim(
         "--cwd",
         home.to_str().unwrap(),
         "--",
-        shim_node().expect("shim prerequisite").to_str().unwrap(),
-        shim_path().to_str().unwrap(),
     ])
+    .args(agent_argv)
     .env("HOME", &home)
     .env("XDG_CONFIG_HOME", &xdg)
     .kill_on_drop(true);
@@ -479,6 +513,7 @@ mod tests {
                     ControlBody::SessionReady {
                         acp_session_id: "acp".into(),
                         result: serde_json::json!({}),
+                        adapter_frames: 0,
                     },
                 ),
             ],

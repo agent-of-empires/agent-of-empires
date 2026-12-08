@@ -25,6 +25,7 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
     SpawnConfig {
         launch_lease: None,
         provider_routing: Vec::new(),
+        mcp_credentials: Default::default(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
@@ -36,6 +37,7 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
             args: vec![shim.to_string_lossy().to_string()],
             description: "test shim".into(),
             env_allowlist: None,
+            plugin_env: None,
         },
         config_path: cwd.clone(),
         cwd,
@@ -57,6 +59,9 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
         prior_conversation: false,
         generation: 0,
         artifact_dir: None,
+        proxy: None,
+        degraded: None,
+        adapter_compat: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -128,6 +133,7 @@ enabled = false
             })
             .collect(),
         &[],
+        mcp_config::PluginCredentials::None,
     );
 
     let client = AcpClient::spawn(config, AcpSessionId("mcp-codex-disabled".into()))
@@ -183,7 +189,11 @@ async fn new_session_receives_expanded_and_unresolved_mcp_auth_headers() {
         .provider_env
         .push(("SHIM_MCP_CAPABILITY".into(), "http".into()));
     config.host_environment = session_env.clone();
-    config.mcp_servers = mcp_config::project_servers_to_acp(servers, &session_env);
+    config.mcp_servers = mcp_config::project_servers_to_acp(
+        servers,
+        &session_env,
+        mcp_config::PluginCredentials::None,
+    );
 
     let client = AcpClient::spawn(config, AcpSessionId("mcp-header-expansion".into()))
         .await

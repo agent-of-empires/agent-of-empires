@@ -13,7 +13,7 @@ pub(crate) const EXECUTION_BUDGET: std::time::Duration =
 pub mod featured;
 pub mod fetch;
 pub mod install;
-pub mod integrity;
+pub use aoe_plugin_api::integrity;
 pub mod lockfile;
 pub mod registry;
 pub mod source;
@@ -25,11 +25,14 @@ pub(crate) mod automation_policy;
 pub mod host;
 pub mod host_api;
 pub mod mcp_rewrite;
+pub mod mcp_serve;
 pub mod protocol;
+pub mod provider_call;
 pub mod sandbox;
 pub mod session_api;
 pub mod suggestions;
 pub mod ui_state;
+pub mod worker_call;
 pub(crate) mod worker_requests;
 
 pub mod launch;
@@ -180,6 +183,37 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
     reg
 }
 
+/// Test-only fixed registry, restored on drop.
+///
+/// Holds the reload lock so a concurrent reload cannot swap the registry
+/// between a test's setup and its assertions.
+#[cfg(test)]
+pub(crate) struct TestRegistryGuard {
+    previous: Option<Arc<PluginRegistry>>,
+    _reload: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestRegistryGuard {
+    fn drop(&mut self) {
+        *REGISTRY.write_safe() = self.previous.take();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryGuard {
+    let reload = REGISTRY_RELOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let previous = REGISTRY
+        .write_safe()
+        .replace(Arc::new(PluginRegistry::from_test_plugins(plugins)));
+    TestRegistryGuard {
+        previous,
+        _reload: reload,
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct ReloadRegistryOnDrop;
 
@@ -206,6 +240,56 @@ pub(crate) fn write_fake_node(dir: &std::path::Path, name: &str) -> std::path::P
     .unwrap();
     std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
     node
+}
+
+/// Installs a granted, enabled command-worker plugin into the current app dir. `command` is a
+/// TOML array literal.
+#[cfg(test)]
+pub(crate) fn install_test_plugin(
+    plugin_id: &str,
+    api_version: u32,
+    capabilities: &[&str],
+    command: &str,
+) {
+    use crate::session::{update_config, CapabilityGrant, PluginConfig};
+
+    let caps = capabilities
+        .iter()
+        .map(|c| format!("{c:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = format!(
+        r#"
+id = "{plugin_id}"
+name = "Test"
+version = "1.0.0"
+api_version = {api_version}
+capabilities = [{caps}]
+
+[runtime]
+kind = "command"
+system = true
+command = {command}
+"#
+    );
+    let dir = plugins_dir().unwrap().join(plugin_id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+    update_config(|config| {
+        config.plugins.insert(
+            plugin_id.to_string(),
+            PluginConfig {
+                grant: Some(CapabilityGrant {
+                    manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
+                    capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+                    env_policy: None,
+                    granted_at: crate::time::Timestamp::now(),
+                }),
+                ..PluginConfig::default()
+            },
+        );
+    })
+    .unwrap();
 }
 
 #[cfg(test)]

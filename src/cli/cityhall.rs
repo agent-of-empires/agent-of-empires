@@ -13,7 +13,7 @@ pub enum CityHallCommands {
     Export(ExportArgs),
 
     /// Apply a bundle to this install (merge settings, clone and register
-    /// projects, install the git identity)
+    /// projects, register MCP servers, install the git identity)
     Apply(ApplyArgs),
 }
 
@@ -89,17 +89,26 @@ async fn run_apply(args: ApplyArgs) -> Result<()> {
     if !report.preserved.is_empty() {
         println!("Already in place: {}", report.preserved.join(", "));
     }
+    if !report.mcp_servers.is_empty() {
+        println!("MCP servers: {}", report.mcp_servers.join(", "));
+    }
+    if !report.mcp_removed.is_empty() {
+        println!("MCP servers removed: {}", report.mcp_removed.join(", "));
+    }
     for failure in &report.failures {
         eprintln!("Warning: {failure}");
     }
     if nothing_applied(&report) {
-        bail!("no project could be applied");
+        bail!("nothing could be applied");
     }
     Ok(())
 }
 
 fn nothing_applied(report: &cityhall_bundle::ApplyReport) -> bool {
     !report.failures.is_empty()
+        && report.settings_applied == 0
+        && report.mcp_servers.is_empty()
+        && report.mcp_removed.is_empty()
         && report.cloned.is_empty()
         && report.registered.is_empty()
         && report.preserved.is_empty()
@@ -122,12 +131,14 @@ mod tests {
             cloned: own(cloned),
             registered: own(registered),
             preserved: own(preserved),
+            mcp_servers: Vec::new(),
+            mcp_removed: Vec::new(),
             failures: own(failures),
         }
     }
 
     #[test]
-    fn only_a_totally_failed_apply_is_an_error() {
+    fn only_an_apply_that_applied_nothing_is_an_error() {
         let cases = [
             (report(&[], &[], &[], &["a: clone failed"]), true),
             (report(&[], &[], &["kept"], &["a: clone failed"]), false),
@@ -135,6 +146,27 @@ mod tests {
             (report(&[], &["reg"], &[], &["a: clone failed"]), false),
             (report(&[], &[], &[], &[]), false),
             (report(&[], &[], &["kept"], &[]), false),
+            (
+                ApplyReport {
+                    settings_applied: 2,
+                    ..report(&[], &[], &[], &["a: clone failed"])
+                },
+                false,
+            ),
+            (
+                ApplyReport {
+                    mcp_servers: vec!["docs".into()],
+                    ..report(&[], &[], &[], &["a: clone failed"])
+                },
+                false,
+            ),
+            (
+                ApplyReport {
+                    mcp_removed: vec!["docs".into()],
+                    ..report(&[], &[], &[], &["a: clone failed"])
+                },
+                false,
+            ),
         ];
         for (report, expected) in cases {
             assert_eq!(nothing_applied(&report), expected, "{report:?}");

@@ -14,7 +14,7 @@ pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
         .into_iter()
         .next()
         .map(|entry| entry.url);
-    DaemonEndpoint::local_unix(path, dashboard_url)
+    crate::daemon::local_unix_endpoint(path, dashboard_url)
 }
 
 /// Explicit TCP credentials require HTTPS or a direct loopback transport.
@@ -59,7 +59,7 @@ fn transport_is_safe_for_passphrase(base_url: &str) -> bool {
 
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
-    #[error("no local daemon is running; start one with `aoe serve --core-only --daemon`")]
+    #[error("no local daemon is running; start one with `aoe serve --core-only`")]
     NoLocalDaemon,
     #[error("the local daemon socket path could not be resolved")]
     LocalPath,
@@ -111,8 +111,8 @@ pub fn discover_local() -> Result<DaemonEndpoint, DiscoveryError> {
     if daemon_pid().is_none() {
         return Err(DiscoveryError::NoLocalDaemon);
     }
-    let path =
-        crate::daemon::transport::local_socket_path().map_err(|_| DiscoveryError::LocalPath)?;
+    let path = crate::daemon::host_transport::local_socket_path()
+        .map_err(|_| DiscoveryError::LocalPath)?;
     Ok(local_unix_endpoint(path))
 }
 

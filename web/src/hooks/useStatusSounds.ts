@@ -58,12 +58,18 @@ export function useStatusSounds(
   );
 
   useEffect(() => {
-    const now = Date.now();
-    const { state, due } = nextStatusSoundState(stateRef.current, sessions, now);
-    stateRef.current = state;
-    for (const d of due) playOnce(d.id, d.event, now);
-
-    replayPending(sessions, now);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // An identical poll keeps `sessions`, so a dwell still running must be re-folded on its own timer.
+    const fold = () => {
+      const now = Date.now();
+      const { state, due, wait } = nextStatusSoundState(stateRef.current, sessions, now);
+      stateRef.current = state;
+      for (const d of due) playOnce(d.id, d.event, now);
+      if (wait !== null) timer = setTimeout(fold, wait);
+    };
+    fold();
+    replayPending(sessions, Date.now());
+    return () => clearTimeout(timer);
   }, [sessions, playOnce, replayPending]);
 
   // A status push starts a new interval, so a cue held from the previous one must not sound.

@@ -23,6 +23,7 @@ impl Instance {
             terminal_scopes: Some(Vec::new()),
             last_auto_title: None,
             first_launch_names_agent: false,
+            default_instructions_sent: false,
             sort_index: None,
             smart_rename_attempted: false,
             project_path: project_path.to_string(),
@@ -39,7 +40,6 @@ impl Instance {
             idle_entered_at: None,
             archived_at: None,
             ignored_at: None,
-            favorited_at: None,
             snoozed_until: None,
             unread: false,
             idle_dormant_since: None,
@@ -76,18 +76,22 @@ impl Instance {
             agent_session_binding: None,
             resume_binding: None,
             active_execution: None,
+            sandbox_launch: None,
             omp_capture_generation: None,
             lifecycle_generation: 0,
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
+            recovered_fork_child: None,
             source_profile: String::new(),
             notify_on_waiting: None,
             notify_on_idle: None,
             notify_on_error: None,
+            mcp_toggles: Default::default(),
             callback_url: None,
             idempotency_key: None,
             base_branch_override: None,
+            diff_base_generation: 0,
             view: View::Terminal,
             agent_name: None,
             agent_model: None,
@@ -105,13 +109,13 @@ impl Instance {
             ever_confirmed_present: false,
             unknown_since: None,
             detection: DetectionState::default(),
+            agent_mode: None,
             pending_host_env: Vec::new(),
             launch_admission: None,
             before_start_minted_for_launch: false,
+            terminal_destination_preflight: false,
             capture_started_at: None,
-            started_at: None,
             launch_executable: None,
-            launch_resolved_executable: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
@@ -223,16 +227,94 @@ impl Instance {
         self.execution_agent().ok()
     }
 
-    pub(crate) fn declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-        if crate::agents::get_agent(&self.tool).is_some() {
-            return None;
+    /// Whether structured view can carry this terminal transcript to `acp_agent`.
+    /// Resolves config only for a non-claude tool paired with a claude agent.
+    pub(crate) fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
+        crate::agents::acp_transcript_cli_resumable(
+            &self.execution_identity_name(acp_agent),
+            acp_agent,
+        )
+    }
+
+    /// As [`Self::acp_transcript_cli_resumable`], with the caller's resolved `config`.
+    pub(crate) fn acp_transcript_cli_resumable_with(
+        &self,
+        acp_agent: &str,
+        config: &crate::session::config::SessionConfig,
+    ) -> bool {
+        let identity = if self.tool == "claude"
+            || !matches!(acp_agent, "claude" | "claude-code")
+            || self.declared_agent_in(config).is_some()
+        {
+            self.tool.clone()
+        } else {
+            // No declaration applies under `config`, so the empty-command fallback must not
+            // look one up again from disk.
+            let command = if self.command.is_empty() {
+                self.tool_command_with(None)
+            } else {
+                std::borrow::Cow::Borrowed(self.command.as_str())
+            };
+            Self::execution_agent_for(&self.tool, &command, config)
+                .map_or_else(|_| self.tool.clone(), |agent| agent.name.to_string())
+        };
+        crate::agents::acp_transcript_cli_resumable(&identity, acp_agent)
+    }
+
+    /// The ACP agent a structured switch launches; resolves config at the repo
+    /// only for a custom tool.
+    pub(crate) fn effective_acp_agent(&self) -> String {
+        self.effective_acp_agent_with(|| {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &self.effective_profile(),
+                self.repo_config_path(),
+            )
+            .session
+        })
+    }
+
+    /// Mirrors `pick_agent_for_tool` minus the live registry and default-agent
+    /// fallback. `session` runs only for a custom tool.
+    pub(crate) fn effective_acp_agent_with<
+        C: std::borrow::Borrow<crate::session::config::SessionConfig>,
+    >(
+        &self,
+        session: impl FnOnce() -> C,
+    ) -> String {
+        if let Some(name) = self.agent_name.as_deref().filter(|name| !name.is_empty()) {
+            return name.to_string();
         }
-        // Rule out the common no-declaration case before resolving config so a
-        // wrapper tool costs one resolve per session, not two.
-        if !crate::plugin::agent_integration::registry_declares(
-            &crate::plugin::registry(),
-            &self.tool,
-        ) {
+        if crate::session::fork::builtin_acp_registry()
+            .get(&self.tool)
+            .is_some()
+        {
+            return self.tool.clone();
+        }
+        let session = session();
+        let session = session.borrow();
+        if session
+            .agent_acp_cmd
+            .get(&self.tool)
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(&self.tool, cmd).is_ok())
+        {
+            return self.tool.clone();
+        }
+        crate::acp::inherited_acp_base(&self.tool, &session.agent_detect_as)
+            .unwrap_or_else(|| self.tool.clone())
+    }
+
+    /// Name of the native agent this session executes as, so a custom tool with
+    /// `agent_execution_as = "claude"` counts as claude. Falls back to the tool.
+    pub(crate) fn execution_identity_name(&self, acp_agent: &str) -> String {
+        if self.tool == "claude" || !matches!(acp_agent, "claude" | "claude-code") {
+            return self.tool.clone();
+        }
+        self.resolved_agent()
+            .map_or_else(|| self.tool.clone(), |agent| agent.name.to_string())
+    }
+
+    pub(crate) fn declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        if !self.may_be_declared() {
             return None;
         }
         let config = crate::session::config::repo_config::resolve_config_with_repo(
@@ -240,8 +322,18 @@ impl Instance {
             Path::new(&self.project_path),
         )
         .ok()?;
+        self.declared_agent_in(&config.session)
+    }
+
+    /// As [`Self::declared_agent`], with the caller's resolved `config`.
+    pub(crate) fn declared_agent_in(
+        &self,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        if !self.may_be_declared() {
+            return None;
+        }
         if config
-            .session
             .agent_command_override
             .get(&self.tool)
             .is_some_and(|command| !command.trim().is_empty())
@@ -252,7 +344,6 @@ impl Instance {
             crate::plugin::registry(),
             &self.tool,
             config
-                .session
                 .custom_agents
                 .iter()
                 .filter(|(_, command)| !command.trim().is_empty())
@@ -262,6 +353,15 @@ impl Instance {
             self.command.is_empty()
                 || agent.contribution().command.as_deref() == Some(self.command.as_str())
         })
+    }
+
+    /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
+    fn may_be_declared(&self) -> bool {
+        crate::agents::get_agent(&self.tool).is_none()
+            && crate::plugin::agent_integration::registry_declares(
+                &crate::plugin::registry(),
+                &self.tool,
+            )
     }
 
     /// The pause to leave between typing into this session's pane and Enter.
@@ -279,6 +379,68 @@ impl Instance {
                 .and_then(|launch| launch.send_keys_enter_delay_ms)
         });
         declared.unwrap_or_else(|| crate::agents::send_keys_enter_delay(&self.tool))
+    }
+
+    /// Lowercased screen text that shows the agent's input box is up.
+    ///
+    /// A declaration that owns the program supplies the list, even an empty one.
+    /// A custom wrapper, command override, stored command, retained native
+    /// execution or ambiguous claim keeps the built-in table's markers for its
+    /// tool. An unknown agent's list is empty, which refuses automatic input.
+    pub(crate) fn ready_markers(&self) -> Vec<String> {
+        let declared = self.declared_agent().and_then(|agent| {
+            agent.with_definition(|definition| {
+                definition
+                    .ready_markers
+                    .iter()
+                    .map(|marker| marker.to_lowercase())
+                    .collect::<Vec<_>>()
+            })
+        });
+        declared.unwrap_or_else(|| {
+            crate::agents::ready_markers(&self.tool)
+                .iter()
+                .map(|marker| marker.to_lowercase())
+                .collect()
+        })
+    }
+
+    /// Lowercased screen text that says the agent is blocking input on its own
+    /// dialog, whatever its input box shows.
+    ///
+    /// Scoped like [`Self::ready_markers`]: only the program a declaration
+    /// actually owns takes its markers, so a custom wrapper, command override,
+    /// stored command or ambiguous claim declares nothing and the host's own
+    /// blocker rules decide. A built-in agent declares none here either; its
+    /// dialogs stay in the host's own blocker rules.
+    pub(crate) fn blocked_markers(&self) -> Vec<String> {
+        self.declared_agent()
+            .and_then(|agent| {
+                agent.contribution().launch.as_ref().map(|launch| {
+                    launch
+                        .blocked_markers
+                        .iter()
+                        .map(|marker| marker.to_lowercase())
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the row launches the agent's own program: nothing stored, the
+    /// built-in binary, or the command its declaration names. A wrapper or an
+    /// override is something else, so automatic input cannot expect the agent's
+    /// input box behind it.
+    pub(crate) fn launches_agent_itself(&self) -> bool {
+        if self.command.is_empty() {
+            return true;
+        }
+        if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
+            return self.command == agent.binary;
+        }
+        self.declared_agent().is_some_and(|agent| {
+            agent.contribution().command.as_deref() == Some(self.command.as_str())
+        })
     }
 
     fn declared_session_support(
@@ -542,6 +704,20 @@ impl Instance {
         let Some(active) = &self.active_execution else {
             return self.resolved_session_support();
         };
+        // A launch the declaration captured through the hook sidecar is described
+        // by that declaration, even where the tool name also carries a built-in
+        // capture: a declaration for `omp` hides the bundled definition from
+        // listings, so resolution took the declared path and recording the
+        // bundled one here would leave the sidecar unread. A launch that captured
+        // any other way keeps the backend it ran under.
+        let hook_sidecar_launch = active.binding.agent == self.tool
+            && matches!(active.capture, Some(CaptureContext::Hooks(_)));
+        if let Some(declared) = hook_sidecar_launch
+            .then(|| self.declared_session_support(active.container.is_some()))
+            .flatten()
+        {
+            return Some(declared);
+        }
         let Some(native) = crate::agents::native_definition(&active.binding.agent) else {
             if active.binding.agent != self.tool {
                 return None;
@@ -594,11 +770,12 @@ impl Instance {
         ) {
             return None;
         }
-        let agent = resolved_agent_for(&self.effective_profile(), &self.tool, &self.detect_as)?;
+        let command = self.get_tool_command();
+        let agent = resolved_agent_for(&self.effective_profile(), &self.tool, &self.detect_as)
+            .or_else(|| crate::agents::execution_definition(&self.tool, &command))?;
         if config.agent_execution_as.contains_key(&self.tool) {
             return None;
         }
-        let command = self.get_tool_command();
         if Self::contains_active_shell_syntax(&command)
             || Self::contains_active_shell_syntax(&self.extra_args)
         {
@@ -616,9 +793,7 @@ impl Instance {
         {
             return None;
         }
-        if crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::definitions())
+        if crate::agents::native_agents()
             .any(|other| other.binary == program && other.name != agent.name)
         {
             return None;
@@ -776,14 +951,16 @@ impl Instance {
         config: &crate::session::config::Config,
         home: &Path,
     ) -> bool {
-        let agent = crate::agents::get_agent(&self.tool).or_else(|| {
-            let detect_as = if self.detect_as.is_empty() {
-                config.session.agent_detect_as.get(&self.tool)?.as_str()
-            } else {
-                &self.detect_as
-            };
-            crate::agents::get_agent(detect_as)
-        });
+        let agent = crate::agents::get_agent(&self.tool)
+            .or_else(|| self.resolved_agent())
+            .or_else(|| {
+                let detect_as = if self.detect_as.is_empty() {
+                    config.session.agent_detect_as.get(&self.tool)?.as_str()
+                } else {
+                    &self.detect_as
+                };
+                crate::agents::get_agent(detect_as)
+            });
         let Some(agent) = agent else { return false };
         if !self
             .source_session_support()
@@ -829,6 +1006,17 @@ impl Instance {
             .as_ref()
             .map(|w| w.main_repo_path.as_str())
             .unwrap_or(&self.project_path)
+    }
+
+    /// The sidebar workspace this session belongs to, which the shared Custom order stores:
+    /// `repoPath::branch`, or `repoPath::__session__::id` without a worktree. Mirrors the
+    /// Daemon's `workspace_id_for_session` and the dashboard's `useWorkspaces`.
+    pub fn workspace_id(&self) -> String {
+        let repo = self.repo_path().trim_end_matches('/');
+        match &self.worktree_info {
+            Some(worktree) => format!("{repo}::{}", worktree.branch),
+            None => format!("{repo}::__session__::{}", self.id),
+        }
     }
 
     pub fn is_yolo_mode(&self) -> bool {
@@ -1054,6 +1242,165 @@ mod tests {
     use super::*;
     use crate::session::instance::test_helpers::*;
 
+    /// A custom tool resumes a terminal transcript only when it declares it
+    /// executes as claude (#5938).
+    #[test]
+    #[serial_test::serial]
+    fn custom_tool_executing_as_claude_is_transcript_resumable() {
+        let home = tempfile::tempdir().unwrap();
+        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
+        const PROFILE: &str = "custom-claude-resumable-test";
+        let mut inst = Instance::new("custom", home.path().join("project").to_str().unwrap());
+        inst.source_profile = PROFILE.to_string();
+        inst.tool = "corp-claude".to_string();
+        inst.command = "corp-wrapper --serve".to_string();
+        assert!(!inst.acp_transcript_cli_resumable("claude"));
+
+        declare_execution_aliases(PROFILE, &[("corp-claude", "claude")], home.path());
+        assert!(inst.acp_transcript_cli_resumable("claude"));
+        assert!(inst.acp_transcript_cli_resumable("claude-code"));
+        assert!(!inst.acp_transcript_cli_resumable("codex"));
+    }
+
+    /// A custom tool whose command runs claude directly needs no declaration.
+    #[test]
+    #[serial_test::serial]
+    fn custom_tool_running_claude_directly_is_transcript_resumable() {
+        let home = tempfile::tempdir().unwrap();
+        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
+        const PROFILE: &str = "custom-claude-direct-test";
+        let mut inst = Instance::new("custom", home.path().join("project").to_str().unwrap());
+        inst.source_profile = PROFILE.to_string();
+        inst.tool = "my-claude".to_string();
+        inst.command = "corp-wrapper --serve".to_string();
+        assert!(!inst.acp_transcript_cli_resumable("claude"));
+
+        inst.command = "claude --model sonnet".to_string();
+        assert!(inst.acp_transcript_cli_resumable("claude"));
+        assert!(!inst.acp_transcript_cli_resumable("codex"));
+    }
+
+    /// The declaration lookup honors the caller's config instead of resolving
+    /// repository config again, so list rows sharing one cached config stay consistent.
+    #[test]
+    #[serial_test::serial]
+    fn declared_agent_in_uses_the_passed_config() {
+        let home = tempfile::tempdir().unwrap();
+        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let manifest = r#"
+id = "acme.wrapped-provider"
+name = "Integration test"
+version = "1.0.0"
+api_version = 19
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "wrapped-tool"
+command = "wrapped-tool"
+provider_versions = ["^18"]
+replies = true
+
+[[agent_integrations]]
+tool = "bare-tool"
+command = "claude"
+provider_versions = ["^18"]
+replies = true
+"#;
+        let dir = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.wrapped-provider");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "acme.wrapped-provider".into(),
+                crate::session::PluginConfig {
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: vec!["session.integration".into()],
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+
+        let mut inst = Instance::new("declared", home.path().join("project").to_str().unwrap());
+        inst.tool = "wrapped-tool".to_string();
+        inst.command = "wrapped-tool".to_string();
+        assert!(inst.declared_agent().is_some());
+
+        let mut overridden = crate::session::config::SessionConfig::default();
+        overridden
+            .agent_command_override
+            .insert("wrapped-tool".into(), "other --serve".into());
+        let default = crate::session::config::SessionConfig::default();
+        assert!(inst.declared_agent_in(&default).is_some());
+        assert!(inst.declared_agent_in(&overridden).is_none());
+
+        // The resumability preview follows the passed config, not the one on disk.
+        overridden
+            .agent_execution_as
+            .insert("wrapped-tool".into(), "claude".into());
+        overridden.agent_config_dir.insert(
+            "wrapped-tool".into(),
+            home.path().join(".claude").to_str().unwrap().into(),
+        );
+        assert!(!inst.acp_transcript_cli_resumable_with("claude", &default));
+        assert!(inst.acp_transcript_cli_resumable_with("claude", &overridden));
+
+        // An empty command takes its fallback from the passed config: a disk declaration
+        // of `claude` must not leak in once the passed config shadows it.
+        let mut bare = Instance::new("bare", home.path().join("project").to_str().unwrap());
+        bare.tool = "bare-tool".to_string();
+        assert!(bare.declared_agent().is_some());
+        let mut shadowed = crate::session::config::SessionConfig::default();
+        shadowed
+            .agent_command_override
+            .insert("bare-tool".into(), "other --serve".into());
+        assert!(!bare.acp_transcript_cli_resumable_with("claude", &shadowed));
+    }
+
+    /// The switch previews resolve the same ACP target as the daemon launch.
+    #[test]
+    #[serial_test::serial]
+    fn wrapper_inheriting_claude_previews_as_resumable() {
+        let home = tempfile::tempdir().unwrap();
+        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
+        const PROFILE: &str = "effective-acp-agent-test";
+        let mut inst = Instance::new("custom", home.path().join("project").to_str().unwrap());
+        inst.source_profile = PROFILE.to_string();
+        inst.tool = "corp-claude".to_string();
+        inst.command = "corp-wrapper --serve".to_string();
+        declare_execution_aliases(PROFILE, &[("corp-claude", "claude")], home.path());
+        let path =
+            crate::session::config::profile_config::get_profile_config_path(PROFILE).unwrap();
+        let mut config: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["session"].as_table_mut().unwrap().insert(
+            "agent_detect_as".into(),
+            toml::Value::Table(toml::Table::from_iter([(
+                "corp-claude".into(),
+                toml::Value::String("claude".into()),
+            )])),
+        );
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+        assert_eq!(inst.effective_acp_agent(), "claude");
+        assert!(inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
+
+        inst.agent_name = Some("codex".to_string());
+        assert_eq!(inst.effective_acp_agent(), "codex");
+        assert!(!inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
+    }
+
     /// A session stored with the fallback's own command keeps its capture after
     /// an approved declaration takes over the OMP listing.
     #[test]
@@ -1082,6 +1429,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         });
 
         let (capture, context) = instance
@@ -1106,6 +1454,126 @@ mod tests {
             inst.legacy_default_selector_agent().is_some(),
             "a bare native wrapper keeps its selector"
         );
+    }
+
+    fn take_over_claude() {
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+    }
+
+    /// A takeover hides `claude` from listings, but a retained `claude` row keeps
+    /// its identity; a declared `claude-next` row never gains it.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_keeps_the_selector_identity_of_a_retained_native_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        take_over_claude();
+
+        for (command, retained) in [("claude", true), ("claude-next", false)] {
+            let mut inst = Instance::new("claude", "/tmp");
+            inst.command = command.into();
+            assert_eq!(
+                inst.legacy_default_selector_agent().is_some(),
+                retained,
+                "{command}"
+            );
+        }
+    }
+
+    /// The capture-store guard resolves a retained `claude` peer during a takeover.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_keeps_the_capture_store_guard_for_a_retained_native_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        take_over_claude();
+        let config = crate::session::config::Config::default();
+        let home = dir.path();
+        let claude = crate::agents::native_definition("claude").unwrap();
+
+        for (command, conflicts) in [("claude", true), ("claude-next", false)] {
+            let mut peer = Instance::new("claude", "/tmp");
+            peer.command = command.into();
+            peer.sandbox_info = Some(test_sandbox("peer", Some("/workspace")));
+            peer.sandbox_store_generation = 1;
+            let shared = peer
+                .sandbox_capture_store_dir_for(claude, &config, home)
+                .unwrap();
+            std::fs::create_dir_all(&shared).unwrap();
+            let shared = std::fs::canonicalize(shared).unwrap();
+            assert_eq!(
+                peer.managed_capture_store_conflicts(
+                    crate::agents::SessionCaptureBackend::Claude,
+                    &shared,
+                    &config,
+                    home
+                ),
+                conflicts,
+                "{command}"
+            );
+        }
+    }
+
+    /// A retained native `claude` row still launches the agent itself during a
+    /// takeover, as does the declared command; a wrapper does not.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_keeps_a_retained_native_row_launching_the_agent_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        take_over_claude();
+
+        for (command, itself) in [
+            ("", true),
+            ("claude", true),
+            ("claude-next", true),
+            ("claude-wrapper", false),
+            ("env X=1 claude", false),
+        ] {
+            let mut inst = Instance::new("claude", "/tmp");
+            inst.command = command.into();
+            assert_eq!(inst.launches_agent_itself(), itself, "{command:?}");
+        }
+    }
+
+    /// An owning declaration's marker list is final, empty included; a retained
+    /// native row keeps the native table.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_declaration_owns_its_ready_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        let native: Vec<String> = crate::agents::ready_markers("claude")
+            .iter()
+            .map(|marker| marker.to_lowercase())
+            .collect();
+        assert!(!native.is_empty());
+        let markers = |command: &str| {
+            let mut inst = Instance::new("claude", "/tmp");
+            inst.command = command.into();
+            inst.ready_markers()
+        };
+
+        take_over_claude();
+        assert!(markers("claude-next").is_empty());
+        assert!(markers("").is_empty());
+        assert_eq!(markers("claude"), native);
+        assert_eq!(markers("claude-wrapper"), native);
+
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 31\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\nready_markers = [\"Next Ready\"]\n",
+        );
+        assert_eq!(markers("claude-next"), ["next ready"]);
+        assert_eq!(markers("claude"), native);
     }
 
     fn worktree(main_repo_path: &str) -> WorktreeInfo {
@@ -1421,6 +1889,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             }],
             created_at: Timestamp::now(),
             cleanup_on_delete: true,
@@ -1670,6 +2139,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         sandboxed.agent_session_binding = Some(legacy());
         assert!(!sandboxed.attest_launch_default_store(Some(&observed)));

@@ -112,6 +112,7 @@ impl Instance {
             super::execution::hook_session_observation(
                 &self.id,
                 self.active_execution.as_ref(),
+                self.sandbox_launch.as_ref(),
                 None,
             )
         } else if self.uses_pi_session_sidecar() {
@@ -179,6 +180,45 @@ impl Instance {
             .prime_runtime()
             .map_or(Ok(()), |runtime| runtime.cleanup());
         combine_teardown_results(pane, native)
+    }
+
+    /// A restart's teardown: the pane, then, in a sandbox, what the launch runs in its container,
+    /// which the pane's runtime client doesn't take with it. A failed container stop is logged
+    /// and the restart goes ahead, as teardown does.
+    pub(super) fn kill_for_restart(&self) -> Result<()> {
+        self.kill_clean_locked()?;
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        if let Err(error) = self.stop_container_launch() {
+            tracing::warn!(target: "session.lifecycle", session = %self.id, error = %format_args!("{error:#}"), "container stop failed before restart");
+        }
+        Ok(())
+    }
+
+    /// Stops what the Session's current launch runs in its container, found by the launch id
+    /// its execution carries, else the record a launch with no execution left.
+    fn stop_container_launch(&self) -> Result<()> {
+        let (launch_id, container) = match (&self.active_execution, &self.sandbox_launch) {
+            (Some(active), _) => match active.container.as_ref() {
+                Some(container) => (active.launch_id.as_str(), container),
+                None => return Ok(()),
+            },
+            (None, Some(launch)) => (launch.launch_id.as_str(), &launch.container),
+            (None, None) => return Ok(()),
+        };
+        crate::containers::launch_stop::stop(container, launch_id).with_context(|| {
+            let runtime = container
+                .runtime
+                .program
+                .file_name()
+                .map_or("docker".into(), |name| name.to_string_lossy());
+            let name = &container.name;
+            format!(
+                "the Agent's old processes may still be running in container {name}; restart the \
+                 Session to stop them, or stop the container with `{runtime} stop {name}`"
+            )
+        })
     }
 
     pub(crate) fn kill_clean_in(&self, storage: &dyn crate::session::SessionStore) -> Result<u64> {
@@ -549,6 +589,130 @@ impl Instance {
 mod tests {
 
     use super::*;
+
+    /// Every sandboxed restart stops its launch in the container, found by its execution or by
+    /// the record a launch with no execution left, also when its pane already died (the relaunch
+    /// of a remain-on-exit pane); a failed stop doesn't block the restart, and an unmarked launch
+    /// execs nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_restart_stops_its_launch_in_the_container() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, pane_field, tmux_available, TmuxTestSession,
+        };
+
+        let bin = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(bin.path());
+        let mut inst = Instance::new("sandboxed restart", "/tmp/aoe-sandboxed-restart");
+        inst.tool = "claude".into();
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "aoe-test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        let tmux = tmux_available();
+        let session = inst.tmux_session().unwrap().name().to_owned();
+        let _pane = TmuxTestSession::from_name(&session);
+        for (record, name, tail, dead_pane) in [
+            ("execution", "stops", "echo 'survived 0'", false),
+            ("sandbox_launch", "recorded", "echo 'survived 0'", false),
+            ("execution", "fails", "exit 1", false),
+            ("execution", "dead-pane", "echo 'survived 0'", true),
+        ] {
+            if dead_pane {
+                if !tmux {
+                    continue;
+                }
+                let tmux_ok = |args: &[&str]| {
+                    assert!(crate::tmux::tmux_command()
+                        .args(args)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success());
+                };
+                tmux_ok(&[
+                    "-f",
+                    "/dev/null",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &session,
+                    "exec /bin/sleep 60",
+                ]);
+                let pane = only_pane_id(&session);
+                tmux_ok(&["set-option", "-t", &session, "remain-on-exit", "on"]);
+                tmux_ok(&["respawn-pane", "-k", "-t", &pane, "exit 17"]);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while pane_field(&pane, "#{pane_dead}") != "1" {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "fixture pane did not exit"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            let _ = std::fs::remove_file(bin.path().join("argv"));
+            let container = crate::containers::launch_stop::fake_container(bin.path(), name, tail);
+            (inst.active_execution, inst.sandbox_launch) = match record {
+                "execution" => (
+                    Some(ActiveExecution {
+                        launch_id: "launch-2".into(),
+                        binding: crate::session::ExecutionBinding {
+                            agent: "claude".into(),
+                            stores: Vec::new(),
+                            configuration: Vec::new(),
+                            cwd: "/workspace".into(),
+                            cwd_filesystem: "container".into(),
+                            filesystem: "container".into(),
+                            exported_default_store: None,
+                        },
+                        capture: None,
+                        container: Some(container),
+                        container_cwd: Some("/workspace".into()),
+                    }),
+                    None,
+                ),
+                _ => (
+                    None,
+                    Some(super::super::SandboxLaunch {
+                        launch_id: "launch-2".into(),
+                        container,
+                    }),
+                ),
+            };
+            inst.kill_for_restart().unwrap();
+            let argv = crate::containers::launch_stop::recorded_argv(bin.path());
+            assert_eq!(
+                argv[4..],
+                [
+                    crate::containers::launch_stop::STOP_SCRIPT,
+                    "sh",
+                    "launch-2",
+                    "/proc"
+                ],
+                "{name}"
+            );
+            if dead_pane {
+                assert!(!inst.tmux_session().unwrap().exists_live(), "{name}");
+            }
+        }
+
+        std::fs::remove_file(bin.path().join("argv")).unwrap();
+        (inst.active_execution, inst.sandbox_launch) = (None, None);
+        inst.kill_for_restart().unwrap();
+        assert!(!bin.path().join("argv").exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[serial_test::serial]
@@ -651,6 +815,7 @@ mod tests {
     #[serial_test::serial]
     fn prime_cleanup_failure_still_tears_down_the_pane_and_retains_ownership() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -680,6 +845,7 @@ mod tests {
                 },
                 capture: Some(CaptureContext::PrimeStatus(runtime.clone())),
                 container: None,
+                container_cwd: None,
             });
             storage
                 .update(|instances, _| {
@@ -740,7 +906,7 @@ mod tests {
     #[serial_test::serial]
     fn retitled_session_is_still_resolved_and_torn_down() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -774,10 +940,10 @@ mod tests {
                 "60",
             ])
             .status();
-        if !created.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("tmux new-session failed; skipping");
-            return;
-        }
+        assert!(
+            created.map(|s| s.success()).unwrap_or(false),
+            "tmux new-session failed"
+        );
         crate::tmux::refresh_session_cache();
 
         // The rename that never reached tmux.
@@ -901,6 +1067,7 @@ mod tests {
                     runtime: Some(runtime.clone()),
                 }),
                 container: None,
+                container_cwd: None,
             });
             storage
                 .update(|rows, _| {
@@ -1076,6 +1243,7 @@ mod tests {
             binding: execution,
             capture: Some(CaptureContext::Hooks(sidecar.clone())),
             container: None,
+            container_cwd: None,
         });
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
         storage
@@ -1144,6 +1312,7 @@ mod tests {
     fn a_failed_agent_kill_still_reaps_ancillary_sessions() {
         use std::os::unix::fs::PermissionsExt;
         let Ok(real_tmux) = which::which("tmux") else {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         };
         let _env_read = crate::session::test_support::EnvGuard::read_lock();
@@ -1215,7 +1384,7 @@ mod tests {
             .map(|o| !o.status.success())
             .unwrap_or(true)
         {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -1278,7 +1447,7 @@ mod tests {
             .map(|o| !o.status.success())
             .unwrap_or(true)
         {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();

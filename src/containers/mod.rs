@@ -3,6 +3,7 @@ pub mod error;
 mod execution;
 pub mod image_pull;
 pub mod image_update;
+pub(crate) mod launch_stop;
 pub mod pull_progress;
 mod runtime;
 pub(crate) mod runtime_base;
@@ -18,21 +19,29 @@ pub use container_interface::{
     ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount,
 };
 use error::Result;
+#[cfg(test)]
+pub(crate) use execution::persisted_sample;
 pub(crate) use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
 pub(crate) use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};
 
+impl ContainerRuntimeName {
+    /// The runtime's CLI binary name.
+    pub fn binary(self) -> &'static str {
+        match self {
+            Self::AppleContainer => "container",
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+        }
+    }
+}
+
 /// Returns the CLI binary name for the configured container runtime.
 pub fn runtime_binary() -> &'static str {
-    if let Ok(cfg) = Config::load() {
-        match cfg.sandbox.container_runtime {
-            ContainerRuntimeName::AppleContainer => "container",
-            ContainerRuntimeName::Docker => "docker",
-            ContainerRuntimeName::Podman => "podman",
-        }
-    } else {
-        "docker"
-    }
+    Config::load()
+        .map(|cfg| cfg.sandbox.container_runtime)
+        .unwrap_or_default()
+        .binary()
 }
 
 /// Name prefix every aoe sandbox container carries. Also the filter a batch
@@ -237,6 +246,14 @@ impl DockerContainer {
 
     pub fn carries_shared_credential_label(&self) -> Result<Option<bool>> {
         self.runtime.carries_shared_credential_label(&self.name)
+    }
+
+    /// Read from `id`, the immutable ID, so it describes the container that ID names.
+    pub fn workspace_root_identity(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::session::DirectoryIdentity>> {
+        self.runtime.workspace_root_identity(id)
     }
 
     pub fn agent_tool_matches(&self, identity: &str) -> Result<Option<bool>> {

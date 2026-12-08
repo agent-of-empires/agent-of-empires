@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
+import { CAPTION } from "../lib/surfaces";
+import { PASSKEYS_ROW } from "./settings/settingsSearchRows";
+
 import { fetchPasskeys, passkeysSupported, registerPasskey, removePasskey, type PasskeyInfo } from "../lib/api";
 
 export function PasskeySettings() {
@@ -21,7 +24,9 @@ export function PasskeySettings() {
   }, [load]);
 
   const canAdd = passkeysSupported();
-  if (!loadFailed && (passkeys === null || (passkeys.length === 0 && !canAdd))) return null;
+  // Hidden only when this browser can't add one and there are none. While loading, a browser that can shows the
+  // heading, so a search jump to Passkeys has its anchor from the start.
+  if (!loadFailed && !canAdd && (passkeys === null || passkeys.length === 0)) return null;
 
   const onAdd = async () => {
     setBusy(true);
@@ -43,19 +48,22 @@ export function PasskeySettings() {
 
   return (
     <div className="mt-8">
-      <h3 className="font-mono text-sm uppercase tracking-widest text-text-muted mb-4">Passkeys</h3>
+      <h3 className={CAPTION} data-settings-anchor={PASSKEYS_ROW.id}>
+        {PASSKEYS_ROW.label}
+      </h3>
       {loadFailed && (
         <div className="flex items-center gap-3 mb-3">
           <p className="font-body text-[13px] text-status-error">Could not load passkeys</p>
           <button
             type="button"
             onClick={load}
-            className="font-mono text-[11px] uppercase tracking-wider text-text-secondary border border-surface-700 rounded px-2 py-1 hover:bg-surface-700/30"
+            className="text-[13px] font-medium text-text-secondary border border-surface-700 rounded-lg px-2 py-1 hover:bg-surface-700/30"
           >
             Retry
           </button>
         </div>
       )}
+      {passkeys === null && !loadFailed && <p className="font-mono text-[11px] text-text-muted">Loading...</p>}
       {passkeys?.map((p) => (
         <div key={p.credential_id} className="flex items-center justify-between gap-3 py-3 border-b border-surface-700">
           <div className="min-w-0">
@@ -69,14 +77,14 @@ export function PasskeySettings() {
             type="button"
             onClick={() => onRemove(p.credential_id)}
             disabled={busy}
-            className="shrink-0 font-mono text-[11px] uppercase tracking-wider text-status-error border border-status-error/40 rounded px-2 py-1 hover:bg-status-error/10 disabled:opacity-50"
+            className="shrink-0 text-[13px] font-medium text-status-error border border-status-error/40 rounded px-2 py-1 hover:bg-status-error/10 disabled:opacity-50"
           >
             Remove
           </button>
         </div>
       ))}
       {error && <p className="font-body text-[13px] text-status-error mt-2">{error}</p>}
-      {canAdd && (
+      {canAdd && (passkeys !== null || loadFailed) && (
         <div className="mt-4 flex items-center gap-2">
           <input
             type="text"
@@ -90,7 +98,7 @@ export function PasskeySettings() {
             type="button"
             onClick={onAdd}
             disabled={busy}
-            className="shrink-0 font-mono text-[11px] uppercase tracking-wider text-text-secondary border border-surface-700 rounded px-3 py-1.5 hover:bg-surface-700/30 disabled:opacity-50"
+            className="shrink-0 text-[13px] font-medium text-text-secondary border border-surface-700 rounded-lg px-3 py-1.5 hover:bg-surface-700/30 disabled:opacity-50"
           >
             {busy ? "Waiting..." : "Add a passkey for this device"}
           </button>

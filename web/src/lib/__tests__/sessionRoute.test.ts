@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { focusSessionPath, loadedFocusSessionId, openFocusWindow } from "../sessionRoute";
+import { focusSessionPath, loadedFocusSessionId, openFocusWindow, openSessionTab } from "../sessionRoute";
 
 describe("focus window routes", () => {
   afterEach(() => vi.restoreAllMocks());
@@ -12,6 +12,12 @@ describe("focus window routes", () => {
     openFocusWindow("a b/c");
     expect(open).toHaveBeenCalledWith("/session/a%20b%2Fc?focus=1", "_blank");
     expect(focusSessionPath("a b/c")).toBe("/session/a%20b%2Fc?focus=1");
+  });
+
+  it("opens a session's normal page, not focus mode, in a new tab with its id escaped", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    openSessionTab("a b/c");
+    expect(open).toHaveBeenCalledWith("/session/a%20b%2Fc", "_blank", "noopener");
   });
 
   it("reads the focus session from the URL the document loaded with, not the current route", () => {

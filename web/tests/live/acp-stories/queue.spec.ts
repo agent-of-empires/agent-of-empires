@@ -54,7 +54,7 @@ test("delete a queued follow-up before it fires", async ({ page, spawnServe }) =
 });
 
 test("edit a queued follow-up before it fires", async ({ page, spawnServe }) => {
-  const { queue } = await startHeldTurn(page, spawnServe, "story-queue-edit");
+  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "story-queue-edit");
   await queue("original queued text");
   const queuedRow = page.getByRole("button", { name: /^original queued text$/ });
   await expect(queuedRow).toBeVisible({ timeout: 5_000 });
@@ -66,6 +66,13 @@ test("edit a queued follow-up before it fires", async ({ page, spawnServe }) => 
   await editor.fill("edited queued text");
   await editor.press("Enter");
 
+  // Assert only after the daemon holds the edit, so a late list cannot race the PATCH.
+  const queueUrl = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/queue`;
+  await expect
+    .poll(async () => ((await fetch(queueUrl).then((r) => r.json())) as Array<{ text: string }>).map((r) => r.text), {
+      timeout: 10_000,
+    })
+    .toEqual(["edited queued text"]);
   await expect(page.getByRole("button", { name: /^edited queued text$/ })).toBeVisible({ timeout: 5_000 });
   await expect(page.getByRole("button", { name: /^original queued text$/ })).toHaveCount(0);
 });

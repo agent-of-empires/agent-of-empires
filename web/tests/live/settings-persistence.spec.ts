@@ -101,77 +101,36 @@ test("structured view settings persist through PATCH + reload, node_path is stri
   expect(fetched?.acp?.node_path).not.toBe("/tmp/evil-node");
 });
 
-test("startup recovery wake stays opt-in and persists per profile without changing restart text", async ({
-  serve,
-  page,
-}, testInfo) => {
-  const profile = await defaultProfile(serve);
-  const settingsUrl = `${serve.baseUrl}/api/settings`;
-  const machineUrl = `${settingsUrl}?layer=machine`;
-  const effectiveUrl = `${settingsUrl}?profile=${encodeURIComponent(profile)}`;
-  const profileUrl = `${serve.baseUrl}/api/profiles/${encodeURIComponent(profile)}/settings`;
-  const message = "wake up: pick up what you were doing";
-  expect((await getJson(machineUrl)).session).toMatchObject({
-    startup_recovery_wake: false,
-    restart_wake_message: message,
-  });
-  await page.goto(`${serve.baseUrl}/settings/session`);
-  const toggle = page.locator('[data-settings-field="session.startup_recovery_wake"]').getByRole("switch");
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
-  const invalid = await fetch(profileUrl, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session: { startup_recovery_wake: "true" } }),
-  });
-  expect(invalid.status).toBe(400);
-  const saved = page.waitForResponse(
-    (response) => response.url().startsWith(settingsUrl) && response.request().method() === "PATCH",
-  );
-  await toggle.click();
-  expect((await saved).ok()).toBe(true);
-  expect((await getJson(profileUrl)).session.startup_recovery_wake).toBe(true);
-  expect((await getJson(machineUrl)).session.startup_recovery_wake).toBe(false);
-  expect((await getJson(effectiveUrl)).session).toMatchObject({
-    startup_recovery_wake: true,
-    restart_wake_message: message,
-  });
-  await serve.restart();
-  await page.reload();
-  await expect(toggle).toHaveAttribute("aria-checked", "true");
-  await toggle.scrollIntoViewIfNeeded();
-  await testInfo.attach("startup-recovery-wake-setting", {
-    body: await page.screenshot(),
-    contentType: "image/png",
-  });
-  const reset = await fetch(profileUrl, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session: { startup_recovery_wake: null } }),
-  });
-  expect(reset.ok).toBe(true);
-  expect((await getJson(effectiveUrl)).session).toMatchObject({
-    startup_recovery_wake: false,
-    restart_wake_message: message,
-  });
-  await page.reload();
-  await expect(toggle).toHaveAttribute("aria-checked", "false");
-});
-
 test("MCP switch persists globally and changes route availability only after restart", async ({ serve, page }) => {
   const settingsUrl = `${serve.baseUrl}/api/settings`;
   const machineUrl = `${settingsUrl}?layer=machine`;
   const mcpList = () =>
     fetch(`${serve.baseUrl}/mcp`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
+      }),
     });
-  await page.goto(`${serve.baseUrl}/settings/notifications`);
-  const toggle = page.locator('[data-settings-field="web.mcp_enabled"]').getByRole("switch");
+  await page.goto(`${serve.baseUrl}/settings/mcp`);
+  const toggle = page.locator('[data-settings-field="mcp.enabled"]').getByRole("switch");
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   expect([404, 405]).toContain((await mcpList()).status);
   await toggle.click();
-  await expect.poll(async () => (await getJson(machineUrl)).web.mcp_enabled).toBe(true);
+  await expect.poll(async () => (await getJson(machineUrl)).mcp.enabled).toBe(true);
   expect([404, 405]).toContain((await mcpList()).status);
   await page.reload();
   await expect(toggle).toHaveAttribute("aria-checked", "true");
@@ -182,16 +141,16 @@ test("MCP switch persists globally and changes route availability only after res
     body: JSON.stringify({ name: "mcp-other" }),
   });
   expect(created.ok).toBe(true);
-  expect((await getJson(`${settingsUrl}?profile=mcp-other`)).web.mcp_enabled).toBe(true);
+  expect((await getJson(`${settingsUrl}?profile=mcp-other`)).mcp.enabled).toBe(true);
   const profileUrl = `${serve.baseUrl}/api/profiles/mcp-other/settings`;
-  expect((await getJson(profileUrl)).web?.mcp_enabled).toBeUndefined();
+  expect((await getJson(profileUrl)).mcp?.enabled).toBeUndefined();
   const rejected = await fetch(profileUrl, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ web: { mcp_enabled: false } }),
+    body: JSON.stringify({ mcp: { enabled: false } }),
   });
   expect(rejected.status).toBe(400);
-  expect((await getJson(machineUrl)).web.mcp_enabled).toBe(true);
+  expect((await getJson(machineUrl)).mcp.enabled).toBe(true);
 
   await serve.restart();
   const enabled = await mcpList();
@@ -200,7 +159,7 @@ test("MCP switch persists globally and changes route availability only after res
   await page.reload();
   await expect(toggle).toHaveAttribute("aria-checked", "true");
   await toggle.click();
-  await expect.poll(async () => (await getJson(machineUrl)).web.mcp_enabled).toBe(false);
+  await expect.poll(async () => (await getJson(machineUrl)).mcp.enabled).toBe(false);
   expect((await mcpList()).status).toBe(200);
   await serve.restart();
   expect([404, 405]).toContain((await mcpList()).status);

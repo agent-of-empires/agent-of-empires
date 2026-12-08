@@ -2,9 +2,9 @@
 
 use super::FieldDescriptor;
 use crate::session::config::{
-    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, SandboxConfig, ServeConfig, SessionConfig,
-    SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig, UpdatesConfig,
-    WebConfig, WorktreeConfig,
+    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, McpConfig, SandboxConfig, ServeConfig,
+    SessionConfig, SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig,
+    UpdatesConfig, WebConfig, WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -33,6 +33,7 @@ fn build_schema() -> Vec<FieldDescriptor> {
     out.extend(SoundConfig::settings_descriptors());
     out.extend(StatusHookConfig::settings_descriptors());
     out.extend(WebConfig::settings_descriptors());
+    out.extend(McpConfig::settings_descriptors());
     out.extend(AuthConfig::settings_descriptors());
     out.extend(ServeConfig::settings_descriptors());
     out.extend(AcpConfig::settings_descriptors());
@@ -295,6 +296,7 @@ mod tests {
             "logging.output",
             "logging.rotation",
             "logging.show_spans",
+            "mcp.enabled",
             "session.session_id_poller_max_threads",
             "systemd.enabled",
             "systemd.memory_max",
@@ -302,7 +304,6 @@ mod tests {
             "systemd.survive_daemon_restart",
             "systemd.tasks_max",
             "tmux.socket_name",
-            "web.mcp_enabled",
             "web.notifications_enabled",
             "web.notify_on_error",
             "web.notify_on_idle",
@@ -316,6 +317,7 @@ mod tests {
                 "web.auto_open_diff_pane",
                 "web.auto_open_plugin_panes",
                 "web.auto_open_terminal_pane",
+                "web.mobile_key_bar",
             ]
         );
         assert!(paths_where(|d| d.web_only && d.tui_only).is_empty());
@@ -324,6 +326,50 @@ mod tests {
                 !d.label.to_lowercase().contains("restart req"),
                 "{}: the Needs restart tag replaces the label suffix",
                 d.path()
+            );
+        }
+    }
+
+    #[test]
+    fn web_tab_fields_are_web_fields_on_a_relocating_tab() {
+        // SettingsView relocates only `web` fields, and only to the Panels and Terminal tabs.
+        let tabbed = paths_where(|d| d.web_tab.is_some());
+        assert!(!tabbed.is_empty(), "no field carries web_tab");
+        for d in schema_ref().iter().filter(|d| d.web_tab.is_some()) {
+            assert_eq!(d.section, "web", "{}", d.path());
+            assert!(
+                matches!(d.web_tab.as_deref(), Some("panels" | "terminal")),
+                "{}",
+                d.path()
+            );
+        }
+        assert!(served_row("web.notify_on_wake_fire")
+            .as_object()
+            .unwrap()
+            .get("web_tab")
+            .is_none());
+        assert_eq!(
+            served_row("web.mobile_key_bar")["web_tab"],
+            "terminal",
+            "Key bar renders on the Terminal tab"
+        );
+    }
+
+    #[test]
+    fn core_fields_serve_the_default_from_config_default() {
+        let config = serde_json::to_value(crate::session::Config::default()).unwrap();
+        for path in [
+            "web.auto_open_diff_pane",
+            "web.auto_open_terminal_pane",
+            "web.auto_open_plugin_panes",
+            "web.notify_on_wake_fire",
+            "session.sidebar_position",
+        ] {
+            let (section, field) = path.split_once('.').unwrap();
+            assert_eq!(
+                served_row(path)["default"],
+                config[section][field],
+                "{path}"
             );
         }
     }
@@ -356,6 +402,7 @@ mod tests {
             fields,
             [
                 "structured_view",
+                "structured_view_agents",
                 "default_agent",
                 "restrict_agents",
                 "allowed_agents",

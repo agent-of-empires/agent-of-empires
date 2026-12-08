@@ -148,7 +148,7 @@ const PAGES = [
     dest: "docs/index.md",
     title: "Agent of Empires",
     description:
-      "Terminal session manager for AI coding agents on Linux and macOS, built on tmux and written in Rust.",
+      "An AI coding agent orchestrator with the building blocks for your own software factory: persistent sessions, worktrees and sandboxes, running locally on Linux and macOS.",
   },
   {
     source: "docs/plugins.md",
@@ -165,11 +165,18 @@ const PAGES = [
       "Install Agent of Empires on Linux or macOS via the install script, Homebrew, or from source.",
   },
   {
+    source: "docs/upgrading.md",
+    dest: "docs/upgrading.md",
+    title: "Upgrades and Recovery",
+    description:
+      "Schema upgrades and the Daemon, directory permissions, downgrade backups, and ownership recovery for Agent of Empires.",
+  },
+  {
     source: "docs/quick-start.md",
     dest: "docs/quick-start.md",
     title: "Quick Start",
     description:
-      "Get up and running with Agent of Empires in minutes. Create sessions, attach to agents, and use worktrees.",
+      "Assemble Agent of Empires step by step: a first session, worktrees, sandboxes, suggested sessions and the web dashboard.",
   },
   {
     source: "docs/development.md",
@@ -253,6 +260,13 @@ const PAGES = [
     title: "Structured View",
     description:
       "The web dashboard's default structured view: native rendering of AI agent state via the Agent Client Protocol (ACP). Plan panels, tool-call cards, approval cards, multi-provider support.",
+  },
+  {
+    source: "docs/structured-view/quickstart.md",
+    dest: "docs/structured-view/quickstart.md",
+    title: "Structured View Quickstart",
+    description:
+      "The default structured view in one command: the bundled aoe-agent adapter, structured view as the new-session default, Otari account and key setup, and the model id forms.",
   },
   {
     source: "docs/structured-view/interface.md",
@@ -448,7 +462,7 @@ const llmsSection = (heading, prefix) =>
 const llmsTxt = [
   "# Agent of Empires",
   "",
-  "> A session manager for AI coding agents on Linux and macOS. It runs agents in tmux, isolates them with git worktrees and container sandboxes, and controls them from a TUI, CLI, or web dashboard.",
+  "> An AI coding agent orchestrator with the building blocks for your own software factory, on Linux and macOS. It runs agents in tmux, isolates them with git worktrees and container sandboxes, and controls them from a TUI, CLI, or web dashboard.",
   "",
   llmsSection("Docs", "docs/"),
   "",

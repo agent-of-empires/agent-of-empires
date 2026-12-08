@@ -49,4 +49,16 @@ describe("useWorkspaces", () => {
     const sessions = statuses.map((status, i) => session({ id: `s${i}`, branch: "b", status }));
     expect(workspacesOf(sessions)[0]!.status).toBe(expected);
   });
+
+  it("keeps a workspace's identity while its sessions are unchanged", () => {
+    const a = session({ id: "a", project_path: "/a" });
+    const b = session({ id: "b", project_path: "/b" });
+    const { result, rerender } = renderHook(({ sessions }) => useWorkspaces(sessions), {
+      initialProps: { sessions: [a, b] },
+    });
+    const [wa, wb] = result.current;
+    rerender({ sessions: [a, { ...b, title: "renamed" }] });
+    expect(result.current[0]).toBe(wa);
+    expect(result.current[1]).not.toBe(wb);
+  });
 });

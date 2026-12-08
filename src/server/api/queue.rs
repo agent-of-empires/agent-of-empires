@@ -123,6 +123,7 @@ pub async fn queue_enqueue(
             blobs: &blobs,
             origin_device: req.origin_device,
             origin_plugin: None,
+            origin_session: None,
             origin: super::prompt_origin(&headers),
             supersede_pending_turn: false,
         },
@@ -160,6 +161,7 @@ pub(super) struct QueuedPrompt<'a> {
     pub blobs: &'a [crate::acp::event_store::AttachmentBlob],
     pub origin_device: Option<String>,
     pub origin_plugin: Option<String>,
+    pub origin_session: Option<String>,
     pub origin: crate::daemon::PromptOrigin,
     /// Drops a queued rate-limit continuation in the same durable write (#3028).
     pub supersede_pending_turn: bool,
@@ -182,6 +184,7 @@ pub(super) async fn buffer_and_enqueue(
         blobs,
         origin_device,
         origin_plugin,
+        origin_session,
         origin,
         supersede_pending_turn,
     } = prompt;
@@ -265,6 +268,7 @@ pub(super) async fn buffer_and_enqueue(
                 origin_device,
                 QueueSender {
                     plugin: origin_plugin,
+                    session: origin_session,
                     origin,
                 },
             )
@@ -279,6 +283,7 @@ pub(super) async fn buffer_and_enqueue(
                 origin_device,
                 QueueSender {
                     plugin: origin_plugin,
+                    session: origin_session,
                     origin,
                 },
             )

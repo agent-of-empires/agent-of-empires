@@ -13,13 +13,14 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use super::home::update_bar::{DrawnBar, UpdateBar};
-use super::home::{bindings, HomeView, PendingStructuredInput, TerminalMode};
+use super::home::{bindings, HomeView, TerminalMode};
 use super::styles::Theme;
 use crate::containers::image_update::ImageUpdate;
 use crate::session::config::AppStateConfig;
 use crate::session::{get_update_settings, update_app_state, Config};
 use crate::tmux::AvailableTools;
 use crate::update::{check_for_update, UpdateInfo};
+use crate::util::open_url::open_url;
 
 /// Gap between periodic update re-check evaluations, keeping the config read off the ~20Hz loop.
 const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
@@ -67,7 +68,7 @@ pub type TuiBackend = crate::tui::hyperlink::HyperlinkBackend<std::io::Stdout>;
 pub struct App {
     home: HomeView,
     tool_detection: Option<ToolDetection>,
-    available_tools_rx: Option<tokio::sync::oneshot::Receiver<AvailableTools>>,
+    available_tools_rx: Option<tokio::sync::oneshot::Receiver<DetectedTools>>,
     pending_forced_tool_detection: bool,
     startup_dialogs_pending: bool,
     suppress_first_run_dialogs: bool,
@@ -140,6 +141,14 @@ pub struct App {
     /// The running binary keeps its old version until restart, so this stops
     /// periodic re-checks from re-offering a release we already installed.
     last_installed_version_in_session: Option<String>,
+}
+
+/// What the detection worker reports: the terminal tools, and whether the
+/// bundled adapter could start a turn.
+#[derive(Debug)]
+struct DetectedTools {
+    tools: AvailableTools,
+    detection: crate::acp::quickstart::Detection,
 }
 
 struct ToolDetection {
@@ -360,7 +369,13 @@ impl App {
             return false;
         }
         self.startup_dialogs_pending = false;
-        if !self.home.available_tools.any_available() {
+        // The no-agents screen is a dead end for a first run: the wizard can
+        // still deliver the bundled adapter, which needs no terminal agent. Only
+        // fall back to it when the Structured view is off.
+        let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
+            config.acp.structured_view == crate::session::config::StructuredView::Off
+        });
+        if !self.home.available_tools.any_available() && structured_off {
             self.home.show_no_agents();
             return true;
         }
@@ -376,17 +391,25 @@ impl App {
             }
         };
         let version = env!("CARGO_PKG_VERSION");
-        if !app_state.has_seen_welcome {
-            self.home.show_intro(&self.theme_name);
-        } else if app_state.last_seen_version.as_deref() != Some(version) {
-            self.home
-                .show_changelog(app_state.last_seen_version.clone());
-        } else if !app_state.has_responded_to_telemetry {
-            self.home.show_telemetry_consent();
+        // Finishing or skipping the web setup ends the welcome too.
+        let first_run =
+            !app_state.has_seen_welcome && !app_state.setup_finished && !app_state.setup_deferred;
+        if first_run {
+            self.home.show_welcome();
+        } else {
+            if app_state.last_seen_version.as_deref() != Some(version) {
+                self.home
+                    .show_changelog(app_state.last_seen_version.clone());
+            }
+            // A line on Home, not a dialog, so it can sit under the changelog.
+            if !app_state.has_responded_to_telemetry && !crate::telemetry::do_not_track() {
+                self.home.ask_telemetry();
+            }
         }
-        if !app_state.has_seen_welcome || app_state.last_seen_version.as_deref() != Some(version) {
+        // The welcome is marked seen in the local state file once answered, so quitting
+        // it brings it back next launch.
+        if app_state.last_seen_version.as_deref() != Some(version) {
             if let Err(error) = update_app_state(|state| {
-                state.has_seen_welcome = true;
                 state.last_seen_version = Some(version.to_string());
             }) {
                 tracing::warn!(target: "tui.startup", %error, "failed to persist onboarding state");
@@ -407,7 +430,15 @@ impl App {
         match std::thread::Builder::new()
             .name("aoe-agent-detection".into())
             .spawn(move || {
-                let _ = tx.send(AvailableTools::detect_cancellable(&worker_cancel, force));
+                let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
+                // The node probe behind this spawns a process and can time out, so it
+                // runs here once and the wizard and dialog read the cached answer.
+                let app_dir = crate::session::get_app_dir().ok();
+                let detection =
+                    crate::acp::quickstart::Detection::detect(app_dir.as_deref(), &|name| {
+                        std::env::var(name).ok()
+                    });
+                let _ = tx.send(DetectedTools { tools, detection });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -424,7 +455,7 @@ impl App {
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
-                Ok(tools) => {
+                Ok(DetectedTools { tools, detection }) => {
                     if self.home.no_agents_dialog.is_some() {
                         if tools.any_available() {
                             self.home.no_agents_dialog = None;
@@ -433,6 +464,8 @@ impl App {
                         }
                     }
                     self.home.set_available_tools(tools);
+                    self.home.set_bundled_ready(detection.bundled_installed);
+                    self.home.set_detection(detection);
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
@@ -480,6 +513,7 @@ impl App {
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
     fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        super::draw_rate::note_draw();
         // A visible caret (active embedded view, or live-send without an
         // overlay) strobes if hidden before every redraw.
         let embedded_active = self
@@ -587,11 +621,15 @@ impl App {
         Ok(result)
     }
 
+    /// The browser handoff the welcome asked for, run once the terminal is restored.
+    pub(crate) fn take_browser_handoff(&mut self) -> Option<crate::tui::first_run::BrowserHandoff> {
+        self.home.take_browser_handoff()
+    }
+
     pub fn show_startup_warning(&mut self, message: &str) {
         // Warnings preempt onboarding dialogs.
-        self.home.intro_dialog = None;
+        self.home.welcome_dialog = None;
         self.home.changelog_dialog = None;
-        self.home.telemetry_consent_dialog = None;
         tracing::info!(target: "tui.dialog", dialog = "warning", "opening warning dialog");
         self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
             "Warning", message,
@@ -704,6 +742,8 @@ impl App {
         crate::telemetry::spawn_process_start(crate::telemetry::Surface::Tui);
         crate::tui::telemetry::report_seen();
         let mut last_telemetry_seen = std::time::Instant::now();
+        // Previous iteration's deadline; a `continue` path can skip its repaint.
+        let mut unpainted_deadline: Option<std::time::Instant> = None;
 
         loop {
             // Paint the redraw now: clearing alone leaves a blank screen until the
@@ -722,6 +762,24 @@ impl App {
 
             // True for a preview too: it streams into the pane.
             let embedded_mounted = self.home.structured_preview.is_some();
+            let mut embedded_deadline = self
+                .home
+                .structured_preview
+                .as_ref()
+                .and_then(|v| v.next_deadline());
+
+            if unpainted_deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                if let Some(view) = self.home.structured_preview.as_mut() {
+                    view.tick();
+                }
+                self.draw(terminal)?;
+                embedded_deadline = self
+                    .home
+                    .structured_preview
+                    .as_ref()
+                    .and_then(|v| v.next_deadline());
+            }
+            unpainted_deadline = embedded_deadline;
 
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
@@ -845,6 +903,7 @@ impl App {
                                                             || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
                                                             || self.home.handle_diagnostics_click(mouse.column, mouse.row)
                                                             || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
+                                                            || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                                         {
                                                         } else if self.home.handle_tips_badge_click(mouse.column, mouse.row) {
                                                             let _ = self.home.clear_preview_selection();
@@ -1004,14 +1063,13 @@ impl App {
                                     // an open that did not happen: when no browser
                                     // the user could see is reachable, the
                                     // clipboard still reaches their machine.
-                                    let status =
-                                        match crate::tui::open_url::open_url(&url) {
-                                            Ok(()) => format!("opened {url}"),
-                                            Err(e) => {
-                                                crate::tui::clipboard::copy_to_clipboard(&url);
-                                                format!("{e}; copied {url}")
-                                            }
-                                        };
+                                    let status = match open_url(&url) {
+                                        Ok(()) => format!("opened {url}"),
+                                        Err(e) => {
+                                            crate::tui::clipboard::copy_to_clipboard(&url);
+                                            format!("{e}; copied {url}")
+                                        }
+                                    };
                                     self.home.flash_status(status);
                                     let _ = self.home.clear_preview_selection();
                                     // Otherwise clicking the link again counts as a double-click.
@@ -1056,18 +1114,11 @@ impl App {
                                     self.draw(terminal)?;
                                     None
                                 } else if self.home.handle_dialog_click(mouse.column, mouse.row)
-                                {
-                                    let _ = self.home.clear_preview_selection();
-                                    // Apply an intro theme pick before the next frame.
-                                    if let Some(name) = self.home.take_pending_intro_theme() {
-                                        self.set_theme(&name);
-                                    }
-                                    self.draw(terminal)?;
-                                    None
-                                } else if self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
+                                    || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
                                     || self.home.handle_diagnostics_click(mouse.column, mouse.row)
                                     || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
                                     || self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                    || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                 {
                                     let _ = self.home.clear_preview_selection();
                                     self.draw(terminal)?;
@@ -1209,6 +1260,12 @@ impl App {
                         self.draw(terminal)?;
                 }
                 _ = refresh_interval.tick() => {}
+                _ = async {
+                    match embedded_deadline {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 _ = preview_wake.notified() => {
                     woke_via_preview = true;
                 }
@@ -1485,13 +1542,11 @@ impl App {
             needs_full_refresh |= self.poll_structured_mount();
             self.drain_structured_paste().await;
 
-            // Same cadence keeps the embedded composer caret blinking.
             if let Some(view) = self.home.structured_preview.as_mut() {
-                let toast_changed = view.tick();
-                if toast_changed || last_spinner_redraw.elapsed() >= SPINNER_REDRAW_INTERVAL {
-                    last_spinner_redraw = std::time::Instant::now();
-                    needs_full_refresh = true;
-                }
+                // Another arm can win while the deadline has also elapsed; paint it once.
+                let deadline_elapsed =
+                    embedded_deadline.is_some_and(|d| d <= std::time::Instant::now());
+                needs_full_refresh |= view.tick() || deadline_elapsed;
             }
 
             // Live-send refreshes on every tick; preview wakes carry changed content.
@@ -2528,9 +2583,8 @@ impl App {
         // both as one prompt, and a blocked send would take it away, so it waits
         // in the draft the replay ends on.
         let mut draft = draft;
-        // Set when an Enter brought no submit: replaying the next segment would
-        // land on text the composer still holds, so the rest waits for the next
-        // mount. Every segment stays in `unsent` while that is set.
+        // Set when an Enter brought no submit; the rest then lands in the
+        // composer instead of being submitted.
         let mut stopped = false;
         {
             let view = self
@@ -2565,29 +2619,29 @@ impl App {
                 let accepted = view.accepted_submits();
                 view.submit_replayed_segment(&segment).await;
                 if view.accepted_submits() == accepted {
-                    // The daemon kept nothing and the view put the segment back
-                    // in its composer, either refused or held by the submit
-                    // lock. Take that copy so the segment has one owner, and
-                    // keep it here for the next mount instead of leaving a
-                    // second copy the next replay would append to.
+                    // Refused or held by the submit lock: the view put the
+                    // segment back in its composer. Take that copy so `unsent`
+                    // is its only owner.
                     view.take_unsubmitted_text();
                     stopped = true;
                     break;
                 }
                 unsent.remove(0);
             }
-            if !stopped && !draft.is_empty() {
-                view.paste_text_with_file_load(&draft).await;
+            // A stopped replay shows everything unsent, in order, in the
+            // composer.
+            let text = if stopped {
+                [unsent.join("\n"), draft]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                draft
+            };
+            if !text.is_empty() {
+                view.paste_text_with_file_load(&text).await;
             }
-        }
-        if stopped {
-            // Every segment keeps its own Enter for the next mount, so the
-            // buffer holds them all rather than a row switch dropping the one
-            // the composer showed.
-            self.home.pending_paste_for_structured_view.insert(
-                session_id.to_owned(),
-                PendingStructuredInput::from_parts(unsent, draft),
-            );
         }
     }
 
@@ -2601,6 +2655,7 @@ impl App {
 
         match EmbeddedView::connect(endpoint, session_id).await {
             Ok(view) => {
+                self.home.close_structured_preview();
                 self.home.structured_preview = Some(view);
                 self.preview_mount_pending = None;
                 self.structured_mount_failed = None;
@@ -2688,6 +2743,7 @@ impl App {
         match result {
             Ok(view) if wanted && !mounted => {
                 self.structured_mount_failed = None;
+                self.home.close_structured_preview();
                 self.home.structured_preview = Some(view);
                 if self.structured_mount_activate.as_deref() == Some(target.as_str()) {
                     self.structured_mount_activate = None;
@@ -2710,7 +2766,7 @@ impl App {
 
     /// No `needs_redraw`: the diffed draw covers the pane, a full clear would flash.
     fn close_embedded_structured(&mut self) {
-        self.home.structured_preview = None;
+        self.home.close_structured_preview();
     }
 
     fn clear_preview_mount_pending(&mut self) {
@@ -2793,11 +2849,11 @@ impl App {
             self.structured_mount = None;
             self.structured_mount_activate = None;
             self.structured_mount_failed = None;
-            return self.home.structured_preview.take().is_some();
+            return self.home.close_structured_preview();
         }
         if removed_retained {
             self.home.clear_preview_selection();
-            self.home.structured_preview = None;
+            self.home.close_structured_preview();
         }
         // An active view stays unless a peer deleted, flipped, or archived its
         // session, or the selection moved: it would capture keys invisibly.
@@ -2827,7 +2883,7 @@ impl App {
         }
         let Some(sid) = desired else {
             self.clear_preview_mount_pending();
-            return self.home.structured_preview.take().is_some();
+            return self.home.close_structured_preview();
         };
         if self.structured_mount_failed.as_deref() == Some(sid.as_str()) {
             // The row already failed to connect: keep the "press Enter" page
@@ -2839,7 +2895,7 @@ impl App {
         // placeholder, and a stale mount is dropped.
         let Ok(endpoint) = crate::acp::client::discover() else {
             self.clear_preview_mount_pending();
-            return self.home.structured_preview.take().is_some();
+            return self.home.close_structured_preview();
         };
         self.home.structured_preview_pending = true;
         if self
@@ -2855,7 +2911,7 @@ impl App {
             Some((pending, _)) if *pending == sid => {}
             _ => {
                 self.preview_mount_pending = Some((sid, now));
-                return self.home.structured_preview.take().is_some();
+                return self.home.close_structured_preview();
             }
         }
         let settled = self
@@ -2942,6 +2998,7 @@ impl App {
                 if let Some(serve) = &mut self.home.serve_view {
                     serve.finish_launch(Ok(prepared.target), None);
                 }
+                self.home.observed_sidebar_view = None;
                 self.home.session_feed.connect_prepared(
                     self.home.active_profile.clone().unwrap_or_default(),
                     Some(prepared.runtime),
@@ -3022,6 +3079,12 @@ impl App {
             .dirty
             .swap(false, std::sync::atomic::Ordering::Acquire);
         plan_disk_refresh(live_idle, heartbeat_due, dirty, full_heartbeat_deferred)
+    }
+
+    /// Stops the feed first, so the restart's disconnect doesn't replace its takeover.
+    fn restart_connected_daemon(&mut self, daemon: crate::daemon::DaemonIncarnation) {
+        self.home.session_feed.suspend_for_dashboard();
+        self.start_daemon_restart(daemon);
     }
 
     fn start_daemon_restart(&mut self, daemon: crate::daemon::DaemonIncarnation) {
@@ -3203,6 +3266,7 @@ impl App {
         }
         match action {
             Action::StopDashboard => self.request_dashboard_stop(),
+            Action::RestartDaemon(daemon) => self.restart_connected_daemon(daemon),
             Action::Quit => self.should_quit = true,
             Action::RecheckAgents => self.spawn_tool_detection(true),
             Action::AttachSession(id) => {
@@ -3259,15 +3323,12 @@ impl App {
                 // Boot the pane at the size it will be shown at, so entering
                 // live send does not immediately reflow it.
                 let boot_size = self.home.live_send_boot_size();
-                if let Err(error) = self
+                if self
                     .home
                     .prepare_send_target(&id, target, message, boot_size)
+                    .is_err()
                 {
                     self.update_status = None;
-                    self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                        "Send Failed",
-                        &error.to_string(),
-                    ));
                 }
             }
             Action::EnterLiveSend(id) => {
@@ -3462,7 +3523,7 @@ impl App {
         self.home.try_present_reload_failure_dialog();
         self.home.clear_unread_on_view(session_id);
         self.home.stamp_last_accessed(session_id);
-        self.select_after_attach(session_id);
+        self.home.select_session_by_id(session_id);
 
         if let Err(e) = attach_result {
             tracing::warn!(target: "tui.input", "tmux attach returned error: {}", e);
@@ -3529,20 +3590,12 @@ impl App {
         )?;
         self.needs_redraw = true;
         self.home.apply_session_feed_before_input();
-        self.select_after_attach(&ready.id);
+        self.home.select_session_by_id(&ready.id);
         if let Err(error) = attach_result {
             tracing::warn!(target: "tui.input", %error, "Native tmux attach failed");
             self.set_status(format!("Attach failed: {error}"));
         }
         Ok(())
-    }
-
-    fn select_after_attach(&mut self, session_id: &str) {
-        if self.home.sort_order() == crate::session::config::SortOrder::Attention {
-            self.home.select_top_attention(Some(session_id));
-        } else {
-            self.home.select_session_by_id(session_id);
-        }
     }
 
     fn run_background_tool_session(&mut self, session_id: &str, tool_name: &str) {
@@ -3707,6 +3760,8 @@ pub(super) enum DashboardStopRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     StopDashboard,
+    /// Restart the connected, older Daemon from Connections.
+    RestartDaemon(crate::daemon::DaemonIncarnation),
     Quit,
     RecheckAgents,
     AttachSession(String),
@@ -3735,6 +3790,7 @@ pub enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::home::PendingStructuredInput;
 
     /// An app whose selected row is a previewable structured session, with the
     /// row's id so a mount can name it.
@@ -3962,17 +4018,9 @@ mod tests {
             view.toast_text().is_some(),
             "the Enter submits the draft it restores instead of leaving it unsent"
         );
-        // The fake daemon refuses, so the buffer keeps the prompt on its own
-        // Enter rather than leaving a second copy in the composer.
-        assert_eq!(view.composer_text(), "");
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("quit")
-        );
+        // The fake daemon refuses, so the prompt is back in the composer.
+        assert_eq!(view.composer_text(), "quit");
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
     /// Text typed after Enter must not ride along on that submission: the Enter
@@ -4007,18 +4055,12 @@ mod tests {
             ["send this".to_string()],
             "only the text before Enter is submitted"
         );
-        // The refused prompt and the text typed after Enter both wait in this
-        // row's buffer, each with its own Enter, so the composer holds neither.
-        assert_eq!(view.composer_text(), "");
         assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("send this\n not this"),
-            "the later text waits for the next mount of this row, whitespace intact"
+            view.composer_text(),
+            "send this\n not this",
+            "the refused prompt and the later text wait in the composer, whitespace intact"
         );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
     /// Two Enter presses while the mount connects are two submissions, not one
@@ -4057,43 +4099,20 @@ mod tests {
         assert_eq!(view.submitted_prompts(), ["first".to_string()]);
         assert_eq!(
             view.composer_text(),
-            "",
-            "the refused prompt has one owner, and it is not the composer"
+            "first\nsecond",
+            "the refused prompt and the one behind it wait in the composer"
         );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("first\nsecond"),
-            "each segment waits for the next mount with its own Enter"
-        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
 
-        // Reopening the retained view starts the drain again, where the refused
-        // "first" is still buffered. It has to go out as its own prompt rather
-        // than take "second" with it.
+        // Reopening the retained view has nothing buffered to replay.
         app.open_structured_view(&id).await.unwrap();
         let view = app
             .home
             .structured_preview
             .as_ref()
             .expect("the retained view is still on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["first".to_string(), "first".to_string()],
-            "the restored prompt is retried alone, never joined with the next one"
-        );
-        assert_eq!(view.composer_text(), "");
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("first\nsecond"),
-            "both segments still wait, each on its own Enter"
-        );
+        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
+        assert_eq!(view.composer_text(), "first\nsecond");
     }
 
     /// Esc while a mount connects gives up the hold without handing the text to
@@ -4188,14 +4207,9 @@ mod tests {
             "the segment frozen by Enter is submitted whole"
         );
         assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("éa\n界"),
-            "the frozen segment and the multibyte draft both survive for the next mount, got {:?}",
-            view.composer_text()
+            view.composer_text(),
+            "éa\n界",
+            "the refused segment and the multibyte draft both wait in the composer"
         );
     }
 
@@ -4236,39 +4250,22 @@ mod tests {
         );
         assert_eq!(
             view.composer_text(),
-            "",
-            "the held segment is not left in the composer as a second owner"
+            "second",
+            "the held segment waits in the composer, its only owner"
         );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("second")
-        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
 
-        // The socket's turn-start echo clears the lock; reopening the row then
-        // replays the held segment exactly once.
+        // Reopening after the lock clears has nothing buffered, so the segment
+        // is not submitted behind the reader's back.
         app.home
             .structured_preview
             .as_mut()
             .expect("mounted")
             .end_turn_for_test();
         app.drain_pending_paste_for_structured_view(&id).await;
-
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount is on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["first".to_string(), "second".to_string()],
-            "the held segment goes out once, not appended to itself"
-        );
-        assert_eq!(view.composer_text(), "");
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
+        assert_eq!(view.composer_text(), "second");
     }
 
     /// Text the reader typed after the last frozen segment is theirs: a replay
@@ -4302,12 +4299,51 @@ mod tests {
         );
         assert_eq!(
             app.home
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .composer_text(),
+            "frozen\nalso do X",
+            "the reader's text follows the segment, on its own line"
+        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// A landing mount for another row replaces the mounted preview; the
+    /// outgoing composer text must survive as that row's draft.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replacing_mount_parks_the_outgoing_previews_draft() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
+        app.home
+            .structured_preview
+            .as_mut()
+            .expect("mounted")
+            .paste_text_with_file_load("unsent for the first row")
+            .await;
+
+        app.home.selected_session = Some(ids[1].clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[1].clone(), rx));
+        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[1]))).is_ok());
+        assert!(app.poll_structured_mount());
+
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .map(|view| view.session_id().to_owned()),
+            Some(ids[1].clone())
+        );
+        assert_eq!(
+            app.home
                 .pending_paste_for_structured_view
-                .get(&id)
+                .get(&ids[0])
                 .map(PendingStructuredInput::text)
                 .as_deref(),
-            Some("frozen\nalso do X"),
-            "the reader's text is kept as the draft after the segment, on its own line"
+            Some("unsent for the first row")
         );
     }
 
@@ -4385,8 +4421,8 @@ mod tests {
         );
     }
 
-    /// A refused segment belongs to its row's buffer, so leaving the row takes
-    /// the preview away without taking the text with it.
+    /// A refused segment sits in the composer, and leaving the row keeps it as
+    /// the row's draft: returning shows it again without submitting it.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_refused_segment_survives_leaving_the_row() {
@@ -4413,9 +4449,23 @@ mod tests {
             ["refused".to_string()]
         );
 
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .composer_text(),
+            "refused",
+            "the refused prompt waits in the composer"
+        );
+        assert!(!app
+            .home
+            .pending_paste_for_structured_view
+            .contains_key(&ids[0]));
+
         // The selection moves to the other row, which drops this preview.
         app.home.selected_session = Some(ids[1].clone());
-        app.home.structured_preview = None;
+        assert!(app.home.close_structured_preview());
         assert_eq!(
             app.home
                 .pending_paste_for_structured_view
@@ -4426,19 +4476,17 @@ mod tests {
             "the refused prompt outlives the preview it failed in"
         );
 
-        // Coming back replays it on its own Enter.
+        // Coming back shows it as a draft; nothing is submitted again.
         app.home.selected_session = Some(ids[0].clone());
         app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
         app.drain_pending_paste_for_structured_view(&ids[0]).await;
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .expect("mounted")
-                .submitted_prompts(),
-            ["refused".to_string()],
-            "the retry is one submit of the whole segment"
-        );
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert!(view.submitted_prompts().is_empty());
+        assert_eq!(view.composer_text(), "refused");
+        assert!(!app
+            .home
+            .pending_paste_for_structured_view
+            .contains_key(&ids[0]));
     }
 
     /// Text edited after a refusal is the reader's draft, not the refused
@@ -4489,6 +4537,77 @@ mod tests {
             "the edit stays in the composer, unchanged, with the text typed after its Enter"
         );
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// Whitespace-only edits to a refused prompt still make it a draft.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn whitespace_edits_to_a_refused_prompt_keep_it_a_draft() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        use crossterm::event::Event;
+        for (suffix, expected) in [(" ", "refused "), ("\n", "refused\n")] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            app.home.structured_preview = Some(EmbeddedView::for_test(&id));
+            let view = app.home.structured_preview.as_mut().expect("mounted");
+            view.paste_text_with_file_load("refused").await;
+            view.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .await
+            .unwrap();
+            assert!(view.last_submit_rejected());
+            view.paste_text_with_file_load(suffix).await;
+            assert_eq!(view.composer_text(), expected);
+
+            app.home
+                .pending_paste_for_structured_view
+                .insert(id.clone(), PendingStructuredInput::default());
+            app.drain_pending_paste_for_structured_view(&id).await;
+
+            let view = app.home.structured_preview.as_ref().expect("mounted");
+            assert_eq!(
+                view.submitted_prompts(),
+                ["refused".to_string()],
+                "{suffix:?}: the edit is a draft, so reopening submits nothing more"
+            );
+            assert_eq!(view.composer_text(), expected, "{suffix:?}");
+        }
+    }
+
+    /// A stopped replay leaves every unsent segment and the draft in the
+    /// composer, in order, whitespace intact, with nothing past the stop sent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stopped_replay_shows_everything_unsent_in_the_composer() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        // Refused by the daemon, then held by the submit lock after an accept.
+        for (accepted, sent) in [(0, Vec::<String>::new()), (1, vec!["first".to_string()])] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            let mut view = EmbeddedView::for_test(&id);
+            view.accept_submits_for_test(accepted);
+            app.home.structured_preview = Some(view);
+            let mut segments = vec!["blocked".to_string(), "later".to_string()];
+            if accepted == 1 {
+                segments.insert(0, "first".to_string());
+            }
+            app.home.pending_paste_for_structured_view.insert(
+                id.clone(),
+                PendingStructuredInput::from_parts(segments, "  draft \n".into()),
+            );
+
+            app.drain_pending_paste_for_structured_view(&id).await;
+
+            let view = app.home.structured_preview.as_ref().expect("mounted");
+            assert_eq!(view.submitted_prompts().len(), sent.len() + 1 - accepted);
+            assert_eq!(&view.submitted_prompts()[..sent.len()], &sent[..]);
+            assert_eq!(
+                view.composer_text(),
+                "blocked\nlater\n  draft \n",
+                "accepted={accepted}"
+            );
+            assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+        }
     }
 
     /// A click can move the selection before the mount is reconciled, so the
@@ -5067,7 +5186,11 @@ mod tests {
             if let Ok(state) = saved_state {
                 assert!(state.has_seen_welcome);
             }
-            tx.send(AvailableTools::with_tools(&["claude"])).unwrap();
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&["claude"]),
+                detection: Default::default(),
+            })
+            .unwrap();
             assert!(app.poll_tool_detection());
 
             assert!(
@@ -5136,7 +5259,7 @@ mod tests {
         ]);
 
         for deliver_result in [true, false] {
-            for agent in crate::agents::AGENTS {
+            for agent in crate::agents::native_agents() {
                 memo.seed(agent.name, false);
             }
             assert!(
@@ -5167,7 +5290,11 @@ mod tests {
             );
 
             if deliver_result {
-                tx.send(AvailableTools::with_tools(&[])).unwrap();
+                tx.send(DetectedTools {
+                    tools: AvailableTools::with_tools(&[]),
+                    detection: Default::default(),
+                })
+                .unwrap();
             } else {
                 drop(tx);
             }
@@ -5346,6 +5473,93 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn startup_declares_no_agents_only_when_structured_view_is_off() {
+        for tools in [&[][..], &["claude"][..]] {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            crate::session::get_profile_dir("test").unwrap();
+            crate::session::config::update_config(|config| {
+                config.acp.structured_view = crate::session::config::StructuredView::Off;
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(tools),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            assert_eq!(
+                app.home.no_agents_dialog.is_some(),
+                tools.is_empty(),
+                "{tools:?}"
+            );
+            // The dead-end screen and the welcome never share the first run.
+            assert_eq!(app.home.welcome_dialog.is_none(), tools.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_asks_about_usage_counts_on_a_line_until_answered_unless_do_not_track() {
+        // (answered, DO_NOT_TRACK, upgraded, asks)
+        for (answered, dnt, upgraded, asks) in [
+            (false, false, false, true),
+            (false, false, true, true),
+            (true, false, false, false),
+            (false, true, false, false),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let _env = if dnt {
+                crate::session::test_support::EnvGuard::set(&[("DO_NOT_TRACK", "1")])
+            } else {
+                crate::session::test_support::EnvGuard::unset(&["DO_NOT_TRACK"])
+            };
+            crate::session::get_profile_dir("test").unwrap();
+            update_app_state(|state| {
+                state.has_seen_welcome = true;
+                state.has_responded_to_telemetry = answered;
+                state.last_seen_version = Some(if upgraded {
+                    "0.0.1".to_string()
+                } else {
+                    env!("CARGO_PKG_VERSION").to_string()
+                });
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&["claude"]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&["claude"]),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            let case = (answered, dnt, upgraded);
+            assert_eq!(app.home.telemetry_ask, asks, "{case:?}");
+            assert_eq!(app.home.changelog_dialog.is_some(), upgraded, "{case:?}");
+            assert_eq!(app.home.has_dialog(), upgraded, "the ask is never a dialog");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn startup_waits_for_full_detection_before_declaring_no_agents() {
         for (initial_tools, tools, suppress) in [
             (&[][..], &[][..], false),
@@ -5378,10 +5592,14 @@ mod tests {
             app.available_tools_rx = Some(rx);
             assert!(!app.poll_tool_detection());
             assert!(app.home.no_agents_dialog.is_none());
-            assert!(app.home.intro_dialog.is_none());
+            assert!(app.home.welcome_dialog.is_none());
             assert!(!Config::load_or_warn().app_state.has_seen_welcome);
 
-            tx.send(AvailableTools::with_tools(tools)).unwrap();
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(tools),
+                detection: Default::default(),
+            })
+            .unwrap();
             assert!(app.poll_tool_detection());
             if suppress {
                 assert!(
@@ -5389,17 +5607,23 @@ mod tests {
                     "the startup warning keeps priority"
                 );
                 app.home.info_dialog = None;
-                assert_eq!(app.poll_tool_detection(), tools.is_empty());
+                assert!(
+                    !app.poll_tool_detection(),
+                    "the Structured view onboards instead of declaring no agents"
+                );
             }
             assert_eq!(app.home.available_tools.available_list().len(), tools.len());
-            assert_eq!(app.home.no_agents_dialog.is_some(), tools.is_empty());
-            assert_eq!(
-                app.home.intro_dialog.is_some(),
-                !tools.is_empty() && !suppress
+            // With the Structured view offered, no terminal agent is not a dead
+            // end: New Session can still offer the bundled adapter.
+            assert!(app.home.no_agents_dialog.is_none());
+            assert_eq!(app.home.welcome_dialog.is_some(), !suppress);
+            assert!(
+                !app.home.telemetry_ask,
+                "first run never asks about telemetry"
             );
-            assert_eq!(
-                Config::load_or_warn().app_state.has_seen_welcome,
-                !tools.is_empty() && !suppress
+            assert!(
+                !Config::load_or_warn().app_state.has_seen_welcome,
+                "answering the welcome marks it seen, not opening it"
             );
             assert!(
                 !app.poll_tool_detection(),
@@ -6614,6 +6838,65 @@ mod tests {
         app.home.apply_session_feed();
         assert_eq!(app.home.offline_attention, A::Offline);
         assert!(takeover(&mut app).contains("[ r Reconnect ]"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn r_in_connections_restarts_a_connected_daemon_on_another_version() {
+        use crate::tui::dialogs::{DaemonAttention as A, SkewRemedy};
+        use crate::tui::session_feed::{SidebarSource, VersionMismatch};
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let daemon = crate::daemon::DaemonIncarnation::sample("old");
+        app.home
+            .session_feed
+            .set_version_mismatch_for_test(Some(VersionMismatch {
+                attention: A::VersionSkew(SkewRemedy::Restart(daemon)),
+                detail: "v1.0.0, AoE is v1.0.1".into(),
+            }));
+        app.home.set_sidebar_source(SidebarSource::Daemon, None);
+        assert_eq!(
+            app.home.daemon_attention(),
+            Some(A::VersionSkew(SkewRemedy::Restart(daemon)))
+        );
+        app.home
+            .handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT), None);
+        assert!(app.home.connections_view.is_some());
+        let action = app
+            .home
+            .handle_key(KeyEvent::from(KeyCode::Char('r')), None);
+        assert_eq!(action, Some(Action::RestartDaemon(daemon)));
+        assert!(app.home.connections_view.is_none());
+
+        // A snapshot buffered before the restart must not bring the Daemon state back.
+        app.home.session_feed.publish_for_test(
+            crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
+                crate::tui::home::tests::fixture_snapshot(Vec::new(), "test", "test", 1),
+            )),
+        );
+        app.restart_connected_daemon(daemon);
+        app.home.apply_session_feed();
+        assert!(app.daemon_restart.is_some());
+        assert_eq!(app.home.sidebar_source, SidebarSource::Disconnected);
+        assert_eq!(app.home.offline_attention, A::Restarting);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while app.daemon_restart.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "restart never settled"
+            );
+            app.poll_daemon_restart();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.home.session_feed = crate::tui::session_feed::SessionFeed::new();
     }
 
     #[tokio::test]

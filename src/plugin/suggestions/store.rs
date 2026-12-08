@@ -106,7 +106,7 @@ pub(crate) fn set_source(
 }
 
 /// Stored items whose criterion is currently enabled.
-fn load_items(
+pub(super) fn load_items(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -170,21 +170,38 @@ pub(crate) fn is_published(
 }
 
 /// `false` when the provider has no such live item, so a stale client cannot
-/// accumulate dismissals for ids that were never published.
+/// accumulate dismissals for ids that were never published, and when
+/// `expected` names an occurrence other than the stored one, so a client that
+/// acted on stale content never hides a newer occurrence. A permanent dismissal
+/// is not weakened by a later trigger-scoped one.
 pub(crate) fn set_dismissed(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
     id: &str,
     dismissed: bool,
+    scope: DismissScope,
+    expected: Option<&str>,
 ) -> anyhow::Result<bool> {
-    if find_item(conn, profile, provider, id)?.is_none() {
+    let Some(item) = find_item(conn, profile, provider, id)? else {
+        return Ok(false);
+    };
+    let trigger = trigger_hash(&item);
+    if dismissed && scope == DismissScope::Trigger && expected.is_some_and(|e| e != trigger) {
         return Ok(false);
     }
     if dismissed {
+        let trigger = match scope {
+            DismissScope::Item => String::new(),
+            DismissScope::Trigger => trigger,
+        };
         conn.execute(
-            "INSERT OR IGNORE INTO suggestion_dismissals (profile, provider_id, item_id) VALUES (?1, ?2, ?3)",
-            params![profile, provider.id, id],
+            "INSERT INTO suggestion_dismissals (profile, provider_id, item_id, trigger)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (profile, provider_id, item_id) DO UPDATE SET
+                 trigger = CASE WHEN suggestion_dismissals.trigger = ''
+                                THEN '' ELSE excluded.trigger END",
+            params![profile, provider.id, id, trigger],
         )?;
     } else {
         conn.execute(
@@ -195,12 +212,52 @@ pub(crate) fn set_dismissed(
     Ok(true)
 }
 
+/// Clears each trigger-scoped dismissal whose item is now published with
+/// different content. An item the provider dropped keeps its dismissal for
+/// when it returns unchanged.
+pub(crate) fn prune_trigger_dismissals(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    items: &[&Suggestion],
+) -> rusqlite::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    // One keyed lookup per published item, so the work tracks what the provider
+    // publishes rather than the dismissal history it keeps.
+    let mut stored = conn.prepare_cached(
+        "SELECT trigger FROM suggestion_dismissals
+         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND trigger <> ''",
+    )?;
+    let mut clear = conn.prepare_cached(
+        "DELETE FROM suggestion_dismissals
+         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND trigger <> ''",
+    )?;
+    for item in items {
+        let Some(trigger) = stored
+            .query_row(params![profile, provider_id, item.id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        if trigger != trigger_hash(item) {
+            clear.execute(params![profile, provider_id, item.id])?;
+        }
+    }
+    Ok(())
+}
+
 /// Driven from the items table, capped per provider, so the read tracks live
-/// items, not historical dismissals, which are never pruned.
-const LIVE_DISMISSALS_SQL: &str = "SELECT i.provider_id, i.item_id FROM suggestion_items i
-     WHERE i.profile = ?1 AND EXISTS (
-         SELECT 1 FROM suggestion_dismissals d
-         WHERE d.profile = i.profile AND d.provider_id = i.provider_id AND d.item_id = i.item_id)";
+/// items, not historical dismissals, which outlive the items they hide. The
+/// trigger is empty for a permanent dismissal.
+const LIVE_DISMISSALS_SQL: &str =
+    "SELECT i.provider_id, i.item_id, d.trigger FROM suggestion_items i
+     JOIN suggestion_dismissals d
+       ON d.profile = i.profile AND d.provider_id = i.provider_id AND d.item_id = i.item_id
+     WHERE i.profile = ?1";
 
 /// Round-robin across providers in order, each keeping its own item order, so
 /// a client reading a prefix of the snapshot sees every provider.
@@ -223,9 +280,11 @@ pub(crate) fn snapshot(
     profile: &str,
     providers: &[Provider],
 ) -> anyhow::Result<Value> {
-    let dismissed: HashSet<(String, String)> = conn
+    let dismissals: HashMap<(String, String), String> = conn
         .prepare(LIVE_DISMISSALS_SQL)?
-        .query_map([profile], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([profile], |row| {
+            Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+        })?
         .collect::<Result<_, _>>()?;
     let stored = provider_prefs(conn, profile)?;
     let order = ordered_indexes(providers, &stored);
@@ -233,7 +292,9 @@ pub(crate) fn snapshot(
     let mut per_provider: Vec<Vec<Value>> = Vec::new();
     for &index in &order {
         let provider = &providers[index];
-        let enabled = stored.get(&provider.id).is_some_and(|p| p.0);
+        let enabled = stored
+            .get(&provider.id)
+            .map_or(default_enabled(&provider.id), |p| p.0);
         let status: Option<(Option<String>, i64)> = conn
             .query_row(
                 "SELECT error, updated_at FROM suggestion_providers WHERE profile = ?1 AND provider_id = ?2",
@@ -247,6 +308,7 @@ pub(crate) fn snapshot(
             "name": provider.name,
             "enabled": enabled,
             "status": match &status {
+                None if provider.id == AGENT_PROVIDER_ID => "ok",
                 None => "pending",
                 Some((None, _)) => "ok",
                 Some((Some(_), _)) => "error",
@@ -285,10 +347,20 @@ pub(crate) fn snapshot(
         }
         let mut items = Vec::new();
         for item in load_items(conn, profile, provider)? {
-            let is_dismissed = dismissed.contains(&(provider.id.clone(), item.id.clone()));
+            let dismissal = dismissals.get(&(provider.id.clone(), item.id.clone()));
             let mut value = serde_json::to_value(&item)?;
             value["provider_id"] = json!(provider.id);
-            value["dismissed"] = json!(is_dismissed);
+            value["dismissed"] = json!(dismissal.is_some());
+            // A client echoes this on a trigger-scoped dismissal, so a dismissal
+            // meant for the occurrence it showed cannot hide a newer one.
+            value["trigger"] = json!(trigger_hash(&item));
+            if let Some(trigger) = dismissal {
+                value["dismissal"] = json!(if trigger.is_empty() {
+                    "item"
+                } else {
+                    "trigger"
+                });
+            }
             items.push(value);
         }
         per_provider.push(items);
@@ -476,7 +548,15 @@ mod tests {
         .unwrap();
         let publish_for = |id: &str, ids: &[&str]| {
             let items: Vec<_> = ids.iter().map(|i| item(i, "assigned")).collect();
-            set(&conn, "p", id, &spec(), &json!({ "items": items })).unwrap();
+            set(
+                &conn,
+                "p",
+                id,
+                &spec(),
+                aoe_plugin_api::API_VERSION,
+                &json!({ "items": items }),
+            )
+            .unwrap();
         };
         publish_for("acme.github", &["a1", "a2", "a3"]);
         publish_for("acme.other", &["b1"]);
@@ -501,14 +581,111 @@ mod tests {
     fn dismissals_persist_across_publishes_and_need_a_live_item() {
         let conn = store();
         let p = provider();
-        assert!(!set_dismissed(&conn, "p", &p, "a", true).unwrap());
+        let dismiss = |id: &str, dismissed, scope| {
+            set_dismissed(&conn, "p", &p, id, dismissed, scope, None).unwrap()
+        };
+        assert!(!dismiss("a", true, DismissScope::Item));
         publish(&conn, "p", &[item("a", "assigned")]);
-        assert!(set_dismissed(&conn, "p", &p, "a", true).unwrap());
+        assert!(dismiss("a", true, DismissScope::Item));
         publish(&conn, "p", &[]);
         publish(&conn, "p", &[item("a", "assigned")]);
         assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
         assert_eq!(snap(&conn, "other")["items"], json!([]));
-        assert!(set_dismissed(&conn, "p", &p, "a", false).unwrap());
+        assert!(dismiss("a", false, DismissScope::Item));
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], false);
+    }
+
+    #[test]
+    fn a_trigger_dismissal_lasts_until_the_item_changes() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap());
+        // The same occurrence published again stays hidden.
+        publish(&conn, "p", &[item("a", "assigned")]);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissal"], "trigger");
+        // A new occurrence, same id, shows again.
+        let mut changed = item("a", "assigned");
+        changed.reason = "New comment".into();
+        publish(&conn, "p", &[changed]);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], false);
+        assert!(snap(&conn, "p")["items"][0].get("dismissal").is_none());
+    }
+
+    #[test]
+    fn a_dismissal_for_a_replaced_occurrence_is_refused() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        let shown = trigger_hash(&item("a", "assigned"));
+        let mut changed = item("a", "assigned");
+        changed.reason = "New comment".into();
+        publish(&conn, "p", &[changed]);
+        assert!(!set_dismissed(
+            &conn,
+            "p",
+            &p,
+            "a",
+            true,
+            DismissScope::Trigger,
+            Some(&shown)
+        )
+        .unwrap());
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], false);
+        let now = snap(&conn, "p")["items"][0]["trigger"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, Some(&now)).unwrap()
+        );
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+    }
+
+    #[test]
+    fn a_permanent_dismissal_outlives_a_trigger_dismissal() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap();
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissal"], "item");
+        // A second, narrower dismissal must not weaken it.
+        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
+        let mut changed = item("a", "assigned");
+        changed.reason = "New comment".into();
+        publish(&conn, "p", &[changed]);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+    }
+
+    #[test]
+    fn stale_does_not_count_as_a_new_occurrence() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
+        let mut stale = item("a", "assigned");
+        stale.stale = true;
+        publish(&conn, "p", &[stale]);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+    }
+
+    #[test]
+    fn routing_metadata_does_not_count_as_a_new_occurrence() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap();
+        let mut relabelled = item("a", "assigned");
+        relabelled.author = Some("octocat".into());
+        relabelled.project = Some("Widgets".into());
+        relabelled.mapping_key = Some("acme/widgets".into());
+        publish(&conn, "p", &[relabelled]);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+        // A change to what starting the item would do is a new occurrence.
+        let mut redrafted = item("a", "assigned");
+        redrafted.draft.prompt = "Do other work".into();
+        publish(&conn, "p", &[redrafted]);
         assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], false);
     }
 
@@ -522,7 +699,9 @@ mod tests {
             &[item("urgent-42", "assigned"), item("backlog-1", "assigned")],
         );
         assert_eq!(ids(&snap(&conn, "p")), ["urgent-42", "backlog-1"]);
-        assert!(set_dismissed(&conn, "p", &p, "urgent-42", true).unwrap());
+        assert!(
+            set_dismissed(&conn, "p", &p, "urgent-42", true, DismissScope::Item, None).unwrap()
+        );
         publish(
             &conn,
             "p",
@@ -548,7 +727,7 @@ mod tests {
         // The manifest changed, the old worker's rows are still stored.
         assert!(ids(&snapshot(&conn, "p", &[new()]).unwrap()).is_empty());
         assert!(find_item(&conn, "p", &new(), "a").unwrap().is_none());
-        assert!(!set_dismissed(&conn, "p", &new(), "a", true).unwrap());
+        assert!(!set_dismissed(&conn, "p", &new(), "a", true, DismissScope::Item, None).unwrap());
 
         // A late write under the old spec stays hidden; one under the new spec shows.
         publish(&conn, "p", &[item("a", "assigned")]);
@@ -558,6 +737,7 @@ mod tests {
             "p",
             "acme.github",
             &new().spec,
+            aoe_plugin_api::API_VERSION,
             &json!({ "items": [item("a", "assigned")] }),
         )
         .unwrap();
@@ -571,7 +751,9 @@ mod tests {
         for profile in ["p", "q"] {
             publish(&conn, profile, &[item("a", "assigned")]);
             set_source(&conn, profile, "acme.github", "quiet", true).unwrap();
-            assert!(set_dismissed(&conn, profile, &p, "a", true).unwrap());
+            assert!(
+                set_dismissed(&conn, profile, &p, "a", true, DismissScope::Item, None).unwrap()
+            );
             for (table, columns, values) in [
                 ("suggestion_checks", "checks_json", "'[]'"),
                 (

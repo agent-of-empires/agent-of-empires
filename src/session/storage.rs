@@ -476,6 +476,9 @@ pub(crate) fn read_file_no_follow(root: &Path, rel: &Path) -> Result<Option<Stri
 #[cfg(unix)]
 static NO_FOLLOW_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Longest symlink chain followed when resolving a config file.
+pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
+
 /// Resolve `path` through a symlink chain to the underlying target file. Used
 /// for user-facing config files where users symlink to a dotfiles repo:
 /// `rename(2)` would otherwise replace the symlink instead of updating the
@@ -500,7 +503,7 @@ pub(crate) fn resolve_symlink_chain(path: &Path) -> Result<PathBuf> {
             Ok(_) => {}
         }
 
-        if hops >= 32 {
+        if hops >= MAX_SYMLINK_HOPS {
             return Err(anyhow!("Symlink chain too deep: {}", path.display()));
         }
 
@@ -640,6 +643,10 @@ impl LockedDataFile {
                 format!("Acquiring recovery journal exclusion {}", path.display())
             }),
         }
+    }
+
+    pub(crate) fn restrict_to_owner(&self) -> Result<()> {
+        self.target.restrict_to_owner()
     }
 
     pub(crate) fn require_writable_existing(&self) -> Result<()> {
@@ -1013,6 +1020,11 @@ fn acquire_open_storage_shared_flock(file: fs::File, path: &Path) -> Result<Stor
 pub(crate) fn acquire_session_identity_lock() -> Result<StorageFlock> {
     acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
 }
+
+pub(crate) fn try_acquire_session_identity_lock() -> Result<Option<StorageFlock>> {
+    try_acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
+}
+
 pub(crate) fn acquire_migration_lifecycle_lock(
     profile_dir: &Path,
     instance_id: &str,
@@ -1216,7 +1228,11 @@ pub(crate) fn acquire_storage_shared_flock(dir: &Path, name: &str) -> Result<Sto
 /// the lock, for a caller that must not block while it holds a lock ordered
 /// before this one.
 pub(crate) fn try_acquire_storage_flock(dir: &Path, name: &str) -> Result<Option<StorageFlock>> {
-    let (file, _path) = open_storage_lock_file(dir, name)?;
+    let (file, _) = open_storage_lock_file(dir, name)?;
+    try_acquire_open_storage_flock(file)
+}
+
+fn try_acquire_open_storage_flock(file: fs::File) -> Result<Option<StorageFlock>> {
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(StorageFlock { file })),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
@@ -1610,17 +1626,16 @@ impl ProfileFiles {
     }
 }
 
-// Cross-device-syncable sidebar ordering. Workspaces are a client
-// construct (a group of sessions keyed on `repoPath::branch` or
-// `repoPath::__session__::session_id`), so the server treats the entries
-// here as opaque strings. The list is a partial order: workspace ids not
-// in the list fall back to the default newest-first ordering. Persisted
-// globally (not per-profile) because the sidebar shows sessions across
-// all profiles and a per-profile file would fragment the user's layout.
-// See #1169.
+/// The Custom sort every Client shares (#1169, #5896). `order` holds workspace ids
+/// (`repoPath::branch`, or `repoPath::__session__::id` for a session without a worktree);
+/// `repositories` holds repository paths for the Repository headers. Both are partial:
+/// entries never moved sit on top, newest first. Global, not per profile, because the
+/// sidebar shows every profile at once.
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 pub struct WorkspaceOrdering {
     pub order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1778,7 +1793,11 @@ fn apply_group_move(
 
 #[derive(Clone, Copy)]
 enum ReadPolicy<'a> {
+    /// Quarantines corrupt rows and fails if they cannot be preserved, so a write never
+    /// replaces the store without a copy.
     Recover,
+    /// `Recover` for plain reads: a quarantine failure is logged and the healthy rows returned.
+    RecoverRead,
     ReadOnly,
     Complete(&'a ProfileFiles),
 }
@@ -1918,14 +1937,16 @@ impl Storage {
     ) -> Result<Option<StorageFlock>> {
         super::validate_instance_id(instance_id)
             .context("refusing lifecycle lock for invalid instance id")?;
+        let name = format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock");
+        if let Some(files) = &self.files {
+            let (file, _) = files.directory.open_lock(std::ffi::OsStr::new(&name))?;
+            return try_acquire_open_storage_flock(file);
+        }
         let profile_dir = self
             .sessions_path
             .parent()
             .ok_or_else(|| anyhow!("sessions path has no profile directory"))?;
-        try_acquire_storage_flock(
-            profile_dir,
-            &format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock"),
-        )
+        try_acquire_storage_flock(profile_dir, &name)
     }
 
     #[cfg(test)]
@@ -1985,20 +2006,81 @@ impl Storage {
         self.cleanup_protection_inner(excluded, true)
     }
 
+    fn resolve_registry(path: &Path) -> Result<super::anchored_fs::ResolvedDataFile> {
+        let parent = path
+            .parent()
+            .context("registry directory missing")?
+            .canonicalize()?;
+        super::anchored_fs::ResolvedDataFile::open(
+            &parent.join(path.file_name().context("registry file name missing")?),
+        )
+    }
+
+    pub(crate) fn checkout_claimed_elsewhere(
+        selected: &Path,
+        id: &str,
+        checkout: &Path,
+        include_descendants: bool,
+    ) -> Result<bool> {
+        let profile_dir = selected.parent().context("profile directory missing")?;
+        let paths =
+            super::sandbox_store_reclaim::registry_paths(app_dir_for_profile_dir(profile_dir))?;
+        let selected = Self::resolve_registry(selected)?;
+        let mut selected_seen = false;
+        let mut seen: Vec<super::anchored_fs::ResolvedDataFile> = Vec::new();
+        for path in paths {
+            let bound = Self::resolve_registry(&path)?;
+            let is_selected = bound.same_target(&selected)?;
+            selected_seen |= is_selected;
+            let mut duplicate = false;
+            for prior in &seen {
+                duplicate |= prior.same_target(&bound)?;
+            }
+            if duplicate {
+                continue;
+            }
+            let content = bound
+                .read()?
+                .with_context(|| format!("Registry disappeared: {}", path.display()))?;
+            for row in serde_json::from_str::<Vec<Instance>>(&content)? {
+                if is_selected && row.id == id {
+                    continue;
+                }
+                let paths = std::iter::once(row.project_path)
+                    .chain(row.pre_trash_project_path)
+                    .chain(row.workspace_info.into_iter().flat_map(|workspace| {
+                        std::iter::once(workspace.workspace_dir)
+                            .chain(workspace.repos.into_iter().map(|repo| repo.worktree_path))
+                    }));
+                for claim in paths {
+                    match Path::new(&claim).canonicalize() {
+                        Ok(path)
+                            if path == checkout
+                                || (include_descendants && path.starts_with(checkout)) =>
+                        {
+                            return Ok(true)
+                        }
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            seen.push(bound);
+        }
+        anyhow::ensure!(selected_seen, "Selected session registry is unavailable");
+        Ok(false)
+    }
+
     fn cleanup_protection_inner(
         &self,
         excluded: &[Instance],
         require_match: bool,
     ) -> Result<super::path_identity::CleanupProtection> {
-        fn resolve_registry(path: &Path) -> Result<super::anchored_fs::ResolvedDataFile> {
-            let parent = path
-                .parent()
-                .context("registry directory missing")?
-                .canonicalize()?;
-            super::anchored_fs::ResolvedDataFile::open(
-                &parent.join(path.file_name().context("registry file name missing")?),
-            )
-        }
         let exclusions = excluded
             .iter()
             .map(|row| {
@@ -2008,7 +2090,7 @@ impl Storage {
                     super::get_profile_dir_path(&row.source_profile)?.join("sessions.json")
                 };
                 Ok((
-                    resolve_registry(&path)?,
+                    Self::resolve_registry(&path)?,
                     row.id.as_str(),
                     row.lifecycle_generation,
                 ))
@@ -2021,12 +2103,12 @@ impl Storage {
             .context("profile directory missing")?;
         let paths =
             super::sandbox_store_reclaim::registry_paths(app_dir_for_profile_dir(profile_dir))?;
-        let selected = resolve_registry(&self.sessions_path)?;
+        let selected = Self::resolve_registry(&self.sessions_path)?;
         let mut selected_seen = false;
         let mut seen: Vec<super::anchored_fs::ResolvedDataFile> = Vec::new();
         let mut protection = super::path_identity::CleanupProtection::default();
         for path in paths {
-            let bound = resolve_registry(&path)?;
+            let bound = Self::resolve_registry(&path)?;
             selected_seen |= bound.same_target(&selected)?;
             let mut duplicate = false;
             for prior in &seen {
@@ -2069,7 +2151,7 @@ impl Storage {
     }
 
     pub fn load(&self) -> Result<Vec<Instance>> {
-        self.load_instances(ReadPolicy::Recover)
+        self.load_instances(ReadPolicy::RecoverRead)
     }
 
     /// Read valid session rows without quarantine, repair, or writes.
@@ -2162,7 +2244,9 @@ impl Storage {
 
     fn profile_files<'a>(&'a self, policy: ReadPolicy<'a>) -> Option<&'a ProfileFiles> {
         match policy {
-            ReadPolicy::Recover | ReadPolicy::ReadOnly => self.files.as_deref(),
+            ReadPolicy::Recover | ReadPolicy::RecoverRead | ReadPolicy::ReadOnly => {
+                self.files.as_deref()
+            }
             ReadPolicy::Complete(files) => Some(files),
         }
     }
@@ -2249,14 +2333,22 @@ impl Storage {
                     }
                 }
             }
-            if !corrupt.is_empty() && matches!(policy, ReadPolicy::Recover) {
+            if !corrupt.is_empty()
+                && matches!(policy, ReadPolicy::Recover | ReadPolicy::RecoverRead)
+            {
                 let quarantine = path.with_file_name(format!("{kind}s.corrupt.jsonl"));
-                Self::write_corrupt_rows_quarantine(
+                let preserved = Self::write_corrupt_rows_quarantine(
                     &quarantine,
                     &corrupt,
                     kind,
                     self.profile_files(policy).map(|files| &files.directory),
                 );
+                match (preserved, policy) {
+                    (Err(error), ReadPolicy::RecoverRead) => {
+                        tracing::warn!(target: "session.store", profile = %self.profile, %kind, %error, "could not preserve corrupt rows; returning the healthy rows");
+                    }
+                    (preserved, _) => preserved?,
+                }
             }
             Ok(valid)
         })();
@@ -2265,20 +2357,57 @@ impl Storage {
         })
     }
 
-    /// Preserve the current corrupt set without growing it on every recovery read.
+    /// Merge the current corrupt set into the sidecar by exact line, so earlier
+    /// quarantined rows survive and repeated recovery reads do not grow it.
+    /// Fails closed: the sidecar holds the only copy of the corrupt rows.
     fn write_corrupt_rows_quarantine(
         path: &Path,
         rows: &[serde_json::Value],
         row_kind: &str,
         directory: Option<&super::anchored_fs::AnchoredDir>,
-    ) {
-        let mut buf = String::new();
+    ) -> Result<()> {
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        let mut keep = |line: &[u8]| {
+            let added = !line.is_empty() && known.insert(line.to_vec());
+            if added {
+                lines.push(line.to_vec());
+            }
+            added
+        };
+
+        let target = match directory {
+            Some(directory) => Some(
+                path.file_name()
+                    .context("quarantine needs a leaf")
+                    .and_then(|leaf| directory.resolve_file(leaf))
+                    .with_context(|| format!("resolving {row_kind} quarantine file"))?,
+            ),
+            None => None,
+        };
+        let existing = match &target {
+            Some(target) => target.read_recovery_bytes(),
+            None => match fs::metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+                // A FIFO would block the read forever.
+                Ok(metadata) if !metadata.is_file() => {
+                    Err(anyhow::anyhow!("quarantine file is not a regular file"))
+                }
+                Ok(_) => fs::read(path).map(Some).map_err(anyhow::Error::from),
+            },
+        };
+        existing
+            .with_context(|| format!("reading {row_kind} quarantine file {}", path.display()))?
+            .iter()
+            .flat_map(|bytes| bytes.split(|b| *b == b'\n'))
+            .for_each(|line| {
+                keep(line);
+            });
+        let mut grew = false;
         for row in rows {
             match serde_json::to_string(row) {
-                Ok(line) => {
-                    buf.push_str(&line);
-                    buf.push('\n');
-                }
+                Ok(line) => grew |= keep(line.as_bytes()),
                 Err(e) => tracing::warn!(
                     error = %e,
                     row_kind = %row_kind,
@@ -2286,31 +2415,25 @@ impl Storage {
                 ),
             }
         }
-        if buf.is_empty() {
-            return;
+        if !grew {
+            return Ok(());
         }
 
-        // Keep the recovery copy atomic.
-        let written = match directory {
-            Some(directory) => path
-                .file_name()
-                .context("quarantine needs a leaf")
-                .and_then(|leaf| directory.resolve_file(leaf))
-                .and_then(|target| target.replace_preserving_permissions(buf.as_bytes())),
-            None => atomic_write(path, buf.as_bytes()),
-        };
-        if let Err(e) = written {
-            tracing::warn!(
-                error = %e,
-                path = %path.display(),
-                row_kind = %row_kind,
-                "failed to write quarantine file"
-            );
+        let mut buf = Vec::new();
+        for line in &lines {
+            buf.extend_from_slice(line);
+            buf.push(b'\n');
         }
+        // Keep the recovery copy atomic.
+        let written = match target {
+            Some(target) => target.replace_preserving_permissions(&buf),
+            None => atomic_write(path, &buf),
+        };
+        written.with_context(|| format!("writing {row_kind} quarantine file {}", path.display()))
     }
 
     pub fn load_with_groups(&self) -> Result<(Vec<Instance>, Vec<Group>)> {
-        self.load_bundle(ReadPolicy::Recover)
+        self.load_bundle(ReadPolicy::RecoverRead)
     }
 
     pub(crate) fn load_complete_with_groups(&self) -> Result<(Vec<Instance>, Vec<Group>)> {
@@ -5524,7 +5647,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_load_with_groups_repeated_read_overwrites_quarantine() -> Result<()> {
+    fn test_load_with_groups_repeated_read_does_not_duplicate_quarantine() -> Result<()> {
         let temp = tempdir()?;
         let _guard = setup_test_home(temp.path());
 
@@ -5553,6 +5676,152 @@ mod tests {
             "repeated load must not duplicate"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_update_merges_quarantine_across_recoveries() -> Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-merge")?;
+        let healthy = [
+            Instance::new("alpha", "/tmp/alpha"),
+            Instance::new("beta", "/tmp/beta"),
+        ];
+        seed_storage_rows(&storage, &healthy)?;
+        let quarantine = storage
+            .sessions_path
+            .with_file_name("sessions.corrupt.jsonl");
+
+        let inject = |corrupt: serde_json::Value| -> Result<()> {
+            let mut rows: Vec<serde_json::Value> =
+                serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+            rows.push(corrupt);
+            fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
+            Ok(())
+        };
+        let row_a = serde_json::json!({ "title": "corrupt-a" });
+        let row_b = serde_json::json!({ "title": "corrupt-b" });
+        let line = |row: &serde_json::Value| row.to_string();
+
+        inject(row_a.clone())?;
+        storage.update(|_, _| Ok(()))?;
+        assert_eq!(
+            fs::read_to_string(&quarantine)?,
+            format!("{}\n", line(&row_a))
+        );
+        assert_eq!(storage.load()?.len(), healthy.len());
+
+        inject(row_b.clone())?;
+        storage.update(|_, _| Ok(()))?;
+        let merged = fs::read_to_string(&quarantine)?;
+        assert_eq!(
+            merged.lines().collect::<Vec<_>>(),
+            [line(&row_a), line(&row_b)],
+            "earlier quarantined rows must survive a later recovery"
+        );
+
+        inject(row_b.clone())?;
+        storage.update(|_, _| Ok(()))?;
+        assert_eq!(fs::read_to_string(&quarantine)?, merged, "no duplicates");
+        assert_eq!(storage.load()?.len(), healthy.len());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn test_update_refuses_to_replace_store_when_quarantine_is_unreadable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-unreadable")?;
+        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
+        let quarantine = storage
+            .sessions_path
+            .with_file_name("sessions.corrupt.jsonl");
+        fs::write(&quarantine, "{\"title\":\"earlier\"}\n")?;
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o200))?;
+        if fs::read(&quarantine).is_ok() {
+            return Ok(()); // root ignores file modes
+        }
+
+        let mut rows: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+        rows.push(serde_json::json!({ "title": "corrupt-new" }));
+        fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
+        let before = fs::read(&storage.sessions_path)?;
+
+        let result = storage.update(|_, _| Ok(()));
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o600))?;
+
+        assert!(result.is_err(), "update must fail closed");
+        assert_eq!(fs::read(&storage.sessions_path)?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn test_plain_reads_return_healthy_rows_when_quarantine_is_unreadable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-plain-read")?;
+        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
+        let quarantine = storage
+            .sessions_path
+            .with_file_name("sessions.corrupt.jsonl");
+        fs::write(&quarantine, "{\"title\":\"earlier\"}\n")?;
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o200))?;
+        if fs::read(&quarantine).is_ok() {
+            return Ok(()); // root ignores file modes
+        }
+        let mut rows: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+        rows.push(serde_json::json!({ "title": "corrupt-new" }));
+        fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
+
+        let loaded = storage.load();
+        let bundle = storage.load_with_groups();
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o600))?;
+
+        assert_eq!(loaded?.len(), 1);
+        assert_eq!(bundle?.0.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn test_update_fails_instead_of_blocking_on_fifo_quarantine() -> Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-fifo")?;
+        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
+        nix::unistd::mkfifo(
+            &storage
+                .sessions_path
+                .with_file_name("sessions.corrupt.jsonl"),
+            nix::sys::stat::Mode::S_IRWXU,
+        )?;
+        let mut rows: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+        rows.push(serde_json::json!({ "title": "corrupt-new" }));
+        fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(storage.update(|_, _| Ok(())).is_err());
+        });
+        let failed = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("update blocked on the FIFO");
+        assert!(failed, "a FIFO sidecar must be refused");
         Ok(())
     }
 
@@ -5597,6 +5866,7 @@ mod tests {
 
         let order = |items: &[&str]| WorkspaceOrdering {
             order: items.iter().map(|s| s.to_string()).collect(),
+            repositories: Vec::new(),
         };
         let initial = order(&[
             "/repo/a::main",

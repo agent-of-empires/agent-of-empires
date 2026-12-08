@@ -20,46 +20,70 @@ use tracing::{debug, warn};
 /// Adding a builtin is `themes/builtin/X.toml` plus one entry here.
 pub struct BuiltinTheme {
     pub name: &'static str,
+    /// The picker's plain name for the default dark and light themes; the rest show their name.
+    pub label: Option<&'static str>,
     pub source: &'static str,
 }
 
 pub const BUILTIN_THEMES: &[BuiltinTheme] = &[
     BuiltinTheme {
         name: "zinc",
+        label: Some("dark"),
         source: include_str!("../../../themes/builtin/zinc.toml"),
     },
     BuiltinTheme {
+        name: "light",
+        label: Some("light"),
+        source: include_str!("../../../themes/builtin/light.toml"),
+    },
+    BuiltinTheme {
         name: "empire",
+        label: None,
         source: include_str!("../../../themes/builtin/empire.toml"),
     },
     BuiltinTheme {
         name: "phosphor",
+        label: None,
         source: include_str!("../../../themes/builtin/phosphor.toml"),
     },
     BuiltinTheme {
         name: "tokyo-night-storm",
+        label: None,
         source: include_str!("../../../themes/builtin/tokyo-night-storm.toml"),
     },
     BuiltinTheme {
         name: "catppuccin-latte",
+        label: None,
         source: include_str!("../../../themes/builtin/catppuccin-latte.toml"),
     },
     BuiltinTheme {
         name: "dracula",
+        label: None,
         source: include_str!("../../../themes/builtin/dracula.toml"),
     },
     BuiltinTheme {
         name: "rose-pine",
+        label: None,
         source: include_str!("../../../themes/builtin/rose-pine.toml"),
     },
     BuiltinTheme {
         name: "deep-ocean",
+        label: None,
         source: include_str!("../../../themes/builtin/deep-ocean.toml"),
     },
 ];
 
 pub fn builtin_theme_names() -> impl Iterator<Item = &'static str> {
     BUILTIN_THEMES.iter().map(|b| b.name)
+}
+
+/// What a picker shows for a theme: a builtin's label, else its name.
+pub fn theme_label(name: &str) -> &str {
+    BUILTIN_THEMES
+        .iter()
+        .find(|b| b.name == name)
+        .and_then(|b| b.label)
+        .unwrap_or(name)
 }
 
 pub fn is_builtin_theme(name: &str) -> bool {
@@ -150,22 +174,16 @@ fn load_custom_theme(path: &std::path::Path) -> Option<Theme> {
     }
 }
 
-/// A theme TOML that omits `unread` or `favorite` should inherit that theme's own
-/// `accent`, not Empire's. The container `#[serde(default)]` seeds omitted fields
+/// A theme TOML that omits `unread` should inherit that theme's own `accent`, not
+/// Empire's. The container `#[serde(default)]` seeds omitted fields
 /// from Empire and serde cannot tell an omission from an explicit match, so detect
 /// the omission from the raw table.
 fn fill_from_accent(content: &str, mut theme: Theme) -> Theme {
     let Ok(table) = content.parse::<toml::Table>() else {
         return theme;
     };
-    let accent = theme.accent;
-    for (key, field) in [
-        ("unread", &mut theme.unread),
-        ("favorite", &mut theme.favorite),
-    ] {
-        if !table.contains_key(key) {
-            *field = accent;
-        }
+    if !table.contains_key("unread") {
+        theme.unread = theme.accent;
     }
     theme
 }
@@ -259,17 +277,12 @@ mod tests {
         let accent = Color::Rgb(0x7a, 0xa2, 0xf7);
         let red = Color::Rgb(0xff, 0x00, 0x00);
         let base = "background = \"#1a1b26\"\naccent = \"#7aa2f7\"\n";
-        for (extra, unread, favorite) in [
-            ("", accent, accent),
-            ("unread = \"#ff0000\"\n", red, accent),
-            ("favorite = \"#ff0000\"\n", accent, red),
-        ] {
+        for (extra, unread) in [("", accent), ("unread = \"#ff0000\"\n", red)] {
             let toml_str = format!("{base}{extra}");
             let theme: Theme = toml::from_str(&toml_str).unwrap();
             let theme = fill_from_accent(&toml_str, theme);
             assert_eq!(theme.accent, accent);
             assert_eq!(theme.unread, unread, "{toml_str}");
-            assert_eq!(theme.favorite, favorite, "{toml_str}");
         }
     }
 
@@ -281,8 +294,13 @@ mod tests {
     const BUILTIN_COLOR_ANCHORS: &[(&str, Color, Color)] = &[
         (
             "zinc",
-            Color::Rgb(0x1c, 0x1c, 0x1f),
+            Color::Rgb(0x1f, 0x1f, 0x1f),
             Color::Rgb(0xfb, 0xbf, 0x24),
+        ),
+        (
+            "light",
+            Color::Rgb(0xfa, 0xf9, 0xf5),
+            Color::Rgb(0x14, 0x14, 0x13),
         ),
         (
             "empire",
@@ -384,7 +402,7 @@ mod tests {
     fn all_builtins_parse_with_expected_anchors_and_roundtrip() {
         // Every entry in BUILTIN_THEMES must deserialize cleanly and match the
         // expected anchors; otherwise a typo surfaces only at the first runtime
-        // load. Catppuccin Latte is the lone light builtin.
+        // load. Light and Catppuccin Latte are the light builtins.
         let table_names: Vec<&str> = BUILTIN_COLOR_ANCHORS.iter().map(|(n, _, _)| *n).collect();
         for name in builtin_theme_names() {
             assert!(
@@ -396,7 +414,7 @@ mod tests {
             let theme = load_theme(name);
             assert_eq!(theme.background, *expected_bg, "{name} background");
             assert_eq!(theme.title, *expected_title, "{name} title");
-            let expected_appearance = if *name == "catppuccin-latte" {
+            let expected_appearance = if matches!(*name, "catppuccin-latte" | "light") {
                 ThemeAppearance::Light
             } else {
                 ThemeAppearance::Dark

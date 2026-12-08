@@ -17,9 +17,9 @@
 cargo build                         # TUI + daemon, no Node needed
 cargo build --features web          # web dashboard, requires Node and npm
 cargo build --profile dev-release   # optimized local build without LTO
-cargo test
-cargo fmt
-cargo clippy
+cargo nextest run --workspace       # needs cargo-nextest, as CI does
+cargo fmt --all
+cargo clippy --workspace
 AGENT_OF_EMPIRES_DEBUG=1 cargo run
 ```
 
@@ -31,7 +31,7 @@ For web commands and tests, read `web/AGENTS.md`.
 
 Stay on one feature set per worktree. Each distinct combination of features is a
 separate build hash, so cargo keeps a full extra copy of the crate in `target/`
-for every one you run: plain `cargo test` and `cargo test --features web` cost
+for every one you run: plain `cargo nextest run` and `cargo nextest run --features web` cost
 roughly twice the disk of either alone. Pick the narrowest set that covers your
 change rather than running several to be thorough. `--all-targets` links all
 twenty-odd test binaries separately; keep it for a pre-push check, not routine
@@ -99,6 +99,8 @@ causal precondition and retain the relevant observation window.
 Use paused Tokio time only when every clock affecting the assertion is Tokio,
 and still await completion after advancing it.
 
+When a test flakes, follow [debugging CI flakes](docs/development/debugging-ci-flakes.md).
+
 Choose the cheapest test that can catch the regression. Rust unit tests and
 Vitest are preferred; browser and full-binary tests are for behavior that needs
 those environments. Test code is a major part of Rust compile time, so avoid
@@ -119,10 +121,12 @@ for the harness API.
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) for branches, titles and the PR
 template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
 
-- Before review, run `cargo fmt`, `cargo clippy`, and `cargo test`, adding
-  `--features web` when relevant.
+- Before review, run the checks in [CONTRIBUTING.md](CONTRIBUTING.md), adding
+  `--features web` to Clippy and tests when relevant.
 - For `web/` changes also run its format, lint, type, and applicable test checks
   from `web/AGENTS.md`, including the coverage matrix requirement.
+- Push once per round of fixes, not after each small change: every push to a
+  PR restarts its CI run.
 - Update the documentation a change makes materially wrong or incomplete in the
   same PR: `docs/`, `CONTEXT.md`, ADRs, and generated references such as
   `docs/cli/reference.md`. Do not add docs for unchanged behavior; correcting
@@ -135,10 +139,19 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   areas.
 - When reviewing, follow the [rubric](CONTRIBUTING.md#review-rubric), and treat
   documentation a PR leaves materially stale as a finding worth raising.
+- When reviewing, check open issues and epics (and ADRs/`CONTEXT.md`) for the
+  architectural or design direction a change touches. Agent support is migrating
+  out of core into plugins (#5308, #5289): agent-specific behavior belongs in a
+  plugin rather than in core, except the fallbacks the plan keeps there (for
+  example pane detection while a plugin is missing or disabled). A PR that
+  contradicts an agreed migration plan is a blocking finding even when it is
+  locally correct; name the issue or ADR it conflicts with.
 
 Codecov gates web changes at 75% patch coverage and prevents a project drop
 beyond its threshold. Do not add tautological tests merely to move coverage.
-Rust-only changes carry the web flag forward.
+Codecov reports only after the number of uploads set by `notify.after_n_builds`
+in [codecov.yml](codecov.yml) lands. The change gate decides which jobs upload;
+see [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests). Nothing is carried forward.
 
 Do not change git configuration without explicit approval. Adding a contributor
 fork remote for review is the only exception.

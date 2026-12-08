@@ -1,7 +1,9 @@
 //! Pickers, settings entry, group management, layout, and sort.
 
 use super::*;
-pub(super) fn receipt_cursor(headers: &axum::http::HeaderMap) -> crate::daemon::RuntimeCursor {
+pub(in crate::tui::home) fn receipt_cursor(
+    headers: &axum::http::HeaderMap,
+) -> crate::daemon::RuntimeCursor {
     crate::daemon::RuntimeCursor {
         epoch: headers[crate::daemon::RUNTIME_EPOCH_HEADER]
             .to_str()
@@ -32,6 +34,9 @@ pub(super) async fn settle_namespace(
     }
     fn wire(request: &NamespaceMutation) -> (&'static str, &'static str, serde_json::Value) {
         match request {
+            NamespaceMutation::CreateGroup(body) => {
+                ("POST", "/api/groups", serde_json::to_value(body).unwrap())
+            }
             NamespaceMutation::CollapseGroup(body) => (
                 "PATCH",
                 "/api/groups/collapse",
@@ -53,13 +58,6 @@ pub(super) async fn settle_namespace(
     let before_groups = group_snapshot(view);
     let mut respond = view.session_feed.namespace_driver_for_test();
     action(view)?;
-    let boundary_destination = match &view.pending_namespace_intent {
-        Some(super::super::NamespaceIntent::ReorderSession {
-            continuation_destination,
-            ..
-        }) => continuation_destination.clone(),
-        _ => None,
-    };
     assert_eq!(
         serde_json::to_value(view.cloned_instances()).unwrap(),
         before_rows
@@ -101,42 +99,54 @@ pub(super) async fn settle_namespace(
     );
     assert_eq!(group_snapshot(view), before_groups);
     apply_published(view, state).await;
-    // AtEdge is a completed sibling reorder; Home may now submit a canonical
-    // cross-group continuation. Keep its original driver alive through that command.
-    if view.pending_namespace_intent.is_some() {
-        if let NamespaceMutation::Reorder(crate::daemon::ReorderBody::Session {
-            id,
-            profile,
-            source_group,
-            direction,
-            ..
-        }) = &expected
-        {
-            let destination = boundary_destination.expect("captured continuation target");
-            let next = NamespaceMutation::Reorder(crate::daemon::ReorderBody::Session {
-                id: id.clone(),
-                profile: profile.clone(),
-                source_group: source_group.clone(),
-                direction: *direction,
-                destination: Some(destination),
-            });
-            let (method, path, body) = wire(&next);
-            let (status, headers, value) =
-                request_with_headers(state, method, path, body.clone()).await;
-            assert!(status.is_success(), "{status}: {value}");
-            let receipt = MutationReceipt {
-                cursor: receipt_cursor(&headers),
-                outcome: NamespaceOutcome::Reordered(serde_json::from_value(value).unwrap()),
-            };
-            let captured = respond(Ok(receipt)).expect("boundary continuation admitted");
-            assert_eq!(wire(&captured), (method, path, body));
-            view.apply_session_feed();
-            apply_published(view, state).await;
-        } else {
-            panic!("unexpected namespace continuation");
+    Ok(())
+}
+
+/// Run `action`, carry each shared-order or sidebar-view write it submits to the Daemon, then
+/// apply the snapshot they publish, until no write follows. Returns the writes in the order
+/// they were sent.
+pub(super) async fn settle_view_writes(
+    state: &std::sync::Arc<crate::server::AppState>,
+    view: &mut HomeView,
+    action: impl FnOnce(&mut HomeView),
+) -> Vec<crate::tui::session_feed::ViewWrite> {
+    let mut capture = view.session_feed.view_write_driver_for_test();
+    action(view);
+    let mut writes = Vec::new();
+    loop {
+        let sent = writes.len();
+        carry_view_writes(state, &mut capture, &mut writes).await;
+        view.apply_session_feed();
+        apply_published(view, state).await;
+        if writes.len() == sent {
+            return writes;
         }
     }
-    Ok(())
+}
+
+async fn carry_view_writes(
+    state: &std::sync::Arc<crate::server::AppState>,
+    capture: &mut impl FnMut() -> Option<crate::tui::session_feed::CapturedViewWrite>,
+    writes: &mut Vec<crate::tui::session_feed::ViewWrite>,
+) {
+    use crate::tui::session_feed::ViewWrite;
+    while let Some(captured) = capture() {
+        let (method, path, body) = match &captured.write {
+            ViewWrite::Ordering(patch) => (
+                "PUT",
+                "/api/workspace-ordering",
+                serde_json::to_value(patch).unwrap(),
+            ),
+            ViewWrite::SidebarView(patch) => (
+                "PATCH",
+                "/api/sidebar-view",
+                serde_json::to_value(patch).unwrap(),
+            ),
+        };
+        let (status, headers, value) = request_with_headers(state, method, path, body).await;
+        assert!(status.is_success(), "{status}: {value}");
+        writes.push(captured.finish(Ok(receipt_cursor(&headers))));
+    }
 }
 
 pub(super) async fn settle_row_command(
@@ -360,14 +370,13 @@ pub(super) async fn cross_then_peer_collapse(
     let row = view.get_instance(id).unwrap();
     let profile = row.source_profile.clone();
     let body = serde_json::json!({ "target": "session", "id": id, "profile": profile,
-        "source_group": row.group_path, "direction": "down", "destination": destination });
+        "source_group": row.group_path, "destination": destination, "direction": "down" });
     view.selected_session = Some(id.into());
     view.selected_group = None;
     let mut respond = view.session_feed.namespace_driver_for_test();
-    view.submit_session_reorder(id, 1, Some(destination.to_owned()))
-        .unwrap();
+    view.move_row_at_cursor(1).unwrap();
     let (status, headers, outcome) =
-        request_with_headers(state, "POST", "/api/reorder", body).await;
+        request_with_headers(state, "POST", "/api/reorder", body.clone()).await;
     assert!(status.is_success());
     let receipt = crate::daemon::MutationReceipt {
         cursor: receipt_cursor(&headers),
@@ -385,19 +394,26 @@ pub(super) async fn cross_then_peer_collapse(
     )
     .await;
     assert!(status.is_success());
-    assert!(matches!(
-        respond(Ok(receipt)),
-        Some(crate::daemon::NamespaceMutation::Reorder(_))
-    ));
+    match respond(Ok(receipt)) {
+        Some(crate::daemon::NamespaceMutation::Reorder(sent)) => {
+            assert_eq!(
+                serde_json::to_value(sent).unwrap(),
+                body,
+                "the TUI sent this carry"
+            );
+        }
+        _ => panic!("expected the carry"),
+    }
     view.apply_session_feed();
     apply_published(view, state).await;
 }
 
+/// Press Ctrl+Up or Ctrl+Down on the cursor's row and settle the namespace reorder it sends: a
+/// group header among its siblings, or a session carried across its group's edge.
 pub(in crate::tui::home) async fn settle_reorder(
     state: &std::sync::Arc<crate::server::AppState>,
     view: &mut HomeView,
     delta: isize,
-    crossing: bool,
 ) -> anyhow::Result<()> {
     use crate::daemon::{GroupLocation, MoveDirection, NamespaceMutation, ReorderBody};
     let direction = if delta < 0 {
@@ -407,81 +423,97 @@ pub(in crate::tui::home) async fn settle_reorder(
     };
     let request = if let Some(path) = view.selected_group.clone() {
         let profile = view.canonical_group_location(&path)?.profile;
+        // Under Name the move starts from the headers on screen.
+        let parent = |p: &str| p.rsplit_once('/').map(|(head, _)| head.to_owned());
+        let siblings = (view.sort_order != crate::session::config::SortOrder::Custom).then(|| {
+            view.flat_items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Group {
+                        path: p,
+                        profile: row_profile,
+                        ..
+                    } if parent(p) == parent(&path)
+                        && row_profile.as_deref().is_none_or(|r| r == profile) =>
+                    {
+                        Some(p.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
         ReorderBody::Group {
             group: GroupLocation { profile, path },
             direction,
+            siblings,
+            freeze: None,
+            base: None,
+            base_sort: None,
         }
     } else {
         let id = view.selected_session.clone().expect("selected session");
         let row = view.get_instance(&id).unwrap();
-        let destination = if crossing {
-            let mut paths = Vec::<String>::new();
-            for item in &view.flat_items {
-                let path = match item {
-                    Item::Group { path, profile, .. }
-                        if profile.as_deref().is_none_or(|p| p == row.source_profile) =>
-                    {
-                        Some(path.clone())
-                    }
-                    Item::Session { id, .. } => view
-                        .get_instance(id)
-                        .filter(|peer| {
-                            peer.source_profile == row.source_profile
-                                && !peer.is_archived()
-                                && !peer.is_trashed()
-                        })
-                        .map(|peer| peer.group_path.clone()),
-                    _ => None,
-                };
-                if let Some(path) = path {
-                    if !crate::session::is_within_archived_section(&path)
-                        && !crate::session::is_within_trash_section(&path)
-                        && !paths.contains(&path)
-                    {
-                        paths.push(path);
-                    }
+        let mut paths = Vec::<String>::new();
+        for item in &view.flat_items {
+            let path = match item {
+                Item::Group { path, profile, .. }
+                    if profile.as_deref().is_none_or(|p| p == row.source_profile) =>
+                {
+                    Some(path.clone())
+                }
+                Item::Session { id, .. } => view
+                    .get_instance(id)
+                    .filter(|peer| {
+                        peer.source_profile == row.source_profile
+                            && !peer.is_archived()
+                            && !peer.is_trashed()
+                    })
+                    .map(|peer| peer.group_path.clone()),
+                _ => None,
+            };
+            if let Some(path) = path {
+                if !crate::session::is_within_archived_section(&path)
+                    && !crate::session::is_within_trash_section(&path)
+                    && !paths.contains(&path)
+                {
+                    paths.push(path);
                 }
             }
-            let at = paths
-                .iter()
-                .position(|path| path == &row.group_path)
-                .unwrap();
-            at.checked_add_signed(delta)
-                .and_then(|at| paths.get(at))
-                .cloned()
-        } else {
-            None
-        };
+        }
+        let at = paths
+            .iter()
+            .position(|path| path == &row.group_path)
+            .unwrap();
+        let destination = at
+            .checked_add_signed(delta)
+            .and_then(|at| paths.get(at))
+            .cloned()
+            .expect("a neighbouring group to carry the session into");
+        let headers = (view.sort_order != crate::session::config::SortOrder::Custom)
+            .then(|| paths.iter().filter(|p| !p.is_empty()).cloned().collect());
         ReorderBody::Session {
             id,
             profile: row.source_profile.clone(),
             source_group: row.group_path.clone(),
+            destination: Some(destination),
             direction,
-            destination,
+            headers,
+            freeze: None,
         }
-    };
-    let destination = match &request {
-        ReorderBody::Session { destination, .. } => destination.clone(),
-        ReorderBody::Group { .. } => None,
     };
     settle_namespace(state, view, NamespaceMutation::Reorder(request), |view| {
-        if crossing {
-            let id = view.selected_session.clone().unwrap();
-            view.submit_session_reorder(&id, delta, destination)
-        } else {
-            view.handle_key(
-                KeyEvent::new(
-                    if delta < 0 {
-                        KeyCode::Up
-                    } else {
-                        KeyCode::Down
-                    },
-                    KeyModifiers::CONTROL,
-                ),
-                None,
-            );
-            Ok(())
-        }
+        view.handle_key(
+            KeyEvent::new(
+                if delta < 0 {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                },
+                KeyModifiers::CONTROL,
+            ),
+            None,
+        );
+        Ok(())
     })
     .await
 }
@@ -574,7 +606,7 @@ fn test_uppercase_p_picker_switch_profile() {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
 
@@ -628,6 +660,7 @@ fn test_terminal_view_keys() {
     }
 
     let env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
     let mut view = env.view;
     assert_eq!(view.view_mode, ViewMode::Structured);
     let action = view.handle_key(key(KeyCode::Enter), None);
@@ -782,6 +815,7 @@ fn test_group_has_managed_worktrees_and_containers() {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
 
     let temp = TempDir::new().unwrap();
@@ -803,7 +837,7 @@ fn test_group_has_managed_worktrees_and_containers() {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
 
@@ -974,7 +1008,7 @@ async fn deleting_subgroups_moves_members_to_the_selected_destination() {
         let state = native_state(&["alpha", "beta"]).await;
         let mut view = test_view(None);
         refresh_native_fixture(&state, &mut view).await;
-        view.group_by = crate::session::config::GroupByMode::Manual;
+        view.group_by = crate::session::config::GroupByMode::Group;
         view.flat_items = view.build_flat_items();
         view.cursor = view
             .flat_items
@@ -1156,6 +1190,36 @@ fn test_archive_selected_group_project_mode() {
     assert_eq!(submitted, expected);
 }
 
+/// Under Repository, rename and delete refuse every header, naming a nested Group as the
+/// user's own rather than as automatic.
+#[test]
+#[serial]
+fn repository_mode_header_refusals_name_what_was_selected() {
+    let (_temp, _guard) = test_home();
+    let mut view = test_view(Some("test"));
+    view.group_by = crate::session::config::GroupByMode::Project;
+    let archived = crate::session::archived_project_sub_path("alpha");
+    for (path, title) in [
+        ("alpha", "Cannot Modify Repository Headers"),
+        (archived.as_str(), "Cannot Modify Repository Headers"),
+        ("alpha/work", "Switch to Groups to Manage"),
+    ] {
+        for open in [
+            HomeView::open_rename_for_selected,
+            HomeView::open_delete_for_selected,
+        ] {
+            view.info_dialog = None;
+            view.selected_group = Some(path.to_string());
+            open(&mut view);
+            assert_eq!(
+                view.info_dialog.as_ref().map(|d| d.title()),
+                Some(title),
+                "{path}"
+            );
+        }
+    }
+}
+
 /// The group-level prompt opens a confirmation carrying the `archive_group` action and
 /// counts only active members, and no-ops silently when nothing is left to archive.
 #[test]
@@ -1189,94 +1253,6 @@ fn test_prompt_archive_selected_group() {
     assert!(env.view.active_sessions_in_selected_group().is_empty());
     env.view.prompt_archive_selected_group();
     assert!(env.view.confirm_dialog.is_none());
-}
-
-#[test]
-#[serial]
-fn status_group_archive_preserves_prompt_membership_and_eligibility() {
-    use crate::session::config::GroupByMode;
-    use crate::session::Status;
-
-    for scenario in ["joins", "trashed", "removed"] {
-        let temp = TempDir::new().unwrap();
-        let _guard = setup_test_home(&temp);
-        let storage = Storage::new_unwatched("test").unwrap();
-
-        let mut kept = Instance::new("kept", "/tmp/kept");
-        kept.status = Status::Running;
-        let mut changed = Instance::new("changed", "/tmp/changed");
-        changed.status = if scenario == "joins" {
-            Status::Idle
-        } else {
-            Status::Running
-        };
-        let instances = vec![kept, changed];
-        storage
-            .update(|i, g| {
-                *i = instances.to_vec();
-                *g = GroupTree::new_with_groups(&instances, &[]).get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-
-        let mut view = HomeView::new_for_test(
-            Some("test".to_string()),
-            AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        view.group_by = GroupByMode::Status;
-        view.flat_items = view.build_flat_items();
-        view.cursor = view
-            .flat_items
-            .iter()
-            .position(|item| matches!(item, Item::Group { path, .. } if path == "Running"))
-            .expect("Running header");
-        view.update_selected();
-        assert_eq!(view.selected_group.as_deref(), Some("Running"));
-        view.handle_key(key(crossterm::event::KeyCode::Char('z')), None);
-        assert_eq!(
-            view.confirm_dialog.as_ref().map(|d| d.action()),
-            Some("archive_group")
-        );
-
-        let id_of = |view: &HomeView, title: &str| {
-            view.instances()
-                .find(|i| i.title == title)
-                .map(|i| i.id.clone())
-                .expect("seeded instance")
-        };
-        let kept_id = id_of(&view, "kept");
-        let changed_id = id_of(&view, "changed");
-        match scenario {
-            "joins" => view.instances.get_mut(&changed_id).unwrap().status = Status::Running,
-            "trashed" => view.instances.get_mut(&changed_id).unwrap().trash(),
-            "removed" => {
-                view.instances.shift_remove(&changed_id);
-            }
-            _ => unreachable!(),
-        }
-        view.rebuild_flat_items();
-
-        let mut respond = view.session_feed.command_driver_for_test();
-        view.handle_key(key(crossterm::event::KeyCode::Char('y')), None);
-        assert!(view.confirm_dialog.is_none());
-        let cursor = || crate::daemon::RuntimeCursor {
-            epoch: "test".into(),
-            revision: 2,
-        };
-        let (id, mutation) = respond(Ok(cursor())).unwrap();
-        assert!(
-            matches!(mutation, crate::daemon::SessionMutation::Archive(body) if body.archived && body.kill_pane),
-            "{scenario}"
-        );
-        assert_eq!(id, kept_id, "{scenario}");
-        assert!(respond(Ok(cursor())).is_none(), "{scenario}");
-        if scenario == "trashed" {
-            let trashed = view.instances.get(&changed_id).expect("trashed instance");
-            assert!(trashed.is_trashed() && !trashed.is_archived());
-        }
-    }
 }
 
 #[tokio::test]
@@ -1330,7 +1306,7 @@ async fn test_delete_group_with_sessions_updates_groups_field() {
     .unwrap();
     let state = native_state(&["test", "other"]).await;
     apply_published(&mut view, &state).await;
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
 
@@ -1535,96 +1511,77 @@ async fn test_group_collapsed_state_persists_across_reload() {
     );
 }
 
-/// Project and org folder collapse must survive a restart. Both kinds of header are
-/// auto-derived and have no group record, so their state is written to `app_state` rather
-/// than the per-profile GroupTree, and a fresh `HomeView` restores it. A collapse entry for
-/// a folder that no longer exists is pruned on save, so the persisted set cannot grow
-/// without bound.
+/// Repository header collapse must survive a restart. The headers are derived and have no
+/// group record, so their state is written to `app_state` rather than the per-profile
+/// GroupTree, and a fresh `HomeView` restores it. A collapse entry for a header that no
+/// longer exists is pruned on save, so the persisted set cannot grow without bound.
 #[test]
 #[serial]
 fn test_derived_group_collapsed_state_persists_to_config() {
     use crate::session::config::GroupByMode;
 
-    for mode in [GroupByMode::Project, GroupByMode::Org] {
-        let mut env = create_test_env_two_projects_mixed_attention();
-        env.view.group_by = mode;
-        env.view.flat_items = env.view.build_flat_items();
+    let mut env = create_test_env_two_projects_mixed_attention();
+    env.view.group_by = GroupByMode::Project;
+    env.view.flat_items = env.view.build_flat_items();
 
-        let (group_idx, group_path) = env
-            .view
-            .flat_items
-            .iter()
-            .enumerate()
-            .find_map(|(idx, item)| match item {
-                Item::Group {
-                    path, collapsed, ..
-                } => {
-                    assert!(!collapsed, "{mode:?} folder should start expanded");
-                    Some((idx, path.clone()))
-                }
-                _ => None,
-            })
-            .expect("a derived folder header");
-
-        let saved_paths = || {
-            let config = crate::session::config::load_config()
-                .unwrap()
-                .expect("config should exist after collapse");
-            match mode {
-                GroupByMode::Project => config.app_state.project_group_collapsed,
-                _ => config.app_state.org_group_collapsed,
+    let (group_idx, group_path) = env
+        .view
+        .flat_items
+        .iter()
+        .enumerate()
+        .find_map(|(idx, item)| match item {
+            Item::Group {
+                path, collapsed, ..
+            } => {
+                assert!(!collapsed, "folder should start expanded");
+                Some((idx, path.clone()))
             }
-        };
+            _ => None,
+        })
+        .expect("a derived folder header");
 
-        // Enter routes through toggle_group_collapsed, which persists.
-        env.view.cursor = group_idx;
-        env.view.update_selected();
-        env.view.handle_key(key(KeyCode::Enter), None);
-        assert!(
-            saved_paths().contains(&group_path),
-            "{mode:?}: the collapsed folder path should be persisted to app_state"
-        );
+    let saved_paths = || {
+        crate::session::config::load_config()
+            .unwrap()
+            .expect("config should exist after collapse")
+            .app_state
+            .project_group_collapsed
+    };
 
-        let fresh = HomeView::new_for_test(
-            Some("test".to_string()),
-            AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        let restored = match mode {
-            GroupByMode::Project => fresh.project_group_collapsed.get(&group_path),
-            _ => fresh.org_group_collapsed.get(&group_path),
-        };
-        assert_eq!(
-            restored.copied(),
-            Some(true),
-            "{mode:?}: a relaunched HomeView should restore the collapsed folder"
-        );
+    // Enter routes through toggle_group_collapsed, which persists.
+    env.view.cursor = group_idx;
+    env.view.update_selected();
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(
+        saved_paths().contains(&group_path),
+        "the collapsed folder path should be persisted to app_state"
+    );
 
-        match mode {
-            GroupByMode::Project => {
-                env.view
-                    .project_group_collapsed
-                    .insert("/repos/deleted-ghost".to_string(), true);
-                env.view.save_project_group_collapsed();
-            }
-            _ => {
-                env.view
-                    .org_group_collapsed
-                    .insert("/repos/deleted-ghost".to_string(), true);
-                env.view.save_org_group_collapsed();
-            }
-        }
-        let saved = saved_paths();
-        assert!(
-            saved.contains(&group_path),
-            "{mode:?}: a live collapsed folder must stay persisted"
-        );
-        assert!(
-            !saved.iter().any(|p| p == "/repos/deleted-ghost"),
-            "{mode:?}: a collapse entry for a nonexistent folder must be pruned"
-        );
-    }
+    let fresh = HomeView::new_for_test(
+        Some("test".to_string()),
+        AvailableTools::with_tools(&["claude"]),
+        crate::file_watch::FileWatchService::noop(),
+    )
+    .unwrap();
+    assert_eq!(
+        fresh.project_group_collapsed.get(&group_path).copied(),
+        Some(true),
+        "a relaunched HomeView should restore the collapsed folder"
+    );
+
+    env.view
+        .project_group_collapsed
+        .insert("/repos/deleted-ghost".to_string(), true);
+    env.view.save_project_group_collapsed();
+    let saved = saved_paths();
+    assert!(
+        saved.contains(&group_path),
+        "a live collapsed folder must stay persisted"
+    );
+    assert!(
+        !saved.iter().any(|p| p == "/repos/deleted-ghost"),
+        "a collapse entry for a nonexistent folder must be pruned"
+    );
 }
 
 /// `<` / `>` move the divider left / right by 5 from its default, so with the sidebar on
@@ -1934,7 +1891,7 @@ fn test_shift_o_opens_sort_picker_in_strict_mode() {
 
     let mut env = create_test_env_with_mixed_sessions();
     env.view.strict_hotkeys = true;
-    assert_eq!(env.view.sort_order, SortOrder::Newest);
+    assert_eq!(env.view.sort_order, SortOrder::Custom);
 
     // Shift+O: opens the sort picker.
     env.view
@@ -1965,7 +1922,7 @@ fn test_shift_o_opens_sort_picker_in_strict_mode() {
     assert!(env.view.sort_picker_dialog.is_none());
 
     // Sort order is unchanged because no selection was confirmed.
-    assert_eq!(env.view.sort_order, SortOrder::Newest);
+    assert_eq!(env.view.sort_order, SortOrder::Custom);
     // Sanity: message dialog must NOT have been opened as a side effect.
     assert!(env.view.send_message_dialog.is_none());
 }
@@ -2028,51 +1985,38 @@ async fn test_strict_mode_h_collapses_group() {
 
 #[tokio::test]
 #[serial]
-async fn test_non_strict_h_snoozes_only_in_attention_sort() {
-    // Snooze is Attention-only: there `h` toggles snooze on the cursor's session and the
-    // group below stays expanded, while every other sort falls through to the unconditional
-    // `Left | Char('h')` collapse. Before the gate, snooze caught first in non-strict mode
-    // regardless of sort and silently mutated persisted state.
-    use crate::session::config::SortOrder;
-
+async fn test_non_strict_h_snoozes_a_session_and_collapses_a_group() {
+    // On a session `h` opens the snooze duration dialog; on a group header it falls through
+    // to the `Left | Char('h')` collapse.
     let mut env = create_test_env_with_groups();
     let profiles = crate::session::list_profiles().unwrap();
     let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
     apply_published(&mut env.view, &state).await;
     env.view.strict_hotkeys = false;
 
-    // Attention sort flattens groups, so seed a cursor-on-session scenario and assert that
-    // `h` opens the snooze duration dialog; the snooze itself fires on the pick.
-    env.view.sort_order = SortOrder::Attention;
-    env.view.flat_items = env.view.build_flat_items();
     let session_idx = env
         .view
         .flat_items
         .iter()
         .position(|item| matches!(item, Item::Session { .. }))
-        .expect("setup should produce a session in Attention sort");
+        .expect("setup should produce a session");
     env.view.cursor = session_idx;
     env.view.update_selected();
     env.view.handle_key(key(KeyCode::Char('h')), None);
     assert!(
         env.view.snooze_duration_dialog.is_some(),
-        "`h` in Attention sort must open the snooze duration dialog"
+        "`h` on a session must open the snooze duration dialog"
     );
-    // Tear the dialog back down before exercising the Newest case so the
-    // next handle_key doesn't get swallowed by dialog input.
+    // Tear the dialog back down so the next handle_key doesn't get swallowed by dialog input.
     env.view.snooze_duration_dialog = None;
     env.view.pending_snooze_session = None;
 
-    // Now flip back to a non-Attention sort and confirm `h` falls
-    // through to the collapse handler instead of snoozing.
-    env.view.sort_order = SortOrder::Newest;
-    env.view.flat_items = env.view.build_flat_items();
     let group_idx = env
         .view
         .flat_items
         .iter()
         .position(|item| matches!(item, Item::Group { .. }))
-        .expect("setup should produce a group in Newest sort");
+        .expect("setup should produce a group");
     env.view.cursor = group_idx;
     env.view.update_selected();
     let group = env
@@ -2096,20 +2040,19 @@ async fn test_non_strict_h_snoozes_only_in_attention_sort() {
     if let Item::Group { collapsed, .. } = &env.view.flat_items[group_idx] {
         assert!(
             *collapsed,
-            "non-strict 'h' outside Attention sort must collapse the group, not snooze"
+            "non-strict 'h' on a group must collapse it, not snooze"
         );
     }
 }
 
 #[test]
 #[serial]
-fn test_non_strict_w_jumps_to_next_waiting_in_attention_sort() {
-    // #1524: in non-strict Attention sort, `w` must jump to the next waiting/idle session
-    // (#796) rather than snoozing the cursor's session. Snooze lives on `h`/`H`; the snooze
-    // arm used to shadow the jump arm in exactly the sort users triage in.
+fn test_non_strict_w_jumps_to_next_waiting() {
+    // #1524: in non-strict mode `w` must jump to the next waiting/idle session (#796) rather
+    // than snoozing the cursor's session. Snooze lives on `h`/`H`.
     use crate::session::Status;
 
-    let (mut env, running, _waiting) = attention_env_running_then_waiting();
+    let (mut env, running, _waiting) = env_running_then_waiting();
     env.view.cursor = running;
     env.view.update_selected();
 
@@ -2117,7 +2060,7 @@ fn test_non_strict_w_jumps_to_next_waiting_in_attention_sort() {
 
     assert!(
         env.view.snooze_duration_dialog.is_none(),
-        "`w` in Attention sort must jump, not open the snooze dialog"
+        "`w` must jump, not open the snooze dialog"
     );
     let landed = match env.view.flat_items.get(env.view.cursor) {
         Some(Item::Session { id, .. }) => env.view.get_instance(id).map(|i| i.status),
@@ -2132,10 +2075,10 @@ fn test_non_strict_w_jumps_to_next_waiting_in_attention_sort() {
 
 #[test]
 #[serial]
-fn test_non_strict_w_on_running_jumps_to_idle_in_attention_sort() {
+fn test_non_strict_w_on_running_jumps_to_idle() {
     use crate::session::Status;
 
-    let (mut env, running, _idle) = attention_env_running_then_idle();
+    let (mut env, running, _idle) = env_running_then_idle();
     env.view.cursor = running;
     env.view.update_selected();
 
@@ -2158,14 +2101,13 @@ fn test_non_strict_w_on_running_jumps_to_idle_in_attention_sort() {
 
 #[test]
 #[serial]
-fn test_non_strict_w_cycles_through_all_idle_sessions_in_attention_sort() {
-    use crate::session::config::{GroupByMode, SortOrder};
+fn test_non_strict_w_cycles_through_all_idle_sessions() {
+    use crate::session::config::GroupByMode;
     use crate::session::Status;
 
     let mut env = create_test_env_empty();
     env.view.strict_hotkeys = false;
-    env.view.group_by = GroupByMode::Manual;
-    env.view.sort_order = SortOrder::Attention;
+    env.view.group_by = GroupByMode::Group;
     env.view.idle_decay_window = std::time::Duration::ZERO;
 
     for (index, minutes_ago) in [5, 10, 15, 20].into_iter().enumerate() {
@@ -2216,8 +2158,8 @@ fn test_non_strict_w_cycles_through_all_idle_sessions_in_attention_sort() {
 
 #[test]
 #[serial]
-fn test_non_strict_w_on_collapsed_project_group_reveals_idle_in_attention_sort() {
-    use crate::session::config::{GroupByMode, SortOrder};
+fn test_non_strict_w_on_collapsed_project_group_reveals_idle() {
+    use crate::session::config::GroupByMode;
     use crate::session::Status;
 
     let temp = TempDir::new().unwrap();
@@ -2246,7 +2188,6 @@ fn test_non_strict_w_on_collapsed_project_group_reveals_idle_in_attention_sort()
     .unwrap();
     view.strict_hotkeys = false;
     view.group_by = GroupByMode::Project;
-    view.sort_order = SortOrder::Attention;
     view.project_group_collapsed
         .insert("alpha".to_string(), true);
     view.flat_items = view.build_flat_items();
@@ -2290,7 +2231,7 @@ fn test_strict_mode_ctrl_g_opens_group_picker() {
 
     let mut env = create_test_env_with_sessions(3);
     env.view.strict_hotkeys = true;
-    env.view.group_by = GroupByMode::Manual;
+    env.view.group_by = GroupByMode::Group;
 
     env.view.handle_key(
         KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
@@ -2304,8 +2245,8 @@ fn test_strict_mode_ctrl_g_opens_group_picker() {
         env.view.pending_paste.is_none(),
         "Ctrl+G must not leak into the typing-guard catch-all"
     );
-    // Down + Enter switches to Project.
-    env.view.handle_key(key(KeyCode::Down), None);
+    // Up + Enter switches to Repository.
+    env.view.handle_key(key(KeyCode::Up), None);
     env.view.handle_key(key(KeyCode::Enter), None);
     assert_eq!(env.view.group_by, GroupByMode::Project);
 
@@ -2583,36 +2524,28 @@ fn work_group_titles(view: &HomeView) -> Vec<&str> {
     titles
 }
 
-/// Sort order reaches the sessions inside a group: the picker's AZ and ZA entries reorder
-/// the work group, and six `o` presses wrap back to Newest and its original order.
+/// Sort order reaches the sessions inside a group: the picker's Name entry reorders the work
+/// group, and with the picker open a mnemonic applies its order outright.
 #[test]
 #[serial]
 fn test_o_key_flat_items_follow_sort_order() {
     use crate::session::config::SortOrder;
 
-    for (downs, order, expected) in [
-        (4, SortOrder::AZ, ["Apple", "Mango", "Zebra"]),
-        (5, SortOrder::ZA, ["Zebra", "Mango", "Apple"]),
-    ] {
-        let mut env = create_test_env_with_mixed_sessions();
-        assert_eq!(env.view.sort_order, SortOrder::Newest);
+    let mut env = create_test_env_with_mixed_sessions();
+    assert_eq!(env.view.sort_order, SortOrder::Custom);
+    env.view.handle_key(key(KeyCode::Char('o')), None);
+    env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(env.view.sort_order, SortOrder::Name);
+    assert_eq!(work_group_titles(&env.view), ["Apple", "Mango", "Zebra"]);
 
-        env.view.handle_key(key(KeyCode::Char('o')), None);
-        for _ in 0..downs {
-            env.view.handle_key(key(KeyCode::Down), None);
-        }
-        env.view.handle_key(key(KeyCode::Enter), None);
-
-        assert_eq!(env.view.sort_order, order);
-        assert_eq!(work_group_titles(&env.view), expected);
-    }
-
-    // With the picker open a mnemonic applies its order outright, no arrow keys.
     let mut env = create_test_env_with_mixed_sessions();
     for (letter, expected) in [
-        ('c', SortOrder::Custom),
-        ('t', SortOrder::Attention),
+        ('a', SortOrder::Name),
         ('n', SortOrder::Newest),
+        ('c', SortOrder::Custom),
+        ('a', SortOrder::Name),
     ] {
         env.view.handle_key(key(KeyCode::Char('o')), None);
         env.view.handle_key(key(KeyCode::Char(letter)), None);
@@ -2640,11 +2573,10 @@ fn test_o_key_clamps_cursor_when_list_shrinks() {
     let filtered_count = env.view.search_matches.len();
     assert!(filtered_count < initial_items);
 
-    // Open the sort picker and pick Attention (one entry down from Newest).
+    // Open the sort picker and pick Name.
     env.view.handle_key(key(KeyCode::Char('o')), None);
-    env.view.handle_key(key(KeyCode::Down), None);
-    env.view.handle_key(key(KeyCode::Enter), None);
-    assert_eq!(env.view.sort_order, SortOrder::Attention);
+    env.view.handle_key(key(KeyCode::Char('a')), None);
+    assert_eq!(env.view.sort_order, SortOrder::Name);
 
     let valid_max = env.view.flat_items.len().saturating_sub(1);
     assert!(env.view.cursor <= valid_max);
@@ -2674,7 +2606,7 @@ fn test_all_profiles_view_loads_from_multiple_profiles() {
     let tools = AvailableTools::with_tools(&["claude"]);
     let mut view =
         HomeView::new_for_test(None, tools, crate::file_watch::FileWatchService::noop()).unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     let mut profiles: Vec<&str> = view
         .instances()
@@ -2700,125 +2632,339 @@ fn test_all_profiles_view_loads_from_multiple_profiles() {
     assert_eq!(view.instance_at(0).source_profile, "alpha");
 }
 
-/// Ctrl+Down and Ctrl+Up move a session within its group under the Custom sort, and the move
-/// survives a rebuild because it is stored on the session rather than recomputed.
+/// Under Custom, Ctrl+Down swaps the session's workspace with the next row's in the shared
+/// order, placing only its header's rows, and the list follows the snapshot that write
+/// publishes.
 #[tokio::test]
 #[serial]
 async fn test_ctrl_arrows_move_a_session_under_custom_sort() {
     use crate::session::config::SortOrder;
+    use crate::tui::session_feed::ViewWrite;
 
     let mut env = create_test_env_with_mixed_sessions();
     let profiles = crate::session::list_profiles().unwrap();
     let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    // The Daemon's view, which the snapshot carries, so the list stays grouped by Groups.
+    let (status, _, _) = request_with_headers(
+        &state,
+        "PATCH",
+        "/api/sidebar-view",
+        serde_json::to_value(crate::daemon::SidebarViewPatch {
+            group_by: Some(crate::session::config::GroupByMode::Group),
+            sort: Some(SortOrder::Custom),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(status.is_success());
     apply_published(&mut env.view, &state).await;
-    // Set the order directly: `o` cycles from whatever the previous serial test persisted.
-    env.view.apply_sort_order(SortOrder::Custom);
+    assert_eq!(
+        (env.view.group_by, env.view.sort_order),
+        (
+            crate::session::config::GroupByMode::Group,
+            SortOrder::Custom
+        )
+    );
     let original: Vec<String> = work_group_titles(&env.view)
         .into_iter()
         .map(str::to_string)
         .collect();
     assert_eq!(original.len(), 3);
-
-    // Land the cursor on the first session of the work group.
-    let work_ids: Vec<String> = env
+    let workspace = |view: &HomeView, title: &str| {
+        view.get_instance(&custom_order_id_of(view, title))
+            .unwrap()
+            .workspace_id()
+    };
+    let (first, second) = (
+        workspace(&env.view, &original[0]),
+        workspace(&env.view, &original[1]),
+    );
+    let in_work: Vec<String> = original.iter().map(|t| workspace(&env.view, t)).collect();
+    let mut expected: Vec<String> = env
         .view
-        .flat_items
+        .session_feed
+        .applied_snapshot()
+        .unwrap()
+        .contents
+        .workspace_ordering
         .iter()
-        .filter_map(|i| match i {
-            Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .filter(|id| {
-            env.view
-                .get_instance(id)
-                .map(|s| s.group_path == "work")
-                .unwrap_or(false)
-        })
+        .filter(|w| in_work.contains(w))
+        .cloned()
         .collect();
-    let first = env
+    let (i, j) = (
+        expected.iter().position(|w| *w == first).unwrap(),
+        expected.iter().position(|w| *w == second).unwrap(),
+    );
+    expected.swap(i, j);
+    let id = custom_order_id_of(&env.view, &original[0]);
+    env.view.cursor = env
         .view
         .flat_items
         .iter()
-        .position(|i| matches!(i, Item::Session { id, .. } if id == &work_ids[0]))
-        .expect("a session under work");
-    env.view.cursor = first;
+        .position(|i| matches!(i, Item::Session { id: row, .. } if *row == id))
+        .unwrap();
     env.view.update_selected();
 
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
-    let moved: Vec<String> = work_group_titles(&env.view)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    assert_eq!(
-        moved,
-        [
-            original[1].clone(),
-            original[0].clone(),
-            original[2].clone()
-        ]
-    );
-
-    env.view.rebuild_flat_items();
+    let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+    // A second press before the first write shows would be built from the stale order.
+    let writes = settle_view_writes(&state, &mut env.view, |view| {
+        view.handle_key(ctrl(KeyCode::Down), None);
+        view.handle_key(ctrl(KeyCode::Down), None);
+    })
+    .await;
+    match writes.as_slice() {
+        [ViewWrite::Ordering(patch)] => {
+            assert_eq!(
+                patch.order.as_ref(),
+                Some(&expected),
+                "the two rows swapped"
+            );
+            assert!(patch.repositories.is_none());
+        }
+        other => panic!("expected one shared-order write, the repeat deferred, got {other:?}"),
+    }
     assert_eq!(
         work_group_titles(&env.view),
-        moved,
-        "order is persisted, not recomputed"
+        [&original[1], &original[0], &original[2]]
+    );
+    assert_eq!(
+        crate::session::load_workspace_ordering().unwrap().order,
+        expected,
+        "the swap reached the shared store"
     );
 
-    settle_reorder(&state, &mut env.view, -1, false)
-        .await
-        .unwrap();
+    settle_view_writes(&state, &mut env.view, |view| {
+        view.handle_key(ctrl(KeyCode::Up), None);
+    })
+    .await;
     assert_eq!(work_group_titles(&env.view), original);
 }
 
-/// Outside the Custom sort the same keys leave the list alone: a computed order would
-/// discard the move on the next rebuild, so the action explains itself instead.
-#[test]
+/// Under the Name sort, Ctrl+Down starts the Custom order from the rows on screen: it commits
+/// that order with the two rows swapped and the Groups headers on screen, then switches the
+/// shared sort to Custom.
+#[tokio::test]
 #[serial]
-fn test_ctrl_arrows_do_not_reorder_under_a_computed_sort() {
+async fn test_ctrl_arrows_under_name_start_custom_from_the_screen_order() {
     use crate::session::config::SortOrder;
+    use crate::tui::session_feed::ViewWrite;
 
     let mut env = create_test_env_with_mixed_sessions();
-    env.view.apply_sort_order(SortOrder::Newest);
-    let before: Vec<String> = work_group_titles(&env.view)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-
-    let work_ids: Vec<String> = env
+    let profiles = crate::session::list_profiles().unwrap();
+    let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let (status, _, _) = request_with_headers(
+        &state,
+        "PATCH",
+        "/api/sidebar-view",
+        serde_json::to_value(crate::daemon::SidebarViewPatch {
+            group_by: Some(crate::session::config::GroupByMode::Group),
+            sort: Some(SortOrder::Name),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(status.is_success());
+    apply_published(&mut env.view, &state).await;
+    assert_eq!(env.view.sort_order, SortOrder::Name);
+    assert_eq!(work_group_titles(&env.view), ["Apple", "Mango", "Zebra"]);
+    let on_screen: Vec<String> = env
         .view
         .flat_items
         .iter()
         .filter_map(|i| match i {
-            Item::Session { id, .. } => Some(id.clone()),
+            Item::Session { id, .. } => env.view.get_instance(id).map(Instance::workspace_id),
             _ => None,
         })
-        .filter(|id| {
-            env.view
-                .get_instance(id)
-                .map(|s| s.group_path == "work")
-                .unwrap_or(false)
-        })
         .collect();
-    let first = env
+    let workspace = |view: &HomeView, title: &str| {
+        view.get_instance(&custom_order_id_of(view, title))
+            .unwrap()
+            .workspace_id()
+    };
+    let (apple, mango) = (workspace(&env.view, "Apple"), workspace(&env.view, "Mango"));
+    let mut expected = on_screen.clone();
+    let (i, j) = (
+        expected.iter().position(|w| *w == apple).unwrap(),
+        expected.iter().position(|w| *w == mango).unwrap(),
+    );
+    expected.swap(i, j);
+    let id = custom_order_id_of(&env.view, "Apple");
+    env.view.cursor = env
         .view
         .flat_items
         .iter()
-        .position(|i| matches!(i, Item::Session { id, .. } if id == &work_ids[0]))
-        .expect("a session under work");
-    env.view.cursor = first;
+        .position(|i| matches!(i, Item::Session { id: row, .. } if *row == id))
+        .unwrap();
     env.view.update_selected();
 
+    let before = env.view.session_feed.applied_snapshot().unwrap();
+    let profile = env.view.get_instance(&id).unwrap().source_profile.clone();
+    let headers: Vec<String> = env
+        .view
+        .flat_items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Group {
+                path, profile: p, ..
+            } if p.as_deref().is_none_or(|p| p == profile)
+                && !crate::session::is_within_archived_section(path)
+                && !crate::session::is_within_trash_section(path) =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let body = serde_json::json!({"target": "session", "id": id, "profile": profile,
+        "source_group": "work", "direction": "down", "headers": headers,
+        "freeze": {"order": expected, "base": {
+            "order": before.contents.placed_workspaces,
+            "repositories": before.contents.repository_order},
+            "groups": before.contents.profiles.iter().find(|p| p.name == profile).unwrap()
+                .groups.iter().map(|g| g.path.clone()).collect::<Vec<_>>()}});
+
+    // A refused move leaves the sort alone.
+    let mut respond = env.view.session_feed.namespace_driver_for_test();
     env.view
         .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL), None);
+    let sent = respond(Err("refused".into())).expect("the move");
+    let crate::daemon::NamespaceMutation::Reorder(sent) = sent else {
+        panic!("expected the move");
+    };
+    assert_eq!(serde_json::to_value(sent).unwrap(), body);
+    let mut capture = env.view.session_feed.view_write_driver_for_test();
+    env.view.apply_session_feed();
+    assert!(capture().is_none(), "no sort write follows a refused move");
+    assert_eq!(env.view.sort_order, SortOrder::Name);
+    env.view.info_dialog = None;
 
-    assert_eq!(work_group_titles(&env.view), before);
-    assert!(
-        env.view.status_flash.is_some(),
-        "the user is told why nothing moved"
+    // Undo waits for the move, whose commit alone switches the sort.
+    let mut respond = env.view.session_feed.namespace_driver_for_test();
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL), None);
+    env.view.undo_order_change().unwrap();
+    assert_eq!(flash_text(&env.view), Some("The last move is still saving"));
+    let (status, reply_headers, value) =
+        request_with_headers(&state, "POST", "/api/reorder", body.clone()).await;
+    assert!(status.is_success(), "{status}: {value}");
+    let receipt = crate::daemon::MutationReceipt {
+        cursor: receipt_cursor(&reply_headers),
+        outcome: crate::daemon::NamespaceOutcome::Reordered(serde_json::from_value(value).unwrap()),
+    };
+    let sent = respond(Ok(receipt)).expect("the move");
+    let crate::daemon::NamespaceMutation::Reorder(sent) = sent else {
+        panic!("expected the move");
+    };
+    assert_eq!(serde_json::to_value(sent).unwrap(), body);
+    let mut capture = env.view.session_feed.view_write_driver_for_test();
+    apply_published(&mut env.view, &state).await;
+    let switch = capture().expect("the switch to Custom");
+    match &switch.write {
+        ViewWrite::SidebarView(view) => {
+            assert_eq!(view.sort, Some(SortOrder::Custom));
+            assert_eq!(view.group_by, None);
+        }
+        other => panic!("expected the sort write, got {other:?}"),
+    }
+    let (status, reply_headers, value) = request_with_headers(
+        &state,
+        "PATCH",
+        "/api/sidebar-view",
+        serde_json::to_value(match &switch.write {
+            ViewWrite::SidebarView(view) => view,
+            _ => unreachable!(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {value}");
+    switch.finish(Ok(receipt_cursor(&reply_headers)));
+    apply_published(&mut env.view, &state).await;
+    env.view.apply_session_feed();
+    assert_eq!(
+        crate::session::load_workspace_ordering().unwrap().order,
+        expected
     );
+    assert_eq!(env.view.sort_order, SortOrder::Custom);
+    assert_eq!(work_group_titles(&env.view), ["Mango", "Apple", "Zebra"]);
+    assert_eq!(
+        flash_text(&env.view),
+        Some("Switched to Custom (Undo in Ctrl+K)")
+    );
+
+    // Undo puts back the row and group orders the freeze replaced in one move. A refused
+    // one leaves the sort alone and stays on offer.
+    let mut respond = env.view.session_feed.namespace_driver_for_test();
+    env.view.undo_order_change().unwrap();
+    let undo = match respond(Err("refused".into())) {
+        Some(crate::daemon::NamespaceMutation::Reorder(undo)) => undo,
+        _ => panic!("expected the restoring move"),
+    };
+    match &undo {
+        crate::daemon::ReorderBody::Session {
+            destination: None,
+            headers: Some(groups),
+            freeze: Some(freeze),
+            ..
+        } => {
+            // Rows no move placed stay unplaced.
+            assert_eq!(freeze.order, before.contents.placed_workspaces);
+            assert_eq!(
+                &body["freeze"]["groups"],
+                &serde_json::to_value(groups).unwrap()
+            );
+        }
+        other => panic!("expected the restoring move, got {other:?}"),
+    }
+    let mut capture = env.view.session_feed.view_write_driver_for_test();
+    env.view.apply_session_feed();
+    assert!(capture().is_none(), "no sort write follows a refused Undo");
+    assert_eq!(env.view.sort_order, SortOrder::Custom);
+
+    // Undo restores the order and the Name sort from before the move.
+    let undo = serde_json::to_value(undo).unwrap();
+    let (status, reply_headers, value) =
+        request_with_headers(&state, "POST", "/api/reorder", undo.clone()).await;
+    assert!(status.is_success(), "{status}: {value}");
+    let receipt = crate::daemon::MutationReceipt {
+        cursor: receipt_cursor(&reply_headers),
+        outcome: crate::daemon::NamespaceOutcome::Reordered(serde_json::from_value(value).unwrap()),
+    };
+    let mut respond = env.view.session_feed.namespace_driver_for_test();
+    env.view.undo_order_change().unwrap();
+    let sent = respond(Ok(receipt)).expect("the restoring move");
+    let crate::daemon::NamespaceMutation::Reorder(sent) = sent else {
+        panic!("expected the restoring move");
+    };
+    assert_eq!(serde_json::to_value(sent).unwrap(), undo);
+    let mut capture = env.view.session_feed.view_write_driver_for_test();
+    apply_published(&mut env.view, &state).await;
+    let restore = capture().expect("the restored sort");
+    let patch = match &restore.write {
+        ViewWrite::SidebarView(view) => {
+            assert_eq!(view.sort, Some(SortOrder::Name));
+            serde_json::to_value(view).unwrap()
+        }
+        other => panic!("expected the sort write, got {other:?}"),
+    };
+    let (status, reply_headers, value) =
+        request_with_headers(&state, "PATCH", "/api/sidebar-view", patch).await;
+    assert!(status.is_success(), "{status}: {value}");
+    restore.finish(Ok(receipt_cursor(&reply_headers)));
+    apply_published(&mut env.view, &state).await;
+    env.view.apply_session_feed();
+    assert_eq!(
+        crate::session::load_workspace_ordering().unwrap().order,
+        before.contents.placed_workspaces
+    );
+    assert_eq!(env.view.sort_order, SortOrder::Name);
+    assert_eq!(work_group_titles(&env.view), ["Apple", "Mango", "Zebra"]);
+}
+
+fn flash_text(view: &HomeView) -> Option<&str> {
+    view.status_flash.as_ref().map(|flash| flash.text.as_str())
 }
 
 /// Alt+Down and Alt+Up walk the sessions the theme paints as attention-worthy: `Running`
@@ -2877,17 +3023,20 @@ fn test_alt_arrows_jump_between_just_finished_sessions() {
     );
 }
 
-/// A session at the edge of its group keeps going into the neighbouring group, landing
-/// against the boundary it crossed rather than at a far end.
+/// Under Groups, a session at the edge of its group is carried into the neighbouring one.
 #[tokio::test]
 #[serial]
 async fn test_ctrl_arrows_carry_a_session_into_the_next_group() {
-    use crate::session::config::SortOrder;
+    use crate::session::config::{GroupByMode, SortOrder};
 
     let mut env = create_test_env_with_mixed_sessions();
     let profiles = crate::session::list_profiles().unwrap();
     let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
     apply_published(&mut env.view, &state).await;
+    // The snapshot carries the Daemon's grouping; the carry is a Groups move.
+    env.view.group_by = GroupByMode::Group;
+    env.view.flat_items = env.view.build_flat_items();
+    env.view.update_selected();
     env.view.apply_sort_order(SortOrder::Custom);
 
     let work_ids: Vec<String> = env
@@ -2918,27 +3067,36 @@ async fn test_ctrl_arrows_carry_a_session_into_the_next_group() {
     env.view.update_selected();
 
     // Above "work" sits the ungrouped bucket, so moving up leaves the group.
-    settle_reorder(&state, &mut env.view, -1, false)
-        .await
-        .unwrap();
+    assert_eq!(env.view.group_by, GroupByMode::Group);
+    settle_reorder(&state, &mut env.view, -1).await.unwrap();
     assert_eq!(
         env.view.get_instance(&top).map(|i| i.group_path.clone()),
         Some(String::new()),
         "the session left its group"
     );
-
-    // And back again, landing at the top of the group it re-enters.
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
+    let shown_in = |view: &HomeView, group: &str| -> Vec<String> {
+        view.flat_items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Session { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .filter(|id| view.get_instance(id).is_some_and(|s| s.group_path == group))
+            .collect()
+    };
+    let ungrouped = shown_in(&env.view, "");
+    assert!(ungrouped.len() >= 2, "the fixture has ungrouped sessions");
     assert_eq!(
-        env.view.get_instance(&top).map(|i| i.group_path.clone()),
-        Some("work".to_string())
+        ungrouped.last(),
+        Some(&top),
+        "moving up enters at the bottom"
     );
+
+    settle_reorder(&state, &mut env.view, 1).await.unwrap();
     assert_eq!(
-        env.view.get_instance(&top).and_then(|i| i.sort_index),
-        Some(0),
-        "it re-enters at the boundary it crossed"
+        shown_in(&env.view, "work").first(),
+        Some(&top),
+        "moving down enters at the top"
     );
 }
 
@@ -2982,9 +3140,7 @@ async fn test_ctrl_arrows_move_a_group_among_its_siblings() {
     env.view.update_selected();
     assert_eq!(env.view.selected_group.as_deref(), Some("alpha"));
 
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
+    settle_reorder(&state, &mut env.view, 1).await.unwrap();
     assert_eq!(group_names(&env.view), ["beta", "alpha", "gamma"]);
 
     env.view.rebuild_flat_items();
@@ -3040,11 +3196,15 @@ async fn test_ctrl_down_stops_at_the_last_group() {
     env.view.cursor = last.0;
     env.view.update_selected();
 
+    let mut capture = env.view.session_feed.view_write_driver_for_test();
     for _ in 0..3 {
-        settle_reorder(&state, &mut env.view, 1, false)
-            .await
-            .unwrap();
+        env.view.move_row_at_cursor(1).unwrap();
     }
+    assert!(capture().is_none(), "nothing was sent");
+    assert!(
+        env.view.pending_namespace_intent.is_none(),
+        "no carry was sent"
+    );
 
     assert_eq!(
         env.view.get_instance(&last.1).map(|i| i.group_path.clone()),
@@ -3095,12 +3255,108 @@ fn test_alt_arrows_leave_live_send_before_jumping() {
     );
 }
 
-/// Project and Org headers are derived from repo paths, and their rows carry a rewritten
-/// `group_path` for display. A move there would persist a manual membership the list is not
-/// showing, so it is refused and the stored groups stay put.
+/// A peer's sidebar view can reshape the rows under an open palette or a live-send target:
+/// the palette still jumps to the session it named, and live-send ends once a collapsed
+/// header hides its target.
 #[test]
 #[serial]
-fn test_row_moves_are_refused_outside_manual_grouping() {
+fn test_a_peer_sidebar_view_keeps_palette_and_live_send_on_their_session() {
+    use crate::session::config::{GroupByMode, SortOrder};
+
+    let mut env = create_test_env_with_mixed_sessions();
+    let id_of = |view: &HomeView, title: &str| {
+        view.instances()
+            .find(|i| i.title == title)
+            .map(|i| i.id.clone())
+            .unwrap()
+    };
+    let zebra = id_of(&env.view, "Zebra");
+    env.view.mutate_instance(&zebra, |inst| {
+        inst.created_at = crate::time::Timestamp::now() + crate::time::Duration::hours(1);
+    });
+    env.view
+        .show_sidebar_view(GroupByMode::Group, SortOrder::Name);
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        None,
+    );
+    for ch in "Zebra".chars() {
+        env.view.handle_key(key(KeyCode::Char(ch)), None);
+    }
+    let before = env.view.session_row(&zebra);
+    env.view
+        .show_sidebar_view(GroupByMode::Group, SortOrder::Newest);
+    assert_ne!(env.view.session_row(&zebra), before, "the rows moved");
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(env.view.selected_session.as_deref(), Some(zebra.as_str()));
+
+    env.view.live_send = Some(live_send_state(&zebra, "Zebra", "aoe_test_live_collapsed"));
+    for tree in env.view.group_trees.values_mut() {
+        tree.set_collapsed("work", true);
+    }
+    env.view
+        .show_sidebar_view(GroupByMode::Group, SortOrder::Name);
+    assert!(env.view.live_send.is_none(), "live-send ended");
+}
+
+/// A peer regroup under an open palette or a search with no match keeps rows, cursor and
+/// selection consistent: a header pick from the other grouping selects nothing, even when
+/// a header of the new grouping has the same path.
+#[test]
+#[serial]
+fn test_a_peer_regroup_keeps_palette_header_picks_and_search_selection_consistent() {
+    use crate::session::config::{GroupByMode, SortOrder};
+
+    let instances = [
+        instance_in("Alpha", "/tmp/work", ""),
+        instance_in("Beta", "/tmp/zeta", "work"),
+    ];
+    let mut env = seeded_env(test_home(), &instances, false);
+    env.view
+        .show_sidebar_view(GroupByMode::Project, SortOrder::Name);
+    let has_header = |view: &HomeView, path: &str| {
+        view.flat_items
+            .iter()
+            .any(|i| matches!(i, Item::Group { path: p, .. } if p == path))
+    };
+    assert!(has_header(&env.view, "work"), "a Repository header `work`");
+    let beta = env
+        .view
+        .instances()
+        .find(|i| i.title == "Beta")
+        .map(|i| i.id.clone())
+        .unwrap();
+    env.view.jump_to_session_id(&beta);
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        None,
+    );
+    for ch in "Jump to group: work".chars() {
+        env.view.handle_key(key(KeyCode::Char(ch)), None);
+    }
+    env.view
+        .show_sidebar_view(GroupByMode::Group, SortOrder::Name);
+    assert!(has_header(&env.view, "work"), "a manual Group `work`");
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(env.view.selected_session.as_deref(), Some(beta.as_str()));
+    assert_eq!(env.view.selected_group, None);
+
+    env.view.search_active = true;
+    env.view.search_query = Input::new("no such row".to_string());
+    let before = env.view.session_row(&beta);
+    env.view
+        .show_sidebar_view(GroupByMode::Project, SortOrder::Name);
+    assert!(env.view.search_matches.is_empty());
+    assert_ne!(env.view.session_row(&beta), before, "the rows moved");
+    assert_eq!(env.view.session_row(&beta), Some(env.view.cursor));
+    assert_eq!(env.view.selected_session.as_deref(), Some(beta.as_str()));
+}
+
+/// Repository headers are derived from repo paths, so a row never crosses one: that would
+/// persist a manual membership the list is not showing.
+#[test]
+#[serial]
+fn test_row_moves_never_regroup_under_repository_grouping() {
     use crate::session::config::{GroupByMode, SortOrder};
 
     let instances = [
@@ -3137,15 +3393,150 @@ fn test_row_moves_are_refused_outside_manual_grouping() {
     env.view.cursor = first.0;
     env.view.update_selected();
 
+    let mut capture = env.view.session_feed.view_write_driver_for_test();
     env.view
         .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL), None);
 
+    assert!(
+        capture().is_none(),
+        "a row alone under its header has nowhere to go"
+    );
+    assert!(env.view.pending_namespace_intent.is_none());
     assert_eq!(
         membership(&env.view),
         before,
         "manual group membership untouched"
     );
-    assert!(env.view.status_flash.is_some(), "the refusal is explained");
+}
+
+/// Under Repository + Custom, nested Group headers follow the Group order and move through it
+/// among the shown siblings, past a Group with no shown session; under Name they stay A to Z.
+#[test]
+#[serial]
+fn repository_mode_orders_and_moves_nested_groups_by_the_group_order() {
+    use crate::daemon::{MoveDirection, NamespaceMutation, ReorderBody};
+    use crate::session::config::{GroupByMode, SortOrder};
+
+    let mut env = seeded_env(
+        test_home(),
+        &[
+            instance_in("z1", "/tmp/alpha", "zeta"),
+            instance_in("b1", "/tmp/alpha", "beta/child"),
+            instance_in("m1", "/tmp/alpha", "mid"),
+        ],
+        false,
+    );
+    let view = &mut env.view;
+    view.group_by = GroupByMode::Project;
+    let order = ["zeta", "hidden", "beta", "beta/child"]
+        .map(|p| Group::new(p.rsplit('/').next().unwrap(), p));
+    view.group_trees.insert(
+        "test".into(),
+        GroupTree::new_with_group_paths(std::iter::empty(), &order),
+    );
+    for (sort, expected) in [
+        (
+            SortOrder::Custom,
+            [
+                "alpha",
+                "alpha/zeta",
+                "alpha/beta",
+                "alpha/beta/child",
+                "alpha/mid",
+            ],
+        ),
+        (
+            SortOrder::Name,
+            [
+                "alpha",
+                "alpha/beta",
+                "alpha/beta/child",
+                "alpha/mid",
+                "alpha/zeta",
+            ],
+        ),
+    ] {
+        view.sort_order = sort;
+        let headers: Vec<String> = view
+            .build_flat_items()
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Group { path, .. } => Some(path),
+                Item::Session { .. } | Item::Suggested { .. } => None,
+            })
+            .collect();
+        assert_eq!(headers, expected, "{sort:?}");
+    }
+
+    let mut respond = view.session_feed.namespace_driver_for_test();
+    view.sort_order = SortOrder::Custom;
+    view.selected_group = Some("alpha/beta".into());
+    view.move_row_at_cursor(-1).unwrap();
+    assert!(
+        matches!(
+            respond(Err("refused".into())),
+            Some(NamespaceMutation::Reorder(ReorderBody::Group { group, direction: MoveDirection::Up, siblings: Some(siblings), freeze: None, base: None, base_sort: None }))
+                if group.profile == "test" && group.path == "beta" && siblings == ["zeta", "beta", "mid"]
+        ),
+        "a nested header moves its profile's Group among the shown siblings"
+    );
+    view.pending_namespace_intent = None;
+
+    let mut shared = instance_in("o1", "/tmp/alpha", "beta");
+    shared.source_profile = "other".into();
+    view.add_instance(shared);
+    view.active_profile = None;
+    for (sort, flash) in [
+        (
+            SortOrder::Name,
+            "Pick the Custom sort (o) to arrange groups by hand",
+        ),
+        (SortOrder::Custom, "Groups move only within one profile"),
+    ] {
+        view.sort_order = sort;
+        view.move_row_at_cursor(1).unwrap();
+        assert!(respond(Err("refused".into())).is_none(), "{sort:?}");
+        assert_eq!(
+            view.status_flash.as_ref().map(|f| f.text.as_str()),
+            Some(flash),
+            "{sort:?}"
+        );
+    }
+}
+
+/// Under Groups and Name a nested Group header moves, starting from the headers on screen.
+#[test]
+#[serial]
+fn my_groups_moves_a_nested_header_under_name() {
+    use crate::daemon::{NamespaceMutation, ReorderBody};
+    use crate::session::config::{GroupByMode, SortOrder};
+
+    let mut env = seeded_env(
+        test_home(),
+        &[
+            instance_in("c1", "/tmp/alpha", "beta/child"),
+            instance_in("d1", "/tmp/alpha", "beta/delta"),
+        ],
+        false,
+    );
+    let view = &mut env.view;
+    view.group_by = GroupByMode::Group;
+    view.sort_order = SortOrder::Name;
+    let order =
+        ["beta", "beta/delta", "beta/child"].map(|p| Group::new(p.rsplit('/').next().unwrap(), p));
+    view.group_trees.insert(
+        "test".into(),
+        GroupTree::new_with_group_paths(std::iter::empty(), &order),
+    );
+    view.rebuild_flat_items();
+    let mut respond = view.session_feed.namespace_driver_for_test();
+    view.selected_group = Some("beta/delta".into());
+    view.move_row_at_cursor(-1).unwrap();
+    assert!(matches!(
+        respond(Err("refused".into())),
+        Some(NamespaceMutation::Reorder(ReorderBody::Group { group, siblings: Some(siblings), .. }))
+            if group.path == "beta/delta" && siblings == ["beta/child", "beta/delta"]
+    ));
 }
 
 /// A group that exists only because a session names it has no `groups.json` row yet. Moving
@@ -3182,9 +3573,7 @@ async fn test_moving_a_group_without_a_stored_row_persists() {
         .expect("alpha header");
     env.view.cursor = header;
     env.view.update_selected();
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
+    settle_reorder(&state, &mut env.view, 1).await.unwrap();
 
     let (_, stored) = Storage::open_unwatched("test")
         .unwrap()
@@ -3242,9 +3631,7 @@ async fn test_moving_a_group_does_not_resurrect_a_peer_deleted_one() {
         .expect("alpha header");
     env.view.cursor = header;
     env.view.update_selected();
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
+    settle_reorder(&state, &mut env.view, 1).await.unwrap();
 
     let (_, stored) = Storage::open_unwatched("test")
         .unwrap()
@@ -3278,7 +3665,7 @@ fn test_cursor_restore_keeps_the_group_profile() {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     // Deliberately the header that is not first: a path-only restore would land on the
     // other profile's row, which is what this pins.
@@ -3287,20 +3674,20 @@ fn test_cursor_restore_keeps_the_group_profile() {
         .iter()
         .position(|i| {
             matches!(i, Item::Group { path, profile, .. }
-            if path == "work" && profile.as_deref() == Some("first"))
+            if path == "work" && profile.as_deref() == Some("second"))
         })
-        .expect("first profile's work header");
+        .expect("second profile's work header");
     assert!(target > 0, "the other profile's header comes earlier");
     view.cursor = target;
     view.update_selected();
-    assert_eq!(view.selected_group_profile.as_deref(), Some("first"));
+    assert_eq!(view.selected_group_profile.as_deref(), Some("second"));
 
     view.rebuild_flat_items_keeping_cursor();
 
     assert!(
         matches!(view.flat_items.get(view.cursor), Some(Item::Group { path, profile, .. })
-            if path == "work" && profile.as_deref() == Some("first")),
-        "cursor stayed on the first profile's header"
+            if path == "work" && profile.as_deref() == Some("second")),
+        "cursor stayed on the second profile's header"
     );
 }
 
@@ -3361,9 +3748,7 @@ async fn test_cross_group_move_lands_in_an_empty_neighbour() {
     env.view.cursor = at;
     env.view.update_selected();
 
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
+    settle_reorder(&state, &mut env.view, 1).await.unwrap();
 
     assert_eq!(
         env.view.get_instance(&moving).map(|i| i.group_path.clone()),
@@ -3386,95 +3771,51 @@ async fn test_cross_group_move_lands_in_an_empty_neighbour() {
     );
 }
 
-/// A peer reorders the same group between this view's read and its write. Computing the
-/// permutation from the locked rows keeps the indices a permutation of 0..n; computing it
-/// from a stale snapshot leaves two rows sharing one.
-#[tokio::test]
+/// Session id of the row titled `title`.
+/// A move waits for the Daemon's first snapshot, which carries the order it replaces, and
+/// never reorders an archived row, which keeps its archive order.
+#[test]
 #[serial]
-async fn test_a_peer_swap_does_not_leave_duplicate_indices() {
+fn test_moves_wait_for_a_snapshot_and_leave_archived_rows() {
     use crate::session::config::SortOrder;
 
     let instances = [
         instance_in("a1", "/tmp/a1", "work"),
         instance_in("b1", "/tmp/b1", "work"),
-        instance_in("c1", "/tmp/c1", "work"),
     ];
     let mut env = seeded_env(test_home(), &instances, true);
-    let state = native_state(&["test"]).await;
-    apply_published(&mut env.view, &state).await;
-    env.view.apply_sort_order(SortOrder::Custom);
-
-    let by_title = |view: &HomeView, title: &str| -> String {
-        view.flat_items
-            .iter()
-            .find_map(|i| match i {
-                Item::Session { id, .. } => view
-                    .get_instance(id)
-                    .filter(|inst| inst.title == title)
-                    .map(|_| id.clone()),
-                _ => None,
-            })
-            .expect("session by title")
-    };
-    let (a, b, c) = (
-        by_title(&env.view, "a1"),
-        by_title(&env.view, "b1"),
-        by_title(&env.view, "c1"),
+    env.view.sort_order = SortOrder::Custom;
+    env.view.rebuild_flat_items();
+    let (a, b) = (
+        custom_order_id_of(&env.view, "a1"),
+        custom_order_id_of(&env.view, "b1"),
     );
-
-    // Seed 0/1/2, which is what the view has read.
-    Storage::open_unwatched("test")
-        .unwrap()
-        .update(|rows, _| {
-            for (id, index) in [(&a, 0u32), (&b, 1), (&c, 2)] {
-                if let Some(row) = rows.iter_mut().find(|r| r.id == *id) {
-                    row.sort_index = Some(index);
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-    refresh_native_fixture(&state, &mut env.view).await;
-
-    // A peer swaps b and c behind this view's back; the view still believes 0/1/2.
-    Storage::open_unwatched("test")
-        .unwrap()
-        .update(|rows, _| {
-            for (id, index) in [(&b, 2u32), (&c, 1)] {
-                if let Some(row) = rows.iter_mut().find(|r| r.id == *id) {
-                    row.sort_index = Some(index);
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-
-    let at = env
-        .view
-        .flat_items
-        .iter()
-        .position(|i| matches!(i, Item::Session { id, .. } if *id == a))
-        .expect("a1 row");
-    env.view.cursor = at;
-    env.view.update_selected();
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
-
-    let (rows, _) = Storage::open_unwatched("test")
-        .unwrap()
-        .load_with_groups()
-        .unwrap();
-    let mut indices: Vec<u32> = rows.iter().filter_map(|r| r.sort_index).collect();
-    indices.sort_unstable();
+    let delta = if env.view.session_row(&a) < env.view.session_row(&b) {
+        1
+    } else {
+        -1
+    };
+    env.view.select_session_by_id(&a);
+    let mut capture = env.view.session_feed.view_write_driver_for_test();
+    env.view.mutate_instance(&a, |inst| {
+        inst.archived_at = Some(crate::time::Timestamp::now());
+    });
+    env.view.move_row_at_cursor(delta).unwrap();
+    assert!(capture().is_none());
     assert_eq!(
-        indices,
-        vec![0, 1, 2],
-        "indices stay a permutation: {indices:?}"
+        flash_text(&env.view),
+        Some("Archived and trashed rows keep their own order")
+    );
+    env.view.mutate_instance(&a, |inst| inst.archived_at = None);
+    env.view.session_feed.forget_applied_for_test();
+    env.view.move_row_at_cursor(delta).unwrap();
+    assert!(capture().is_none());
+    assert_eq!(
+        flash_text(&env.view),
+        Some("The list is still loading from the Daemon")
     );
 }
 
-/// Session id of the row titled `title`.
 fn custom_order_id_of(view: &HomeView, title: &str) -> String {
     view.flat_items
         .iter()
@@ -3538,9 +3879,7 @@ async fn test_a_move_does_not_resurrect_a_group_a_peer_deleted() {
         .expect("a1 row");
     env.view.cursor = at;
     env.view.update_selected();
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
+    settle_reorder(&state, &mut env.view, 1).await.unwrap();
 
     let (rows, groups) = Storage::open_unwatched("test")
         .unwrap()
@@ -3575,85 +3914,6 @@ async fn test_a_move_does_not_resurrect_a_group_a_peer_deleted() {
     );
 }
 
-/// A peer moves the cursor's session to another group first. The anchor no longer sits where
-/// the list drew it, so the move is dropped and the list refreshed: taken as an edge instead,
-/// it would push the row into whichever group the stale list showed next.
-#[tokio::test]
-#[serial]
-async fn test_a_move_is_dropped_when_a_peer_regroups_the_row() {
-    use crate::session::config::SortOrder;
-
-    let instances = [
-        instance_in("a1", "/tmp/a1", "work"),
-        instance_in("x1", "/tmp/x1", "work"),
-        instance_in("c1", "/tmp/c1", "zzz"),
-    ];
-    let mut env = seeded_env(test_home(), &instances, true);
-    let profiles = crate::session::list_profiles().unwrap();
-    let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
-    apply_published(&mut env.view, &state).await;
-    env.view.apply_sort_order(SortOrder::Custom);
-    let a = custom_order_id_of(&env.view, "a1");
-    let x = custom_order_id_of(&env.view, "x1");
-
-    // A known order for the work group, which the view then reads.
-    Storage::open_unwatched("test")
-        .unwrap()
-        .update(|rows, _| {
-            for (id, index) in [(&a, 0u32), (&x, 1)] {
-                if let Some(row) = rows.iter_mut().find(|r| r.id == *id) {
-                    row.sort_index = Some(index);
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-    refresh_native_fixture(&state, &mut env.view).await;
-
-    // The peer moves a1 out of work behind this view's back.
-    Storage::open_unwatched("test")
-        .unwrap()
-        .update(|rows, _| {
-            if let Some(row) = rows.iter_mut().find(|r| r.id == a) {
-                row.group_path = "other".to_string();
-            }
-            Ok(())
-        })
-        .unwrap();
-
-    let at = env
-        .view
-        .flat_items
-        .iter()
-        .position(|i| matches!(i, Item::Session { id, .. } if *id == a))
-        .expect("a1 row");
-    env.view.cursor = at;
-    env.view.update_selected();
-    settle_reorder(&state, &mut env.view, 1, false)
-        .await
-        .unwrap();
-
-    let (rows, _) = Storage::open_unwatched("test")
-        .unwrap()
-        .load_with_groups()
-        .unwrap();
-    assert_eq!(
-        rows.iter()
-            .find(|r| r.id == a)
-            .map(|r| r.group_path.clone()),
-        Some("other".to_string()),
-        "the peer's grouping stands"
-    );
-    assert_eq!(
-        env.view
-            .get_instance(&a)
-            .map(|i| i.group_path.clone())
-            .as_deref(),
-        Some("other"),
-        "and the list now shows it there"
-    );
-}
-
 /// The move is stored before the destination group is expanded, so a failed expansion write
 /// still leaves the row in its new group on disk. The list is rebuilt either way: returning
 /// early would leave the cursor on a row the store places elsewhere.
@@ -3678,27 +3938,24 @@ async fn test_failed_native_reorder_keeps_source_rows_and_explains_uncertainty()
         .position(|item| matches!(item, Item::Session { id, .. } if id == &a))
         .unwrap();
     env.view.update_selected();
-    let responder = env.view.session_feed.namespace_driver_for_test();
-    env.view
-        .submit_session_reorder(&a, 1, Some("bbb".into()))
-        .unwrap();
+    let mut capture = env.view.session_feed.namespace_capture_for_test();
+    env.view.move_row_at_cursor(1).unwrap();
+    let Some((crate::daemon::NamespaceMutation::Reorder(sent), reply)) = capture() else {
+        panic!("expected the carry");
+    };
+    let sent = serde_json::to_value(sent).unwrap();
+    assert_eq!(
+        (&sent["source_group"], &sent["destination"]),
+        (&serde_json::json!("aaa"), &serde_json::json!("bbb"))
+    );
     let storage = Storage::open_unwatched("test").unwrap();
     let rows_before = std::fs::read(storage.sessions_path()).unwrap();
     std::fs::write(storage.sessions_path().with_file_name("groups.json"), b"{").unwrap();
-    let (status, _, _) = request_with_headers(
-        &state,
-        "POST",
-        "/api/reorder",
-        serde_json::json!({
-            "target": "session", "id": a, "profile": "test", "source_group": "aaa",
-            "direction": "down", "destination": "bbb",
-        }),
-    )
-    .await;
+    let (status, _, _) = request_with_headers(&state, "POST", "/api/reorder", sent).await;
     assert!(status.is_server_error());
     assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), rows_before);
     // A missing response is unknown, never a fabricated definitive rejection.
-    drop(responder);
+    reply.lose();
     env.view.apply_session_feed();
     assert_eq!(env.view.get_instance(&a).unwrap().group_path, "aaa");
     assert_eq!(env.view.selected_session.as_deref(), Some(a.as_str()));
@@ -3706,9 +3963,8 @@ async fn test_failed_native_reorder_keeps_source_rows_and_explains_uncertainty()
     assert!(env.view.confirm_dialog.is_some());
 }
 
-/// The boundary half of a move runs in a second transaction, after the first has reported
-/// the row against the edge of its group. A peer that regroups the row in between must not
-/// have its change overwritten by a membership decided from the earlier read.
+/// A peer regroups the row before this view's carry lands: the Daemon checks the anchor against
+/// the store, so the peer's change is not overwritten by a membership decided from a stale read.
 #[tokio::test]
 #[serial]
 async fn test_a_boundary_move_rechecks_the_anchor_against_the_store() {
@@ -3737,7 +3993,7 @@ async fn test_a_boundary_move_rechecks_the_anchor_against_the_store() {
 
     env.view.selected_session = Some(a.clone());
     env.view.selected_group = None;
-    settle_reorder(&state, &mut env.view, 1, true)
+    settle_reorder(&state, &mut env.view, 1)
         .await
         .expect("the boundary move is dropped, not failed");
 
@@ -3798,7 +4054,7 @@ async fn test_an_empty_group_moves_in_a_unified_single_profile_view() {
     let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
     apply_published(&mut view, &state).await;
     assert!(view.active_profile.is_none(), "a unified view");
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.apply_sort_order(SortOrder::Custom);
     view.flat_items = view.build_flat_items();
     view.update_selected();
@@ -3816,7 +4072,7 @@ async fn test_an_empty_group_moves_in_a_unified_single_profile_view() {
         "the displayed header is unqualified"
     );
 
-    settle_reorder(&state, &mut view, -1, false).await.unwrap();
+    settle_reorder(&state, &mut view, -1).await.unwrap();
 
     assert_eq!(
         stored_group_order("test"),
@@ -3972,9 +4228,7 @@ async fn test_a_session_moves_up_into_an_implicit_parent_group() {
         .position(|i| matches!(i, Item::Session { id: row, .. } if *row == id))
         .expect("c1 row");
     env.view.update_selected();
-    settle_reorder(&state, &mut env.view, -1, false)
-        .await
-        .unwrap();
+    settle_reorder(&state, &mut env.view, -1).await.unwrap();
 
     let (rows, _) = Storage::open_unwatched("test")
         .unwrap()
@@ -4030,7 +4284,7 @@ async fn test_a_hidden_destination_falls_back_to_the_header_in_its_own_profile()
     let profiles = crate::session::list_profiles().unwrap();
     let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
     apply_published(&mut view, &state).await;
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.apply_sort_order(SortOrder::Custom);
     view.flat_items = view.build_flat_items();
     view.update_selected();
@@ -4088,7 +4342,7 @@ fn same_named_groups_across_profiles_are_tagged_and_listed_once() {
     let tools = AvailableTools::with_tools(&["claude"]);
     let mut view =
         HomeView::new_for_test(None, tools, crate::file_watch::FileWatchService::noop()).unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
 
     assert_eq!(view.all_group_paths(), vec!["solo", "work"]);
@@ -4130,7 +4384,7 @@ async fn reveal_expands_only_target_profile_and_keeps_creation_attach_until_all_
     use crate::daemon::{MutationReceipt, NamespaceMutation, NamespaceOutcome};
     let mut env = create_test_env_empty();
     env.view.active_profile = None;
-    env.view.group_by = crate::session::config::GroupByMode::Manual;
+    env.view.group_by = crate::session::config::GroupByMode::Group;
     let mut target = Instance::new("created-exact", "/tmp/target");
     target.source_profile = "test".into();
     target.group_path = "parent/child".into();
@@ -4232,7 +4486,7 @@ async fn reveal_expands_only_target_profile_and_keeps_creation_attach_until_all_
 async fn creation_reveal_keeps_owed_attach_while_newer_metadata_frame_is_unapplied() {
     use crate::daemon::{MutationReceipt, NamespaceOutcome};
     let mut env = create_test_env_empty();
-    env.view.group_by = crate::session::config::GroupByMode::Manual;
+    env.view.group_by = crate::session::config::GroupByMode::Group;
     let mut target = Instance::new("created-exact", "/tmp/target");
     target.source_profile = "test".into();
     target.group_path = "work".into();
@@ -4313,4 +4567,90 @@ async fn creation_reveal_keeps_owed_attach_while_newer_metadata_frame_is_unappli
     );
     assert!(env.view.take_created_attach().is_none());
     assert!(respond(Err("must not replay expansion".into())).is_none());
+}
+
+/// "+ New group…" closes the Group By popup and opens the dialog with the selected Session
+/// checked; the Group is created holding it in one Daemon commit, never empty.
+#[tokio::test]
+#[serial]
+async fn new_group_from_the_group_by_popup_holds_the_selected_session() {
+    use crate::daemon::{CreateGroupBody, GroupLocation, NamespaceMutation};
+    let (_temp, _guard) = test_home();
+    let rows: Vec<Instance> = ["Aztecs", "Britons"]
+        .into_iter()
+        .map(|title| {
+            let mut row = Instance::new(title, &format!("/tmp/{title}"));
+            row.source_profile = "test".into();
+            row
+        })
+        .collect();
+    seed_profile("test", &rows);
+    let state = native_state(&["test"]).await;
+    let mut view = test_view(Some("test"));
+    apply_published(&mut view, &state).await;
+    view.selected_session = Some(rows[1].id.clone());
+
+    view.show_group_picker();
+    view.handle_key(key(KeyCode::End), None);
+    view.handle_key(key(KeyCode::Enter), None);
+    assert!(view.group_picker_dialog.is_none());
+    assert!(view.new_group_dialog.is_some());
+    for c in "fresh".chars() {
+        view.handle_key(key(KeyCode::Char(c)), None);
+    }
+    let expected = NamespaceMutation::CreateGroup(CreateGroupBody {
+        group: GroupLocation {
+            profile: "test".into(),
+            path: "fresh".into(),
+        },
+        sessions: Some(vec![rows[1].id.clone()]),
+    });
+    settle_namespace(&state, &mut view, expected, |view| {
+        view.handle_key(key(KeyCode::Enter), None);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(view.new_group_dialog.is_none());
+    assert_eq!(view.get_instance(&rows[1].id).unwrap().group_path, "fresh");
+    assert_eq!(view.get_instance(&rows[0].id).unwrap().group_path, "");
+    assert!(view.group_trees["test"].group_exists("fresh"));
+}
+
+/// On a read-only Daemon or under CityHall the Group By and Sort popups still open on the
+/// current choice but refuse picks and send nothing. "+ New group…" stays available under
+/// CityHall, which allows creating Groups.
+#[test]
+#[serial]
+fn locked_view_popups_open_but_refuse_picks() {
+    for (read_only, cityhall, reason) in [
+        (true, false, "This Daemon is read-only."),
+        (false, true, "Managed by CityHall."),
+    ] {
+        let mut env = create_test_env_with_mixed_sessions();
+        env.view.session_feed.set_read_only_for_test(read_only);
+        env.view.session_feed.set_cityhall_for_test(cityhall);
+        assert_eq!(env.view.sidebar_view_lock(), Some(reason));
+        let before = (env.view.group_by, env.view.sort_order);
+
+        env.view.show_sort_picker();
+        for code in [KeyCode::Char('a'), KeyCode::Down, KeyCode::Enter] {
+            env.view.handle_key(key(code), None);
+        }
+        assert!(env.view.sort_picker_dialog.is_some(), "{reason}");
+        env.view.handle_key(key(KeyCode::Esc), None);
+
+        env.view.show_group_picker();
+        env.view.handle_key(key(KeyCode::Char('g')), None);
+        assert_eq!((env.view.group_by, env.view.sort_order), before, "{reason}");
+        assert!(!env.view.session_feed.sidebar_view_pending(), "{reason}");
+        env.view.handle_key(key(KeyCode::End), None);
+        env.view.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(env.view.new_group_dialog.is_some(), cityhall, "{reason}");
+        assert_eq!(
+            env.view.group_picker_dialog.is_some(),
+            read_only,
+            "{reason}"
+        );
+    }
 }

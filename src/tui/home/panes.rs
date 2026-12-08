@@ -234,7 +234,8 @@ impl HomeView {
         self.prepare_native_attachment(id, pane, size, PaneIntent::LiveSend(target))
     }
 
-    /// Prepare the pane a message is addressed to and remember the delivery.
+    /// Prepare the pane a message is addressed to and remember the delivery. A refusal is shown
+    /// as a refused send, so the dialog reopens with the text.
     pub(in crate::tui) fn prepare_send_target(
         &mut self,
         id: &str,
@@ -243,37 +244,75 @@ impl HomeView {
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<()> {
         let pane = NativePane::for_live_send(&target);
-        self.prepare_native_attachment(id, pane, size, PaneIntent::Send { message, target })
+        // The submitted text carries the draft it was pre-filled with; a superseded send puts it back.
+        self.send_drafts.remove(&(id.to_owned(), target.clone()));
+        let intent = PaneIntent::Send {
+            message: message.clone(),
+            target: target.clone(),
+        };
+        let Err(error) = self.prepare_native_attachment(id, pane, size, intent) else {
+            return Ok(());
+        };
+        let title = self.send_title(id);
+        self.refuse_send(id, target, &title, &message, &error.to_string());
+        Err(error)
     }
 
+    /// Drops the pending preparation as superseded by the person's own action.
     pub(super) fn cancel_native_attachment(&mut self) {
+        self.drop_native_attachment(send::Dropped::Superseded);
+    }
+
+    /// Drops the pending preparation; a send among them keeps its text as `why` says.
+    pub(super) fn drop_native_attachment(&mut self, why: send::Dropped) {
         self.pending_legacy_tool_preparation = None;
         if let Some(pending) = self.pending_native_attachment.take() {
-            pending.preparation.lease.cancel_continuation();
+            self.drop_pending(pending, why);
         }
     }
 
+    fn drop_pending(&mut self, pending: PendingNativeAttachment, why: send::Dropped) {
+        pending.preparation.lease.cancel_continuation();
+        if let PaneIntent::Send { message, target } = pending.intent {
+            self.keep_unsent(&pending.id, target, &message, why);
+        }
+    }
+
+    /// Why the pending preparation no longer fits the view, if it doesn't. Causes the person
+    /// didn't choose are checked first, so they show as refusals.
+    fn stale_native_attachment(&self, pending: &PendingNativeAttachment) -> Option<send::Dropped> {
+        use send::Dropped::{Refused, Superseded};
+        if pending.preparation.lease.revoked() {
+            return Some(Refused(send::NATIVE_UNAVAILABLE));
+        }
+        match self.get_instance(&pending.id) {
+            None => return Some(Refused(send::SESSION_GONE)),
+            Some(inst) if inst.is_trashed() => return Some(Refused(send::TRASH_READ_ONLY)),
+            Some(_) => {}
+        }
+        if self.info_dialog.is_some() {
+            return Some(Refused(send::SEND_INTERRUPTED));
+        }
+        let superseded = !pending.preparation.lease.is_valid()
+            || self.selected_session.as_deref() != Some(&pending.id)
+            || self.active_profile != pending.profile_filter
+            || self.view_mode != pending.view_mode
+            || self.get_terminal_mode(&pending.id) != pending.terminal_mode
+            || self.has_non_live_send_overlay()
+            || self
+                .session_feed
+                .applied_session(&pending.id)
+                .is_none_or(|row| row.profile != pending.source_profile);
+        superseded.then_some(Superseded)
+    }
+
     pub(in crate::tui) fn reconcile_native_attachment(&mut self) {
-        if self
+        let why = self
             .pending_native_attachment
             .as_ref()
-            .is_some_and(|pending| {
-                !pending.preparation.lease.is_valid()
-                    || self.selected_session.as_deref() != Some(&pending.id)
-                    || self.active_profile != pending.profile_filter
-                    || self.view_mode != pending.view_mode
-                    || self.get_terminal_mode(&pending.id) != pending.terminal_mode
-                    || self.has_non_live_send_overlay()
-                    || self
-                        .get_instance(&pending.id)
-                        .is_none_or(|inst| inst.is_trashed())
-                    || self
-                        .session_feed
-                        .applied_session(&pending.id)
-                        .is_none_or(|row| row.profile != pending.source_profile)
-            })
-        {
-            self.cancel_native_attachment();
+            .and_then(|pending| self.stale_native_attachment(pending));
+        if let Some(why) = why {
+            self.drop_native_attachment(why);
         }
     }
 
@@ -299,16 +338,28 @@ impl HomeView {
                     intent: pending.intent,
                 });
             }
-            Ok(Ok(_)) => return None,
+            Ok(Ok(_)) => {
+                let why = if pending.preparation.lease.revoked() {
+                    send::Dropped::Refused(send::NATIVE_UNAVAILABLE)
+                } else {
+                    send::Dropped::Superseded
+                };
+                self.drop_pending(pending, why);
+                return None;
+            }
             Ok(Err(error)) => error,
             Err(_) => "Runtime preparation interrupted".into(),
         };
         pending.preparation.lease.cancel_continuation();
-        let title = match &pending.intent {
+        let title = match pending.intent {
             PaneIntent::Preview => "Tool preview failed",
             PaneIntent::Attach => "Attachment failed",
             PaneIntent::LiveSend(_) => "Live send failed",
-            PaneIntent::Send { .. } => "Send Failed",
+            PaneIntent::Send { message, target } => {
+                let title = self.send_title(&pending.id);
+                self.refuse_send(&pending.id, target, &title, &message, &error);
+                return None;
+            }
         };
         self.info_dialog = Some(InfoDialog::sized_to_fit(title, &error));
         None
@@ -354,7 +405,6 @@ impl HomeView {
                     })
                 }),
                 skip_on_launch,
-                wake_message: Some(String::new()),
                 ..Default::default()
             };
             self.session_feed.restart_agent(id.into(), body)

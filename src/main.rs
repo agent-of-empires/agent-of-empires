@@ -58,6 +58,7 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
 }
 
 fn main() -> Result<()> {
+    agent_of_empires::build_info::build_version();
     let mut args = std::env::args();
     let _ = args.next();
     let helper = args.next();
@@ -339,7 +340,7 @@ async fn run(
         run_startup_migrations(command_name, is_daemon_child, None).await?;
     }
 
-    // Skipped for the detached daemon child so `aoe serve --daemon` counts once.
+    // Skipped for the detached daemon child so a background `aoe serve` counts once.
     if !is_daemon_child {
         if let Some(name) = command_name {
             agent_of_empires::telemetry::track_cli_command(name).await;
@@ -362,7 +363,12 @@ async fn run(
                 TmuxCommands::Status(args) => cli::tmux::run_status(args),
             });
         }
-        Some(Commands::Agents) => return exit_zero(cli::agents::run()),
+        Some(Commands::Agents { command }) => {
+            return exit_zero(match command {
+                None => cli::agents::run(),
+                Some(cli::agents::AgentsCommand::Detect(args)) => cli::agents::run_detect(args),
+            })
+        }
         Some(Commands::Logs(args)) => return exit_zero(cli::logs::run(args).await),
         Some(Commands::LogLevel(args)) => return exit_zero(cli::log_level::run(args).await),
         Some(Commands::Sounds { command }) => return exit_zero(cli::sounds::run(command).await),
@@ -382,7 +388,8 @@ async fn run(
         Some(Commands::Settings { command }) => return exit_zero(cli::settings::run(command)),
         Some(Commands::Mcp { command }) => {
             let profile = cli.profile.clone().unwrap_or_default();
-            return exit_zero(cli::mcp::run(&profile, command).await);
+            let explicit = read_source.explicit_profile.is_some();
+            return exit_zero(cli::mcp::run(&profile, explicit, command).await);
         }
         // Reads need no app data; writes go through the Daemon, which needs migrated data.
         Some(Commands::Skill { command }) if !command.writes() => {
@@ -395,6 +402,25 @@ async fn run(
         Some(Commands::Add(args)) => {
             let profile = cli.profile.as_deref().unwrap_or_default();
             return exit_zero(cli::add::run(profile, *args).await);
+        }
+        Some(Commands::Group {
+            command: command @ cli::group::GroupCommands::Move(_),
+        }) => {
+            return exit_zero(
+                cli::group::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            );
+        }
+        Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
+        Some(Commands::Session {
+            command:
+                command @ (cli::session::SessionCommands::Pin(_)
+                | cli::session::SessionCommands::Unpin(_)
+                | cli::session::SessionCommands::SetBase(_)
+                | cli::session::SessionCommands::SetWorktreeName(_)),
+        }) => {
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            )
         }
         Some(Commands::Stop { .. }) => return exit_zero(cli::killall::stop_trap()),
         // Before the startup lock and migrations: see `cli::serve::run_control`.
@@ -410,7 +436,10 @@ async fn run(
     let profile = cli.profile.unwrap_or_default();
 
     let serve_lock = match &mut cli.command {
-        Some(Commands::Serve(args)) => cli::serve::lock_for_startup(&profile, args, true).await?,
+        Some(Commands::Serve(args)) => {
+            args.take_cli_secrets()?;
+            cli::serve::lock_for_startup(&profile, args, true).await?
+        }
         _ => None,
     };
 
@@ -443,6 +472,9 @@ async fn run(
         Some(Commands::Ps(args)) => cli::ps::run(&profile, profile_explicit, args).await,
         Some(Commands::Remove(args)) => cli::remove::run(&profile, args).await,
         Some(Commands::Send(args)) => cli::send::run(&profile, args).await,
+        Some(Commands::Suggest(args)) => {
+            cli::suggest::run(args, profile_explicit.then_some(profile.as_str())).await
+        }
         Some(Commands::Killall(args)) => cli::killall::run(args).await,
         Some(Commands::Session { command }) => cli::session::run(&profile, command).await,
         Some(Commands::Group { command }) => cli::group::run(&profile, command).await,
@@ -485,7 +517,7 @@ async fn run(
 
 /// Advance the schema, or verify it where migrating is the parent's job.
 ///
-/// `is_daemon_child` is the detached `aoe serve --daemon` child: the parent
+/// `is_daemon_child` is the detached background `aoe serve` child: the parent
 /// already ran the migrations and is holding the daemon lifecycle transaction
 /// that this child is about to receive. A migration running here would race
 /// the parent on `.schema_version` and, for the one that writes the launch

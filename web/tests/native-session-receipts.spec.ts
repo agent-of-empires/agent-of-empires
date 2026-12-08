@@ -1,4 +1,4 @@
-import type { Page, Route } from "@playwright/test";
+import type { Page, Route, WebSocketRoute } from "@playwright/test";
 import { test, expect, publishedRequests } from "./helpers/mockedTest";
 import { installSidebarMocks } from "./helpers/sidebarMocks";
 import { sessionResponse } from "./helpers/sessions";
@@ -204,7 +204,7 @@ for (const staleKind of ["same epoch", "abandoned epoch"] as const) {
     await consume(page, await next(), good, 10n, "current-boot");
     await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["alpha", "beta"]);
     await (await next()).fulfill({ status: 503 });
-    const offline = page.locator('[title="Disconnected from backend"]');
+    const offline = page.getByText("Daemon unreachable. Reconnecting…");
     await expect(offline).toBeVisible();
     const poisoned = {
       ...initialA,
@@ -254,7 +254,7 @@ test("a hung sessions poll aborts at its deadline and the next canonical poll re
     timeout: 20_000,
   });
   await failed;
-  await expect(page.locator('[title="Disconnected from backend"]')).toBeVisible();
+  await expect(page.getByText("Daemon unreachable. Reconnecting…")).toBeVisible();
   await expect(row(page, "alpha")).toBeVisible();
   await consume(
     page,
@@ -262,8 +262,37 @@ test("a hung sessions poll aborts at its deadline and the next canonical poll re
     { sessions: [{ ...initialA, title: "recovered-after-deadline" }, B], workspace_ordering: [] },
     2n,
   );
-  await expect(page.locator('[title="Disconnected from backend"]')).toHaveCount(0);
+  await expect(page.getByText("Daemon unreachable. Reconnecting…")).toHaveCount(0);
   await expect(row(page, "recovered-after-deadline")).toBeVisible();
   await menu(page, "recovered-after-deadline");
   await expect(page.getByTestId("sidebar-context-menu-notify-all")).toBeEnabled();
+});
+
+test("a refresh requested by the status stream times out and the next poll recovers", async ({ page }) => {
+  const stream = Promise.withResolvers<WebSocketRoute>();
+  await page.routeWebSocket("**/api/sessions/status/ws", stream.resolve);
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 60_000);
+  const next = await boot(page);
+  await (await next()).fulfill({ headers: headers(1n), json: { sessions: [initialA], workspace_ordering: [] } });
+  await expect(row(page, "alpha")).toBeVisible();
+
+  const socket = await stream.promise;
+  socket.send(JSON.stringify({ kind: "resync" }));
+  const refresh = await next();
+  const aborted = page.waitForEvent("requestfailed", {
+    predicate: (request) => request === refresh.request(),
+    timeout: 8_000,
+  });
+  await page.clock.runFor(15_000);
+  await aborted;
+  const offline = page.getByText("Daemon unreachable. Reconnecting…");
+  await expect(offline).toBeVisible();
+  await expect(row(page, "alpha")).toBeVisible();
+
+  await page.clock.runFor(3_000);
+  await (await next()).fulfill({ headers: headers(2n), json: { sessions: [B], workspace_ordering: [] } });
+  await expect(offline).toHaveCount(0);
+  await expect(row(page, "beta")).toBeVisible();
 });

@@ -198,7 +198,8 @@ pub(super) fn build_sandbox_docker_argv(
         &mut seen_keys,
         &config.provider_env,
         allowlisted_env_pairs(config),
-        adapter_default_env_pairs(config),
+        adapter_default_env_pairs(&config.spec),
+        config.spec.host_only_env(),
     ) {
         if forwards {
             docker_args.push("-e".into());
@@ -214,6 +215,14 @@ pub(super) fn build_sandbox_docker_argv(
                 "dropping host-only path variable from a sandboxed launch"
             );
         }
+    }
+
+    // Minted MCP credentials: the key alone goes in the argv, which other local users can
+    // read, and the value reaches docker through the runner's environment.
+    for (key, value) in &config.mcp_credentials {
+        docker_args.push("-e".into());
+        docker_args.push(key.clone());
+        inherit_env.push((key.clone(), value.clone()));
     }
 
     docker_args.push(
@@ -251,12 +260,14 @@ pub(super) struct ClaimedEnv {
 /// holds the keys already taken, the sandbox environment's among them; the first claim of a
 /// key wins even when its value is empty, so a later source never fills it in. `defaults` are
 /// AoE's own adapter defaults, claimed last so any explicit value wins. The one resolution
-/// shared by the launch's argv and the launch-authentication admission.
+/// shared by the launch's argv and the launch-authentication admission. `host_only` are the
+/// keys a plugin declared meaningless in a container.
 pub(super) fn claim_launch_env(
     claimed: &mut std::collections::HashSet<String>,
     request: &[(String, String)],
     allowlist: Vec<(String, String)>,
     defaults: Vec<(String, String)>,
+    host_only: &[String],
 ) -> Vec<ClaimedEnv> {
     let request = request
         .iter()
@@ -267,29 +278,30 @@ pub(super) fn claim_launch_env(
         .chain(defaults)
         .filter(|(key, _)| claimed.insert(key.clone()))
         .map(|(key, value)| ClaimedEnv {
-            forwards: forwards_into_container(&key),
+            forwards: forwards_into_container(&key, host_only),
             key,
             value,
         })
         .collect()
 }
 
-/// The environment a sandboxed launch of an adapter with `allowlist` runs with, as far as its
+/// The environment a sandboxed launch of the adapter `spec` runs with, as far as its
 /// authentication is concerned: `sandbox_env` first, then what `claim_launch_env` forwards
-/// of the request's `provider_env` and the allowlisted host variables the daemon has set.
+/// of the request's `provider_env`, the allowlisted host variables the daemon has set and the
+/// adapter's defaults (a plugin's may carry the credential).
 /// Resolved in memory for the admission check; the request's values are never stored.
 pub fn effective_launch_env(
     sandbox_env: &[crate::containers::EnvEntry],
     request: &[(String, String)],
-    allowlist: Option<&[String]>,
+    spec: Option<&crate::acp::AgentSpec>,
 ) -> Vec<crate::containers::EnvEntry> {
     let mut claimed = sandbox_env.iter().map(|e| e.key().to_string()).collect();
-    // AoE's adapter defaults carry no authentication, so they take no part in the admission.
     let forwarded = claim_launch_env(
         &mut claimed,
         request,
-        allowlisted_env_pairs_for(allowlist),
-        Vec::new(),
+        allowlisted_env_pairs_for(spec.and_then(|s| s.env_allowlist.as_deref())),
+        spec.map_or_else(Vec::new, adapter_default_env_pairs),
+        spec.map_or(&[], |s| s.host_only_env()),
     )
     .into_iter()
     .filter(|c| c.forwards)
@@ -303,8 +315,8 @@ pub fn effective_launch_env(
 /// A path-valued key names nothing inside the container, so a sandboxed launch
 /// drops it. `docs/structured-view.md` documents the drop; the caller names the
 /// key and the reason in the log, at the point the value is actually lost.
-fn forwards_into_container(key: &str) -> bool {
-    !is_host_only_path_env(key)
+fn forwards_into_container(key: &str, host_only: &[String]) -> bool {
+    !is_host_only_path_env(key, host_only)
 }
 
 /// The `cwd` for `session/new` / `session/load` / `session/fork`. A sandboxed
@@ -335,6 +347,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: container_workdir.map(str::to_string),
+            workspace_root_identity: None,
         }
     }
 
@@ -389,6 +402,39 @@ mod tests {
             );
             assert_eq!(agent_request_cwd(None, &host), host);
         }
+    }
+
+    /// A proxy wraps the whole `docker exec` line, so the container still
+    /// receives the adapter argv with spaces and quotes intact.
+    #[test]
+    fn proxy_wraps_the_docker_exec_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let info = sandbox("aoe-sandbox-abc12345", None);
+        let mut config = sandbox_config(tmp.path(), &info);
+        config.spec.args = vec!["a b".into(), "it's \"x\"".into()];
+        let sandbox_argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        let proxy = crate::acp::acp_client::ProxySpec {
+            plugin_id: "p".into(),
+            command: "/opt/proxy".into(),
+            args: vec!["--x".into()],
+            failure_policy: crate::acp::acp_client::ProxyFailurePolicy::Refuse,
+            display_name: "P".into(),
+            compat: Default::default(),
+            adapter: Default::default(),
+        };
+
+        let argv = super::super::runner::agent_argv(
+            Some(&proxy),
+            &sandbox_argv.docker_binary,
+            &sandbox_argv.docker_args,
+        );
+
+        assert_eq!(
+            argv[..3],
+            ["/opt/proxy", "--x", sandbox_argv.docker_binary.as_str()]
+        );
+        assert_eq!(argv[3..], sandbox_argv.docker_args[..]);
+        assert_eq!(argv[argv.len() - 2..], ["a b", "it's \"x\""]);
     }
 
     /// The agent command is wrapped as `docker exec -i -w <workdir> ... <container>
@@ -501,6 +547,42 @@ mod tests {
         );
     }
 
+    /// Minted MCP credentials cross as `-e KEY` with the value on the runner's environment,
+    /// never in the `docker exec` argv, which other local users can read.
+    #[test]
+    fn build_sandbox_docker_argv_keeps_mcp_credentials_off_the_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let info = sandbox("aoe-sandbox-mcpcred", None);
+        let mut config = sandbox_config(tmp.path(), &info);
+        config.agent_key = "claude-code".into();
+        config.mcp_credentials = vec![
+            (
+                "AOE_PLUGIN_MCP_CRED_0a".to_string(),
+                "fake-credential-a".to_string(),
+            ),
+            (
+                "AOE_PLUGIN_MCP_CRED_0b".to_string(),
+                "fake-credential-b".to_string(),
+            ),
+        ]
+        .into();
+
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+
+        for (key, value) in &config.mcp_credentials {
+            assert_named_without_value(&argv, key, value);
+            assert!(
+                argv.inherit_env.contains(&(key.clone(), value.clone())),
+                "{key}"
+            );
+            assert!(
+                argv.docker_args.iter().all(|a| !a.contains(value.as_str())),
+                "the value must not appear anywhere in argv: {:?}",
+                argv.docker_args
+            );
+        }
+    }
+
     /// #3238: the per-adapter `env_allowlist` must cross the boundary, but a
     /// host filesystem path resolves to nothing inside the container and a
     /// denied linker hook must be dropped even when allowlisted. `serial`
@@ -543,6 +625,67 @@ mod tests {
         }
         assert_absent(&argv, "LD_PRELOAD");
         assert_absent(&argv, "ANTHROPIC_API_KEY");
+    }
+
+    /// A plugin's env declaration governs its adapter: `host_only` keys stay out of the
+    /// container like the built-in path keys, its defaults cross, and the built-in adapter
+    /// defaults are not guessed from the command name.
+    #[test]
+    #[serial_test::serial]
+    fn build_sandbox_docker_argv_applies_a_plugin_env_declaration() {
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("ZZ_TOKEN", "tok"),
+            ("ZZ_HOME", "/host/zz"),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let info = sandbox("aoe-sandbox-plugin-env", None);
+        let mut config = sandbox_config(tmp.path(), &info);
+        config.spec.command = "claude-agent-acp".into();
+        config.spec.env_allowlist = Some(vec!["ZZ_TOKEN".into(), "ZZ_HOME".into()]);
+        config.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
+            allowlist: vec!["ZZ_TOKEN".into(), "ZZ_HOME".into()],
+            host_only: vec!["ZZ_HOME".into()],
+            defaults: [("ZZ_REGION".to_string(), "eu".to_string())].into(),
+        });
+
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+
+        assert_named_without_value(&argv, "ZZ_TOKEN", "tok");
+        assert_named_without_value(&argv, "ZZ_REGION", "eu");
+        assert_absent(&argv, "ZZ_HOME");
+        assert_absent(&argv, "CLAUDE_CODE_THINKING_DISPLAY");
+        assert!(
+            effective_launch_env(&[], &[], Some(&config.spec))
+                .iter()
+                .all(|entry| entry.key() != "ZZ_HOME"),
+            "the admission drops a host-only key too"
+        );
+    }
+
+    /// A plugin default such as a credential satisfies the admission like the launch it models;
+    /// without any route the admission sees no credential.
+    #[test]
+    fn effective_launch_env_counts_a_plugin_default() {
+        let mut spec = crate::acp::agent_registry::AgentRegistry::with_defaults()
+            .get("claude")
+            .expect("claude default")
+            .clone();
+        spec.env_allowlist = None;
+        spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
+            allowlist: vec![],
+            host_only: vec![],
+            defaults: [("ZZ_ADMIT_KEY".to_string(), "k".to_string())].into(),
+        });
+        let keys = |spec: &crate::acp::AgentSpec| -> Vec<String> {
+            effective_launch_env(&[], &[], Some(spec))
+                .iter()
+                .map(|e| e.key().to_string())
+                .collect()
+        };
+        assert_eq!(keys(&spec), vec!["ZZ_ADMIT_KEY"]);
+
+        spec.plugin_env = None;
+        assert!(!keys(&spec).contains(&"ZZ_ADMIT_KEY".to_string()));
     }
 
     /// The request's `provider_env` must win a shared key over the adapter's

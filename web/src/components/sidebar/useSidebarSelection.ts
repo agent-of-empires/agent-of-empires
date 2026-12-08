@@ -45,8 +45,8 @@ export function useSidebarSelection({
   // A status slice holds one session, so an active row must match it, not just the workspace id.
   const displayedActiveSessionId = optimisticActive && hintApplies ? optimisticActive.sessionId : activeSessionId;
 
-  // Selection is keyed by the rendered row: the status axis slices one workspace into a row per
-  // status, and each row's actions belong to its own session.
+  // Selection is keyed by the rendered row: Groups slices one workspace into a row per
+  // Group, and each row's actions belong to its own session.
   const byKey = useMemo(() => new Map(rows.map((row) => [row.key, row])), [rows]);
   const existingIds = useMemo(() => new Set(byKey.keys()), [byKey]);
   // Prune only vanished rows; collapsing or filtering keeps the selection.
@@ -86,12 +86,17 @@ export function useSidebarSelection({
     [runBulkAction, triage],
   );
 
-  // Live state behind a ref keeps `rowBulkApi` stable so memoized rows do not re-render.
+  // Live state behind a ref keeps `rowBulkApi` and `handleRowActivate` stable so memoized rows do not re-render.
   const live = {
     selectedIds: selection.selectedIds,
     selectedWorkspaces,
     triage,
     readOnly,
+    onSelect,
+    byKey,
+    orderedIds,
+    activeId,
+    activeSessionId,
     onBulkPin,
     onBulkArchive,
     onBulkSnooze,
@@ -138,28 +143,26 @@ export function useSidebarSelection({
   }, [selection.selectedIds.size]);
 
   // Selection uses row identity; navigation uses the clicked row's workspace and session.
-  const handleRowActivate = useCallback<RowActivate>(
-    (rowKey, e, sessionId) => {
-      const intent = readOnly ? "navigate" : classifyClick(e);
-      if (intent === "navigate") {
-        dispatch(readOnly ? { type: "clear" } : { type: "navigate", id: rowKey });
-        // Rows outside the group lists (the Trash panel) key themselves by workspace id.
-        const workspaceId = byKey.get(rowKey)?.workspace.id ?? rowKey;
-        setOptimisticActive({
-          id: workspaceId,
-          sessionId,
-          fromActiveId: activeId,
-          fromActiveSessionId: activeSessionId,
-        });
-        onSelect(workspaceId, sessionId);
-      } else if (intent === "toggle") {
-        dispatch({ type: "toggle", id: rowKey });
-      } else {
-        dispatch({ type: "range", targetId: rowKey, orderedIds, additive: intent === "additive-range" });
-      }
-    },
-    [activeId, activeSessionId, byKey, onSelect, orderedIds, readOnly],
-  );
+  const handleRowActivate = useCallback<RowActivate>((rowKey, e, sessionId) => {
+    const { readOnly, byKey, orderedIds, activeId, activeSessionId } = liveRef.current;
+    const intent = readOnly ? "navigate" : classifyClick(e);
+    if (intent === "navigate") {
+      dispatch(readOnly ? { type: "clear" } : { type: "navigate", id: rowKey });
+      // Rows outside the group lists (the Trash panel) key themselves by workspace id.
+      const workspaceId = byKey.get(rowKey)?.workspace.id ?? rowKey;
+      setOptimisticActive({
+        id: workspaceId,
+        sessionId,
+        fromActiveId: activeId,
+        fromActiveSessionId: activeSessionId,
+      });
+      liveRef.current.onSelect(workspaceId, sessionId);
+    } else if (intent === "toggle") {
+      dispatch({ type: "toggle", id: rowKey });
+    } else {
+      dispatch({ type: "range", targetId: rowKey, orderedIds, additive: intent === "additive-range" });
+    }
+  }, []);
 
   const isSelected = (key: string) => !readOnly && selection.selectedIds.has(key);
   return {

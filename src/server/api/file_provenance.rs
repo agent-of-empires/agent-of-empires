@@ -179,7 +179,7 @@ pub fn confine_path(
 /// Rejects non-regular files, so a blocking or endless special file cannot
 /// stall or OOM the server. The open is non-blocking, so a FIFO cannot stall
 /// it before the check.
-fn open_confined(
+pub(super) fn open_confined(
     confined: &Confined,
 ) -> Result<(cap_std::fs::File, cap_std::fs::Metadata), (StatusCode, &'static str)> {
     let dir = Dir::open_ambient_dir(&confined.root, ambient_authority())

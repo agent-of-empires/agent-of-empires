@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo } from "react";
+import { createContext, Fragment, useContext, useMemo } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
 
@@ -10,7 +10,7 @@ import { openInNewTab } from "../../lib/openInNewTab";
 import { ArtifactImage } from "./artifactMedia";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
-import { SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
+import { type GroupReasoning, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { Markdown } from "./Markdown";
@@ -25,6 +25,9 @@ const SharedBubbleContext = createContext(false);
 export function UserMessage() {
   const originPlugin = useAuiState(
     (s) => (s.message.metadata?.custom as { originPlugin?: unknown } | undefined)?.originPlugin,
+  );
+  const originSession = useAuiState(
+    (s) => (s.message.metadata?.custom as { originSession?: unknown } | undefined)?.originSession,
   );
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
@@ -42,10 +45,16 @@ export function UserMessage() {
   const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
-      {typeof originPlugin === "string" && (
+      {typeof originPlugin === "string" ? (
         <div data-testid="user-message-origin" className="text-xs text-text-dim">
           Sent by plugin {originPlugin}
         </div>
+      ) : (
+        typeof originSession === "string" && (
+          <div data-testid="user-message-origin" className="text-xs text-text-dim">
+            Sent by session {originSession.slice(0, 8)}
+          </div>
+        )
       )}
       {shareBubble ? (
         <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
@@ -300,7 +309,24 @@ function useGroupPayload(argsText?: string) {
 }
 
 function AssistantToolGroup({ argsText }: ToolPart) {
-  return <ToolGroupCard items={useGroupPayload(argsText).children ?? []} />;
+  const { payload, children } = useGroupPayload(argsText);
+  const thinkingBefore = useMemo(() => {
+    const byIndex = new Map<number, string[]>();
+    for (const r of Array.isArray(payload?.reasoning) ? (payload.reasoning as GroupReasoning[]) : []) {
+      byIndex.set(r.before, [...(byIndex.get(r.before) ?? []), r.text]);
+    }
+    return new Map(
+      [...byIndex].map(([i, texts]) => [
+        i,
+        <Fragment key={i}>
+          {texts.map((text, n) => (
+            <AssistantReasoning key={n} text={text} />
+          ))}
+        </Fragment>,
+      ]),
+    );
+  }, [payload]);
+  return <ToolGroupCard items={children ?? []} thinkingBefore={thinkingBefore} />;
 }
 
 function AssistantTodoGroup({ argsText }: ToolPart) {

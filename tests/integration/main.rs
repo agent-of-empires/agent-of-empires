@@ -27,12 +27,16 @@ mod common;
 mod frozen_environment;
 mod home_isolation;
 
+mod acp_aoe_agent;
 mod acp_lint_stream;
+mod agents_detect;
 mod daemon_client;
 #[cfg(debug_assertions)]
 mod hidden_env_batch;
 mod hooks_cli;
 mod hooks_config;
+#[cfg(unix)]
+mod migration_hostile_layouts;
 mod migration_pipeline;
 mod profile_management;
 mod profile_selection_scope;
@@ -50,6 +54,8 @@ mod update_command;
 mod worktree_integration;
 
 mod acp_mcp;
+#[cfg(debug_assertions)]
+mod mcp_oauth;
 
 mod acp_smoke;
 
@@ -66,6 +72,8 @@ mod acp_midturn_resume;
 #[cfg(debug_assertions)]
 mod acp_silent_orphan;
 
+#[cfg(unix)]
+mod acp_proxy_launch;
 #[cfg(debug_assertions)]
 mod acp_runner_control;
 mod acp_runner_orphan;

@@ -1520,7 +1520,7 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(agent) {
+                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -1635,7 +1635,7 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(agent) {
+                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -1720,7 +1720,7 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(agent) {
+                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -2395,6 +2395,7 @@ mod mouse_tests {
                         ui: vec![],
                         build_steps: vec![],
                         agent_integrations: vec![],
+                        sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                         runtime_change: None,
                         trust_downgrade: false,
                         fingerprint: "reviewed".into(),
@@ -2412,12 +2413,11 @@ mod mouse_tests {
                     notice: notice.clone(),
                 }
             };
-            let client =
-                crate::acp::client::HttpClient::new(crate::daemon::DaemonEndpoint::local_unix(
-                    PathBuf::from("/unused-preview-fixture"),
-                    None,
-                ))
-                .unwrap();
+            let client = crate::acp::client::HttpClient::new(crate::daemon::local_unix_endpoint(
+                PathBuf::from("/unused-preview-fixture"),
+                None,
+            ))
+            .unwrap();
             let (tx, rx) = oneshot::channel();
             dialog.pending_plugin = Some("acme.notice".into());
             dialog.pending = Some(Pending::Preview(rx));
@@ -2559,6 +2559,7 @@ mod mouse_tests {
                         ..Default::default()
                     },
                 ],
+                sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                 fingerprint: "fingerprint".into(),
             },
         )));
@@ -2672,10 +2673,9 @@ mod daemon_update_tests {
             submissions.clone(),
         )
         .await;
-        let client = crate::acp::client::HttpClient::new(
-            crate::daemon::DaemonEndpoint::local_unix(socket, None),
-        )
-        .unwrap();
+        let client =
+            crate::acp::client::HttpClient::new(crate::daemon::local_unix_endpoint(socket, None))
+                .unwrap();
         let outcome = std::panic::AssertUnwindSafe(async {
             for (index, phase) in ["build", "restart"].into_iter().enumerate() {
                 tokio::time::timeout(Duration::from_secs(10), async {

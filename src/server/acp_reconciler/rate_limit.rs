@@ -566,6 +566,7 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let stopped = || Event::Stopped {
@@ -859,6 +860,7 @@ mod tests {
             created_at: created_at.into(),
             origin_device: None,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let after = crate::time::Timestamp::from_unix_secs(1_700_000_001)
@@ -950,6 +952,7 @@ mod tests {
                     created_at: queued_at,
                     origin_device: None,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             );
@@ -1816,6 +1819,7 @@ mod tests {
                         prompt_id: None,
                         synthesized: false,
                         origin_plugin: None,
+                        origin_session: None,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
                     Event::RateLimit {
@@ -1889,6 +1893,7 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         store.record_at(id, next + 1, &prompt, at_ms).unwrap();

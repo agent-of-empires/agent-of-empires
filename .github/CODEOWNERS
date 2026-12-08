@@ -38,6 +38,7 @@
 
 # Daemon, session lifecycle, worktrees, process, containers and build
 /src/daemon/                            @agent-of-empires/runtime
+/aoe-daemon-client/                      @agent-of-empires/runtime
 /src/session/                           @agent-of-empires/runtime
 /src/server/session_*                   @agent-of-empires/runtime
 /src/server/api/sessions/               @agent-of-empires/runtime
@@ -50,6 +51,7 @@
 /build.rs                               @agent-of-empires/runtime
 /build_git_watch.rs                     @agent-of-empires/runtime
 /xtask/                                 @agent-of-empires/runtime
+/aoe-featured-pins/                     @agent-of-empires/runtime
 
 # Hooks, agent integrations, OMP and tmux
 /src/hooks/                             @agent-of-empires/integrations
@@ -97,3 +99,15 @@ Cargo.lock                              @agent-of-empires/protected
 /.github/workflows/nightly.yml          @agent-of-empires/release
 /release-plz.toml                       @agent-of-empires/release
 /docs/development/releases.md           @agent-of-empires/release
+
+# Dependency manifests and lockfiles, so maintainers can approve Dependabot
+# bumps. Keep last so they override the area and protected rules above.
+/web/package.json                       @agent-of-empires/maintainers
+/web/package-lock.json                  @agent-of-empires/maintainers
+/acp-worker/**/package.json             @agent-of-empires/maintainers
+/acp-worker/**/package-lock.json        @agent-of-empires/maintainers
+/website/package.json                   @agent-of-empires/maintainers
+/website/package-lock.json              @agent-of-empires/maintainers
+/Cargo.toml                             @agent-of-empires/maintainers
+/Cargo.lock                             @agent-of-empires/maintainers
+/flake.lock                             @agent-of-empires/maintainers

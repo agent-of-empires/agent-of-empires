@@ -199,8 +199,23 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 id,
                 &Event::BackgroundTaskFinished {
                     task_id,
+                    // Tracking ended; this does not prove the process died.
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    exit_code: None,
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
+            )
+            .1
+            {
+                return false;
+            }
+        }
+        for run_id in sink.unresolved_workflow_run_ids(id) {
+            if !super::publish_next_persisted(
+                sink,
+                seqs,
+                id,
+                &Event::WorkflowRunFinished { run_id },
             )
             .1
             {
@@ -367,8 +382,23 @@ impl<S: BroadcastSink> Supervisor<S> {
                 session_id,
                 &Event::BackgroundTaskFinished {
                     task_id,
+                    // Tracking ended; this does not prove the process died.
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    exit_code: None,
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
+            )
+            .1
+            {
+                return Err(SupervisorError::TeardownPending(session_id.to_owned()));
+            }
+        }
+        for run_id in self.sink.unresolved_workflow_run_ids(session_id) {
+            if !super::publish_next_persisted(
+                self.sink.as_ref(),
+                &self.next_seqs,
+                session_id,
+                &Event::WorkflowRunFinished { run_id },
             )
             .1
             {
@@ -421,6 +451,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         Ok(())
     }
+    /// A running lease for `session_id`, as a live worker would hold.
+    #[cfg(test)]
+    pub(crate) fn admit_running_for_test(&self, session_id: &str) -> Lease {
+        let mut lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle
+            .admit(session_id, crate::acp::runner_lifecycle::ResumeKind::Spawn)
+            .expect("admit a test lease");
+        lifecycle
+            .install(&lease, None)
+            .expect("install a test lease");
+        lease
+    }
+
     pub(crate) fn capture_retirement(
         &self,
         session_id: &str,
@@ -517,6 +560,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             false,
             Some(target),
@@ -556,6 +600,17 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
     }
 
+    /// Stop the observed epoch of a worker whose turn ended on a usage limit;
+    /// its closing `Stopped` is `rate_limited`, so the park stands.
+    pub(crate) async fn shutdown_rate_limited(
+        &self,
+        session_id: &str,
+        observed: (&Lease, u64),
+    ) -> Result<(), SupervisorError> {
+        self.shutdown_with_reason(session_id, "rate_limited", false, None, Some(observed))
+            .await
+    }
+
     /// Stop a worker being permanently discarded, releasing agent-side state
     /// via `session/delete`. Reversible stops must not use this.
     pub async fn shutdown_and_delete(&self, session_id: &str) -> Result<(), SupervisorError> {
@@ -587,6 +642,25 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
     }
 
+    /// [`Self::shutdown_and_wait`] for a session parked on a usage limit: the
+    /// closing `Stopped` is `rate_limited`, so the park stands.
+    pub(crate) async fn shutdown_parked_and_wait(
+        &self,
+        session_id: &str,
+        deadline: Duration,
+    ) -> Result<(), SupervisorError> {
+        self.cancel_restart_request(session_id).await;
+        self.shutdown_and_wait_with_pending_cancellation(
+            session_id,
+            "rate_limited",
+            deadline,
+            false,
+            None,
+            true,
+        )
+        .await
+    }
+
     /// Internal restart teardown preserves the claim that protects the stop/start sequence.
     pub(crate) async fn shutdown_and_wait_for_restart(
         &self,
@@ -598,7 +672,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
         if restart.is_cancelled() {
-            return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+            return Err(SupervisorError::spawn_cancelled(session_id));
         }
         self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
             .await
@@ -613,6 +687,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             delete_adapter_state,
             expected,
@@ -624,6 +699,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     async fn shutdown_and_wait_with_pending_cancellation(
         &self,
         session_id: &str,
+        stop_reason: &str,
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
@@ -642,7 +718,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let stopped = self
             .shutdown_with_reason_and_pending_cancellation(
                 session_id,
-                "user_stopped",
+                stop_reason,
                 delete_adapter_state,
                 expected,
                 None,
@@ -1565,6 +1641,10 @@ mod tests {
             self.inner.unresolved_background_task_ids(id)
         }
 
+        fn unresolved_workflow_run_ids(&self, id: &str) -> Vec<String> {
+            self.inner.unresolved_workflow_run_ids(id)
+        }
+
         fn unresolved_background_agent_ids(&self, id: &str) -> Vec<String> {
             self.inner.unresolved_background_agent_ids(id)
         }
@@ -1602,7 +1682,7 @@ mod tests {
                 &Event::BackgroundTaskStarted {
                     task_id: "original-task".into(),
                     tool_call_id: None,
-                    description: "work".into(),
+                    description: Some("work".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -1653,7 +1733,10 @@ mod tests {
             );
             let completed = replay_control_state(&store, id);
             assert!(!completed.turn_active && !completed.cancelling);
-            assert!(completed.background_tasks.is_empty());
+            assert!(completed
+                .background_tasks
+                .iter()
+                .all(|t| t.status == crate::acp::state::BackgroundTaskStatus::Stopped));
             assert!(completed
                 .background_agents
                 .iter()
@@ -1774,7 +1857,7 @@ mod tests {
             .send(Event::BackgroundTaskStarted {
                 task_id: "original-task".into(),
                 tool_call_id: None,
-                description: "work".into(),
+                description: Some("work".into()),
                 workflow: None,
                 started_at: None,
             })
@@ -1853,7 +1936,10 @@ mod tests {
         );
         let completed = replay_control_state(&p.store, id);
         assert!(!completed.turn_active && !completed.cancelling);
-        assert!(completed.background_tasks.is_empty());
+        assert!(completed
+            .background_tasks
+            .iter()
+            .all(|t| t.status == crate::acp::state::BackgroundTaskStatus::Stopped));
         assert!(completed
             .background_agents
             .iter()
@@ -1892,7 +1978,7 @@ mod tests {
                 &Event::BackgroundTaskStarted {
                     task_id: "replacement-task".into(),
                     tool_call_id: None,
-                    description: "new work".into(),
+                    description: Some("new work".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -1906,7 +1992,15 @@ mod tests {
         p.sup.retry_pending_teardowns().await;
         let current = replay_control_state(&p.store, id);
         assert!(current.turn_active);
-        assert_eq!(current.background_tasks, ["replacement-task"]);
+        assert_eq!(
+            current
+                .background_tasks
+                .iter()
+                .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["replacement-task"]
+        );
         assert!(control.is_alive(replacement));
         assert!(control
             .signals()
@@ -1947,7 +2041,11 @@ mod tests {
             .unwrap();
         let pid = child.id().unwrap();
         let mut output = child.stdout.take().unwrap();
-        lease.record_spawned_child(child, RunnerIdentity::unattested(pid, lease.epoch()));
+        lease.record_spawned_child(
+            child,
+            RunnerIdentity::unattested(pid, lease.epoch()),
+            tokio::sync::watch::channel(None).0,
+        );
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).await.unwrap();
         let birth = crate::process::process_birth_identity(pid)
@@ -1956,7 +2054,7 @@ mod tests {
         let identity = RunnerIdentity {
             pid,
             generation: lease.epoch(),
-            birth_fingerprint: Some(birth.fingerprint()),
+            birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
         };
         assert_eq!(
             lock_recover(&sup.lifecycle).install(&lease, Some(identity)),
@@ -1976,7 +2074,10 @@ mod tests {
             let attested = lease.spawned_runner() == Some(identity);
             let reaped = crate::process::process_birth_identity(pid)
                 .unwrap()
-                .is_none_or(|current| current.fingerprint() != birth.fingerprint());
+                .is_none_or(|current| {
+                    crate::process::process_birth_fingerprint(&current)
+                        != crate::process::process_birth_fingerprint(&birth)
+                });
             if attested && reaped {
                 break;
             }
@@ -2377,7 +2478,7 @@ mod tests {
                 &Event::BackgroundTaskStarted {
                     task_id: "task-1".into(),
                     tool_call_id: None,
-                    description: "sleep".into(),
+                    description: Some("sleep".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -2422,6 +2523,16 @@ mod tests {
                 },
             )
             .unwrap();
+        store
+            .record(
+                session,
+                4,
+                &Event::WorkflowRunStarted {
+                    run_id: "run-1".into(),
+                    started_at: None,
+                },
+            )
+            .unwrap();
         let dead_pid = {
             let mut child = std::process::Command::new("/bin/sh")
                 .args(["-c", "exit 0"])
@@ -2438,6 +2549,7 @@ mod tests {
         sup.shutdown(session).await.expect("unowned shutdown");
 
         assert!(store.unresolved_background_task_ids(session).is_empty());
+        assert!(store.unresolved_workflow_run_ids(session).is_empty());
         assert!(store.unresolved_background_agent_ids(session).is_empty());
         assert!(store.open_subagents(session).is_empty());
         let mut state = crate::acp::state::AcpState::new(
@@ -2510,7 +2622,7 @@ mod tests {
                 &Event::BackgroundTaskStarted {
                     task_id: "task-1".into(),
                     tool_call_id: None,
-                    description: "sleep".into(),
+                    description: Some("sleep".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -2580,6 +2692,9 @@ mod tests {
             let ids = self.inner.unresolved_background_task_ids(session_id);
             let _ = self.swept.send(());
             ids
+        }
+        fn unresolved_workflow_run_ids(&self, session_id: &str) -> Vec<String> {
+            self.inner.unresolved_workflow_run_ids(session_id)
         }
         fn unresolved_background_agent_ids(&self, session_id: &str) -> Vec<String> {
             self.inner.unresolved_background_agent_ids(session_id)
@@ -2678,7 +2793,7 @@ mod tests {
             .send(Event::BackgroundTaskStarted {
                 task_id: "inflight".into(),
                 tool_call_id: None,
-                description: "sleep".into(),
+                description: Some("sleep".into()),
                 workflow: None,
                 started_at: None,
             })
@@ -2766,7 +2881,7 @@ mod tests {
                 &Event::BackgroundTaskStarted {
                     task_id: "open".into(),
                     tool_call_id: None,
-                    description: "sleep".into(),
+                    description: Some("sleep".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -3491,7 +3606,7 @@ mod tests {
         control.alive(4343);
         let gate = Gate::default();
         let birth = attested_test_birth(4343, 1);
-        let fingerprint = birth.fingerprint();
+        let fingerprint = crate::process::process_birth_fingerprint(&birth);
         let (launcher, deleted) =
             recording_gated_launcher(&gate, 4343, "s-wait", "native-keep-id", Some(birth));
         let sup = Arc::new(

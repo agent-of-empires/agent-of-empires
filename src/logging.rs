@@ -982,6 +982,37 @@ pub async fn watch_runtime_filter(
     }
 }
 
+/// Applies `runtime_filter` when its mtime changes; for processes that poll
+/// instead of holding a file watcher.
+pub struct RuntimeFilterPoll {
+    path: PathBuf,
+    last_mtime: Option<std::time::SystemTime>,
+}
+
+impl RuntimeFilterPoll {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            last_mtime: None,
+        }
+    }
+
+    fn changed(&mut self) -> bool {
+        let Ok(mtime) = std::fs::metadata(&self.path).and_then(|m| m.modified()) else {
+            return false;
+        };
+        let changed = self.last_mtime != Some(mtime);
+        self.last_mtime = Some(mtime);
+        changed
+    }
+
+    pub fn apply_if_changed(&mut self) {
+        if self.changed() {
+            apply_filter_file(&self.path);
+        }
+    }
+}
+
 /// Crate targets a filter may name besides aoe's own roots.
 const EXTERNAL_TARGET_ROOTS: &[&str] = &["agent_client_protocol"];
 
@@ -1053,6 +1084,26 @@ mod tests {
     use std::collections::BTreeSet;
 
     use crate::session::test_support::EnvGuard;
+
+    #[test]
+    fn runtime_filter_poll_reports_mtime_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("runtime_filter");
+        let mut poll = RuntimeFilterPoll::new(path.clone());
+        assert!(!poll.changed(), "missing file");
+
+        std::fs::write(&path, "info").unwrap();
+        assert!(poll.changed(), "first sight");
+        assert!(!poll.changed(), "unchanged");
+
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(poll.changed(), "new mtime");
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!poll.changed(), "deleted");
+    }
 
     #[test]
     fn unknown_target_roots_cases() {
@@ -1225,7 +1276,7 @@ mod tests {
         });
     }
 
-    /// Every `target:` used in `src/` as `(file, target)`, excluding test-only targets.
+    /// Every explicit tracing target in AoE and its Daemon client.
     fn source_targets() -> Vec<(PathBuf, String)> {
         fn walk(dir: &Path, pattern: &regex::Regex, out: &mut Vec<(PathBuf, String)>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -1249,11 +1300,10 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::new();
-        walk(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &pattern,
-            &mut out,
-        );
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for source in ["src", "aoe-daemon-client/src"] {
+            walk(&workspace.join(source), &pattern, &mut out);
+        }
         out
     }
 
@@ -1282,7 +1332,7 @@ mod tests {
             .collect();
         assert!(
             unused.is_empty(),
-            "KNOWN_SUB_TARGETS entries no longer used in src/: {unused:?}"
+            "KNOWN_SUB_TARGETS entries no longer used in source: {unused:?}"
         );
     }
 

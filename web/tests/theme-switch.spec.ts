@@ -1,6 +1,6 @@
 // #1189: resolved theme payloads repaint the dashboard's CSS variables.
 
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, installDefaultMocks } from "./helpers/mockedTest";
 
 interface ResolvedThemePayload {
   name: string;
@@ -140,4 +140,34 @@ test.describe("Theme picker runtime palette swap (#1189)", () => {
     const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     expect(bg).toMatch(/40,\s*42,\s*54/);
   });
+});
+
+test("a theme picked in one window repaints another open window without navigating", async ({ page, context }) => {
+  // Each window's fetched zinc carries its own surface-850, so a window showing it has applied its own mount fetch (the
+  // pre-React bootstrap and storage events paint the other window's payload instead). Loading them in turn leaves no
+  // fetch in flight to re-persist zinc over the pick.
+  const zinc = (surface850: string) => ({
+    ...dracula(),
+    name: "zinc",
+    web: { cssVars: { "--color-surface-900": "#1c1c1f", "--color-surface-850": surface850 } },
+  });
+  await stubTheme(page, { dracula: dracula() }, zinc("#1c1c1e"));
+  await page.goto("/");
+  await expect.poll(() => readCssVar(page, "--color-surface-850")).toBe("#1c1c1e");
+  const other = await context.newPage();
+  await installDefaultMocks(other);
+  await stubTheme(other, { dracula: dracula() }, zinc("#1c1c20"));
+  await other.goto("/");
+  await expect.poll(() => readCssVar(other, "--color-surface-850")).toBe("#1c1c20");
+  // The other window's mount fetch persisted its payload, which reaches this window as an async storage event. Wait for
+  // that repaint too, so it cannot bump the applied sequence past the pick's response.
+  await expect.poll(() => readCssVar(page, "--color-surface-850")).toBe("#1c1c20");
+
+  await page.evaluate(() =>
+    window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed", { detail: { name: "dracula" } })),
+  );
+  await expect.poll(() => readCssVar(page, "--color-surface-900")).toBe("#282a36");
+
+  await expect.poll(() => readCssVar(other, "--color-surface-900")).toBe("#282a36");
+  expect(await other.evaluate(() => getComputedStyle(document.body).backgroundColor)).toMatch(/40,\s*42,\s*54/);
 });

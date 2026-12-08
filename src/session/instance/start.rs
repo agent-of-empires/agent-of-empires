@@ -257,7 +257,7 @@ impl Instance {
         let result = (|| {
             if corpse_pane {
                 let publication = self.prime_root_publication(true);
-                self.kill_clean_locked()?;
+                self.kill_for_restart()?;
                 prepared = self.refresh_prepared_prime_launch_after_pane_stop_in(
                     CaptureStorage::Scoped(storage),
                     prepared,
@@ -321,12 +321,7 @@ impl Instance {
 
     fn normalized_handoff_launch_state(&self, launch: &TerminalHandoffLaunch) -> ConversationState {
         let mut desired = launch.launched.clone();
-        if matches!(
-            desired.intent,
-            ResumeIntent::Cleared | ResumeIntent::Fork { .. }
-        ) || (matches!(desired.intent, ResumeIntent::Use(_))
-            && self.launch_has_session_publisher())
-        {
+        if desired.promotes_on_launch(self.launch_has_session_publisher()) {
             desired.intent = ResumeIntent::Default;
             desired.resume_binding = None;
         }
@@ -719,7 +714,14 @@ impl Instance {
         // for either would then be watching the pane this launch is replacing.
         self.capture_poller.clear();
         if !self.is_sandboxed() {
-            self.install_agent_status_hooks(self.status_agent());
+            self.with_hook_agent(|this, agent| this.install_agent_status_hooks(agent));
+            // A plugin-declared tool's extension ships with the plugin, so core
+            // installs no hook file that would mark it launched.
+            if self.resolved_capture_backend()
+                == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+            {
+                self.identity_publisher_launched = true;
+            }
         }
         self.report_store_override(prepared.execution.as_ref());
         let canonicalized = prepared.canonical_conversation.is_some();
@@ -936,12 +938,14 @@ impl Instance {
             .as_ref()
             .filter(|execution| execution.inputs.container.is_none())
             .map(|execution| execution.program.clone());
-        self.launch_resolved_executable = self
-            .launch_executable
-            .as_deref()
-            .and_then(|program| std::fs::canonicalize(program).ok());
+        self.sandbox_launch = prepared.sandbox_launch.take();
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
+            let container_cwd = execution
+                .inputs
+                .container
+                .is_some()
+                .then(|| execution.inputs.cwd.to_string_lossy().into_owned());
             self.active_execution = Some(ActiveExecution {
                 launch_id: execution.inputs.launch_id,
                 binding: execution.binding.clone(),
@@ -949,10 +953,21 @@ impl Instance {
                     .capture
                     .or_else(|| omp_capture_metadata.cloned().map(CaptureContext::Omp)),
                 container: execution.inputs.container,
+                container_cwd: container_cwd.clone(),
             });
 
+            debug_assert!(
+                prepared.fork_mints_child
+                    || !matches!(self.resume_intent, ResumeIntent::Fork { .. })
+                    || self.agent_session_id.is_some(),
+                "a non-minting fork must be seeded with its child"
+            );
             if prepared.fork_mints_child {
                 self.set_agent_conversation(None, None, None);
+                if !prepared.fork_child_capturable {
+                    self.resume_intent = ResumeIntent::Default;
+                    self.resume_binding = None;
+                }
             } else if let Some(sid) = self.agent_session_id.clone() {
                 let existing = self.agent_session_binding.as_ref().filter(|binding| {
                     binding.session_id == sid
@@ -977,7 +992,10 @@ impl Instance {
                         transcript_path: None,
                     });
                 if matches!(prepared.expected_conversation.intent, ResumeIntent::Default)
-                    && super::execution::transcript_confirms_reserved_claude_conversation(&binding)
+                    && super::execution::transcript_confirms_reserved_claude_conversation(
+                        &binding,
+                        container_cwd.as_deref(),
+                    )
                 {
                     binding.provenance = ConversationProvenance::Observed;
                 }
@@ -1071,12 +1089,7 @@ impl Instance {
             // Mirror persist_session_id's promotion of one-shot launch
             // directives, or the comparison below would reject the state it
             // itself produces for Cleared, Fork and publisher-pinned Use.
-            if matches!(
-                desired.intent,
-                ResumeIntent::Cleared | ResumeIntent::Fork { .. }
-            ) || (matches!(desired.intent, ResumeIntent::Use(_))
-                && self.launch_has_session_publisher())
-            {
+            if desired.promotes_on_launch(self.launch_has_session_publisher()) {
                 desired.intent = ResumeIntent::Default;
                 desired.resume_binding = None;
             }
@@ -1150,7 +1163,6 @@ impl Instance {
 
         self.status = Status::Starting;
         self.last_start_time = Some(std::time::Instant::now());
-        self.started_at = Some(Timestamp::now());
 
         // Apply status bar options in a background thread to avoid blocking
         // the TUI on the multiple tmux subprocess calls they require.
@@ -1265,6 +1277,157 @@ fn attested_default_store(
 mod tests {
     use super::*;
 
+    /// No migration adds the record (adding-a-migration.md: an optional field whose missing and
+    /// null forms mean the same thing), so both read as unmarked, and a written row reads back.
+    #[test]
+    fn a_stored_row_reads_its_sandbox_launch_record_in_every_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut written = Instance::new("record", "/tmp");
+        written.sandbox_launch = Some(super::super::SandboxLaunch {
+            launch_id: "launch-2".into(),
+            container: crate::containers::launch_stop::fake_container(dir.path(), "docker", ""),
+        });
+        let written = serde_json::to_value(&written).unwrap();
+        let mut old = written.clone();
+        old.as_object_mut().unwrap().remove("sandbox_launch");
+        let mut null = old.clone();
+        null["sandbox_launch"] = serde_json::Value::Null;
+        for (shape, row, want) in [
+            ("written", written.clone(), Some("launch-2")),
+            ("old", old, None),
+            ("null", null, None),
+        ] {
+            let row: Instance = serde_json::from_value(row).unwrap();
+            assert_eq!(
+                row.sandbox_launch
+                    .as_ref()
+                    .map(|launch| launch.launch_id.as_str()),
+                want,
+                "{shape}"
+            );
+            if shape == "written" {
+                assert_eq!(serde_json::to_value(&row).unwrap(), written);
+            }
+        }
+    }
+
+    /// Each launch replaces the sandbox launch record: a launch with no execution stores its own, and one
+    /// that brings none (an execution, or a capture that failed) leaves none behind.
+    #[test]
+    fn a_launch_replaces_the_sandbox_launch_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = |launch_id: &str| super::super::SandboxLaunch {
+            launch_id: launch_id.into(),
+            container: crate::containers::launch_stop::fake_container(dir.path(), "docker", ""),
+        };
+        for (prior, launched, want) in [
+            (None, Some(record("launch-2")), Some(record("launch-2"))),
+            (
+                Some(record("launch-1")),
+                Some(record("launch-2")),
+                Some(record("launch-2")),
+            ),
+            (Some(record("launch-1")), None, None),
+        ] {
+            let mut inst = Instance::new("record", "/tmp");
+            inst.sandbox_launch = prior;
+            let mut prepared = PreparedLaunch {
+                command: None,
+                is_existing: false,
+                omp_capture_plan: None,
+                fork_mints_child: false,
+                fork_child_capturable: false,
+                launch_env: Default::default(),
+                expected_conversation: inst.conversation_state(),
+                sandbox_context_reset: None,
+                canonical_conversation: None,
+                expected_prior_omp_generation: None,
+                execution: None,
+                sandbox_launch: launched.clone(),
+                require_conversation_publication: false,
+            };
+            inst.apply_prepared_launch_state(&mut prepared, None);
+            assert_eq!(inst.sandbox_launch, want, "{launched:?}");
+            assert!(inst.active_execution.is_none());
+        }
+    }
+
+    /// Legacy OpenCode's `--fork` mints a child no capture path records, so the
+    /// launch spends the fork in memory and on disk, and a restart does not
+    /// fork the parent again.
+    #[test]
+    #[serial_test::serial]
+    fn an_uncapturable_minting_fork_is_spent_on_launch() {
+        use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, tool_instance};
+        const PARENT: &str = "ses_1111111111111111111111111111aaaa";
+        let directory = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(directory.path());
+        crate::agents::forget_agent_help_for_test();
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            directory.path(),
+            "opencode",
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.18.0 && exit 0\necho '  --fork  fork a session'\n",
+        );
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let profile = "uncapturable-fork";
+        let config =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let database = directory.path().join("opencode.db");
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, workspace_id TEXT, directory TEXT NOT NULL); \
+                 INSERT INTO session VALUES ('{PARENT}', NULL, '{}')",
+                project.display()
+            ))
+            .unwrap();
+        std::fs::write(
+            config,
+            format!(
+                "environment=[\"OPENCODE_DB={}\"]\n[session]\nopencode_preassign_session_id=false\n",
+                database.display()
+            ),
+        )
+        .unwrap();
+        let mut inst = tool_instance("opencode", project.to_str().unwrap());
+        inst.source_profile = profile.into();
+        inst.resume_binding = Some(inst.asserted_resume_binding(PARENT, None).unwrap());
+        inst.resume_intent = ResumeIntent::Fork {
+            from: PARENT.into(),
+        };
+        seed_disk_for_sidecar_test(profile, &inst);
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let command = prepared.command.clone().unwrap();
+        assert!(
+            command.contains(&format!(r#""--session","{PARENT}","--fork""#)),
+            "{command}"
+        );
+        assert!(prepared.fork_mints_child && !prepared.fork_child_capturable);
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let _ = inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation);
+
+        let disk = storage.load().unwrap().remove(0);
+        for state in [inst.conversation_state(), disk.conversation_state()] {
+            assert_eq!(state.intent, ResumeIntent::Default);
+            assert!(!state.awaits_fork_child());
+            assert_eq!(state.session_id, None);
+        }
+        let restarted = disk
+            .clone()
+            .prepare_launch_command(disk.conversation_state())
+            .unwrap();
+        let command = restarted.command.unwrap();
+        assert!(!command.contains(r#""--fork""#), "{command}");
+        assert!(!command.contains(PARENT), "{command}");
+    }
+
     #[cfg(unix)]
     fn frozen_test_helper(
         root: &std::path::Path,
@@ -1291,6 +1454,7 @@ mod tests {
             only_pane_id, pane_field, tmux_available, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -1454,9 +1618,11 @@ mod tests {
             return;
         }
         let Ok(python) = which::which("python3") else {
+            crate::test_require::skip_or_fail("python3 not available");
             return;
         };
         if which::which("tmux").is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, tool_instance};

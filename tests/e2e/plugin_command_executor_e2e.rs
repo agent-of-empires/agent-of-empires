@@ -347,7 +347,6 @@ fn run_plugin_row_status_scenario(scenario: &str, include_github: bool, include_
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -371,7 +370,7 @@ fn run_plugin_row_status_scenario(scenario: &str, include_github: bool, include_
         "-t",
         "PR",
         "-c",
-        "claude",
+        "fake-agent",
         "--structured-view",
     ]);
     assert!(

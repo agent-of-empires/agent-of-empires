@@ -4,6 +4,8 @@ mod idle;
 mod rate_limit;
 mod resume;
 #[cfg(test)]
+pub(crate) use resume::seed_in_flight_status;
+#[cfg(test)]
 mod test_fixtures;
 
 use std::collections::{HashMap, HashSet};
@@ -19,9 +21,8 @@ use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
 pub(crate) use rate_limit::install_rate_limit_continuation;
-pub(crate) use rate_limit::ContinuationOutcome;
 #[cfg(test)]
-pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes};
+pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
 pub(crate) use rate_limit::{failover_target, FailoverSettings};
 pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
 
@@ -279,6 +280,13 @@ pub async fn reconcile_acp_workers(
         HashSet<String>,
     ) = {
         let instances = state.instances.read().await;
+        // A rolled-back Retry's owner waits for its new worker's next frame, which a deleted row
+        // never sends. Every row counts here, not only `targets`: a triaged row can still be one.
+        state
+            .retry_starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| instances.iter().any(|i| i.id == *id));
         (
             instances
                 .iter()
@@ -553,29 +561,51 @@ async fn release_logged_in(state: &Arc<AppState>, held: Vec<String>) -> Vec<Stri
     // emitting a key is released by the next send or launch attempt, which re-resolves the
     // hook, not by this tick.
     let release_state = Arc::clone(state);
-    tokio::task::spawn_blocking(move || {
-        rows.into_iter()
-            .filter(|(_, row)| {
-                row.as_ref().is_none_or(|i| {
-                    // A store that cannot be read keeps the session held.
-                    let config = crate::server::session_store::NativeSessionStore::open(
-                        release_state.clone(),
-                        &i.source_profile,
-                        None,
-                    )
-                    .and_then(|native| {
-                        use crate::session::SessionStore;
-                        (&native as &dyn SessionStore)
-                            .launch_configuration(std::path::Path::new(&i.project_path))
+    tokio::task::spawn_blocking(move || logged_in_ids(&release_state, rows))
+        .await
+        .unwrap_or_default()
+}
+
+/// One launch configuration and repository `session` settings per distinct profile and
+/// project within the pass: the next pass reads the files again.
+fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -> Vec<String> {
+    type Resolved = anyhow::Result<(
+        crate::session::LaunchConfig,
+        crate::session::config::SessionConfig,
+    )>;
+    let mut resolved: HashMap<(String, String), Resolved> = HashMap::new();
+    rows.into_iter()
+        .filter(|(_, row)| {
+            row.as_ref().is_none_or(|i| {
+                // A store that cannot be read keeps the session held.
+                let config = resolved
+                    .entry((i.source_profile.clone(), i.project_path.clone()))
+                    .or_insert_with(|| {
+                        crate::server::session_store::NativeSessionStore::open(
+                            state.clone(),
+                            &i.source_profile,
+                            None,
+                        )
+                        .and_then(|native| {
+                            use crate::session::SessionStore;
+                            let project = std::path::Path::new(&i.project_path);
+                            let launch = (&native as &dyn SessionStore).launch_configuration(project)?;
+                            let session =
+                                crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                                    &i.effective_profile(),
+                                    project,
+                                )
+                                .session;
+                            Ok((launch, session))
+                        })
                     });
-                    config.is_ok_and(|config| i.ensure_sandbox_login_with(&config).is_ok())
+                config.as_ref().is_ok_and(|(config, session)| {
+                    i.ensure_sandbox_login_with(config, Some(session)).is_ok()
                 })
             })
-            .map(|(id, _)| id)
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// Spawns the pending-initial-turn drain (#2897) for sessions with a live worker,
@@ -756,6 +786,35 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
 mod tests {
     use super::test_fixtures::{capacity_startup_errors, startup_errors, test_state, Tick};
     use super::*;
+
+    /// #5921: a tick drops the Retry owner of a row that's gone, and keeps one whose row is
+    /// still there, even archived and so not a resume target.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_tick_drops_the_retry_owner_of_a_deleted_row() {
+        let (_home, state, _project) = test_state("s-retry-kept");
+        state.instances.write().await[0].archive();
+        state.retry_starting.lock().unwrap().extend([
+            (
+                "s-retry-kept".to_string(),
+                crate::server::acp_events::RetryAttempt::rolled_back_for_test(),
+            ),
+            (
+                "s-retry-deleted".to_string(),
+                crate::server::acp_events::RetryAttempt::rolled_back_for_test(),
+            ),
+        ]);
+        Tick::default().run(&state).await;
+        let mut owners: Vec<String> = state
+            .retry_starting
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        owners.sort();
+        assert_eq!(owners, ["s-retry-kept"]);
+    }
 
     #[test]
     #[serial_test::serial]
@@ -1108,6 +1167,7 @@ mod tests {
                 merged_prompt_ids: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::Stopped {
@@ -1266,7 +1326,7 @@ mod tests {
         let task = Event::BackgroundTaskStarted {
             task_id: "task".into(),
             tool_call_id: None,
-            description: "build".into(),
+            description: Some("build".into()),
             workflow: None,
             started_at: None,
         };
@@ -1396,6 +1456,8 @@ mod tests {
                     2,
                     &Event::BackgroundTaskFinished {
                         task_id: "task".into(),
+                        status: None,
+                        exit_code: None,
                         ended_at: None
                     }
                 ));
@@ -1477,6 +1539,135 @@ mod tests {
         _project: tempfile::TempDir,
         _runtime: crate::session::test_support::EnvGuard,
         _home: crate::session::test_support::AppDirGuard,
+    }
+
+    /// Rows of `sessions` held sessions spread round robin over `projects` project dirs.
+    #[cfg(unix)]
+    struct LoginPass {
+        rows: Vec<(String, Option<Instance>)>,
+        state: Arc<AppState>,
+        _runtime: tokio::runtime::Runtime,
+        _projects: Vec<tempfile::TempDir>,
+        _home: crate::session::test_support::AppDirGuard,
+    }
+
+    #[cfg(unix)]
+    fn login_pass(sessions: usize, projects: usize) -> LoginPass {
+        let home = crate::session::test_support::isolate_app_dir();
+        let dirs: Vec<tempfile::TempDir> = (0..projects)
+            .map(|_| tempfile::TempDir::new().unwrap())
+            .collect();
+        let instances: Vec<Instance> = (0..sessions)
+            .map(|n| {
+                let dir = dirs[n % projects].path().to_string_lossy().into_owned();
+                let mut inst = test_fixtures::structured_instance(&format!("s-pass-{n}"), &dir);
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
+                inst
+            })
+            .collect();
+        let rows = instances
+            .iter()
+            .map(|i| (i.id.clone(), Some(i.clone())))
+            .collect();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let state = runtime.block_on(crate::server::test_support::build_native_test_app_state(
+            instances,
+        ));
+        LoginPass {
+            rows,
+            state,
+            _runtime: runtime,
+            _projects: dirs,
+            _home: home,
+        }
+    }
+
+    /// Config resolves and the ids one pass releases, on this thread.
+    #[cfg(unix)]
+    fn run_login_pass(pass: &LoginPass) -> (usize, Vec<String>) {
+        use crate::session::config::profile_config::RESOLVES;
+        let _entered = pass._runtime.enter();
+        RESOLVES.with(|n| n.set(0));
+        let released = logged_in_ids(&pass.state, pass.rows.clone());
+        (RESOLVES.with(|n| n.get()), released)
+    }
+
+    /// Prints config resolves and wall time of one login pass. Run with
+    /// `cargo nextest run --run-ignored only -E 'test(login_pass_cost)' --no-capture`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "measurement"]
+    #[serial_test::serial]
+    fn login_pass_cost() {
+        for (sessions, projects) in [(1, 1), (10, 1), (50, 1), (50, 5)] {
+            let pass = login_pass(sessions, projects);
+            let started = std::time::Instant::now();
+            let (resolves, released) = run_login_pass(&pass);
+            println!(
+                "sessions={sessions} projects={projects} resolves={resolves} released={} elapsed={:?}",
+                released.len(),
+                started.elapsed()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn login_pass_shares_one_resolution_per_profile_and_project() {
+        let resolves = |sessions, projects| run_login_pass(&login_pass(sessions, projects)).0;
+        let single = resolves(1, 1);
+        assert!(single > 0);
+        assert_eq!(
+            resolves(5, 1),
+            single,
+            "sessions of one project share a resolve"
+        );
+        assert_eq!(
+            resolves(6, 2),
+            2 * single,
+            "each project resolves on its own"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn login_pass_decides_each_session_on_its_own() {
+        let mut pass = login_pass(3, 1);
+        pass.rows[1].1.as_mut().unwrap().sandbox_info = None;
+        pass.rows[2].1 = None;
+        let (_, released) = run_login_pass(&pass);
+        assert_eq!(
+            released,
+            ["s-pass-1", "s-pass-2"],
+            "only the sandboxed row stays held"
+        );
+
+        crate::session::test_support::write_fake_shared_credential(
+            &pass
+                ._home
+                .path()
+                .join(".claude/sandbox-v2/.credentials.json"),
+        );
+        let (_, released) = run_login_pass(&pass);
+        assert_eq!(released.len(), 3, "the credential releases every session");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn login_pass_keeps_sessions_held_when_their_store_cannot_open() {
+        let mut pass = login_pass(2, 1);
+        pass.rows[1].1.as_mut().unwrap().source_profile = "no/such".into();
+        crate::session::test_support::write_fake_shared_credential(
+            &pass
+                ._home
+                .path()
+                .join(".claude/sandbox-v2/.credentials.json"),
+        );
+        let (_, released) = run_login_pass(&pass);
+        assert_eq!(released, ["s-pass-0"], "the unreadable profile stays held");
     }
 
     #[cfg(unix)]
@@ -1588,6 +1779,7 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -1603,6 +1795,7 @@ mod tests {
                 None,
                 crate::server::session_service::QueueSender {
                     plugin: Some("cron".into()),
+                    session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )
@@ -1689,6 +1882,7 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -1704,6 +1898,7 @@ mod tests {
                 None,
                 crate::server::session_service::QueueSender {
                     plugin: Some("cron".into()),
+                    session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )

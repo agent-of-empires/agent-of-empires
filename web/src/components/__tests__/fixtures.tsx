@@ -1,6 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { useMemo, useState, type ReactNode } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { vi } from "vitest";
 import { useSidebarTriage } from "../../hooks/useSidebarTriage";
 import type { RuntimeCursor, SessionMutation } from "../../lib/api";
@@ -9,9 +9,37 @@ import { sessionWorkspaces } from "../../lib/sessionWorkspace";
 import { SidebarCompactContext } from "../../lib/sidebarCompact";
 import { SessionRowTagContext, type SessionRowTagMode } from "../../lib/sessionRowTag";
 import { UnreadIndicatorContext } from "../../lib/unreadIndicator";
+import { IdleDecayWindowContext } from "../../lib/idleDecay";
 import { SessionRow } from "../sidebar/SessionRow";
 import type { RowActivate, RowBulkApi } from "../sidebar/types";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
+import type { WorkspaceSidebar } from "../WorkspaceSidebar";
+import { buildSessionGroups } from "../../lib/sidebarGroups";
+import { compareWorkspacesByCustomOrder } from "../../lib/sidebarSort";
+import { useKeyboardShortcuts, type ShortcutActions } from "../../hooks/useKeyboardShortcuts";
+
+/** Mounts the app's capture-phase shortcuts; the returned spy counts Escapes that reach the app. */
+export function appEscape() {
+  const onEscape = vi.fn();
+  const noop = () => {};
+  const actions: ShortcutActions = {
+    onNew: noop,
+    onFocusSidebar: noop,
+    onJumpToAttention: noop,
+    onNewScratch: noop,
+    onDiff: noop,
+    onEscape,
+    onHelp: noop,
+    onSettings: noop,
+    onPalette: noop,
+    onToggleSidebar: noop,
+    onToggleRightPanel: noop,
+    onToggleTerminalFocus: noop,
+    onSwitchTerminal: noop,
+  };
+  renderHook(() => useKeyboardShortcuts(() => actions));
+  return onEscape;
+}
 
 export function makeSession(over: Partial<SessionResponse> = {}): SessionResponse {
   return {
@@ -30,7 +58,6 @@ export function makeSession(over: Partial<SessionResponse> = {}): SessionRespons
     branch: null,
     main_repo_path: null,
     is_sandboxed: false,
-    favorited: false,
     has_managed_worktree: false,
     has_terminal: true,
     profile: "default",
@@ -97,13 +124,15 @@ interface RowOptions {
   compact?: boolean;
   rowTagMode?: SessionRowTagMode;
   unread?: boolean;
+  /** Idle decay's window; a fresh Idle Session counts as live within it. */
+  idleDecayWindowMs?: number;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
-  onRestartForUpdate?: (sessionId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean) => void;
   onActivate?: RowActivate;
   activeSessionId?: string | null;
   bulkApi?: RowBulkApi;
+  canToggleMcp?: boolean;
 }
 
 /** A single unselected SessionRow wired to the real triage hook, as the sidebar wires it. */
@@ -114,11 +143,11 @@ function Row({
   onCreateSession,
   onStop,
   onStart,
-  onRestartForUpdate,
   onSwitchView,
   onActivate = () => {},
   activeSessionId = null,
   bulkApi = SINGLE_BULK_API,
+  canToggleMcp = true,
 }: RowOptions & { ws: Workspace }) {
   const triage = useSidebarTriage(useMemo(() => [ws, ...sessionWorkspaces([ws])], [ws]));
   const [canonical, setCanonical] = useState({
@@ -147,7 +176,6 @@ function Row({
       <SessionRow
         rowKey={ws.id}
         workspace={canonical.workspace}
-        observedById={canonical.observedById}
         runtimeEpoch="boot"
         onSessionMutation={onSessionMutation}
         isActive={isActive}
@@ -158,7 +186,6 @@ function Row({
         onCreateSession={onCreateSession}
         onStop={onStop}
         onStart={onStart}
-        onRestartForUpdate={onRestartForUpdate}
         onSwitchView={onSwitchView}
         readOnly={readOnly}
         optimistic={triage.optimisticFor(ws)}
@@ -169,17 +196,26 @@ function Row({
         onIgnoreToggle={triage.ignoreToggle}
         onReclaimOwnership={triage.reclaimOwnership}
         bulkApi={bulkApi}
+        canToggleMcp={canToggleMcp}
       />
     </SessionActionProvider>
   );
 }
 
-function Providers({ children, rowTagMode = "branch", compact = false, unread }: RowOptions & { children: ReactNode }) {
-  const inner = (
+function Providers({
+  children,
+  rowTagMode = "branch",
+  compact = false,
+  unread,
+  idleDecayWindowMs,
+}: RowOptions & { children: ReactNode }) {
+  let inner = (
     <SidebarCompactContext.Provider value={compact}>
       <SessionRowTagContext.Provider value={rowTagMode}>{children}</SessionRowTagContext.Provider>
     </SidebarCompactContext.Provider>
   );
+  if (idleDecayWindowMs !== undefined)
+    inner = <IdleDecayWindowContext.Provider value={idleDecayWindowMs}>{inner}</IdleDecayWindowContext.Provider>;
   return unread === undefined ? (
     inner
   ) : (
@@ -204,4 +240,47 @@ export function openRowMenu(ws: Workspace, options: RowOptions & { expandMore?: 
   const more = screen.queryByTestId("sidebar-context-menu-more");
   if (more && options.expandMore !== false) fireEvent.click(more);
   return screen.getByTestId("sidebar-context-menu");
+}
+
+type SidebarProps = React.ComponentProps<typeof WorkspaceSidebar>;
+
+/** Every WorkspaceSidebar prop with a no-op default, grouped by Groups over `workspaces`. */
+export function sidebarProps(workspaces: Workspace[], over: Partial<SidebarProps> = {}): SidebarProps {
+  const noop = () => {};
+  return {
+    runtimeEpoch: "boot",
+    onSessionMutation: noop,
+    groupBy: "group",
+    sort: "custom",
+    onGroupByChange: noop,
+    onSortChange: noop,
+    groups: buildSessionGroups(workspaces, {
+      idleDecayWindowMs: 60_000,
+      compareWorkspace: compareWorkspacesByCustomOrder(workspaces.map((w) => w.id)),
+      isCollapsed: () => false,
+    }),
+    nestedGroups: [],
+    onToggleRepo: noop,
+    onToggleSubgroup: noop,
+    onMoveWorkspace: noop,
+    onMoveRepository: noop,
+    onMoveGroup: noop,
+    activeId: null,
+    activeSessionId: null,
+    open: true,
+    onOpenChange: noop,
+    onSelect: vi.fn(),
+    onToggleGroup: noop,
+    onNew: noop,
+    onCreateSession: noop,
+    savedProjects: [],
+    onAddProject: noop,
+    onEditProject: noop,
+    onRemoveProject: noop,
+    onSettings: noop,
+    onRetryTrash: vi.fn(async () => {}),
+    pluginSortRef: null,
+    onPluginSortChange: noop,
+    ...over,
+  };
 }

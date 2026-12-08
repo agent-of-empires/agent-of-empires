@@ -11,14 +11,14 @@ Today almost every mutating CLI command writes `sessions.json`, tmux, worktrees 
 - **Opt-out:** a global `--no-autostart` flag, also read from `AOE_NO_AUTOSTART=1`, honored by the CLI and the TUI. With it, a missing Daemon is a hard fail.
 - **Auto-start is announced** with one line on stderr (`Started aoe daemon (pid N)`), also under `--json`, so stdout stays parseable.
 - **Session state goes only through the Daemon:** `add`, `remove`, `send`, every `session` subcommand, `group`, `worktree cleanup`, and `acp stop|kill|restart`. Commands without an endpoint get one; `session empty-trash` gets a bulk purge endpoint rather than a Client-side loop, which would reopen #2541. A migrated command has no local path.
-- **Config the Daemon reads goes only through the Daemon:** `profile`, `project`, `skill`, `plugin` (its local fallback in `plugin enable|disable` is removed), `telemetry` and `cityhall apply`. The Daemon is the single writer of what it consumes, so no config watcher is needed and remote Clients work.
+- **Config the Daemon reads goes only through the Daemon:** `profile`, `project`, `skill`, `plugin` (its local fallback in `plugin enable|disable` is removed), `telemetry`, `cityhall apply` and the `setup` write (`POST /api/acp/quickstart`), which a remote Daemon would otherwise not see. The Daemon is the single writer of what it consumes, so no config watcher is needed and remote Clients work.
 - **Stays local, never auto-starts:**
   - Client assets: `theme export`.
   - Files on the Daemon host: `init`, `hooks approve`. They only make sense when the Client runs on that host.
   - Daemon and install management: `killall`, `update`, `uninstall`, `migrate`, `sandbox reclaim`, `acp recover`, `serve`. `acp recover` is the operator escape hatch for when the Daemon cannot prove worker ownership, so it must not depend on that Daemon. `migrate` refuses while a Daemon runs.
   - `log-level` only changes a running Daemon, so it errors instead of starting one.
 - **Migration is per command, `add` first,** with no interim notify for commands not yet migrated. Until `add` is migrated, a request that resolves a just-added session can still 404 inside #4035's window; the Daemon's next reload restores the row but does not retry that request. The window closes once no Client writes out of band.
-- **The `aoe serve` flags stay the control surface** (`--daemon`, `--stop`, `--status`, `--restart`). `--stop` stops the Daemon only until the next Client call auto-starts it, unless `--no-autostart` is set; Workers and tmux sessions outlive it.
+- **The `aoe serve` flags stay the control surface** (`--foreground`, `--stop`, `--status`, `--restart`; plain `aoe serve` starts in the background). `--stop` stops the Daemon only until the next Client call auto-starts it, unless `--no-autostart` is set; Workers and tmux sessions outlive it.
 - **Web serving and Tunnel are Daemon settings,** so an auto-started Daemon honors their persisted values. They are written through the Daemon like other config it reads, and changing one makes the Daemon perform the coordinated restart from #3838. `aoe serve` exposure flags (`--remote`, `--host`, `--port`, `--auth`) against a running Daemon update these settings instead of bailing.
 
 ## Considered options

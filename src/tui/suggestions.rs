@@ -4,41 +4,87 @@
 //! untrusted: it is shown as plain text, control characters stripped, and the
 //! prompt Enter will send is visible before it.
 
+use std::cell::Cell;
 use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::daemon::suggestions::{DismissScope, Item, Prepared, Provider, Snapshot, Started};
 #[cfg(test)]
 use crate::daemon::suggestions::{Draft, Prefs, PreparedProject, ResolvedProject};
-use crate::daemon::suggestions::{Item, Prepared, Provider, Snapshot, Started};
 
 #[cfg(not(test))]
 use crate::acp::client::locate_daemon;
 #[cfg(not(test))]
 use crate::daemon::DaemonClient;
+use crate::session::Status;
 use crate::tui::components::text::{
     fixed_width, rendered_width, truncate_to_width, wrapped_line_count,
+};
+use crate::tui::home::icons::{
+    ICON_ARCHIVED_SECTION, ICON_ERROR, ICON_IDLE, ICON_RUNNING, ICON_STOPPED, ICON_SUGGESTED,
+    ICON_UNKNOWN, ICON_WAITING,
 };
 use crate::tui::session_feed::MutationBlock;
 use crate::tui::styles::Theme;
 use crate::tui::worker::Worker;
 
-impl Item {
-    /// `(key, name)` of the pane's group: the repo, named by its last
-    /// segment, else the resolved Project.
-    fn group(&self) -> Option<(&str, &str)> {
-        if let Some(repo) = self.mapping_key.as_deref() {
-            return Some((repo, repo.rsplit('/').next().unwrap_or(repo)));
-        }
-        self.resolved_project
-            .as_ref()
-            .map(|p| (p.path.as_str(), p.name.as_str()))
+/// How long an `X` waits for its confirming Enter. Expiring the ask means a
+/// forgotten one cannot be confirmed much later, after the list moved on.
+const FOREVER_ARM_TTL: Duration = Duration::from_secs(10);
+
+/// Open and not started: what Start and batch marking act on.
+fn item_startable(item: &Item) -> bool {
+    !item.stale && !item.dismissed && item.started_session.is_none()
+}
+
+/// The gutter glyph and colour for an item, in the Session list's vocabulary: the
+/// state of the Session Enter opens, or that a still-open item is ready to start.
+fn status_icon(store: &SuggestionsFeed, item: &Item, theme: &Theme) -> (&'static str, Style) {
+    let style = |color: Color| Style::default().fg(color);
+    if item.dismissed {
+        return (ICON_STOPPED, style(theme.dimmed));
     }
+    let Some(started) = item.started_session.as_ref() else {
+        return if item.stale {
+            (ICON_ERROR, style(theme.dimmed))
+        } else {
+            (ICON_SUGGESTED, style(theme.accent))
+        };
+    };
+    if started.archived {
+        return (ICON_ARCHIVED_SECTION, style(theme.dimmed));
+    }
+    // A Session that never got its prompt needs the user whatever its status says.
+    if store.blocked_prompt(item).is_some() {
+        return (ICON_ERROR, style(theme.error));
+    }
+    match Status::from_api_str(&started.status) {
+        Some(Status::Running | Status::Starting | Status::Creating) => {
+            (ICON_RUNNING, style(theme.running))
+        }
+        Some(Status::Waiting) => (ICON_WAITING, style(theme.waiting)),
+        Some(Status::Error | Status::Deleting) => (ICON_ERROR, style(theme.error)),
+        Some(Status::Stopped) => (ICON_STOPPED, style(theme.dimmed)),
+        Some(Status::Idle) => (ICON_IDLE, style(theme.idle)),
+        Some(Status::Unknown) | None => (ICON_UNKNOWN, style(theme.waiting)),
+    }
+}
+
+/// `(key, name)` for the item's repository or resolved Project.
+fn item_group(item: &Item) -> Option<(&str, &str)> {
+    if let Some(repo) = item.mapping_key.as_deref() {
+        return Some((repo, repo.rsplit('/').next().unwrap_or(repo)));
+    }
+    item.resolved_project
+        .as_ref()
+        .map(|p| (p.path.as_str(), p.name.as_str()))
 }
 
 /// The kind's preset rows the New Session dialog starts from.
@@ -60,9 +106,13 @@ pub(super) struct Start {
     pub source_text: Option<String>,
     /// `None` when no single registered project matched; the dialog asks for one.
     pub path: Option<String>,
+    /// The repo's other mapped Projects, the dialog's extra repos.
+    pub extra_paths: Vec<String>,
     pub title: String,
     pub initial_prompt: String,
-    pub tool: String,
+    /// The agent to preselect; `None` when no saved preset chose one, so the project's
+    /// `default_tool` still applies to the path the dialog resolves.
+    pub tool: Option<String>,
     pub preset: Preset,
     /// Links the created Session to the suggestion; `None` for "Start another".
     pub suggestion: Option<crate::session::SuggestionOrigin>,
@@ -162,6 +212,11 @@ enum Req {
         provider_id: String,
         id: String,
         dismissed: bool,
+        /// Hide the item for good, not only until its next trigger.
+        forever: bool,
+        /// The occurrence the list showed, so the daemon can refuse a dismissal
+        /// meant for content the provider already replaced.
+        trigger: Option<String>,
         origin: Option<Origin>,
     },
     Prepare {
@@ -176,6 +231,11 @@ enum Req {
         review_fingerprint: Option<serde_json::Value>,
         origin: Option<Origin>,
     },
+    /// Starts the items with their presets in one daemon call, never approving hooks.
+    StartBatch {
+        items: Vec<ItemKey>,
+        origin: Option<Origin>,
+    },
     /// Turns on `pre_trust_agent_folders` through the daemon's settings API.
     PreTrust {
         origin: Option<Origin>,
@@ -183,6 +243,13 @@ enum Req {
     /// Sets the "Show in the sidebar" pref, which also shows the Home row.
     ShowOnHome {
         shown: bool,
+        origin: Option<Origin>,
+    },
+    /// Turns auto start on or off for one kind of suggestion.
+    AutoStart {
+        provider_id: String,
+        criterion: String,
+        enabled: bool,
         origin: Option<Origin>,
     },
 }
@@ -193,9 +260,11 @@ impl Req {
             Req::Dismiss { origin, .. }
             | Req::Prepare { origin, .. }
             | Req::Start { origin, .. }
+            | Req::StartBatch { origin, .. }
             | Req::Refresh { origin }
             | Req::PreTrust { origin }
-            | Req::ShowOnHome { origin, .. } => origin.as_ref(),
+            | Req::ShowOnHome { origin, .. }
+            | Req::AutoStart { origin, .. } => origin.as_ref(),
             _ => None,
         }
     }
@@ -233,6 +302,8 @@ enum Res {
     Refreshed(Result<(), String>),
     Prepared(Result<Prepared, String>),
     Started(Result<StartAnswer, String>),
+    /// The answer to each item of a batch start, in the order sent.
+    StartedBatch(Result<Vec<(ItemKey, StartAnswer)>, String>),
     PreTrusted(Result<(), String>),
 }
 
@@ -245,6 +316,7 @@ impl Res {
             | Res::Refreshed(Err(e))
             | Res::Prepared(Err(e))
             | Res::Started(Err(e))
+            | Res::StartedBatch(Err(e))
             | Res::PreTrusted(Err(e)) => Some(e),
             _ => None,
         }
@@ -255,6 +327,7 @@ enum ResKind {
     Snapshot,
     Prepare,
     Start,
+    StartBatch,
     Other,
 }
 
@@ -262,9 +335,12 @@ fn failed(req: &Req, message: String) -> Res {
     match req {
         Req::Prepare { .. } => Res::Prepared(Err(message)),
         Req::Start { .. } => Res::Started(Err(message)),
+        Req::StartBatch { .. } => Res::StartedBatch(Err(message)),
         Req::Refresh { .. } => Res::Refreshed(Err(message)),
         Req::PreTrust { .. } => Res::PreTrusted(Err(message)),
-        Req::Load | Req::Dismiss { .. } | Req::ShowOnHome { .. } => Res::Snapshot(Err(message)),
+        Req::Load | Req::Dismiss { .. } | Req::ShowOnHome { .. } | Req::AutoStart { .. } => {
+            Res::Snapshot(Err(message))
+        }
     }
 }
 
@@ -345,21 +421,75 @@ async fn run(req: &Req) -> Res {
                 }
             }
         }
+        Req::AutoStart {
+            provider_id,
+            criterion,
+            enabled,
+            ..
+        } => {
+            let body = serde_json::json!({
+                "expected_profile": expected,
+                "provider_id": provider_id,
+                "criterion": criterion,
+                "enabled": enabled,
+            });
+            match client.set_suggestion_auto_start(&body).await {
+                Ok(()) => Res::Snapshot(load(&client, &daemon).await),
+                Err(e) => Res::Snapshot(Err(format!("Couldn't change auto start: {}", refusal(e)))),
+            }
+        }
         Req::Dismiss {
             provider_id,
             id,
             dismissed,
+            forever,
+            trigger,
             ..
-        } => match client
-            .set_suggestion_dismissed(expected, provider_id, id, *dismissed)
-            .await
-        {
-            Ok(()) => match load(&client, &daemon).await {
-                Ok(snapshot) => Res::Snapshot(Ok(snapshot)),
-                Err(e) => Res::DismissKept(e),
-            },
-            Err(e) => Res::Snapshot(Err(refusal(e))),
-        },
+        } => {
+            let scope = if *forever {
+                DismissScope::Item
+            } else {
+                DismissScope::Trigger
+            };
+            match client
+                .set_suggestion_dismissed(
+                    expected,
+                    provider_id,
+                    id,
+                    *dismissed,
+                    scope,
+                    trigger.as_deref(),
+                )
+                .await
+            {
+                Ok(()) => match load(&client, &daemon).await {
+                    Ok(snapshot) => Res::Snapshot(Ok(snapshot)),
+                    Err(e) => Res::DismissKept(e),
+                },
+                Err(e) => Res::Snapshot(Err(refusal(e))),
+            }
+        }
+        Req::StartBatch { items, .. } => {
+            let body = serde_json::json!({
+                "expected_profile": expected,
+                "items": items
+                    .iter()
+                    .map(|(provider_id, id)| serde_json::json!({ "provider_id": provider_id, "id": id }))
+                    .collect::<Vec<_>>(),
+            });
+            Res::StartedBatch(
+                client
+                    .start_suggestions(&body, items.len())
+                    .await
+                    .map(|answers| {
+                        answers
+                            .into_iter()
+                            .map(|a| ((a.provider_id, a.id), start_answer(a.status, &a.body)))
+                            .collect()
+                    })
+                    .map_err(refusal),
+            )
+        }
         Req::Start {
             provider_id,
             id,
@@ -411,13 +541,10 @@ fn spawn_worker() -> Worker<Req, Res> {
     })
 }
 
-/// The empty pane's setup advice for the providers' `enabled` flags.
+/// The empty pane's setup advice for the plugin providers' `enabled` flags.
 /// `offered` says whether the dashboard shows Set up suggestions, which it
 /// does only while a featured plugin offers them.
-fn setup_lines(
-    enabled: &[bool],
-    offered: impl FnOnce() -> bool,
-) -> Option<&'static [&'static str]> {
+fn setup_lines(enabled: &[bool], offered: bool) -> Option<&'static [&'static str]> {
     if enabled.contains(&true) {
         None
     } else if !enabled.is_empty() {
@@ -425,10 +552,15 @@ fn setup_lines(
             "Your suggestion sources are off. Turn one on in the web",
             "dashboard under Settings › Suggestions.",
         ])
-    } else if offered() {
+    } else if offered {
         Some(&[
-            "No suggestion source is installed. To set one up, use",
-            "Set up suggestions on the web dashboard's homepage, or run:",
+            "Nothing suggested yet. In any session, ask the agent:",
+            "",
+            "  Suggest the next sessions worth starting here. Use the",
+            "  suggest_session tool, or run: aoe suggest \"<title>\" --prompt \"<prompt>\"",
+            "",
+            "Suggestions stay until you start or dismiss them. For GitHub issues and",
+            "PRs too, use Set up suggestions on the web dashboard's homepage, or run:",
             "",
             "  aoe plugin install gh:agent-of-empires/plugin-github",
             "",
@@ -436,7 +568,13 @@ fn setup_lines(
         ])
     } else {
         Some(&[
-            "No suggestion source is installed. To set one up, run:",
+            "Nothing suggested yet. In any session, ask the agent:",
+            "",
+            "  Suggest the next sessions worth starting here. Use the",
+            "  suggest_session tool, or run: aoe suggest \"<title>\" --prompt \"<prompt>\"",
+            "",
+            "Suggestions stay until you start or dismiss them. For GitHub issues and",
+            "PRs too, run:",
             "",
             "  aoe plugin install gh:agent-of-empires/plugin-github",
             "",
@@ -491,9 +629,14 @@ fn start_for(snapshot: Option<&Snapshot>, key: &ItemKey, prepared: Prepared) -> 
             .filter(|i| !i.preview.trim().is_empty())
             .map(|i| plain(&i.preview)),
         path: prepared.project.map(|p| p.path),
+        extra_paths: prepared
+            .extra_projects
+            .into_iter()
+            .map(|p| p.path)
+            .collect(),
         title: plain_line(&prepared.title),
         initial_prompt: plain(&prepared.initial_prompt),
-        tool: prepared.tool,
+        tool: prepared.customized.then_some(prepared.tool),
         preset: Preset {
             structured: prepared.view.as_deref().map(|v| v == "structured"),
             worktree: prepared.worktree,
@@ -596,6 +739,12 @@ pub(super) enum SuggestionsAction {
     TurnOnPreTrust,
     /// Trash the item's Session, whose prompt was blocked, then start it again.
     TryAgain(ItemKey, String),
+    /// Ask before turning on auto start for a kind; `yolo` says its preset is never auto started.
+    ConfirmAutoStart {
+        provider_id: String,
+        criterion: String,
+        yolo: bool,
+    },
 }
 
 type ItemKey = (String, String);
@@ -610,6 +759,14 @@ pub(super) struct SuggestionsView {
     prepared: Option<Start>,
     selected: usize,
     detail_scroll: u16,
+    /// The list and detail rects from the last render, so the wheel can tell
+    /// which one the pointer is over. Interior-mutable: the render borrows the
+    /// view immutably.
+    list_area: Cell<Rect>,
+    detail_area: Cell<Rect>,
+    /// The detail's maximum scroll offset from the last render, so a wheel step
+    /// stops at its end.
+    detail_scroll_max: Cell<u16>,
     show_dismissed: bool,
     /// The `?` key list replaces the list and detail.
     help: bool,
@@ -623,6 +780,12 @@ pub(super) struct SuggestionsView {
     pub(super) pretrusted: bool,
     /// Another Try again waits for its Trash, so none can start now.
     pub(super) retry_pending: bool,
+    /// Items marked with Space; Enter starts them all.
+    marked: Vec<ItemKey>,
+    /// The item the first `X` asked to dismiss for good, the origin it was
+    /// listed under, and when; Enter on the same item within
+    /// [`FOREVER_ARM_TTL`] confirms. Enter cannot come from key repeat.
+    forever_pending: Option<(ItemKey, Option<Origin>, Instant)>,
 }
 
 impl SuggestionsView {
@@ -640,6 +803,9 @@ impl SuggestionsView {
             prepared: None,
             selected: 0,
             detail_scroll: 0,
+            list_area: Cell::new(Rect::default()),
+            detail_area: Cell::new(Rect::default()),
+            detail_scroll_max: Cell::new(0),
             show_dismissed: false,
             help: false,
             preparing: None,
@@ -647,6 +813,8 @@ impl SuggestionsView {
             strict: false,
             pretrusted: false,
             retry_pending: false,
+            marked: Vec::new(),
+            forever_pending: None,
         }
     }
 
@@ -659,6 +827,21 @@ impl SuggestionsView {
     ) {
         self.notice = None;
         store.failed = Some((key, message));
+    }
+
+    /// Takes an armed permanent dismissal with the notice that asks for its
+    /// Enter, so a key that ends the ask cannot leave the ask's text behind.
+    fn take_forever_pending(&mut self) -> Option<(ItemKey, Option<Origin>, Instant)> {
+        let pending = self.forever_pending.take();
+        if pending.is_some() {
+            self.notice = None;
+        }
+        pending
+    }
+
+    /// Ends an ask the user left open, for when the list loses the keys.
+    pub(super) fn clear_forever_pending(&mut self) {
+        self.take_forever_pending();
     }
 
     pub(super) fn set_notice(&mut self, message: impl Into<String>) {
@@ -688,7 +871,7 @@ impl SuggestionsView {
     /// The group an item sits under; empty when it names no repo and resolved to no Project.
     fn group_key<'a>(&self, store: &'a SuggestionsFeed, index: usize) -> &'a str {
         self.item_at(store, index)
-            .and_then(Item::group)
+            .and_then(item_group)
             .map_or("", |(key, _)| key)
     }
 
@@ -708,7 +891,7 @@ impl SuggestionsView {
             .filter(|i| store.is_listed(i, self.show_dismissed))
             .collect();
         let mut seen: Vec<&str> = Vec::new();
-        for (group, _) in listed.iter().filter_map(|i| i.group()) {
+        for (group, _) in listed.iter().filter_map(|item| item_group(item)) {
             if !seen.contains(&group) {
                 seen.push(group);
             }
@@ -716,8 +899,7 @@ impl SuggestionsView {
         let mut ranked: Vec<(usize, &Item)> = listed
             .into_iter()
             .map(|i| {
-                let rank = i
-                    .group()
+                let rank = item_group(i)
                     .and_then(|(g, _)| seen.iter().position(|s| *s == g))
                     .unwrap_or(usize::MAX);
                 (rank, i)
@@ -742,21 +924,91 @@ impl SuggestionsView {
         self.detail_scroll = 0;
     }
 
+    /// Routes a wheel tick with the pointer at `(col, row)`: the detail scrolls
+    /// under it, and anywhere else in the pane moves the selection, like Home's
+    /// list. At the detail's ends the tick carries on into the selection.
+    pub(super) fn handle_wheel(&mut self, down: bool, col: u16, row: u16) -> bool {
+        const STEP: u16 = 3;
+        if self.help {
+            return false;
+        }
+        let pos = Position::from((col, row));
+        if self.detail_area.get().contains(pos) {
+            let max = self.detail_scroll_max.get();
+            // Paging can leave the offset past the current limit; normalise it so a
+            // downward tick never moves the text up.
+            let from = self.detail_scroll.min(max);
+            let target = if down {
+                from.saturating_add(STEP).min(max)
+            } else {
+                from.saturating_sub(STEP)
+            };
+            if target != self.detail_scroll {
+                self.detail_scroll = target;
+                return true;
+            }
+        }
+        if self.order.is_empty() {
+            return false;
+        }
+        let next = if down {
+            (self.selected + 1).min(self.order.len() - 1)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+        if next == self.selected {
+            return false;
+        }
+        self.select(next);
+        true
+    }
+
     /// `block` says why the daemon refuses mutations, or `None` when it allows them.
+    /// `now` keeps a held key from confirming its own confirmation press.
     pub(super) fn handle_key(
         &mut self,
         key: KeyEvent,
         block: Option<MutationBlock>,
         store: &mut SuggestionsFeed,
+        now: Instant,
     ) -> SuggestionsAction {
         let mutations_allowed = block.is_none();
         if self.help {
             self.help = false;
             return SuggestionsAction::Continue;
         }
+        // Any key but the confirming Enter cancels a permanent dismissal in waiting,
+        // including one this mode does not bind.
+        let forever_pending = self.take_forever_pending();
         let Some(code) = self.unstrict(key) else {
             return SuggestionsAction::Continue;
         };
+        // The second step of a permanent dismissal: Enter, which key repeat cannot
+        // produce, on the item the `X` was pressed on and while its ask still holds.
+        // Enter never falls through to Start while an ask is open.
+        if code == KeyCode::Enter && self.marked.is_empty() && forever_pending.is_some() {
+            if let Some(block) = block {
+                self.error = Some(block_note(block).to_string());
+                return SuggestionsAction::Continue;
+            }
+            let confirmed = forever_pending
+                .as_ref()
+                .is_some_and(|(pending, listed, armed)| {
+                    now.saturating_duration_since(*armed) < FOREVER_ARM_TTL
+                        && store.origin().as_ref() == listed.as_ref()
+                        && self.selected_key().as_ref() == Some(pending)
+                });
+            if confirmed {
+                if let Some(item) = self.item_at(store, self.selected) {
+                    let key = (item.provider_id.clone(), item.id.clone());
+                    self.begin();
+                    store.dismiss(&key, true, true);
+                }
+            } else {
+                self.notice = Some("Dismissing for good was not confirmed. Press X again.".into());
+            }
+            return SuggestionsAction::Continue;
+        }
         match code {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Esc | KeyCode::Char('q') => return SuggestionsAction::Unfocus,
@@ -811,11 +1063,106 @@ impl SuggestionsView {
                     let (key, dismissed) =
                         ((item.provider_id.clone(), item.id.clone()), !item.dismissed);
                     self.begin();
-                    store.dismiss(&key, dismissed);
+                    store.dismiss(&key, dismissed, false);
                 }
             }
             KeyCode::Char('z') => {
                 self.error = block.map(|b| block_note(b).to_string());
+            }
+            KeyCode::Char('X') if mutations_allowed => {
+                if let Some(item) = self.item_at(store, self.selected) {
+                    let key = (item.provider_id.clone(), item.id.clone());
+                    let permanent = item.dismissal == Some(DismissScope::Item);
+                    let origin = store.origin();
+                    self.begin();
+                    if permanent {
+                        self.notice = Some(format!(
+                            "Dismissed for good already; {} restores it.",
+                            self.key_label('z')
+                        ));
+                    } else if !self.marked.is_empty() {
+                        self.notice =
+                            Some("Enter starts the marked items; unmark them first.".into());
+                    } else {
+                        // A held key repeats ordinary presses, so the ask waits for
+                        // Enter rather than for a second press of this key.
+                        self.forever_pending = Some((key.clone(), origin, now));
+                        self.notice = Some(format!(
+                            "Press Enter to dismiss {}/{} for good.",
+                            key.0, key.1
+                        ));
+                    }
+                }
+            }
+            KeyCode::Char('X') => {
+                self.error = block.map(|b| block_note(b).to_string());
+            }
+            KeyCode::Char(' ') => {
+                if let Some(block) = block {
+                    self.error = Some(block_note(block).to_string());
+                    return SuggestionsAction::Continue;
+                }
+                let Some(key) = self.selected_key() else {
+                    return SuggestionsAction::Continue;
+                };
+                if !self
+                    .item_at(store, self.selected)
+                    .is_some_and(item_startable)
+                {
+                    self.notice =
+                        Some("Only an open suggestion that is not started can be marked.".into());
+                } else if let Some(at) = self.marked.iter().position(|k| *k == key) {
+                    self.marked.remove(at);
+                } else {
+                    self.marked.push(key);
+                }
+                self.begin();
+                self.notice = (!self.marked.is_empty())
+                    .then(|| format!("{} marked. Enter starts them.", self.marked.len()));
+            }
+            KeyCode::Char('a') => {
+                if let Some(block) = block {
+                    self.error = Some(block_note(block).to_string());
+                    return SuggestionsAction::Continue;
+                }
+                let Some(item) = self.item_at(store, self.selected) else {
+                    return SuggestionsAction::Continue;
+                };
+                let (provider_id, criterion) = (item.provider_id.clone(), item.criterion.clone());
+                match store.auto_start_on(&provider_id, &criterion) {
+                    None => {
+                        self.notice = Some("This kind has no auto start setting.".into());
+                    }
+                    Some(true) => {
+                        self.begin();
+                        self.notice = Some("Turning auto start off…".into());
+                        store.set_auto_start(provider_id, criterion, false);
+                    }
+                    Some(false) => {
+                        return SuggestionsAction::ConfirmAutoStart {
+                            yolo: item.start.as_ref().is_some_and(|s| s.yolo),
+                            provider_id,
+                            criterion,
+                        };
+                    }
+                }
+            }
+            KeyCode::Enter if !self.marked.is_empty() => {
+                if let Some(block) = block {
+                    self.error = Some(block_note(block).to_string());
+                    return SuggestionsAction::Continue;
+                }
+                let keys: Vec<ItemKey> = std::mem::take(&mut self.marked)
+                    .into_iter()
+                    .filter(|key| store.item(key).is_some_and(item_startable))
+                    .collect();
+                self.begin();
+                if keys.is_empty() {
+                    self.notice = Some("The marked suggestions can no longer start.".into());
+                } else {
+                    self.notice = Some(format!("Starting {}…", keys.len()));
+                    store.start_batch(keys);
+                }
             }
             KeyCode::Enter | KeyCode::Char('e' | 'N') => {
                 let review = code != KeyCode::Enter;
@@ -864,19 +1211,28 @@ impl SuggestionsView {
             KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(KeyCode::Char('N'))
             }
-            KeyCode::Char(c @ ('E' | 'D' | 'H' | 'R' | 'T' | 'Z')) => {
+            KeyCode::Char(c @ ('E' | 'D' | 'H' | 'R' | 'T' | 'Z' | 'A')) => {
                 Some(KeyCode::Char(c.to_ascii_lowercase()))
             }
-            KeyCode::Char('e' | 'd' | 'h' | 'r' | 't' | 'z' | 'N') => None,
+            // `Ctrl+X` dismisses the update bar, and a terminal on the legacy
+            // encoding sends the same byte for `Ctrl+Shift+X`, so dismiss forever
+            // takes `Ctrl+F` instead.
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(KeyCode::Char('X'))
+            }
+            KeyCode::Char('x' | 'X' | 'f' | 'F') => None,
+            KeyCode::Char('e' | 'd' | 'h' | 'r' | 't' | 'z' | 'a' | 'N') => None,
             code => Some(code),
         }
     }
 
-    /// How a key reads in the current mode: `z` shows as `Z`, `N` as `Ctrl+N` in strict mode.
+    /// How a key reads in the current mode: `z` shows as `Z`, `N` and `X` as
+    /// `Ctrl+N` and `Ctrl+F` in strict mode.
     fn key_label(&self, c: char) -> String {
         match (self.strict, c) {
             (false, c) => c.to_string(),
             (true, 'N') => "Ctrl+N".to_string(),
+            (true, 'X') => "Ctrl+F".to_string(),
             (true, c) => c.to_ascii_uppercase().to_string(),
         }
     }
@@ -887,6 +1243,11 @@ impl SuggestionsView {
         store.failed = None;
         self.preparing = Some(key.clone());
         self.prepare_another = another;
+        if another {
+            crate::tui::telemetry::report_feature_use(
+                crate::telemetry::feature_use::FeatureUse::SuggestStartAnother,
+            );
+        }
         store.prepare(key);
     }
 
@@ -970,15 +1331,29 @@ impl SuggestionsView {
                 keys.push(if retry { "↵ try again" } else { "↵ open" }.to_string());
             } else if block.is_none() && !item.stale {
                 let retry = store.failed.as_ref().is_some_and(|(k, _)| *k == key);
-                keys.push(if retry { "↵ try again" } else { "↵ start" }.to_string());
+                keys.push(match (retry, self.marked.len()) {
+                    (_, n) if n > 0 => format!("↵ start {n} marked"),
+                    (true, _) => "↵ try again".to_string(),
+                    _ => "↵ start".to_string(),
+                });
                 keys.push(format!("{} change first", self.key_label('e')));
+            }
+            if block.is_none()
+                && store
+                    .auto_start_on(&item.provider_id, &item.criterion)
+                    .is_some()
+            {
+                keys.push(format!("{} auto start", self.key_label('a')));
             }
             if block.is_none() {
                 if !item.stale {
-                    keys.push(format!("{} new", self.key_label('N')));
+                    keys.push(format!("{} another", self.key_label('N')));
                 }
                 let verb = if item.dismissed { "restore" } else { "dismiss" };
                 keys.push(format!("{} {verb}", self.key_label('z')));
+                if item.dismissal != Some(DismissScope::Item) {
+                    keys.push(format!("{} forever", self.key_label('X')));
+                }
             }
         }
         if block.is_some() {
@@ -1008,9 +1383,21 @@ impl SuggestionsView {
             ),
             (
                 self.key_label('N'),
-                "a new session for the item, without its link",
+                "another session for the item, without its link",
+            ),
+            (
+                "Space".to_string(),
+                "mark or unmark; Enter then starts every marked one",
+            ),
+            (
+                self.key_label('a'),
+                "turn auto start on or off for the item's kind",
             ),
             (self.key_label('z'), "dismiss or restore"),
+            (
+                self.key_label('X'),
+                "dismiss forever, not just this trigger",
+            ),
             (self.key_label('d'), dismissed),
             (
                 self.key_label('t'),
@@ -1135,8 +1522,10 @@ impl SuggestionsView {
         theme: &Theme,
         store: &SuggestionsFeed,
         mutation_block: Option<MutationBlock>,
-        focused: bool,
+        // `None` while the pane has the keys; otherwise the key that gives it them.
+        focus_key: Option<&str>,
     ) {
+        let focused = focus_key.is_none();
         frame.render_widget(Clear, area);
         let border = if focused { theme.accent } else { theme.border };
         let block = Block::default()
@@ -1160,10 +1549,12 @@ impl SuggestionsView {
         let detail = self.detail_lines(store, theme, width as usize);
         let mut units = if self.help {
             vec!["any key closes".to_string()]
-        } else if focused {
-            self.row_keys(store, mutation_block)
         } else {
-            vec!["↵ browse".to_string()]
+            match focus_key {
+                None => self.row_keys(store, mutation_block),
+                Some("") => Vec::new(),
+                Some(key) => vec![format!("{key} browse")],
+            }
         };
         let mut footer: Vec<Line> = Vec::new();
         if let Some(error) = &self.error {
@@ -1193,11 +1584,12 @@ impl SuggestionsView {
             (body, footer_area, list_area, detail_area)
         };
         let detail_rows: usize = detail.iter().map(|l| wrapped_line_count(l, width)).sum();
-        let visible = split(&units).3.height.saturating_sub(1) as usize;
+        let visible_before_hints = split(&units).3.height.saturating_sub(1) as usize;
         if focused && !self.help && self.detail_scroll > 0 {
             units.insert(units.len() - 2, "PgUp back".to_string());
         }
-        if focused && !self.help && detail_rows > visible + self.detail_scroll as usize {
+        if focused && !self.help && detail_rows > visible_before_hints + self.detail_scroll as usize
+        {
             units.insert(units.len() - 2, "PgDn more".to_string());
         }
         // `?` lists Esc too, so it goes first when the key line would wrap.
@@ -1205,6 +1597,18 @@ impl SuggestionsView {
             units.retain(|unit| unit != "Esc back");
         }
         let (body, footer_area, list_area, detail_area) = split(&units);
+        // The divider row is drawn above the text, so only the rect below it holds
+        // the detail and counts as the detail for the wheel.
+        let detail_text = Rect {
+            y: detail_area.y + 1,
+            height: detail_area.height.saturating_sub(1),
+            ..detail_area
+        };
+        self.list_area.set(list_area);
+        self.detail_area.set(detail_text);
+        // The hints above can add a footer row, so the limit follows the final viewport.
+        self.detail_scroll_max
+            .set(detail_rows.saturating_sub(detail_text.height as usize) as u16);
 
         if self.help {
             let key_width = self
@@ -1258,11 +1662,7 @@ impl SuggestionsView {
                 Paragraph::new(detail)
                     .wrap(Wrap { trim: false })
                     .scroll((self.detail_scroll, 0)),
-                Rect {
-                    y: detail_area.y + 1,
-                    height: detail_area.height.saturating_sub(1),
-                    ..detail_area
-                },
+                detail_text,
             );
         }
         footer.insert(0, Line::from(""));
@@ -1298,7 +1698,7 @@ impl SuggestionsView {
             let first = lines.len();
             let group = self.group_key(store, index);
             if headed && (index == 0 || group != self.group_key(store, index - 1)) {
-                let name = item.group().map_or("No project", |(_, name)| name);
+                let name = item_group(item).map_or("No project", |(_, name)| name);
                 let repo = item
                     .mapping_key
                     .as_deref()
@@ -1325,7 +1725,15 @@ impl SuggestionsView {
                 ]));
             }
             let current = index == self.selected;
-            let marker = if current { "  › " } else { "    " };
+            let marker = format!(
+                "{}{}",
+                if self.marked.contains(&item_key) {
+                    "✓ "
+                } else {
+                    "  "
+                },
+                if current { "› " } else { "  " }
+            );
             let state = match (item.dismissed, store.is_recent(&item_key)) {
                 (false, _) => String::new(),
                 (true, true) => format!(" [dismissed, {} to undo]", self.key_label('z')),
@@ -1349,8 +1757,10 @@ impl SuggestionsView {
                 })
                 .unwrap_or_default();
             let ref_width = rendered_width(&source_ref);
-            let title_width = width.saturating_sub(ref_width + usize::from(ref_width > 0));
+            let title_width = width.saturating_sub(2 + ref_width + usize::from(ref_width > 0));
+            let (icon, icon_style) = status_icon(store, item, theme);
             lines.push(Line::from(vec![
+                Span::styled(format!("{icon} "), icon_style),
                 Span::styled(
                     fixed_width(
                         &plain_line(&format!("{marker}{}{state}", item.title)),
@@ -1379,13 +1789,10 @@ impl SuggestionsView {
             .providers_enabled()
             .filter(|_| self.order.is_empty())
             .and_then(|enabled| {
-                setup_lines(&enabled, || {
-                    static OFFERED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-                        crate::plugin::featured::FeaturedIndex::load()
-                            .is_ok_and(|index| index.offers_suggestions())
-                    });
-                    *OFFERED
-                })
+                setup_lines(
+                    &enabled,
+                    store.snapshot.as_ref().is_some_and(|s| s.setup_offered),
+                )
             });
         if let Some(setup) = setup {
             for line in setup {
@@ -1437,7 +1844,7 @@ impl SuggestionsView {
         if let Some((_, message)) = store.failed.as_ref().filter(|(key, _)| *key == item_key) {
             return Line::from(Span::styled(
                 plain_line(&format!(
-                    "      Couldn't start: {message} · Enter tries again"
+                    "        Couldn't start: {message} · Enter tries again"
                 )),
                 error,
             ));
@@ -1455,20 +1862,22 @@ impl SuggestionsView {
                 _ => "Enter opens it".to_string(),
             };
             return Line::from(Span::styled(
-                format!("      Prompt not typed · {next}"),
+                format!("        Prompt not typed · {next}"),
                 error,
             ));
         }
         let mut parts = vec![item.reason.clone()];
-        // A heading already names the Project.
-        if !(headed && item.group().is_some()) {
-            parts.push(
-                item.resolved_project
-                    .as_ref()
-                    .map(|p| p.name.clone())
-                    .or_else(|| item.project.clone())
-                    .unwrap_or_else(|| "no project".to_string()),
-            );
+        // A heading already names the Project, or says there is none.
+        let named = item
+            .resolved_project
+            .as_ref()
+            .map(|p| p.name.clone())
+            .or_else(|| item.project.clone());
+        if !(headed && item_group(item).is_some()) {
+            parts.extend(named.or_else(|| (!headed).then(|| "No project".to_string())));
+        }
+        if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            parts.push(format!("by {}", plain_line(author)));
         }
         if let Some(s) = &item.started_session {
             parts.push(if s.archived {
@@ -1478,7 +1887,7 @@ impl SuggestionsView {
             });
         }
         Line::from(Span::styled(
-            plain_line(&format!("      {}", parts.join(" · "))),
+            plain_line(&format!("        {}", parts.join(" · "))),
             Style::default().fg(theme.dimmed),
         ))
     }
@@ -1522,6 +1931,16 @@ impl SuggestionsView {
                 Style::default().fg(theme.error),
             )));
         }
+        if let Some(note) = item
+            .auto_note
+            .as_deref()
+            .filter(|_| item.started_session.is_none())
+        {
+            detail.push(Line::from(Span::styled(
+                plain(note),
+                Style::default().fg(theme.dimmed),
+            )));
+        }
         if let Some(line) = store.preset_line(item) {
             detail.push(Line::from(Span::styled(
                 plain(&line),
@@ -1529,6 +1948,11 @@ impl SuggestionsView {
             )));
         }
         if detail.len() > 1 {
+            detail.push(Line::from(""));
+        }
+        if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            detail.push(Line::from(Span::styled("Author", bold)));
+            detail.extend(indented(&plain_line(author)));
             detail.push(Line::from(""));
         }
         detail.push(Line::from(Span::styled("Prompt", bold)));
@@ -1546,6 +1970,17 @@ impl SuggestionsView {
     pub(super) fn idle_for_test() -> Self {
         Self::empty()
     }
+
+    /// The areas the last render recorded and the detail's scroll state.
+    #[cfg(test)]
+    pub(super) fn wheel_state_for_test(&self) -> (Rect, Rect, u16, u16) {
+        (
+            self.list_area.get(),
+            self.detail_area.get(),
+            self.detail_scroll,
+            self.detail_scroll_max.get(),
+        )
+    }
 }
 
 /// How often the Home list reloads the suggestions snapshot.
@@ -1553,14 +1988,35 @@ const FEED_RELOAD: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often the feed reloads while a provider shows "refreshing…".
 const REFRESHING_RELOAD: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Most items the daemon takes in one batch start.
+const MAX_START_BATCH: usize = 25;
+
+/// A set of marked suggestions started through the daemon's batch start.
+struct Batch {
+    pending: Vec<ItemKey>,
+    started: usize,
+    /// Left for a hooks review the user has to read.
+    review: usize,
+    failed: usize,
+    first_failure: Option<String>,
+}
+
+/// What a start answer means for the batch it belongs to.
+pub(super) struct BatchStep {
+    /// The note to leave on the item's row, when it did not start.
+    pub failure: Option<String>,
+    /// The sum-up, once the last answer is in.
+    pub summary: Option<String>,
+}
+
 pub(super) struct FeedPoll {
     pub changed: bool,
     /// The daemon accepted a refresh request.
     pub refreshed: bool,
     /// A prepared suggestion, with its key.
     pub start: Option<(ItemKey, Start)>,
-    /// What the daemon answered to a start, with the item it was for.
-    pub started: Option<(ItemKey, StartAnswer)>,
+    /// What the daemon answered to each start, with the item it was for.
+    pub started: Vec<(ItemKey, StartAnswer)>,
     /// Failure of a user-initiated request; background reloads only log.
     pub error: Option<String>,
     /// The item whose prepare `error` belongs to; `None` for a reload, refresh or dismiss.
@@ -1586,6 +2042,10 @@ pub(super) struct SuggestionsFeed {
     home_in_flight: Option<bool>,
     /// The origin the pre-trust confirmation on screen was opened for.
     held_pre_trust: Option<Origin>,
+    /// The kind and origin the auto start confirmation on screen was opened for.
+    held_auto_start: Option<(String, String, Option<Origin>)>,
+    /// The batch being started: what is still waiting for an answer, and the tally.
+    batch: Option<Batch>,
     /// The last start or prepare that failed, shown on its row in the pane
     /// until the next try.
     pub(super) failed: Option<(ItemKey, String)>,
@@ -1601,7 +2061,7 @@ pub(super) struct SuggestionsFeed {
     /// User requests that arrived while another request was in flight.
     queued: std::collections::VecDeque<Req>,
     /// The dismiss or restore request in flight, to clear only its own pending entry on failure.
-    in_flight_dismiss: Option<(ItemKey, bool)>,
+    in_flight_dismiss: Option<(ItemKey, bool, bool)>,
     /// Dismiss requests not yet answered by a snapshot showing them.
     dismissing: Vec<ItemKey>,
     /// Restore requests not yet answered by a snapshot showing them.
@@ -1634,6 +2094,8 @@ impl SuggestionsFeed {
             start_key: None,
             held_trust: None,
             held_pre_trust: None,
+            held_auto_start: None,
+            batch: None,
             home_in_flight: None,
             failed: None,
             blocked_prompts: std::collections::HashMap::new(),
@@ -1667,8 +2129,12 @@ impl SuggestionsFeed {
                 provider_id,
                 id,
                 dismissed,
+                forever,
                 ..
-            } => self.in_flight_dismiss = Some(((provider_id.clone(), id.clone()), *dismissed)),
+            } => {
+                self.in_flight_dismiss =
+                    Some(((provider_id.clone(), id.clone()), *dismissed, *forever))
+            }
             _ => {}
         }
         self.worker.request(req);
@@ -1729,10 +2195,25 @@ impl SuggestionsFeed {
                 id: session_id.to_owned(),
                 status: "Starting".into(),
                 archived: false,
+                initial_prompt: None,
                 started_via: None,
             });
         }
         self.reload();
+    }
+
+    /// The prompt a one-click Start sent for the Session `session_id`, kept with
+    /// the item's link: what to offer copying when the Session did not get it.
+    pub(super) fn started_prompt(&self, session_id: &str) -> Option<String> {
+        self.snapshot
+            .iter()
+            .flat_map(|s| &s.items)
+            .find_map(|item| {
+                let started = item.started_session.as_ref()?;
+                (started.id == session_id)
+                    .then(|| started.initial_prompt.clone())
+                    .flatten()
+            })
     }
 
     /// Sets the profile the TUI shows, `None` while it shows every profile
@@ -1864,12 +2345,19 @@ impl SuggestionsFeed {
         !self.provider_failures().is_empty()
     }
 
-    /// The prompt Enter sends, as the daemon resolved it, or the plugin's draft.
+    /// The prompt Enter sends, as the daemon resolved it, or the plugin's draft
+    /// when the daemon resolved none. A resolution without a prompt is one the
+    /// daemon refused as too long, so the refusal shows instead of a draft Start would not send.
     fn effective_prompt(&self, item: &Item) -> String {
-        item.start
-            .as_ref()
-            .and_then(|s| s.prompt.clone())
-            .unwrap_or_else(|| item.draft.prompt.clone())
+        match item.start.as_ref() {
+            None => item.draft.prompt.clone(),
+            Some(start) => start.prompt.clone().unwrap_or_else(|| {
+                format!(
+                    "Not sent: the expanded prompt exceeds {} bytes.",
+                    crate::session::MAX_INITIAL_PROMPT_BYTES
+                )
+            }),
+        }
     }
 
     /// "Starts with Claude Code · Structured · worktree", from what Start will create.
@@ -1928,12 +2416,16 @@ impl SuggestionsFeed {
         }
     }
 
-    /// Each provider's `enabled` flag as the daemon reports it; None until a
-    /// snapshot loads.
+    /// Each plugin provider's `enabled` flag as the daemon reports it, without
+    /// the built-in agent provider; None until a snapshot loads.
     pub(super) fn providers_enabled(&self) -> Option<Vec<bool>> {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.providers.iter().map(|p| p.enabled).collect())
+        self.snapshot.as_ref().map(|s| {
+            s.providers
+                .iter()
+                .filter(|p| p.id != crate::plugin::suggestions::AGENT_PROVIDER_ID)
+                .map(|p| p.enabled)
+                .collect()
+        })
     }
 
     /// True while a request is in flight: its answer is not yet processed.
@@ -1986,9 +2478,20 @@ impl SuggestionsFeed {
                     provider_id,
                     id,
                     dismissed,
+                    forever,
+                    trigger,
                     ..
                 } => {
-                    let _ = sink.send(format!("dismiss {provider_id}/{id} {dismissed}"));
+                    let shown = trigger
+                        .as_ref()
+                        .map(|t| format!(" on {t}"))
+                        .unwrap_or_default();
+                    let message = if forever {
+                        format!("dismiss forever {provider_id}/{id}{shown}")
+                    } else {
+                        format!("dismiss {provider_id}/{id} {dismissed}{shown}")
+                    };
+                    let _ = sink.send(message);
                     Res::Snapshot(parse())
                 }
                 Req::Prepare {
@@ -1999,9 +2502,13 @@ impl SuggestionsFeed {
                         title: "Prepared title".into(),
                         initial_prompt: "Prepared prompt".into(),
                         tool: "claude".into(),
+                        customized: true,
                         project: Some(PreparedProject {
                             path: "/tmp".into(),
                         }),
+                        extra_projects: vec![PreparedProject {
+                            path: "/tmp/extra".into(),
+                        }],
                         view: Some("terminal".into()),
                         worktree: true,
                         sandbox: false,
@@ -2018,6 +2525,14 @@ impl SuggestionsFeed {
                     let _ = sink.send(format!("start {provider_id}/{id}{approved}"));
                     Res::Started(Ok(started.clone()))
                 }
+                Req::StartBatch { items, .. } => {
+                    let keys: Vec<String> = items.iter().map(|(p, i)| format!("{p}/{i}")).collect();
+                    let _ = sink.send(format!("start-batch {}", keys.join(" ")));
+                    Res::StartedBatch(Ok(items
+                        .into_iter()
+                        .map(|k| (k, started.clone()))
+                        .collect()))
+                }
                 Req::Refresh { .. } => Res::Refreshed(Ok(())),
                 Req::PreTrust { .. } => {
                     let _ = sink.send("pre-trust".into());
@@ -2025,6 +2540,15 @@ impl SuggestionsFeed {
                 }
                 Req::ShowOnHome { shown, .. } => {
                     let _ = sink.send(format!("show on home {shown}"));
+                    Res::Snapshot(parse())
+                }
+                Req::AutoStart {
+                    provider_id,
+                    criterion,
+                    enabled,
+                    ..
+                } => {
+                    let _ = sink.send(format!("auto-start {provider_id}/{criterion} {enabled}"));
                     Res::Snapshot(parse())
                 }
             }
@@ -2049,7 +2573,7 @@ impl SuggestionsFeed {
         });
     }
 
-    pub(super) fn dismiss(&mut self, key: &ItemKey, dismissed: bool) {
+    pub(super) fn dismiss(&mut self, key: &ItemKey, dismissed: bool, forever: bool) {
         let pending = if dismissed {
             &mut self.dismissing
         } else {
@@ -2058,10 +2582,13 @@ impl SuggestionsFeed {
         if !pending.contains(key) {
             pending.push(key.clone());
         }
+        let trigger = self.item(key).and_then(|item| item.trigger.clone());
         self.submit(Req::Dismiss {
             provider_id: key.0.clone(),
             id: key.1.clone(),
             dismissed,
+            forever,
+            trigger,
             origin: self.origin(),
         });
     }
@@ -2082,6 +2609,139 @@ impl SuggestionsFeed {
     /// The daemon's `pre_trust_agent_folders` as of the last load, when it answered.
     pub(super) fn daemon_pre_trust(&self) -> Option<bool> {
         self.snapshot.as_ref()?.pre_trust
+    }
+
+    /// Whether auto start is on for a kind; `None` when the daemon names no such kind
+    /// or the kind cannot auto start.
+    pub(super) fn auto_start_on(&self, provider_id: &str, criterion: &str) -> Option<bool> {
+        if provider_id == crate::plugin::suggestions::AGENT_PROVIDER_ID {
+            return None;
+        }
+        let provider = self
+            .snapshot
+            .as_ref()?
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)?;
+        let source = provider.sources.iter().find(|s| s.criterion == criterion)?;
+        Some(source.auto_start.is_some())
+    }
+
+    pub(super) fn set_auto_start(&mut self, provider_id: String, criterion: String, enabled: bool) {
+        let origin = self.origin();
+        self.submit(Req::AutoStart {
+            provider_id,
+            criterion,
+            enabled,
+            origin,
+        });
+    }
+
+    /// Binds the auto start confirmation about to open to the list on screen.
+    pub(super) fn hold_auto_start(&mut self, provider_id: String, criterion: String) {
+        self.held_auto_start = Some((provider_id, criterion, self.origin()));
+    }
+
+    /// Turns auto start on for the kind the confirmation was opened for, unless
+    /// the list has changed or gone since.
+    pub(super) fn confirm_auto_start(&mut self) -> Result<(), &'static str> {
+        let Some((provider_id, criterion, held)) = self.held_auto_start.take() else {
+            return Err("Nothing to turn on.");
+        };
+        if held != self.origin() {
+            return Err("The suggestions list changed, so auto start was not turned on.");
+        }
+        self.submit(Req::AutoStart {
+            provider_id,
+            criterion,
+            enabled: true,
+            origin: held,
+        });
+        Ok(())
+    }
+
+    /// Starts every key through the daemon's batch start, each as a one-click start.
+    pub(super) fn start_batch(&mut self, keys: Vec<ItemKey>) {
+        let origin = self.origin();
+        self.failed = None;
+        self.batch = Some(Batch {
+            pending: keys.clone(),
+            started: 0,
+            review: 0,
+            failed: 0,
+            first_failure: None,
+        });
+        for items in keys.chunks(MAX_START_BATCH) {
+            self.submit(Req::StartBatch {
+                items: items.to_vec(),
+                origin: origin.clone(),
+            });
+        }
+    }
+
+    /// Counts the answer for `key` when it belongs to the batch; the caller
+    /// shows the step. `None` for a start that is not part of one.
+    pub(super) fn batch_answer(
+        &mut self,
+        key: &ItemKey,
+        answer: &StartAnswer,
+    ) -> Option<BatchStep> {
+        let batch = self.batch.as_mut()?;
+        batch
+            .pending
+            .remove(batch.pending.iter().position(|k| k == key)?);
+        let failure = match answer {
+            StartAnswer::Started { .. } | StartAnswer::AlreadyStarted(_) => {
+                batch.started += 1;
+                None
+            }
+            StartAnswer::NeedsTrust { .. } | StartAnswer::TrustChanged => {
+                batch.review += 1;
+                Some("Needs a hooks review".to_string())
+            }
+            StartAnswer::NoProject => {
+                batch.failed += 1;
+                let reason = "Its repo is not linked to a Project yet".to_string();
+                batch.first_failure.get_or_insert_with(|| reason.clone());
+                Some(reason)
+            }
+            StartAnswer::Failed(reason) => {
+                batch.failed += 1;
+                batch.first_failure.get_or_insert_with(|| reason.clone());
+                Some(reason.clone())
+            }
+        };
+        let summary = batch.pending.is_empty().then(|| {
+            let mut parts = Vec::new();
+            if batch.started > 0 {
+                parts.push(format!("started {}", batch.started));
+            }
+            if batch.review > 0 {
+                parts.push(format!(
+                    "{} need a hooks review (Enter on each)",
+                    batch.review
+                ));
+            }
+            if batch.failed > 0 {
+                let why = batch
+                    .first_failure
+                    .as_deref()
+                    .map(|f| format!(": {f}"))
+                    .unwrap_or_default();
+                parts.push(format!("{} could not start{why}", batch.failed));
+            }
+            let text = parts.join(", ");
+            let mut chars = text.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+                + "."
+        });
+        if summary.is_some() {
+            self.batch = None;
+        }
+        Some(BatchStep { failure, summary })
     }
 
     /// Binds the pre-trust confirmation about to open to the list on screen;
@@ -2184,7 +2844,7 @@ impl SuggestionsFeed {
             changed: self.expire_recent(),
             refreshed: false,
             start: None,
-            started: None,
+            started: Vec::new(),
             error: None,
             prepare_failed: None,
             pretrusted: false,
@@ -2194,6 +2854,7 @@ impl SuggestionsFeed {
             Err(TryRecvError::Disconnected) if self.busy => {
                 self.busy = false;
                 self.queued.clear();
+                self.batch = None;
                 self.home_in_flight = None;
                 out.error = Some("The suggestions worker stopped".into());
                 return out;
@@ -2208,6 +2869,7 @@ impl SuggestionsFeed {
             Res::Snapshot(_) => ResKind::Snapshot,
             Res::Prepared(_) => ResKind::Prepare,
             Res::Started(_) => ResKind::Start,
+            Res::StartedBatch(_) => ResKind::StartBatch,
             _ => ResKind::Other,
         };
         match res {
@@ -2237,6 +2899,7 @@ impl SuggestionsFeed {
                     self.dismissing.clear();
                     self.restoring.clear();
                     self.held_trust = None;
+                    self.batch = None;
                 }
                 self.settle_dismissals();
                 self.loaded_at = Some(std::time::Instant::now());
@@ -2252,21 +2915,37 @@ impl SuggestionsFeed {
                 }
             }
             Res::Started(Ok(answer)) => match self.start_key.take() {
-                Some(key) => out.started = Some((key, answer)),
+                Some(key) => out.started.push((key, answer)),
                 None => out.error = Some("Profile changed, suggestion not started".into()),
             },
+            Res::StartedBatch(Ok(answers)) => out.started.extend(answers),
             Res::Snapshot(Err(e))
             | Res::Refreshed(Err(e))
             | Res::Prepared(Err(e))
             | Res::Started(Err(e))
+            | Res::StartedBatch(Err(e))
             | Res::PreTrusted(Err(e)) => {
+                if matches!(req_kind, ResKind::StartBatch) {
+                    // None of it started; a later chunk would only be answered with no batch to join.
+                    self.batch = None;
+                    self.queued
+                        .retain(|req| !matches!(req, Req::StartBatch { .. }));
+                }
                 if matches!(req_kind, ResKind::Prepare) {
                     out.prepare_failed = self.prepare_key.take();
                 }
                 if matches!(req_kind, ResKind::Start) {
-                    self.start_key = None;
+                    if let (Some(key), Some(batch)) = (self.start_key.take(), self.batch.as_mut()) {
+                        batch.pending.retain(|k| *k != key);
+                        batch.failed += 1;
+                        if batch.pending.is_empty() {
+                            self.batch = None;
+                        }
+                    }
                 }
-                if let (ResKind::Snapshot, Some((key, dismissed))) = (req_kind, in_flight_dismiss) {
+                if let (ResKind::Snapshot, Some((key, dismissed, _))) =
+                    (req_kind, in_flight_dismiss)
+                {
                     // A failed dismiss or restore leaves the undo window as it was.
                     let pending = if dismissed {
                         &mut self.dismissing
@@ -2284,7 +2963,7 @@ impl SuggestionsFeed {
             Res::DismissKept(e) => {
                 // The daemon accepted it: show it from the snapshot we have and
                 // open the undo window, even though the reload failed.
-                if let (Some((key, dismissed)), Some(snapshot)) =
+                if let (Some((key, dismissed, forever)), Some(snapshot)) =
                     (&in_flight_dismiss, self.snapshot.as_mut())
                 {
                     if let Some(item) = snapshot
@@ -2293,6 +2972,11 @@ impl SuggestionsFeed {
                         .find(|i| (&i.provider_id, &i.id) == (&key.0, &key.1))
                     {
                         item.dismissed = *dismissed;
+                        item.dismissal = dismissed.then_some(if *forever {
+                            DismissScope::Item
+                        } else {
+                            DismissScope::Trigger
+                        });
                     }
                     self.settle_dismissals();
                     out.changed = true;
@@ -2326,8 +3010,11 @@ mod tests {
             source_url: "https://example.test/x".into(),
             source_ref: format!("ref-{id}"),
             preview: "preview text".into(),
+            author: None,
             project: project.map(str::to_owned),
             dismissed,
+            dismissal: dismissed.then_some(DismissScope::Trigger),
+            trigger: Some(format!("trigger-{id}")),
             draft: Draft {
                 prompt: "do the thing".into(),
             },
@@ -2336,6 +3023,8 @@ mod tests {
             mapping_key: None,
             start: None,
             stale: false,
+            criterion: "assigned".into(),
+            auto_note: None,
         }
     }
 
@@ -2365,6 +3054,7 @@ mod tests {
         store.snapshot = Some(Snapshot {
             daemon: None,
             pre_trust: None,
+            setup_offered: false,
             profile: None,
             providers: vec![Provider {
                 id: "p".into(),
@@ -2374,6 +3064,7 @@ mod tests {
                 updated_at: Some(crate::time::Timestamp::now().as_unix_secs() - 120),
                 refreshing: false,
                 checks: vec![],
+                sources: vec![],
             }],
             items,
             prefs: shown_prefs(),
@@ -2399,6 +3090,7 @@ mod tests {
             KeyEvent::new(code, KeyModifiers::NONE),
             block,
             &mut rig.store,
+            Instant::now(),
         )
     }
 
@@ -2421,7 +3113,7 @@ mod tests {
                     &Theme::default(),
                     &rig.store,
                     block,
-                    true,
+                    None,
                 )
             })
             .unwrap();
@@ -2466,7 +3158,9 @@ mod tests {
             title: "t".into(),
             initial_prompt: "final prompt".into(),
             tool: "claude".into(),
+            customized: false,
             project: project.map(|path| PreparedProject { path: path.into() }),
+            extra_projects: Vec::new(),
             view: None,
             worktree: false,
             sandbox: false,
@@ -2484,6 +3178,7 @@ mod tests {
         let snapshot = Snapshot {
             daemon: None,
             pre_trust: None,
+            setup_offered: false,
             profile: None,
             providers: vec![Provider {
                 id: "p".into(),
@@ -2493,6 +3188,7 @@ mod tests {
                 updated_at: None,
                 refreshing: false,
                 checks: vec![],
+                sources: vec![],
             }],
             items: vec![it],
             prefs: shown_prefs(),
@@ -2511,6 +3207,20 @@ mod tests {
         assert_eq!(
             start.initial_prompt,
             format!("{}\nsecond line", clean("go"))
+        );
+    }
+
+    #[test]
+    fn only_a_saved_presets_agent_is_forwarded_to_the_dialog() {
+        let key = ("p".into(), "a".into());
+        // No preset: the profile's agent must not outrank the project's `default_tool`.
+        let plain = start_for(None, &key, prepared(Some("/repo")));
+        assert_eq!(plain.tool, None);
+        let mut customized = prepared(Some("/repo"));
+        customized.customized = true;
+        assert_eq!(
+            start_for(None, &key, customized).tool.as_deref(),
+            Some("claude")
         );
     }
 
@@ -2540,6 +3250,7 @@ mod tests {
         rig.store.snapshot = Some(Snapshot {
             daemon: None,
             pre_trust: None,
+            setup_offered: false,
             profile: None,
             providers: vec![],
             items: vec![
@@ -2551,6 +3262,78 @@ mod tests {
         });
         rig.view.sync(&rig.store);
         assert_eq!(rig.view.selected_key().unwrap().1, "b");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_detail_and_moves_the_selection() {
+        let mut long = item("a", None, false);
+        long.preview = (0..40)
+            .map(|i| format!("preview line {i}"))
+            .chain(["last preview line".to_string()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut rig = view_with(vec![long, item("b", None, false)], idle_worker());
+        render_sized(&rig, None, 76, 23);
+        let list = rig.view.list_area.get();
+        let detail = rig.view.detail_area.get();
+        assert!(
+            list.height > 0 && detail.height > 0,
+            "the render records both areas"
+        );
+        assert_eq!(
+            detail.y,
+            list.y + list.height + 1,
+            "the divider row above the text is not the detail"
+        );
+        // Focused, so the paging hints are added after the first split; the limit
+        // still has to reach the last detail row.
+        let max = rig.view.detail_scroll_max.get();
+        assert!(max > 0, "a long detail scrolls");
+        rig.view.detail_scroll = max;
+        let text = render_sized(&rig, None, 76, 23);
+        assert!(text.contains("last preview line"), "{text}");
+        rig.view.detail_scroll = 0;
+
+        let detail_cell = (detail.x + 1, detail.y + 1);
+        assert!(rig.view.handle_wheel(true, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 3);
+        assert_eq!(
+            rig.view.selected, 0,
+            "scrolling the detail leaves the selection"
+        );
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 0);
+
+        // Paging can overshoot; the wheel then steps from the clamped end, not the
+        // invalid offset.
+        rig.view.detail_scroll = max + 8;
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(
+            rig.view.detail_scroll,
+            max.saturating_sub(3),
+            "an overshot offset clamps to the end before stepping up"
+        );
+        rig.view.detail_scroll = 0;
+
+        let list_cell = (list.x + 1, list.y + 1);
+        assert!(rig.view.handle_wheel(true, list_cell.0, list_cell.1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the wheel over the list moves the selection"
+        );
+        assert!(
+            !rig.view.handle_wheel(true, list_cell.0, list_cell.1),
+            "the last item stops the selection"
+        );
+        assert!(rig.view.handle_wheel(false, list_cell.0, list_cell.1));
+        assert_eq!(rig.view.selected, 0, "and back up");
+
+        assert!(rig.view.handle_wheel(true, detail.x + 1, detail.y - 1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the divider row above the text moves the selection"
+        );
+        assert_eq!(rig.view.detail_scroll, 0);
     }
 
     #[test]
@@ -2587,11 +3370,19 @@ mod tests {
         assert_eq!(start.initial_prompt, "final prompt");
     }
 
+    /// An open item whose Session reports `status`.
+    fn of_status(id: &str, status: &str) -> Item {
+        let mut it = item(id, Some("repo"), false);
+        it.started_session = started(id, status);
+        it
+    }
+
     fn started(id: &str, status: &str) -> Option<Started> {
         Some(Started {
             id: id.into(),
             status: status.into(),
             archived: false,
+            initial_prompt: None,
             started_via: None,
         })
     }
@@ -2612,6 +3403,77 @@ mod tests {
         assert!(poll_until_settled(&mut rig));
         let start = rig.view.take_prepared().expect("the prefill is ready");
         assert!(start.suggestion.is_none());
+    }
+
+    #[test]
+    fn a_row_glyph_shows_the_item_state_in_the_session_lists_vocabulary() {
+        let running = of_status("r", "Running");
+        let mut stale = item("s", Some("repo"), false);
+        stale.stale = true;
+        let mut rig = view_with(
+            vec![
+                running,
+                item("o", Some("repo"), false),
+                stale,
+                item("d", Some("repo"), true),
+                of_status("n", "not a status"),
+            ],
+            idle_worker(),
+        );
+        press(&mut rig, KeyCode::Char('d'), true);
+        let text = render_sized(&rig, None, 100, 40);
+        for (title, glyph) in [
+            ("r", ICON_RUNNING),
+            ("o", ICON_SUGGESTED),
+            ("s", ICON_ERROR),
+            ("d", ICON_STOPPED),
+            ("n", ICON_UNKNOWN),
+        ] {
+            assert!(
+                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
+                "{title:?} should start with {glyph:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_started_row_glyph_covers_every_session_state() {
+        let mut archived = of_status("h", "Idle");
+        archived
+            .started_session
+            .as_mut()
+            .expect("started above")
+            .archived = true;
+        let mut rig = view_with(
+            vec![
+                of_status("w", "Waiting"),
+                of_status("i", "Idle"),
+                of_status("t", "Stopped"),
+                archived,
+                of_status("b", "Idle"),
+                of_status("e", "Error"),
+                of_status("u", "Unknown"),
+            ],
+            idle_worker(),
+        );
+        rig.store
+            .blocked_prompts
+            .insert("b".into(), ("the prompt".into(), None));
+        let text = render_sized(&rig, None, 100, 40);
+        for (title, glyph) in [
+            ("w", ICON_WAITING),
+            ("i", ICON_IDLE),
+            ("t", ICON_STOPPED),
+            ("h", ICON_ARCHIVED_SECTION),
+            ("b", ICON_ERROR),
+            ("e", ICON_ERROR),
+            ("u", ICON_UNKNOWN),
+        ] {
+            assert!(
+                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
+                "{title:?} should start with {glyph:?}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -2653,10 +3515,18 @@ mod tests {
             at("▾ api") < at("▾ No project"),
             "the window scrolled to the last group"
         );
-        let flat = view_with(vec![item("x", None, false)], idle_worker());
         assert!(
-            !render_text(&flat).contains("No project"),
+            !text.to_lowercase().contains("· no project"),
+            "the heading already says so: {text}"
+        );
+        let flat = render_text(&view_with(vec![item("x", None, false)], idle_worker()));
+        assert!(
+            !flat.contains("▾ No project"),
             "no headings without a resolved project"
+        );
+        assert!(
+            flat.contains("reason · No project"),
+            "with no heading the row says it: {flat}"
         );
     }
 
@@ -2693,6 +3563,7 @@ mod tests {
             id: "s1".into(),
             status: "Idle".into(),
             archived: false,
+            initial_prompt: None,
             started_via: Some("start".into()),
         });
         let mut rig = view_with(vec![started], idle_worker());
@@ -2776,6 +3647,7 @@ mod tests {
         rig.store.snapshot = Some(Snapshot {
             daemon: None,
             pre_trust: None,
+            setup_offered: false,
             profile: None,
             providers: vec![],
             items: vec![item("a", None, dismissed)],
@@ -2788,7 +3660,7 @@ mod tests {
             changed: true,
             refreshed: false,
             start: None,
-            started: None,
+            started: Vec::new(),
             error: None,
             prepare_failed: None,
             pretrusted: false,
@@ -2831,6 +3703,7 @@ mod tests {
         let snapshot = |a: bool, b: bool| Snapshot {
             daemon: None,
             pre_trust: None,
+            setup_offered: false,
             profile: None,
             providers: vec![],
             items: vec![item("a", None, a), item("b", None, b)],
@@ -2859,12 +3732,12 @@ mod tests {
         rig.store.restoring.push(key.clone());
         rig.store.busy = true;
         rig.store.in_flight_user = true;
-        rig.store.in_flight_dismiss = Some((key.clone(), false));
+        rig.store.in_flight_dismiss = Some((key.clone(), false, false));
         let mut failed = FeedPoll {
             changed: false,
             refreshed: false,
             start: None,
-            started: None,
+            started: Vec::new(),
             error: None,
             prepare_failed: None,
             pretrusted: false,
@@ -2902,7 +3775,7 @@ mod tests {
         rig.store.dismissing.push(key.clone());
         rig.store.busy = true;
         rig.store.in_flight_user = true;
-        rig.store.in_flight_dismiss = Some((key.clone(), true));
+        rig.store.in_flight_dismiss = Some((key.clone(), true, false));
         let mut polled = rig.store.poll();
         for _ in 0..200 {
             if polled.error.is_some() {
@@ -3028,7 +3901,10 @@ mod tests {
         let item = |id: &str| rig.store.item(&("p".into(), id.into())).unwrap();
         assert_eq!(rig.store.effective_prompt(item("a")), "review PR 42");
         assert!(rig.store.preset_line(item("a")).unwrap().ends_with("yolo"));
-        assert_eq!(rig.store.effective_prompt(item("b")), "do the thing");
+        assert!(rig
+            .store
+            .effective_prompt(item("b"))
+            .starts_with("Not sent: the expanded prompt exceeds"));
         assert!(!rig.store.preset_line(item("b")).unwrap().contains("yolo"));
     }
 
@@ -3433,7 +4309,7 @@ mod tests {
             "items": [{
                 "provider_id": "p", "id": "a", "title": "a", "reason": "r",
                 "source_url": "https://example.test/a", "source_ref": "#a",
-                "preview": "", "draft": { "prompt": "x" }
+                "preview": "", "trigger": "t1", "draft": { "prompt": "x" }
             }],
         }));
         let mut view = SuggestionsView::new(&store);
@@ -3442,12 +4318,13 @@ mod tests {
             KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
             None,
             &mut store,
+            Instant::now(),
         );
         assert_eq!(
             requests
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap(),
-            "dismiss p/a true"
+            "dismiss p/a true on t1"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut polled = store.poll();
@@ -3468,6 +4345,189 @@ mod tests {
         assert!(store.expire_recent());
         assert!(store.keys().is_empty());
         assert!(requests.try_recv().is_err(), "no reload was sent");
+    }
+
+    #[test]
+    fn z_hides_this_trigger_and_x_hides_the_item_for_good() {
+        let (sink, requests) = std::sync::mpsc::channel();
+        let snapshot = || {
+            serde_json::json!({
+                "providers": [{ "id": "p", "name": "GitHub" }],
+                "items": [{
+                    "provider_id": "p", "id": "a", "title": "a", "reason": "r",
+                    "source_url": "https://example.test/a", "source_ref": "#a",
+                    "preview": "", "trigger": "t1", "draft": { "prompt": "x" }
+                }],
+            })
+        };
+        let mut store = SuggestionsFeed::recording_for_test(snapshot(), sink);
+        store.set_snapshot_for_test(snapshot());
+        let mut view = SuggestionsView::new(&store);
+        let press = |view: &mut SuggestionsView, store: &mut SuggestionsFeed, key: KeyCode| {
+            view.handle_key(
+                KeyEvent::new(key, KeyModifiers::NONE),
+                None,
+                store,
+                Instant::now(),
+            );
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        press(&mut view, &mut store, KeyCode::Char('z'));
+        assert_eq!(
+            requests.recv_timeout(timeout).unwrap(),
+            "dismiss p/a true on t1",
+            "the occurrence the list showed travels with the dismissal"
+        );
+        // Let the answer land so the next key is not queued behind it.
+        let deadline = std::time::Instant::now() + timeout;
+        while store.is_busy_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            store.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        press(&mut view, &mut store, KeyCode::Char('X'));
+        assert!(requests.try_recv().is_err(), "one X only asks");
+        assert!(
+            view.notice.as_deref().is_some_and(|n| n.contains("Enter")),
+            "{:?}",
+            view.notice
+        );
+        press(&mut view, &mut store, KeyCode::Enter);
+        assert_eq!(
+            requests.recv_timeout(timeout).unwrap(),
+            "dismiss forever p/a on t1"
+        );
+    }
+
+    /// One suggestion, listed under a daemon and profile, recording what it asks for.
+    fn forever_rig(
+        stale: bool,
+    ) -> (
+        SuggestionsView,
+        SuggestionsFeed,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (sink, requests) = std::sync::mpsc::channel();
+        let snapshot = serde_json::json!({
+            "providers": [{ "id": "p", "name": "GitHub" }],
+            "items": [{
+                "provider_id": "p", "id": "a", "title": "a", "reason": "r",
+                "source_url": "https://example.test/a", "source_ref": "#a",
+                "preview": "", "draft": { "prompt": "x" }, "stale": stale
+            }],
+        });
+        let mut store = SuggestionsFeed::recording_for_test(snapshot.clone(), sink);
+        store.set_snapshot_for_test(snapshot);
+        let view = SuggestionsView::new(&store);
+        (view, store, requests)
+    }
+
+    #[test]
+    fn a_held_x_never_confirms_dismissing_forever() {
+        let (mut view, mut store, requests) = forever_rig(false);
+        let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE);
+        let at = Instant::now();
+        // Auto-repeat reports ordinary presses, however long the terminal's repeat
+        // delay is; only the Enter that follows starts a dismissal.
+        for gap in [30, 900, 1500] {
+            view.handle_key(x, None, &mut store, at + Duration::from_millis(gap));
+        }
+        assert!(requests.try_recv().is_err(), "a held X only asks");
+        assert!(view.forever_pending.is_some());
+        view.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            None,
+            &mut store,
+            at + Duration::from_millis(1600),
+        );
+        assert_eq!(
+            requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "dismiss forever p/a"
+        );
+    }
+
+    #[test]
+    fn a_forgotten_ask_expires_before_enter_can_confirm_it() {
+        let (mut view, mut store, requests) = forever_rig(true);
+        let at = Instant::now();
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE),
+            None,
+            &mut store,
+            at,
+        );
+        view.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            None,
+            &mut store,
+            at + FOREVER_ARM_TTL,
+        );
+        assert!(requests.try_recv().is_err(), "the ask expired");
+        assert!(view.forever_pending.is_none());
+    }
+
+    #[test]
+    fn a_key_this_mode_leaves_unbound_cancels_the_confirmation() {
+        let (mut view, mut store, requests) = forever_rig(false);
+        view.strict = true;
+        let forever = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let at = Instant::now();
+        view.handle_key(forever, None, &mut store, at);
+        assert!(view.forever_pending.is_some());
+        // Bare x is unbound here, so it cancels rather than leaves the ask armed,
+        // and takes the ask's text with it.
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            None,
+            &mut store,
+            at + Duration::from_millis(10),
+        );
+        assert!(view.forever_pending.is_none());
+        assert!(view.notice.is_none(), "{:?}", view.notice);
+        view.handle_key(forever, None, &mut store, at + Duration::from_millis(20));
+        assert!(
+            requests.try_recv().is_err(),
+            "the confirmation started over"
+        );
+        assert!(
+            view.notice.as_deref().is_some_and(|n| n.contains("Enter")),
+            "{:?}",
+            view.notice
+        );
+    }
+
+    #[test]
+    fn strict_mode_spells_dismiss_forever_with_ctrl_f() {
+        let mut view = SuggestionsView::empty();
+        view.strict = true;
+        let code = |code, modifiers| view.unstrict(KeyEvent::new(code, modifiers));
+        assert_eq!(
+            code(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            Some(KeyCode::Char('X'))
+        );
+        for x in [
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::CONTROL),
+        ] {
+            assert_eq!(view.unstrict(x), None, "Ctrl+X belongs to the update bar");
+        }
+        assert_eq!(code(KeyCode::Char('X'), KeyModifiers::SHIFT), None);
+        assert_eq!(
+            code(KeyCode::Char('Z'), KeyModifiers::SHIFT),
+            Some(KeyCode::Char('z')),
+            "a plain shifted letter still dismisses the trigger"
+        );
+        assert_eq!(
+            view.key_label('X'),
+            "Ctrl+F",
+            "the label names a key every terminal can send"
+        );
     }
 
     #[test]
@@ -3498,6 +4558,24 @@ mod tests {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
         }
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn the_item_author_shows_on_its_row_and_in_the_detail() {
+        let mut with_author = item("a", Some("repo"), false);
+        with_author.author = Some("athal7\u{1b}[31m".into());
+        let rig = view_with(vec![with_author], idle_worker());
+        let text = render_text(&rig);
+        assert!(
+            text.contains("reason · repo · by athal7\u{fffd}[31m"),
+            "{text}"
+        );
+        assert!(text.contains("Author"), "{text}");
+        assert!(!text.contains('\u{1b}'));
+
+        let plain_row = view_with(vec![item("a", Some("repo"), false)], idle_worker());
+        let text = render_text(&plain_row);
+        assert!(!text.contains("by ") && !text.contains("Author"), "{text}");
     }
 
     #[test]
@@ -3553,6 +4631,7 @@ mod tests {
         let published = |profile: &str| Snapshot {
             daemon: None,
             pre_trust: None,
+            setup_offered: false,
             profile: Some(profile.into()),
             providers: vec![],
             items: vec![item("a", None, false)],
@@ -3617,6 +4696,7 @@ mod tests {
                 Res::Snapshot(Ok(Snapshot {
                     daemon: Some("http://b".into()),
                     pre_trust: None,
+                    setup_offered: false,
                     profile: Some("B".into()),
                     providers: Vec::new(),
                     items: vec![item("a", None, false)],
@@ -3695,10 +4775,11 @@ mod tests {
         assert!(!rig.view.show_dismissed && rig.view.preparing.is_none());
         press(&mut rig, KeyCode::Char('D'), true);
         assert!(rig.view.show_dismissed, "D shows dismissed");
-        rig.view.handle_key(ctrl_n, None, &mut rig.store);
+        rig.view
+            .handle_key(ctrl_n, None, &mut rig.store, Instant::now());
         assert!(rig.view.preparing.is_some() && rig.view.prepare_another);
         let text = render_text(&rig);
-        assert!(text.contains("Ctrl+N new"), "{text}");
+        assert!(text.contains("Ctrl+N another"), "{text}");
     }
 
     /// At 80x24 a heading reads apart from its rows, the divider carries the
@@ -3730,14 +4811,14 @@ mod tests {
         let keys = [
             "↵ start",
             "e change first",
-            "N new",
+            "N another",
             "z dismiss",
             "PgDn more",
             "? all keys",
         ];
-        assert!(lines[13].starts_with("├─ GitHub"), "11 list rows: {text}");
+        assert!(lines[12].starts_with("├─ GitHub"), "11 list rows: {text}");
         assert!(
-            lines[21].contains("↵ start") && !text.contains("Esc back"),
+            lines[20].contains("↵ start") && !text.contains("Esc back"),
             "{text}"
         );
         assert!(
@@ -3760,7 +4841,7 @@ mod tests {
         let text = render_sized(&rig, None, 80, 24);
         for (key, what) in [
             ("E", "change first"),
-            ("Ctrl+N", "a new session"),
+            ("Ctrl+N", "another session"),
             ("T", "turn on pre-trust"),
         ] {
             assert!(
@@ -3808,11 +4889,11 @@ mod tests {
         assert!(!text.contains("Nothing to suggest"), "{text}");
 
         for offered in [true, false] {
-            let lines = setup_lines(&[], || offered).unwrap().join("\n");
+            let lines = setup_lines(&[], offered).unwrap().join("\n");
             assert_eq!(lines.contains("Set up suggestions"), offered, "{lines}");
             assert!(lines.contains("Settings › Suggestions"), "{lines}");
         }
-        assert!(setup_lines(&[false, true], || true).is_none());
+        assert!(setup_lines(&[false, true], true).is_none());
     }
 
     #[test]
@@ -3829,7 +4910,7 @@ mod tests {
 
     #[test]
     fn key_rows_never_split_a_key_from_its_label() {
-        let units: Vec<String> = ["↵ start", "e change first", "N new", "Esc back"]
+        let units: Vec<String> = ["↵ start", "e change first", "N another", "Esc back"]
             .map(str::to_string)
             .to_vec();
         for width in [1, 10, 20, 40] {

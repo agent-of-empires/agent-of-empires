@@ -118,4 +118,46 @@ describe("SettingRow", () => {
     fireEvent.click(screen.getByText("Turns the thing on."));
     await waitFor(() => expect(onSaveField).toHaveBeenCalledWith("x", "flag", true));
   });
+
+  it("describes a single control by its tags, lock and summary without renaming it", () => {
+    mount([
+      descriptor({
+        section: "x",
+        field: "locked",
+        label: "Locked",
+        summary: "Turns the thing on.",
+        restart: true,
+        web_write: { policy: "requires_elevation", reason: "r" },
+      }),
+    ]);
+    const control = screen.getByRole("switch", { name: "Locked" });
+    expect(control.getAttribute("aria-describedby")).toBeTruthy();
+    expect(
+      screen.getByRole("switch", { name: "Locked", description: /^Needs restart.*Turns the thing on\.$/ }),
+    ).toBeTruthy();
+    // The lock sits in the same described-by span as the tags.
+    const meta = document.getElementById(control.getAttribute("aria-describedby")!.split(" ")[0]!)!;
+    expect(within(meta).getByRole("img", { name: "Asks for the passphrase" })).toBeTruthy();
+  });
+
+  it("focuses a single control from its label, and names a composite row as a group with no label", () => {
+    mount(
+      [
+        descriptor({ section: "x", field: "name", label: "Name", widget: { kind: "text" } }),
+        descriptor({
+          section: "x",
+          field: "items",
+          label: "Items",
+          summary: "Many of them.",
+          widget: { kind: "object_list", id_field: "id", fields: [] },
+        }),
+      ],
+      { name: "", items: [] },
+    );
+    const label = screen.getByText("Name", { selector: "[id$='-label']" }).closest("label");
+    expect(label?.control).toBe(screen.getByRole("textbox", { name: "Name" }));
+
+    expect(screen.getByRole("group", { name: "Items", description: "Many of them." })).toBeTruthy();
+    expect(rowOf("Items").querySelector("label")).toBeNull();
+  });
 });

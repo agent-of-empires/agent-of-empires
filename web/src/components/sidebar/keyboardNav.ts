@@ -23,14 +23,16 @@ function headerOf(row: HTMLElement, sidebar: HTMLElement): HTMLElement | null {
 }
 
 /**
- * Up and Down move through visible header buttons and session rows in DOM order, stopping at the ends.
+ * Up and Down (or k and j) move through visible header buttons and session rows in DOM order, stopping at the ends.
  * On a header, Left collapses, or moves to the parent header once collapsed; Right expands, or moves to the
  * first row once expanded. On a row, Left moves to its header. Modified keys, and keys from inside the item
- * (a rename input), are left alone.
+ * (a rename input), are left alone. Left and Right stay arrow-only.
  */
 export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target !== e.currentTarget) return;
-  if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  const lower = e.key.toLowerCase();
+  const key = lower === "j" ? "ArrowDown" : lower === "k" ? "ArrowUp" : e.key;
+  if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(key)) return;
   const item = e.currentTarget;
   const sidebar = item.closest<HTMLElement>(SIDEBAR);
   if (!sidebar) return;
@@ -38,12 +40,12 @@ export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
   const isHeader = expanded !== null;
   let target: HTMLElement | null | undefined = null;
 
-  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+  if (key === "ArrowDown" || key === "ArrowUp") {
     const items = navItems(sidebar);
     const index = items.indexOf(item);
     if (index === -1) return;
-    target = items[index + (e.key === "ArrowDown" ? 1 : -1)] ?? item;
-  } else if (e.key === "ArrowLeft") {
+    target = items[index + (key === "ArrowDown" ? 1 : -1)] ?? item;
+  } else if (key === "ArrowLeft") {
     if (isHeader) {
       if (expanded === "true") item.click();
       else target = headerOf(item, sidebar);

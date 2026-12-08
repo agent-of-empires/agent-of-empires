@@ -43,6 +43,8 @@ export interface TrashHandle {
   restoredIds: string[];
   deletedIds: string[];
   deleteBodies: DeleteBody[];
+  /** The `state` scope of each list read, in request order. */
+  listScopes: string[];
   failTrash: boolean;
 }
 
@@ -100,6 +102,7 @@ export async function installTrashMocks(
     restoredIds: [],
     deletedIds: [],
     deleteBodies: [],
+    listScopes: [],
     failTrash: false,
   };
   const createdAt = new Date().toISOString();
@@ -119,26 +122,25 @@ export async function installTrashMocks(
   const busyDelete = new Set(opts.busyDeleteIds ?? []);
   let revision = 1;
 
-  if (opts.groupAxis) {
-    await page.addInitScript(() => {
-      try {
-        localStorage.setItem("aoe-sidebar-axis", "group");
-      } catch {
-        // Storage may be unavailable; the default axis applies.
-      }
-    });
-    await page.route("**/api/app-state/web-ui-state", (r) => r.fulfill({ json: { "aoe-sidebar-axis": "group" } }));
-  }
-
   await mockStaticApis(page);
   await mockSessionShellApis(page);
 
   await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
     if (r.request().method() !== "GET") return r.fulfill({ status: 400 });
-    const live = sessions.filter((s) => !handle.deletedIds.includes(s.id)).map((s) => sessionPayload(state.get(s.id)!));
+    const scope = new URL(r.request().url()).searchParams.get("state");
+    handle.listScopes.push(scope ?? "unscoped");
+    const rows = sessions.filter((s) => !handle.deletedIds.includes(s.id)).map((s) => sessionPayload(state.get(s.id)!));
+    const scoped = rows.filter(
+      (row) => scope === null || scope === "all" || (scope === "trashed") === (row.trashed_at != null),
+    );
     return r.fulfill({
       headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": String(revision) },
-      json: { sessions: live, workspace_ordering: [] },
+      json: {
+        sessions: scoped,
+        workspace_ordering: [],
+        trashed_count: rows.filter((row) => row.trashed_at != null).length,
+        ...(opts.groupAxis && { sidebar_view: { group_by: "group", sort: "custom" } }),
+      },
     });
   });
 

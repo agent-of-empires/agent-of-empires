@@ -1,6 +1,7 @@
-// Record the TUI demo GIF (`docs/assets/demo.gif`): create a Claude Code
-// session that launches into live mode, send a message, and show the session's
-// status update in the sidebar while Claude works in the preview pane.
+// Record the TUI demo GIF (`docs/assets/demo.gif`): step through agents
+// already working in their own worktrees, then create a Claude Code session
+// that launches into live mode, send a message, and show its status update in
+// the sidebar while Claude works in the preview pane.
 //
 // The native TUI is captured by running `aoe` inside ttyd (a web terminal) and
 // driving it with Playwright, then converting the recording to GIF with ffmpeg.
@@ -13,17 +14,34 @@
 //
 // Recipe (the script does not stand up the backend):
 //   1. Build:  cargo build --release --features web   (or without --features web)
-//   2. Isolated profile with Claude creds + a git repo (see record-web-demo.mjs).
-//   3. Set new sessions to open in live mode in the profile's config.toml:
+//      From the AoE checkout, keep an absolute path to the binary:
+//        AOE=$PWD/target/release/aoe
+//   2. Isolated home with Claude creds + a git repo at
+//      $SB/home/demo-projects/my-app, and the clean $CLEAN environment (see
+//      record-web-demo.mjs). Create the profile:
+//        $CLEAN "$AOE" profile create demo
+//   3. In $SB/home/.config/agent-of-empires/profiles/demo/config.toml, open
+//      new sessions in live mode with Claude Code:
 //        [session]
 //        new_session_mode = "live_send"
-//   4. Serve the TUI through ttyd from inside the project dir (so the New
+//        default_tool = "claude"
+//      Answer the first-run prompts once before recording: run
+//      `$CLEAN "$AOE" telemetry disable`, then open the TUI and skip the
+//      walkthrough. Start Claude Code once in the project to trust the folder.
+//   4. Create the background agents, each on its own worktree branch:
+//        P=$SB/home/demo-projects/my-app
+//        $CLEAN "$AOE" add "$P" -t "Due dates" -w feat/due-dates -b -l -p demo
+//        $CLEAN "$AOE" add "$P" -t "Delete endpoint" -w feat/delete-endpoint -b -l -p demo
+//        $CLEAN "$AOE" add "$P" -t "Store tests" -w feat/store-tests -b -l -p demo
+//      Trust each worktree in Claude Code, and give each a task with
+//      `$CLEAN "$AOE" send <title> <task> -p demo` just before step 6 so they
+//      are mid-turn while the script steps through them.
+//   5. Serve the TUI through ttyd from inside the project dir (so the New
 //      Session dialog's Path defaults to it), using the DOM renderer:
-//        cd $SB/home/demo-projects/my-app
-//        HOME=$SB/home XDG_CONFIG_HOME=$SB/home/.config TERM=xterm-256color \
-//          ttyd --port 7683 --interface 127.0.0.1 -t rendererType=dom \
-//          -t fontSize=15 --writable target/release/aoe -p demo
-//   5. Run this script.
+//        cd "$P"
+//        $CLEAN ttyd --port 7683 --interface 127.0.0.1 -t rendererType=dom \
+//          -t fontSize=15 --writable "$AOE" -p demo
+//   6. Run this script.
 // Status detection in live mode relies on the agent status hooks; accept the
 // one-time prompt (this script presses `y`) or pre-enable `agent_status_hooks`.
 
@@ -67,18 +85,26 @@ const text = () => page.evaluate(() => document.body.innerText);
 
 await page.goto(url, { waitUntil: "domcontentloaded" });
 await sleep(4200);
-// Skip the first-run walkthrough if it shows.
+// Skip the first-run welcome if it shows.
 if (/Welcome to Agent of Empires/i.test(await text())) {
   await page.keyboard.press("Escape");
   await sleep(900);
 }
 
+// === Step through the agents already working in the background ===
+for (let i = 0; i < 3; i++) {
+  await page.keyboard.press("ArrowDown");
+  await sleep(2200);
+}
+
 // === Create a Claude Code session (lands in live mode) ===
 await page.keyboard.press("n");
 await sleep(1300);
-// New Session dialog focus order: Profile -> Path -> Title. Leave Path at its
-// default (the project cwd); Tab twice to Title, name it, keep tool = claude.
-await page.keyboard.press("Tab");
+// New Session dialog focus order: [Profile, when more than one profile
+// exists] -> Path -> Title. The dialog's Profile row is a "< name >" cycler
+// (the preview's "Profile:" line has no arrows). Leave Path at its default
+// (the project cwd); Tab to Title, name it, keep tool = claude.
+if (/Profile:\s*<\s/.test(await text())) await page.keyboard.press("Tab");
 await page.keyboard.press("Tab");
 await page.keyboard.type("Claude Code", { delay: 45 });
 await sleep(700);
@@ -94,7 +120,7 @@ if (/Agent Status Hooks/i.test(await text())) {
 // Type as soon as Claude Code's prompt is ready so there is little dead time.
 for (let i = 0; i < 20; i++) {
   await sleep(500);
-  if (/for shortcuts|Welcome back/i.test(await text())) break;
+  if (/for shortcuts|Welcome back|mode on/i.test(await text())) break;
 }
 await sleep(600);
 

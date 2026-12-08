@@ -3,6 +3,7 @@ import { sessionResponse } from "./helpers/sessions";
 import { Page } from "@playwright/test";
 import { clickSidebarSession } from "./helpers/sidebar";
 import { makePatch } from "./helpers/patch";
+import { RUNTIME_PROTOCOL_VERSION } from "../src/lib/generated/runtimeProtocol";
 
 // In-diff comments end-to-end against the @pierre/diffs renderer.
 // - Both structured and terminal sessions can annotate lines and ranges.
@@ -108,13 +109,16 @@ async function setup(page: Page, opts: SetupOpts = {}) {
   await page.routeWebSocket(/\/sessions\/.*\/(ws|acp-ws)$/, () => {
     // No-op: we don't need a working stream for diff comment tests.
   });
+  await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
+  });
 }
 
 async function openSessionAndFile(page: Page) {
   await page.goto("/");
   await expect(page.locator("header")).toBeVisible();
   await clickSidebarSession(page, "diff-comments-test");
-  await page.getByTestId("pane-toggle-diff").click();
+  await page.getByTestId("right-dock-toggle").click();
   await expect(page.getByText("example.ts").first()).toBeVisible({
     timeout: 10000,
   });

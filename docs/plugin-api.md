@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `25`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `38`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 25
+api_version = 38
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,14 +30,16 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `25`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `38`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
+| `command_groups` | array of tables | no | Named CLI verbs that nest their commands under `aoe <verb>`. Requires `api_version >= 27`. See [Command groups](#command-groups-api_version--27). |
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, and the session-id capture extension requires API 22, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, and `profile`'s `free_text_options` requires API 38, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
 
@@ -68,15 +70,15 @@ replies = true
 
 Installing a plugin with agent integrations requires explicit approval. The install preview and CLI/TUI/web prompts show each tool, its command, and its agent declarations. Control and format characters are displayed as escapes. Updates require approval when an integration is added or any declaration changes; removals alone do not. AoE runs the declared command as the user only when that agent is launched.
 
-The host matches status integrations to terminal sessions and rejects missing, malformed, or unsupported runtime versions before consuming reports or sending replies. A live provider that keeps reporting while naming a version outside, or unparseable against, `provider_versions` is the only case that steps aside: its report is not consumed and the session keeps pane detection rather than becoming an owned `Unknown`, with a warning naming the tool, the reported version, and the declared ranges. Any other absent, stale, or invalid report is still an owned `Unknown`: the declaration owns status once approved. The runtime extension must also enforce supported versions before activation. These requirements are independent of the plugin's `version`, AoE host `api_version` / `aoe_version`, and report/reply `schema_version`. Launch-only agent declarations do not enable provider-native status or replies.
+The host matches status integrations to terminal sessions and rejects missing, malformed, or unsupported runtime versions before consuming reports or sending replies. A live provider that keeps reporting while naming a version outside, or unparseable against, `provider_versions` is the only case that steps aside: its report is not consumed and the session keeps pane detection rather than becoming an owned `Unknown`, with a warning naming the tool, the reported version, and the declared ranges. Any other absent, stale, or invalid report is still an owned `Unknown`: the declaration owns status once approved. The host logs one warning per session, tool and failure kind (missing, stale, rejected) naming that report's own detail and the fix it needs, so a report that never arrived is distinguishable from one that stopped describing the session. A missing report stays quiet for one report lifetime after the launch, and a symlink or other non-regular entry at the report path is rejected rather than reported as missing. The runtime extension must also enforce supported versions before activation. These requirements are independent of the plugin's `version`, AoE host `api_version` / `aoe_version`, and report/reply `schema_version`. Launch-only agent declarations do not enable provider-native status or replies.
 
 For status, a session's own integration takes precedence; an unowned tool may use the integration selected by its detection alias. Reply ownership remains tied to the session's own tool.
 
 ### Launch, detection, and reply-fallback declarations (API 21)
 
-These declarations require API 21 and a host that implements them. API 20 hosts reject them; API 20 agent integrations remain supported. Built-in agents and aliases retain precedence. An approved, enabled API 21 OMP launch declaration supersedes the bundled OMP launch contract, including for existing sessions with no stored command; provider status and replies still require their capability and valid reports. If that declaration is absent, disabled, or not approved, the bundled OMP launch, pane detection, and capture fallback remain available. A plugin-omp release declaring API 21 behavior is a separate prerequisite for the cutover.
+These declarations require API 21 and a host that implements them. API 20 hosts reject them; API 20 agent integrations remain supported. Built-in agents and aliases retain precedence. Claude and OMP ship as bundled fallbacks. An approved, enabled launch declaration for `claude` or `omp` supersedes the bundled contract, including for existing sessions with no stored command, only when the plugin id is in a reserved namespace (`aoe.*` or `agent-of-empires.*`, which load only when featured or installed as a dev plugin) and the declaration has a `launch` table and a `command`; provider status and replies still require their capability and valid reports. If that declaration is absent, disabled, not approved, or from another namespace, the bundled launch and pane detection remain available. Core captures nothing for OMP, so an OMP session gets no automatic conversation id without an approved, enabled identity-publishing plugin. A plugin-omp release declaring API 21 behavior is a separate prerequisite for the cutover.
 
-Launch flags, instruction templates, environment values, install hints, and literal reply keys reject control and Unicode format characters.
+Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 
 ```toml
 capabilities = ["session.integration"]
@@ -95,6 +97,8 @@ model_flag = "--model"
 host_only = false
 install_hint = "Install example-agent from its vendor"
 send_keys_enter_delay_ms = 150
+ready_markers = ["ask anything"]
+blocked_markers = ["reached the concurrent session limit"]
 
 [agent_integrations.launch.container_env]
 EXAMPLE_HOME = "/state"
@@ -124,9 +128,11 @@ The example's `detection` requires `session.integration` in the manifest's capab
 
 - `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
 - `launch.send_keys_enter_delay_ms` is the pause, in milliseconds, that the host leaves between typing a message into the agent's pane and sending Enter. Some agents read a fast burst as a paste and drop the Enter, which leaves the message as an unsent draft that looks like a running session. It requires `api_version >= 22` and is capped at 2000. An agent that declares nothing falls back to the host's built-in pause for its tool.
+- `launch.blocked_markers` is the same kind of value with the opposite meaning: at most 16 case-insensitive substrings, each at most 128 characters, and any one of them on screen refuses the prompt whatever the ready markers say. It exists because a ready marker can only say the input box is drawn, never that the box is what takes input: an agent that draws a question modal, an account limit or a first-run dialog over that box still satisfies its ready marker, and would receive a prompt it cannot act on. The plugin already knows that chrome, so the host applies it before the marker check on the two paths that type into a pane: a session's initial prompt is refused and its turn fails with `agent_blocked`, and a `sessions.message.send` to a terminal session (the CLI, MCP and dashboard send) is refused with the same code instead of being typed. Text a person types straight into the pane from the TUI is not checked, and a structured (ACP) session has no pane to capture, so no marker applies to it. It requires `api_version >= 36`. A blank marker, or one holding a control or Unicode format character, is rejected in either list. Declare the modal captions rather than short fragments: the check reads the visible screen, so text such as `(y/n)`, which a parked session can legitimately show, would refuse every prompt instead of the one blocked state.
+- `launch.ready_markers` is an optional list of at most 16 case-insensitive substrings of the agent's pane, each at most 128 characters; any one of them on screen means the input box is up, so the host may type a prompt into a running session. It requires `api_version >= 31` and has the same semantics as a built-in agent's markers. An agent that declares none gets a fixed 5-second startup allowance before its first prompt is typed, because stable output cannot tell an input box from a dialog. A `sessions.message.send` still waits on the host's markerless readiness instead: two captures over 20 bytes that match, which a running agent usually reaches.
 - `launch.yolo` is `kind = "flag"` with `flag`, `kind = "always"`, or `kind = "env"` with `key` and `value`. An `always` declaration applies while active without changing the session's saved Yolo preference. `container_env` is applied to sandbox launches. Protected environment names are rejected.
-- `launch.resume` is `kind = "flag"` with `flag`, `kind = "flag_pair"` with `existing` and `new_session`, or `kind = "subcommand"` with `command`. Resume and capture require each other. Capture supports only backend `omp`, with `pane_scoped` in at least one of `host` or `sandbox` and `pane_scoped` or `unsupported` in the other.
-- `detection.mode = "native_only"` requires `session.integration`; the integration owns status rather than falling back to pane parsing when a report is missing or invalid.
+- `launch.resume` is `kind = "flag"` with `flag`, `kind = "flag_pair"` with `existing` and `new_session`, or `kind = "subcommand"` with `command`. Resume and capture require each other. Capture accepts `backend = "omp"` or `backend = "extension_sidecar"` (`api_version >= 34`), with `pane_scoped` in at least one of `host` or `sandbox` and `pane_scoped` or `unsupported` in the other. `extension_sidecar` means the agent-side extension the plugin ships writes the conversation id into the session's hook sidecar, so the host parses no provider format and carries no provider-specific resume code of its own. Every launch sets `AOE_SESSION_SOURCE` to its launch id, and the extension names the file `session_id.<launch id>`, or plain `session_id` when the launch names no source, so an id an earlier launch published is never read as the current one. A declaration whose sandbox capture is `pane_scoped` makes a sandboxed launch bind-mount that same directory and name it in `AOE_INTEGRATION_DIR`; a host-only declaration mounts nothing in the container. The host reads an id of 1 to 256 ASCII bytes drawn from letters, digits, `-`, `_` and `.` that does not start with `-`, and ignores any other value. It opens that file as the host's effective uid, so a sandboxed extension must write it readable by that uid: a rootful runtime writes as `root`, where mode `0644` is what a non-root host needs, since it cannot change the mode of a root-owned file. An id file the host cannot open counts as no id.
+- `detection.mode = "native_only"` requires `session.integration`; the integration owns status rather than falling back to pane parsing when a report is missing or invalid. A sandboxed session is the exception: its reports arrive through the bind-mounted hook directory, which a container built before that mount existed, or a provider that has not written yet, leaves empty, so a missing or invalid report keeps pane detection rather than an owned `Unknown`.
 - `session_id` declares that the plugin worker owns session-id capture for the tool, so the provider's store layout and wire formats stay in the plugin. It requires `api_version >= 22` and a manifest that declares a `[runtime]` worker. The declared worker reports what it captured with the `session.capture.set` RPC, taking `session_id` (the session to attribute) and `agent_session_id` (the provider's id) and requiring `session.write`. Only the plugin that owns the session's tool may report; any other caller gets `not_capture_owner`. The host applies the id through `persist_session_with_storage`, the guarded observation path the pollers use, and answers `applied = false` with one of three reasons: `pinned` (the row pins a different conversation for its next launch), `owned_elsewhere` (another session durably owns the id), or `stale` (the row changed since the host read it, or the id is capture-excluded).
 
 A report is not tied to a launch. The host mints no launch token and the call carries none, so it cannot tell which launch produced the id, and a report that arrives late for an earlier launch is applied to whatever the row holds at that moment, subject to the reasons above. A worker must report only the id its current launch produced and stop reporting once that launch is gone. The id is also stored without an execution binding, because the report names no execution to scope it to: peer ownership and capture excludes are then judged over the whole id namespace rather than a single conversation's store. Polling, with its launch-scoped generations, is what will close both gaps. `method`, `launch_method` and `timeout_ms` are reserved for host-driven polling and are validated but not yet called by this host version: hosts do not poll the worker, apply a `launch_method` wrapper, or enforce `timeout_ms`, so a plugin must not rely on them yet. When they are implemented, `method` will be the per-poll worker RPC that returns `session_id` with the generation it was captured for, `launch_method` an optional RPC returning the launch wrapper and tmux environment the capture needs, and `timeout_ms` a per-call bound defaulting to 5000 and valid from 250 to 30000. Method names are dotted identifiers like `omp.session_id`.
@@ -134,15 +140,153 @@ A report is not tied to a launch. The host mints no launch token and the call ca
 
 For reply-enabled integrations, the provider report's `reply_keys` must contain at most eight distinct function-key names from `F1` through `F12`; the host rejects a report with more than eight keys or any duplicate. AoE sends those keys only after the user submits a response. A status-only report may omit `reply_keys` or send an empty array. Prompts are ignored unless the integration enables replies and the report supplies wake keys. Missing or invalid reports for reply-enabled integrations never fall back to terminal approval keystrokes.
 
+### Agent profile (API 35)
+
+`[agent_integrations.profile]` declares how the web dashboard and TUI render the agent's structured view, with the field names of the host's built-in agent profile. It requires `api_version >= 35` and the entry's `command`. Every field is optional.
+
+- Reset and compact aliases, driven reset and the YOLO mode id are not declarable until the resolved ACP implementation (#5319); the daemon executes prompts with the core profile.
+- Capabilities: `supports_exit_plan_mode`, `supports_wakeup_tools`, `emits_heartbeat_keepalives`, `supports_subagents`, `todos`, `skills`, `mobile_monitor_only`.
+- Names: `parent_meta_namespaces`, `subagent_tool_names`, `mcp_prefixes`.
+- Tool cards: `card_aliases` with `execute`, `read`, `edit`, `delete`, `search`, `fetch`, `think`; `special_titles` with `skill_names`, `schedule_names`, `harness_names`, `workflow_names`.
+- `memory_path_regex`: a path regex that marks memory file operations. It must be printable ASCII (match a non-ASCII path segment with `[^/]*`; a browser reads `.` as one UTF-16 unit, so it misses emoji), compile with the Rust `regex` crate and, because browsers run it, must not repeat a group (with `*`, `+`, `?` or `{n,m}`) that contains a quantifier or an alternation, and must not use any `(?` group other than `(?:` (so no inline flags and no named groups in any spelling), or the `\A`, `\z` and `\Z` anchors, or the Rust-only escapes `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{...}`, `\u{...}` and `\b{...}`, or the Unicode-aware `\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\b` and `\B` (a browser matches ASCII only or a narrower set; write `[0-9]`, `[ \t]` or `[A-Za-z0-9_]`), or inside a bracket class a nested `[` (POSIX classes), the set operators `&&`, `--` and `~~`, or a `]` right after the opening `[` or `[^` (write `\]`), which a browser reads as something else. It may hold at most two quantifiers (`*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`; a lazy `?` and `(?:` do not count), because sequential overlapping ones backtrack polynomially in a browser. Do not stack a second quantifier on one atom (`a+*`, `a{2}+`); a lazy `?` suffix is fine.
+
+The dashboard runs `memory_path_regex` only over a path of at most 1024 characters; a longer path is not matched. A built-in agent's regex has no such limit.
+
+- `free_text_options` (API 38): `{ selected, labels }`, the options that ask for typed text, sent to Clients on the agent profile so they can recognise one on screen. `selected` is the marker drawn before the highlighted option (1 to 4 printable characters, no whitespace); `labels` holds 1 to 8 unique, nonempty, printable strings of at most 128 bytes, with no leading or trailing whitespace, taken literally rather than as patterns. A Client matches an option by its text as drawn: it joins a wrapped option's rows, drops the `selected` marker or the indent, a leading `<digits>.` number with the spaces after it, and trailing spaces, and the option is a free-text one when that text starts with a label, compared exactly, case included. A label never matches later in an option, so `Type something` doesn't match `Skip, or Type something later`, and the number is never part of a label, since it shifts with the option count. A start match is what lets a label match an option the agent draws with a suffix, such as `No, and tell Claude what to do differently (esc)`.
+
+A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
+
+The declaration sets the client profile's presentation fields. One it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. Separately, the host-owned fields always come from the host's profile for the agent id, the one the daemon executes with: the reset and compact aliases (including a reset alias the session configures), driven reset, YOLO mode id, legacy mode fallback and fullscreen probe. They are never declared.
+
+A profile only changes the payload the web dashboard and TUI receive. The daemon keeps executing prompts (reset aliases, queue batching) with the host's own profile for the agent id, and a profile never makes an agent reviewed or affects approval-mode classification. A plugin profile gains that role once the resolved ACP implementation supplies provenance (#5319).
+
+Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent and MCP env expansion are daemon-only and not declarable, as are the host-owned fields above.
+
+### Display name and icon (API 33)
+
+`display_name` and `icon` on an `[[agent_integrations]]` entry require `api_version >= 33`. `display_name` names the agent in the TUI new-session tool cycler, the no-agents hint, web push titles, the web dashboard's agent names and `/api/agents`; the web new-session picker and the TUI default-tool setting do not use it. `icon` is only reported by `/api/agents`; no TUI or web surface renders it yet. `display_name` is 1 to 40 printable characters without surrounding whitespace and defaults to `tool`. `icon` is a lucide kebab-case icon name. A plugin that takes over a bundled fallback shows "Replaces bundled <name> support" in its approval and update previews.
+
+### ACP agent contribution (API 37)
+
+An `[[agent_integrations]]` entry may carry an `acp` table that supplies the agent's ACP adapter, launched behind a plugin proxy (see [ACP proxies](#acp-proxies)). It requires `api_version >= 37` and the `acp.agent.provide` capability. The host resolves the table into its ACP agent registry; the plugin supplies data and the proxy executable.
+
+```toml
+[agent_integrations.acp]
+id = "example-acp"
+aliases = ["example"]
+display_name = "Example"
+failure_policy = "neutral_boot"
+
+[agent_integrations.acp.proxy]
+command = "bin/example-proxy"
+protocol_version = 1
+primitive_schema_version = 3
+
+[agent_integrations.acp.adapter]
+upstream_package = "@example/example-acp"
+upstream_pin = "2.1.0"
+package_dir = "adapter"
+
+[agent_integrations.acp.adapter.binary]
+digests = "sha256_asset"
+assets = { "aarch64-apple-darwin" = "example-acp-darwin-arm64" }
+
+[agent_integrations.acp.env]
+allowlist = ["EXAMPLE_API_KEY", "EXAMPLE_HOME"]
+host_only = ["EXAMPLE_HOME"]
+defaults = { EXAMPLE_REGION = "eu" }
+
+[agent_integrations.acp.compat]
+expected_agent_name = "@example/example-acp"
+min_version = "2.0.0"
+capability_min_versions = { steering = "2.1.0" }
+
+[[agent_integrations.acp.profile.modes]]
+id = "auto"
+approval_class = "unattended"
+```
+
+- `id` is 1 to 64 lowercase letters, digits, `-` or `_`. `aliases` hold at most 64 further ids, unique and distinct from `id`. `display_name` is 1 to 40 printable characters without surrounding whitespace. The agent is spawned for structured sessions of the entry's `tool`.
+- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `1` and `primitive_schema_version` must be `3`, what the host speaks.
+- `adapter` is optional. `upstream_package` is a package name (`name` or `@scope/name`). The host acts only on that name today: it launches the package's unscoped binary name behind the proxy. `upstream_pin` (an exact semver version, not a range) and `package_dir` (a plugin-relative path for the lockfile and install inputs) are validated metadata the host does not act on yet; installation lands in #5320. Without `adapter`, a plugin that takes over a bundled agent keeps that agent's adapter; any other plugin launches a command named like the tool.
+- `adapter.binary` is accepted metadata the host does not act on yet (installation lands in #5320). `assets` is a nonempty map from a Rust target triple, such as `aarch64-apple-darwin`, to a release asset name; neither contains whitespace, `/` or `\`. `digests` is `sha256_asset` (a `<asset>.sha256` file in the same release) or `release_api` (the digest the release API reports).
+- `env.allowlist` holds at most 64 exact variable names the host forwards to the adapter. `env.host_only` must be a subset of the allowlist and names variables kept out of sandboxed containers. `env.defaults` (at most 64) sets a value that applies to every launch of the adapter unless a higher layer sets the same variable. On the host, the layers over a default are the host variables core inherits (a graphical login's desktop and session variables, every variable its policy permits when `session.inherit_host_environment` is on, and `XDG_CONFIG_HOME` and `SSH_AUTH_SOCK`), then the host value of a variable in `allowlist`, then the session's provider environment. Any other host variable is not forwarded and does not displace the default. In a sandboxed container the order is the session's provider environment, then the allowlisted host value, then the default. The manifest refuses a name the host denies: `AOE_*`, `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `TERM`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PYTHONPATH`, `PYTHONSTARTUP`, `GIT_SSH_COMMAND`, `SHELL` and `TMPDIR`. The host also drops names its provider-environment policy denies at resolution. A reserved-namespace takeover that omits `env` keeps the bundled adapter's allowlist; your approval covers that inherited env, and AoE asks for approval again when it changes.
+- `compat` holds `expected_agent_name` (the `agentInfo.name` the adapter must report), `min_version` (the lowest accepted semver version), and `capability_min_versions`, a map from a capability name to the lowest version that offers it. `steering` is the only accepted key: it floors the adapter's `_session/steering` support, and any other key is refused. An adapter outside the compat is an invalid hello. Without a `compat` table, the host's built-in checks for the adapter command still apply, and a table replaces them.
+- `profile.modes` lists adapter mode ids, each unique, with an `approval_class` of `interactive`, `guarded` or `unattended`. `yolo`, `bypassPermissions`, `acceptEdits` and `agent-full-access` stay unattended even when declared `interactive` or `guarded`; any other mode follows its declared class. A request that omits the mode is classified as the riskiest class the plugin declares, after those floors, because the adapter then starts in a mode of its own choosing. A plugin on an agent the host has not reviewed that declares only interactive modes is still treated as unattended on omission, so such an agent needs an explicit `mode_id` to run interactively.
+- `failure_policy` is `neutral_boot` (start the session on the neutral bundled boot) or `refuse` (fail the session) for when the proxy or adapter cannot start or fails its hello. It applies to failures during startup only; when the host cannot find the adapter before the session is created and no preparation hook applies, the session is refused regardless of this setting.
+
+A plugin that claims the same id, alias or tool as another plugin loses both, and a built-in id or alias always wins. The exception is a takeover: an `acp` table on a bundled fallback tool, such as `claude`, replaces that tool's built-in ACP agents, and only a plugin in the reserved `aoe.*` or `agent-of-empires.*` namespace may do it. A takeover's `acp.id` must equal the tool name, because sessions, profiles and pins key on the built-in id; any other id is ignored with a warning. For any other built-in tool name the table is ignored with a warning.
+
+The install and update previews list the id, aliases, proxy, adapter and pin, forwarded and default env (host-only marked; a takeover that declares no `env` shows the bundled adapter's, which it keeps), compat, modes and failure policy. A change to the `acp` table needs re-approval, as any other agent declaration does.
+
+### Hooks and folder trust (API 28)
+
+`[agent_integrations.hooks]` and `[agent_integrations.trust]` let a declared agent get the status hooks and pre-trusted folders a built-in agent has. Both require `api_version >= 28` and a nonblank `command`; a manifest below 28 that declares either is rejected. The host runs its own installer and writer, so the plugin supplies data, never code. The approval prompt shows the declared paths as `~/...` or `$VAR/...` templates, without resolving a session `agent_config_dir`. `aoe hooks status` lists the resolved hooks files, and the resolved trust files that are written only when `session.pre_trust_agent_folders` is on.
+
+```toml
+[agent_integrations.launch.container_env]
+EXAMPLE_CONFIG_DIR = "/opt/example"
+
+[agent_integrations.hooks]
+settings_rel_path = ".example/settings.json"
+config_dir_env_var = "EXAMPLE_CONFIG_DIR"
+format = "json_settings"
+
+[[agent_integrations.hooks.events]]
+event = "PreToolUse"
+status = "running"
+waiting_tools = ["AskUserQuestion"]
+
+[[agent_integrations.hooks.events]]
+event = "Notification"
+matcher = "permission_prompt"
+status = "waiting"
+
+[agent_integrations.trust]
+file = ".example.json"
+location = "config_dir_or_home"
+config_dir_env_var = "EXAMPLE_CONFIG_DIR"
+pointer = "/projects/{path}/hasTrustDialogAccepted"
+value = true
+sandbox = "yolo_only"
+```
+
+- `hooks.settings_rel_path` is a `.json` file inside a directory, relative to the home directory. When `config_dir_env_var` is set, the file's name is placed in that directory instead. Paths hold only plain components: no absolute paths, `.`, `..`, `:`, `,` or `\`, and at most 256 bytes. The host refuses to write a file that is another agent's settings file.
+- `config_dir_env_var` (hooks and trust) is an ordinary launch variable name: not `HOME`, `PATH`, `AOE_*`, `LD_*`, `DYLD_*` or `XDG_*`, and not credential-shaped (containing `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `CREDENTIAL` or `AUTH`). It must also be a `launch.container_env` key. That value is the directory the sandbox mounts read-write, so it must be absolute and normalized, with no `..`, `:` or `,`, at most 256 bytes, and not `/`, `/root`, `/workspace*`, `/aoe*`, `/proc*`, `/sys*`, `/dev*` or `/tmp/aoe-hooks*`. The host checks it again at launch, and a directory that overlaps a mount it already binds is skipped with a warning rather than failing the sandbox.
+- `hooks.format` is `json_settings`, the `hooks.<event>[].hooks[].command` layout. `events` holds 1 to 32 entries; each `event` is one of `SessionStart`, `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification`, `ElicitationResult`, `PermissionRequest`, `BeforeTool`, `BeforeAgent`, `AfterAgent`. An event may repeat only with different `matcher` values. `status` is `running`, `waiting`, `idle` or `error`; `identity_field` is `session_id` or `conversation_id_or_session_id`; `waiting_tools` lists tools that block on the user. Each event needs a `status` or an `identity_field`. With any `identity_field`, the `command` must name a bare executable matching `[A-Za-z0-9._-]+`.
+- `trust.file` is one `.json` file name, without `:`, `,` or `\`. The host refuses to write the default trust file of another built-in agent (`~/.claude.json`, Codex's `config.toml`, Gemini's `trustedFolders.json`). `location = "config_dir_or_home"` resolves to the session's `agent_config_dir`, else the `config_dir_env_var` directory, else the home directory. `pointer` is absolute, has exactly one `{path}` segment, and at most 8 segments. `{path}` receives the project path as a single object key, with no escaping. The value is written at the last segment. `value` is a boolean or a string.
+- The hooks writer is strict too: a settings file that is not a JSON object is an error and is left untouched, never replaced. Built-in agents keep their lenient writer.
+- The trust writer is strict. It creates missing objects but fails, without writing, when the file is not valid JSON or a segment on the pointer exists and is not an object. The host chooses whether to follow symlinks; a plugin cannot.
+- `trust.file` must not be, or contain, the sandbox path of `hooks.settings_rel_path` (the same file, or a file named like the hooks directory), because the single-file trust mount would hide the staged hooks. Other files in that directory are fine.
+- `trust.sandbox` is `always` or `yolo_only`; `yolo_only` writes the record only for a sandbox launched in Yolo mode. In a sandbox the host stages a per-session copy of the declared hooks file and trust file, so a declared agent needs no config mount of its own. A directory named by a `launch.container_env` entry for `config_dir_env_var` is where the container sees them, else the home directory. The staged files hold the AoE hooks and the trust record only; the host files are not copied. A sandbox write never follows a symlink. The staged directory lives as long as the session, so the agent's own files in it persist across relaunches. The staged trust file is reset when the declaration changes, so an entry written by an earlier declaration does not outlive it. The trust file is bind-mounted as one file, so an agent that replaces it by rename inside the container fails with `EBUSY`. On the host the trust record is written only when `session.pre_trust_agent_folders` is on, as for built-in agents.
+- Uninstalling AoE removes the hooks from the declared settings file, including one relocated by `session.agent_config_dir`, while the plugin is active. Hooks left behind by a plugin that was removed or disabled before the uninstall stay in place. Trust entries stay, as built-in ones do. Host trust entries written by an earlier declaration are not retired when the declaration changes.
+
 ### Report and reply files
 
-The provider writes `integration-<plugin id>.json` in the session's private hook directory, `/tmp/aoe-hooks-<effective uid>/<instance id>/`. AoE reads that report and writes `integration-<plugin id>.reply.json` in the same directory after the user responds. Both files must be regular files owned by the host's effective uid with exact mode `0600`; reports are limited to 64 KiB and rejected when their modification time is more than 15 seconds old or in the future. Providers should refresh reports at least every 15 seconds. `writer_pid` must identify a live process while the report is consumed.
+The provider writes `integration-<plugin id>.json` in the session's private hook directory, `/tmp/aoe-hooks-<effective uid>/<instance id>/`. A sandboxed session has only that one directory bind-mounted, at `/tmp/aoe-hooks/<instance id>`, and the launch sets `AOE_INTEGRATION_DIR` to that path so a provider inside the container writes where the host reads. AoE reads that report and writes `integration-<plugin id>.reply.json` in the same directory after the user responds.
 
-AoE owns report validation and reply creation. The provider owns reading and removing its reply file after processing it; AoE replaces it on the next response and removes the per-instance directory during hook-status cleanup. This is a same-user trust boundary: file ownership and a live `writer_pid` do not authenticate a provider against another process running as the same uid. When `replies = false`, AoE drops any prompt from the report and does not offer provider-native replies.
+Both files must be regular files. The reply file, and the report of a host launch, must be owned by the host's effective uid with exact mode `0600`. Reports are limited to 64 KiB and rejected when their modification time is more than 15 seconds old or in the future. Providers should refresh reports at least every 15 seconds. `writer_pid` must identify a live process while a host report is consumed.
+
+A rootful runtime leaves the container's uid unchanged, so a sandboxed provider writes as `root` and a non-root host could not open a `0600` report at all. For a sandboxed session the host therefore accepts a report owned by `root` at exactly `0600` or exactly `0644`, the latter so a non-root host can read it. Other users still cannot reach it, because the enclosing directory is mode `0700` and owned by the host. Such a report is not tied to its writer's lifecycle: `writer_pid` is a container pid, and freshness alone would let a report from a replaced launch describe the new pane. A sandboxed report therefore carries `launch_id`, which the provider copies from `AOE_SESSION_SOURCE`, and while the session's own launch has one the host accepts the report only while it names that launch, so one an earlier launch wrote is ignored. AoE records and exports an id for every launch it starts in a sandbox, a custom or wrapper command included, so a replacement launch never reads its predecessor's report. Only a launch that minted no id at all is held to the freshness bound alone.
+
+AoE owns report validation and reply creation. The provider owns reading and removing its reply file after processing it; AoE replaces it on the next response and removes the per-instance directory during hook-status cleanup. This is a same-user trust boundary: file ownership, a live `writer_pid` and a matching `launch_id` do not authenticate a provider against another process running as the same uid. When `replies = false`, AoE drops any prompt from the report and does not offer provider-native replies.
 
 The snapshot's `revision` changes only when the prompt changes, not when runtime status changes. Single-choice questions require exactly one selected option or a nonblank custom answer. Enter selects the highlighted option for an unanswered single-choice question before advancing or submitting; custom answers and multi-choice selections are preserved. The response dialog stays open for incomplete answers. While editing a custom answer, the viewport follows the input cursor.
 
 Shell-hook sidecars and native-plugin reports remain distinct transports. Native reports retain their heartbeat and live-writer checks; shell hooks keep their existing freshness and publisher rules. Both reuse hardened host I/O and the established guarded session-identity persistence path where applicable. Declaring launch or reply metadata does not install hooks or companion extensions.
+
+## ACP proxies
+
+A proxy is a per-session process between the runner and an ACP adapter; the wire contract is in [the primitive contract](development/internals/acp-primitive-contract.md). A plugin declares one with the [`acp` table](#acp-agent-contribution-api-37), whose `failure_policy` and `compat` apply to it. What a proxy process must do once launched:
+
+- It runs in the agent's process group as the direct child of the runner. Its argv is its declared args followed by the full adapter argv, including the `docker exec` wrapper for a sandboxed session. It must start that adapter argv unchanged as a child process in the same process group (no `setsid`, no daemonizing), relay the adapter's stdin and stdout, and stay running to add the hello and translate frames. It cannot `exec` into the adapter. The runner kills the group, which is how the adapter dies with it. If the runner is killed with SIGKILL, the adapter can be orphaned.
+- `AOE_PROXY_LAUNCH_CONFIG` holds the path of an owner-only JSON file, removed when the session ends: `{"version": 1, "session_id": "...", "container_id": "..." | null, "store_root": "..."}`. It holds no secrets. Strip the variable from the adapter's environment.
+- For a sandboxed session the container environment travels on file descriptor 9, which the runner passes to the proxy and the adapter argv names as `--env-file /dev/fd/9`. The proxy must pass descriptor 9 to the adapter's `docker exec` as descriptor 9 (not remapped to another number) and must not close or read it.
+- The `initialize` response must carry the hello with the declared `plugin_id`, and forward the adapter's own `agent_info` unchanged so it can be checked against the declared compat. A missing or invalid hello, a different `plugin_id`, or an `agent_info` outside the compat counts as a hello failure.
+
+A hello failure, a proxy that cannot start or one that exits before its hello follows the declared failure policy. `refuse` fails the session start. `neutral_boot` launches the adapter once without the proxy (on the first launch and on a respawn), posts a "features unavailable" notice, and keeps that state across a reattach. Failures after a valid hello never fall back; see [Failure](development/internals/acp-primitive-contract.md#failure).
+
+A proxy is trusted as the user: it can run anything the user's `docker` can, not only the adapter it was handed, and reads the filesystem with the user's rights ([ADR 0006](adr/0006-meta-aoe-primitive-contract.md)).
 
 ## Plugin id
 
@@ -170,19 +314,22 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `composer.read` | Reading a click-scoped snapshot of the active ACP composer draft from a `composer-action`. |
 | `composer.write` | Publishing a host-validated draft edit from a `composer-action` UI-state payload. |
 | `acp.capabilities.read` | Discovering available agents and their advertised models/modes via `acp.capabilities.get` (`api_version >= 9`). |
-| `acp.capabilities.probe` | Triggering a handshake-only catalog probe via `acp.capabilities.probe`: the host spawns the agent adapter, runs initialize + `session/new` (no prompt turn, so no tokens), records the advertised models/modes/thought-levels, and tears it down. Distinct from `acp.capabilities.read` because it spawns a real process (`api_version >= 11`). |
+| `acp.capabilities.probe` | Triggering a handshake-only catalog probe via `acp.capabilities.probe`: the host spawns the agent adapter, runs initialize + `session/new` (no prompt turn, so no tokens), records the advertised models/modes/thought-levels, and tears it down. Distinct from `acp.capabilities.read` because it spawns a real process (`api_version >= 11`). An agent row that declares a proxy is not probed or listed in process (the probe spawns the adapter directly), so its catalog appears only after a real session runs; a Claude takeover also does not offer the bundled disk import of Claude conversations, and `aoe session import --structured` refuses it. |
 | `session.create` | Creating a host-owned structured session via `sessions.create` (`api_version >= 9`). |
 | `session.prompt` | Delivering a turn to a session the plugin created via `sessions.turn.send`, and the initial turn on `sessions.create` (`api_version >= 9`). |
 | `session.unattended` | Creating a session in a host-classified *unattended* approval mode. A distinct, high-severity grant, never implied by `session.create` or `session.prompt` (`api_version >= 9`). See [Session-driving RPCs](#session-driving-rpcs). |
 | `session.message` | Pushing a text message into **any** session, including ones the plugin did not create, via `sessions.message.send`. A structured session shows the message as sent by the plugin, and the call reaches sessions the plugin did not create, so it is a separate grant, never implied by `session.prompt` (`api_version >= 15`). |
 | `session.integration` | Provider-native status and user-requested replies for an agent (`api_version >= 19`). Launch-only agent metadata does not require this capability. |
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
+| `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
+| `session.transcript.read` | Reading agent text from **any** structured session via `sessions.last_turn.get`. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
+| `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
 
 A capability this host version does not recognize is rejected, not granted.
 
 ## Commands
 
-Palette entries, namespaced by the host as `plugin.<id>.<command-id>`. A command with no `action` is delivered to the worker as a `plugin.command.invoke` notification. The CLI lists them in `aoe --help` but cannot run them yet. A command whose name a core subcommand or an earlier plugin already uses is not listed.
+Palette entries, namespaced by the host as `plugin.<id>.<command-id>`. A command with no `action` is delivered to the worker as a `plugin.command.invoke` notification. The CLI lists them in `aoe --help` but cannot run them yet. A command whose name a core subcommand or an earlier plugin already uses is not listed. A command that names a `group` appears as `aoe <group> <id>` instead of a flat top-level verb.
 
 ```toml
 [[commands]]
@@ -197,6 +344,7 @@ description = "Show the status summary."
 | `title` | string | no | Display name. |
 | `description` | string | no | Help text. |
 | `action` | table | no | A client-executed action. Requires `api_version >= 6` and the `browser_open` capability. |
+| `group` | string | no | Id of a declared `[[command_groups]]` entry. Requires `api_version >= 27`. See [Command groups](#command-groups-api_version--27). |
 
 A command `action` is a client-executed action instead of a worker call. The only `kind` is `open-ui-link`, which opens the `href` from the plugin's own `(slot, id)` UI-state entry in the browser, with no worker round-trip; that pair must match a declared `[[ui]]` entry on a per-session slot.
 
@@ -212,6 +360,37 @@ to link back into aoe (a plugin cannot know the host, port, or tunnel origin).
 Relative hrefs must start with exactly one `/`; `//host`, backslashes, and
 embedded tab/CR/LF are rejected because a browser would resolve them onto a
 different origin. See [Link targets](#link-targets).
+
+### Command groups (`api_version >= 27`)
+
+A group gives the plugin a short CLI verb instead of a name-prefixed one.
+Declare the verb once and set `group` on the commands it carries:
+
+```toml
+[[command_groups]]
+id = "linear"
+about = "Linear issue commands"
+
+[[commands]]
+id = "refresh"
+title = "Refresh Linear issues"
+group = "linear"
+```
+
+That grafts `aoe linear refresh`. A `[[commands]]` entry with no `group` keeps
+its flat top-level name, so groups are additive and one level deep.
+
+`id` on a group, and on a command that names one, is a single bare lowercase
+verb (letters, digits, `-`, `_`), and `help` is reserved for the group's own
+help subcommand. Nesting changes only the CLI path: the command id, the
+`plugin.<id>.<command-id>` name the host sends in `plugin.command.invoke`
+params, `action` targets, and `[[keybinds]]` stay as they are.
+
+Core keeps the top level. A group whose id matches a core subcommand is not
+grafted, and neither are its commands; a group id goes to the first active
+plugin that declares it, and within a group the first plugin to claim a leaf
+name wins. A flat command whose name an accepted group verb already takes is not
+grafted.
 
 ## Keybinds
 
@@ -351,6 +530,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 | `sessions.create` | `session.create` (+ `session.prompt` for an initial turn, + `session.unattended` for an unattended mode) | Create a structured session, optionally with an initial turn and a plugin-scoped idempotency key. |
 | `sessions.turn.send` | `session.prompt` | Deliver a turn to a session **this plugin created**. |
 | `sessions.message.send` | `session.message` | Deliver a short text message to **any** session, like `aoe send`. See [Messaging any session](#messaging-any-session). `api_version >= 15`. |
+| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a structured session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
 | `plugin.storage.get` / `set` / `cas` / `remove` | `runtime.worker` | Plugin-private durable key/value storage (see [Plugin storage](#plugin-storage)). |
 | `suggestions.set` / `error` / `sources` / `checks.set` | `runtime.worker` | Publish suggested sessions (see [Suggested sessions](#suggested-sessions)). `api_version >= 23`. |
 | `projects.list` | `session.read` | Registered projects of the host profile, `{ projects: [{ name, path }] }`. `api_version >= 23`. |
@@ -359,7 +539,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 
 **Sandbox (`api_version >= 11`).** `sandbox: true` runs the session in the host's container sandbox, on the host's own configured image. It only narrows what the agent can reach, so it needs no grant beyond `session.create`. The create fails synchronously when no runtime is installed, but the container starts asynchronously, so image-pull problems surface on the session later.
 
-**Approval-mode classification.** The plugin proposes a `mode_id`; the **host** decides its security class. A mode is *interactive* (omitted, adapter default), *guarded* (a reviewed read-only or plan preset), or *unattended* (a bypass or auto-write mode, plus every mode the host does not recognize, which fail closed). An unattended mode requires `session.unattended` on top of `session.create`.
+**Approval-mode classification.** The plugin proposes a `mode_id`; the **host** decides its security class. A mode is *interactive* (the agent asks before acting), *guarded* (a reviewed read-only or plan preset), or *unattended* (a bypass or auto-write mode, plus every mode the host does not recognize, which fail closed). A request that omits the mode is classified as the riskiest class the plugin declares for the adapter the host will launch, after the unattended floors (`yolo`, `bypassPermissions`, `acceptEdits`, `agent-full-access`); with no declared modes it is interactive for a reviewed built-in adapter and unattended for an unreviewed one. The class follows the adapter the host actually launches (the picker result, such as the configured default agent, `agent_acp_cmd` or `agent_detect_as`), not the request string alone. An unattended mode requires `session.unattended` on top of `session.create`.
 
 **Repository trust holds regardless of grants.** A session against a repository whose hooks need approval is refused even with `session.unattended`; a plugin cannot pre-approve trust. See [Unattended sessions](development/internals/plugin-system.md#unattended-plugin-sessions).
 
@@ -383,7 +563,7 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 
 ## Messaging any session
 
-`sessions.message.send` takes `{ session_id, message }` and delivers `message` to the session. For a structured session the message is marked as sent by the plugin, never as typed by the user: the transcript row and a queued message carry the plugin id, and the web and TUI show it. A terminal session receives the message as plain terminal input, with no attribution. It is for pings such as a PR notification, not for driving a session: it cannot create sessions or read their output, and there is no idempotency key.
+`sessions.message.send` takes `{ session_id, message }` and delivers `message` to the session. For a structured session the message is marked as sent by the plugin, never as typed by the user: the transcript row and a queued message carry the plugin id, and the web and TUI show it. A terminal session receives the message as plain terminal input, with no attribution. It is for pings such as a PR notification, not for driving a session: it cannot create sessions, and there is no idempotency key. To read a session's output, see [Reading the last turn](#reading-the-last-turn).
 
 **Result.** `{ disposition, revived }`. `disposition` is `sent`, `steered` or `queued`. A structured session takes the same path as the web composer: a running agent that accepts steering takes the message mid-turn (`steered`), one that does not has it parked on the session's queue until the turn ends (`queued`), and an idle one starts a turn (`sent`). A busy agent is never refused. A terminal session always reports `sent`. `revived` is `true` when the host had to start something to take the message. For a structured session that is a stopped, dormant or snoozed worker, which is resumed and given the message immediately rather than queued, unless it is a sandbox waiting on its agent's sandbox login (`sandbox_login_required` below). For a terminal session it is a stopped or dead pane that was started or respawned. A snoozed terminal keeps its live pane, so it reports `revived: false`; the message still clears the snooze.
 
@@ -403,6 +583,7 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 | `resume_failed` | A terminal session's agent could not resume. `data.resume_session_id` holds the preserved session id. |
 | `session_not_running` | A terminal pane vanished between the revive and the send. |
 | `session_transient` | A terminal session is mid-start or mid-stop; retry when it settles. |
+| `input_line_busy` | A terminal session's input box held text a person had not sent for the whole 3 s wait; nothing was typed. Retry once they send or clear it. |
 | `worker_not_ready` | A structured session's worker did not come up, or could not be resumed. Retryable. |
 | `sandbox_login_required` | Resuming a sandbox needs the sandbox login of its agent (`aoe sandbox login --tool <tool>`, with `-p <profile>` when the session runs under a non-default profile and `--command <command>` when it runs its own command, as the message says). A structured session keeps the message in its queue (`data.queued_id`) and gets it after the login: do not retry. A terminal session has no queue: send again after the login. `sessions.turn.send` keeps a refused turn the same way. |
 | `before_start_hook_failed` | The `host_hooks.before_start` hook of a sandbox session failed, timed out, could not be started or is still running for that session while its launch was being admitted. The message is kept (`data.queued_id`) and goes out with the next revival; no hold is registered, so nothing revives the session when the hook is fixed, and no plugin session cap reservation is left behind. The error text is fixed (it never carries the hook's command or output). |
@@ -446,6 +627,10 @@ After AoE merges the MCP layers and before it hands the set to the agent, on eve
 
 `sandbox` is present only when `sandboxed` is true. `mounts` are the volumes AoE creates the container with, so a plugin can map container paths back to the host: a linked worktree lists both the worktree and its main repo, and a workspace (multi-repo) session lists the workspace directory plus every main repo outside it. Host paths are sent as they are: not redacted, and not secret. `container_workdir` is the directory the agent runs in, or `null` when AoE cannot determine it. When AoE cannot compute the mounts, `mounts` is empty and the session is still reported as sandboxed.
 
+A server a plugin contributed carries `"plugin": "<plugin id>"`, so a hook can filter by who contributed it. AoE sets it, never a reply: on entries from `mcp.session.servers` (the serving plugin), and on entries an earlier hook added, full definitions and `serve` markers alike (that hook's plugin). A later hook that replaces the entry by name becomes its contributor, and a dropped entry loses it. User, project, agent-native and built-in servers never carry it, so the first hook sees it only on `mcp.session.servers` entries. `plugin` is accepted back on an `add` entry and ignored.
+
+The hook request is built per hook, so every `mcp.rewrite` plugin sees the `mcp.session.servers` entries, not only the serving plugin. Their credential is a `${AOE_PLUGIN_MCP_CRED_<id>}` reference, never the value, and a reference only works in the entry AoE minted it for (see [Serving MCP servers](#serving-mcp-servers-api_version--26)), so a hook cannot obtain a working credential by copying, modifying or re-adding entries. `mcp.rewrite` is still a high-trust grant: a hook can add a stdio command that runs as you, or in the container, and read the agent's environment. This is defense in depth, not a boundary. Entries added with `serve` (below) are likewise never shown to any hook with a credential.
+
 The `result` is an edit; unknown fields are rejected:
 
 ```json
@@ -457,9 +642,111 @@ The `result` is an edit; unknown fields are rejected:
 
 `drop` is a list of names or `"*"`. `add` entries use the standard `mcpServers` shape plus `name`; an added server replaces any server of the same name, and a later duplicate in `add` wins. Plugins run in ascending `order`, ties broken by plugin id, each seeing the previous result.
 
+A plugin holding both `mcp.rewrite` and `mcp.serve` can also add a server it serves itself, which suits a plugin that decides its servers from the final set:
+
+```json
+{
+  "add": [ { "name": "docs", "serve": {} }, { "name": "fs", "serve": { "prefix": false } } ]
+}
+```
+
+- A `serve` entry has only `name` and `serve`, and `serve` only `prefix`; any other field, or any of `type`, `url`, `headers`, `command`, `args` or `env` next to it, makes the reply invalid. So does a `serve` entry from a plugin without both capabilities, or a `name` that is not a valid MCP server name.
+- The entry key is `<prefix>__<name>` with `"prefix": true` (the default), as for [served servers](#serving-mcp-servers-api_version--26), and the bare `<name>` with `"prefix": false`. Like any added server it replaces an entry of the same key, without a notification.
+- Later hooks see the entry as `{ "name": "<key>", "serve": { "prefix": … }, "plugin": "<plugin id>" }`, without `url` or `headers`, and can drop or replace it by name like any entry. A hook keeps a marker by leaving it alone; echoing it back in `add` is a new `serve` entry of the replying plugin (its `plugin` is ignored), and the reply is invalid if that plugin lacks `mcp.serve`.
+- After the last hook, AoE turns each remaining `serve` entry into the same `http` entry a served server gets: `/mcp/plugins/<plugin id>/<name>` with the unprefixed `<name>`, a credential reference for that session and server, and `X-AoE-Session`. No hook ever sees the credential value.
+- For a sandboxed session that reaches the daemon over its socket, the entry is the stdio forwarder entry described under [Serving MCP servers](#serving-mcp-servers-api_version--26) instead.
+- When the session has no route to the daemon, the entry is omitted together with any entry of the same key, so nothing falls back to the server it replaced, and AoE raises one notification attributed to the plugin naming the cause, unless the launch already did.
+
 A sandboxed session whose hook fails (no worker within the timeout, error reply, invalid reply) is given **no** MCP servers, and AoE raises a notification attributed to the plugin. A sandboxed session with an applicable hook also gets no servers when the plugin host could not start. An `error` reply is reported as a rejection without the worker's text, so a worker cannot write into AoE's logs or notifications through it. Other sessions keep their resolved set.
 
 AoE does not copy host MCP definitions into a Claude sandbox's agent store, though `.mcp.json` files inside the copied Claude `plugins/` directory are copied as they are. Other agents' MCP-bearing config files are still copied into their sandbox stores verbatim, so for those agents the hook alone does not keep host MCP secrets out of the sandbox.
+
+## Serving MCP servers (`api_version >= 26`)
+
+A plugin with the `mcp.serve` capability and a `[runtime]` worker can offer MCP servers to agent sessions without running a process per server: the agent connects to the daemon, and the daemon forwards each request to the worker. No manifest table is needed. The user-facing view is in the [MCP servers guide](guides/mcp-servers.md#plugin-served-servers).
+
+The host sends the worker these requests. All carry host-allocated string ids of the form `h-<n>`; a reply is a JSON-RPC response with the same id, either a `result` or an `error`.
+
+| Method | Params | Result |
+|---|---|---|
+| `mcp.session.servers` | `{ session_id, agent, sandboxed, profile, cwd, sandbox? }` (same fields as the [`mcp.rewrite`](#hooksmcp_rewrite-api_version--24) request, without `servers`) | `[ { "name": "<server>", "prefix": true } ]` |
+| `mcp.servers.list` (optional) | `{ agent, sandboxed, profile, cwd, session_id? }` | `[ { "name": "<server>", "prefix": true } ]` |
+| `mcp.tools.list` | `{ server, session_id, cursor? }` | An MCP `ListToolsResult` |
+| `mcp.tools.call` | `{ server, session_id, name, arguments }` | An MCP `CallToolResult` |
+
+`session_id` is `null` when the daemon's own token made the call. The host also sends the notification `mcp.cancel` with `{ server, session_id, request_id }` when the agent abandons a call or the call times out; `request_id` is the `h-<n>` id of the request to stop. It needs no reply.
+
+`mcp.session.servers` is asked of every serving plugin at every launch and respawn, and answers which servers that session gets. Each entry has `name` and an optional `prefix` (default `true`); other fields make the reply invalid. A name, and the entry key generated from it (see below), must each be 1 to 128 ASCII characters: a letter or digit first, then letters, digits, `.`, `_` or `-`. An entry that fails either test is silently dropped, without an error or notification, so a plugin cannot tell it was ignored. Entries are de-duplicated by entry key and capped at 64 per plugin (`MCP_SERVE_MAX_PER_PLUGIN`), a limit that also covers the serve entries its rewrite hook adds: those beyond it are dropped. A worker that errors, takes longer than 5 s, or replies with another shape contributes no servers, and AoE raises a notification attributed to the plugin. A JSON-RPC "method not found" error (`-32601`) counts as offering nothing, without a notification, so a plugin that only adds `serve` entries from its rewrite hook need not implement the method. A hung worker therefore delays a launch by up to 5 s.
+
+`mcp.servers.list` is optional and only reads: AoE asks it when a client wants the servers a plugin could offer, for example the MCP toggle lists, which show every server a plugin offers before any session exists. It has the `mcp.session.servers` params, except that `session_id` is omitted when the view is not tied to a Session; with no `session_id` the worker answers with every server it could offer. The reply has the same shape, and the worker must not record anything. A plugin that does not implement it (a "method not found" error), errors, or answers an empty list shows as having answered nothing in those lists; it still serves its servers to Sessions through `mcp.session.servers`.
+
+The agent receives each server under the key `<prefix>__<server>`, where `<prefix>` is the plugin id with `.` replaced by `_`, or under the bare `<server>` with `"prefix": false`. The entry points at `/mcp/plugins/<plugin id>/<server>` on the daemon and carries a credential derived for that session and server, plus an `X-AoE-Session` header; the credential opens only that endpoint and lives as long as its session; it is revoked only when the session is trashed or archived. Being scoped to one plugin server of one live session, it passes the passphrase login on that endpoint from any source, including through `--remote`, `--behind-proxy` or any tunnel, so anyone holding it can reach that endpoint without logging in. Sandboxes need this: Podman with pasta delivers their traffic with the host's address as source, which is not local. The daemon-wide token and plain session credentials still need the login from a non-local source. Policy rules or allowlists written against tool names must use the entry key: agents see tools as `mcp__<key>__<tool>`. Plugin entries replace user-layer entries of the same key, and AoE raises one notification per launch for each plugin that did, naming the replaced keys. The notice fires at launch before the rewrite hooks run, so a hook that later drops or replaces such a key can leave it looking stale. When two plugins produce the same key, an entry under its own plugin's prefix beats an unprefixed one, so no plugin can take another's namespace; otherwise the lowest plugin id keeps it, counting only servers that are switched on. The other plugin's entry is skipped and AoE notifies that plugin, naming the key. How they are listed and switched off is in the [MCP servers guide](guides/mcp-servers.md#switching-servers-on-and-off).
+
+Credentials stay off the agent's command line where the agent allows it. An agent's MCP entries can end up on its process command line, which every local user can read, so a plugin entry carries the credential only as a reference: `Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}` for `http`, `AOE_PLUGIN_MCP_TOKEN=${AOE_PLUGIN_MCP_CRED_<id>}` in the forwarder's `env`. `<id>` is a short hash of the credential itself, so it is unique per server and session, stable across respawns, and cannot be computed from public data such as plugin and server names. The value is set in the agent process's environment and the agent expands the reference itself. That environment is readable by you and not by other users, but every child of the agent inherits it: each tool or shell command and every stdio MCP server, in sandboxes too. This is no wider than the old command-line exposure (the same user), but narrower than "only you can read". AoE drops, for every agent, any entry it forwards that mentions an `AOE_PLUGIN_MCP_CRED_` variable (a project, global, profile or native entry, a hook-added entry, or an entry a hook edited) unless it is the exact, unmodified entry AoE minted the reference for, and it delivers a value only when that entry exists. This covers only what AoE forwards. Claude Code also loads `~/.claude.json` and an approved project `.mcp.json` itself and expands `${VAR}` there, and AoE does not filter those files; a reference in such a file can still expand. That path is protected only by the variable name being unguessable to the file's author. The names are visible in the process list (the agent's `--mcp-config` holds the references) and to every `mcp.rewrite` hook. A gateway-style hook that copies a plugin's `Authorization` header into a new key now copies a reference and loses the entry, so that route breaks: use the plugin's own entry instead. This is done only for agents verified to expand `${VAR}` in MCP entries from their own environment, currently Claude Code (`claude` and `claude-code`). Every other agent gets no plugin-served servers: AoE never writes the literal credential into their entries, where it could sit on the agent's command line, and raises one notification per plugin naming the skipped servers. For a sandboxed session the value reaches the container through `docker exec -e <name>`, with the value passed through the runner's environment and never in the `docker exec` argv. `X-AoE-Session` and `AOE_PLUGIN_MCP_SESSION` are not secret and stay literal. If the agent cannot expand a reference it sends the text `${AOE_PLUGIN_MCP_CRED_<id>}` as the bearer, which the daemon rejects.
+
+Forwarded calls have a fixed 600 s ceiling, applied to each call, and the daemon does not throttle or cap concurrent calls per server, so a plugin must bound its own work. The host waits up to 5 s for a worker that is still starting. Results over 4 MiB are rejected. The host always marks results `complete` (rmcp strips it for older clients), so a worker may omit it; any value other than `"complete"` counts as a failure. A failed `mcp.tools.list` surfaces to the agent as a JSON-RPC internal error, a failed `mcp.tools.call` as an MCP error result (`isError: true`). Both texts are fixed: worker error text is never logged or returned, so a worker cannot write into AoE's logs or an agent's context through a failure.
+
+Limits:
+
+- Structured-view (ACP) launches only. Terminal-view sessions get none.
+- The endpoints do not depend on `mcp.enabled`: the daemon serves them, and creates the session credential secret, when a plugin holding `mcp.serve` is installed at daemon start. The built-in `/mcp` stays behind the setting, and a plain session credential opens nothing while it is off. A serving plugin installed later needs a daemon restart.
+- Sandboxed sessions on Linux reach the endpoints through a unix socket, with no bind address, allowed host or network route involved, so any `sandbox.network` value works, `none` included. The daemon serves only the plugin endpoints and its MCP login proxy on `<app dir>/plugin-mcp/mcp.sock` (directory 0700, socket 0600) and accepts only the derived credential of each route there: no daemon token, login session or loopback trust, and a plugin credential never opens the proxy route or the reverse. Every sandbox container mounts that directory read-only at `/aoe/plugin-mcp`, so a daemon restart reaches running containers. Only the daemon that bound the socket writes `forward.mjs` there. The entry is then a stdio server, `node /aoe/plugin-mcp/forward.mjs /aoe/plugin-mcp/mcp.sock <plugin id> <server>` with `AOE_PLUGIN_MCP_TOKEN` (a credential reference, see above) and `AOE_PLUGIN_MCP_SESSION` in `env`, so a rewrite hook sees this form, without the credential value, for sandboxed sessions. The forwarder needs `node` in the image (the default image has it) and a container user that can open a 0600 socket owned by you: container root under rootless Podman or rootless Docker, or root under rootful Docker. At launch AoE runs `test -x` and `test -w` against the mounted directory and socket and `command -v node` as the container's default user; a container that fails any of them gets the HTTP fallback below when it is admitted, else a notification. Verified with rootless Podman and pasta on the default image, including `--network none`.
+- Not covered by the socket: macOS, VM-backed runtimes such as Docker Desktop, a Podman machine or Apple Container (the socket does not cross the VM boundary; at launch AoE asks the container for its kernel boot id and treats a mismatch as VM-backed; a container it cannot check, for example one without `cat` or a runtime that does not answer, is treated as unable to use the socket), images whose user is not root (the forwarder then answers every call with a JSON-RPC error), and containers created before this mount existed or under another app directory. Those sandboxes fall back to `http://host.containers.internal:<port>` when the daemon listens on all addresses (a wildcard bind such as `0.0.0.0` or `::`; a specific interface address does not accept connections on the container gateway), `host.containers.internal` is in its allowed hosts (`--allowed-host`) and plaintext remote access is enabled, because the sandbox is a remote peer that the plaintext gate answers with 426 otherwise; Docker on Linux also needs `--add-host host.containers.internal:host-gateway`. Likewise a host session gets a URL on a specific non-loopback bind only with plaintext remote access enabled (a wildcard or loopback bind is reached over loopback).
+- Over that fallback, a sandbox's requests come from a shared address (pasta shows the host's LAN address), so its failed attempts count against the same per-IP rate limit budget as every other client on that address.
+- A daemon in CityHall mode serves no plugin MCP servers: it refuses the endpoints on every listener, binds no socket, and records no endpoint, so sessions get no entries and the no-endpoint notification below.
+- A session with no route gets none of a plugin's servers, and AoE raises one notification per plugin and launch naming the cause: no endpoint, no socket on this platform, a socket that did not start, a container without this daemon's mount (recreate it), a VM-backed runtime, a container user that cannot open the socket, an image without `node`, a container that could not be checked, or a host session whose URL the plaintext gate would reject. The workers are still asked `mcp.session.servers`, so only plugins that offered servers are told.
+
+Any plugin holding `mcp.rewrite` sees the entries from `mcp.session.servers`, with credential references instead of values and `plugin` set. An agent that does not expand references gets none of the plugin-served entries: they are dropped before any hook runs, so no hook sees them. For other agents a hook can replace them by key like any entry. Entries a hook adds with `serve` get their credential only after the last hook. See [Hooks](#hooksmcp_rewrite-api_version--24). If that hook fails for a sandboxed session, the session gets no MCP servers at all, plugin-served ones included.
+
+## Provider calls (`api_version >= 30`)
+
+A worker can expose methods that the daemon calls on request, for `aoe plugin call <id> <name> [--params <JSON>]` and `POST /api/plugins/{id}/provider-calls/{name}` (the body is the params). Only an enabled, granted plugin is called, and only for a name its manifest declares.
+
+```toml
+[[provider_calls]]
+name = "status"
+timeout_ms = 5000
+max_bytes = 1048576
+```
+
+| Key | Default | Notes |
+|---|---|---|
+| `name` | required | `[a-z0-9_.-]+`, unique in the manifest, not starting with `provider.`. |
+| `timeout_ms` | `5000` | `1` to `60000`. |
+| `max_bytes` | `1048576` | `1` to `16777216`. Bounds both the serialized request params and the serialized reply `result`. |
+
+The host sends a JSON-RPC request with method `provider.<name>`, the params as sent, and a string id like `h-1`; answer with the same id. A worker that does not implement the method replies with JSON-RPC "method not found".
+
+Failures keep their cause and map to distinct statuses and `AoE-Error-Code` values: plugin not active or call not declared (404), params over `max_bytes` (413), reply over `max_bytes` (502), no running worker (503), worker exited, method not found or request rejected (502), timeout (504), worker launched from a different manifest (409).
+
+## Reading the last turn
+
+`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any structured session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. Calls are audited by plugin and session, never by content.
+
+**Result.** `{ turn_id, text, truncated, at, mid_turn }`.
+
+| Field | Meaning |
+|---|---|
+| `turn_id` | Opaque string, stable for a turn and different for every later completed turn. Compare it to tell whether you have seen a turn. |
+| `text` | The agent's messages of that turn, separated by a blank line. Tool calls, tool output, thinking and the user's prompt are not included. Empty when the turn produced no text. |
+| `truncated` | `true` when `text` was cut to 32 KiB, or when retention removed part of the turn. The end of the turn is kept, since that is where a question to the user sits. |
+| `at` | RFC 3339 time the turn ended. |
+| `mid_turn` | `true` when the session has open work after this turn: a running turn, a working subagent, or background work whose follow-up turn is pending. A newer turn is likely to follow, and a status of `Idle` may not be final. |
+
+Only a turn that ended cleanly counts. A turn that was cancelled, stopped or parked by a rate limit is skipped, so the result can be older than the latest activity; compare `turn_id` and `mid_turn` rather than assuming it is the newest turn. The text comes from the retained event log. A turn whose start was pruned returns the surviving end with `truncated: true`, and one whose closing event was pruned is not found.
+
+**Terminal sessions** have no turns to read and are refused with `not_structured`. The host does not guess from the pane.
+
+**Errors.** All carry a stable `data.kind`:
+
+| `data.kind` | Meaning |
+|---|---|
+| `session_not_found` | No such session. |
+| `not_structured` | A terminal session. |
+| `no_completed_turn` | The session has no cleanly completed turn yet, for example before its first reply finishes. Retry after the next `Idle`. |
+| `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.read`. |
+
+A failed read of the event log is an internal error with no `data.kind`, not `no_completed_turn`. Retry it.
 
 ## Plugin storage
 
@@ -509,18 +796,19 @@ Plugin [settings](#settings) whose key starts with `suggestion_` also show in Se
 
 Call `suggestions.sources` before discovering and skip every criterion that is not enabled. A source is enabled when the user's stored switch says so, else when its `default_enabled` (default `true`) does. The host sends the `suggestions.refresh` notification with `{ refresh_minutes }`, the user's refresh interval (5, 15, 30, 60 or 120; 15 until they choose); on it, discover again and call `suggestions.set` or `suggestions.error`. `refresh_minutes` is a hint for how often to discover on your own: refresh less often if your rate limits need it, never more often. The host re-sends `suggestions.refresh` when the user changes it, but not when a worker starts, so use 15 until the first one arrives.
 
-An item is `{ id, title, reason, source_url, source_ref, preview, project?, mapping_key?, criterion, stale?, variables, draft: { title, prompt } }`. `variables` holds exactly the names the item's source declares. Clients may show `source_ref` as a short human-readable reference, cutting the text before a trailing `#…` first, so send a compact one such as `owner/repo#123`, not a URL; `source_url` is the link. Treat `preview`, `variables` and `draft` as untrusted source content. `projects.list` returns the registered projects so a provider can map its own keys to a `project` name or path. A user's [mapping](#project-mappings) for `mapping_key` takes precedence over `project`.
+An item is `{ id, title, reason, source_url, source_ref, preview, author?, project?, mapping_key?, criterion, stale?, variables, draft: { title, prompt } }`. `variables` holds exactly the names the item's source declares. Clients may show `source_ref` as a short human-readable reference, cutting the text before a trailing `#…` first, so send a compact one such as `owner/repo#123`, not a URL; `source_url` is the link. `author` is the login of the item's author, such as a GitHub login; it requires `api_version >= 33`, and the TUI and web rows show it as "by <author>". Treat `preview`, `author`, `variables` and `draft` as untrusted source content. `projects.list` returns the registered projects so a provider can map its own keys to a `project` name or path. A user's [mapping](#project-mappings) for `mapping_key` takes precedence over `project`.
 
 `suggestions.set` fails with invalid-params, and publishes nothing, when:
 
 - an item names an undeclared `criterion`, or its `variables` differ from the source's declaration;
 - `source_url` is not an http(s) URL, or has an empty host, userinfo, percent-encoding in the host, or non-ASCII characters;
 - `id`, `title` or `source_ref` is empty, `mapping_key` is present but empty, or an `id` repeats;
-- there are more than 500 items, or a string exceeds its bound (`id` and `mapping_key` 256 bytes, `title` and `draft.title` 512, `reason`, `source_url`, `source_ref` and each variable value 2 KiB, `preview` 16 KiB, `draft.prompt` 64 KiB, `project` 4 KiB).
+- `author` is present but empty, contains a control character, or the plugin's `api_version` is below 33;
+- there are more than 500 items, or a string exceeds its bound (`id` and `mapping_key` 256 bytes, `title`, `author` and `draft.title` 512, `reason`, `source_url`, `source_ref` and each variable value 2 KiB, `preview` 16 KiB, `draft.prompt` 64 KiB, `project` 4 KiB).
 
 After validation, items of a source that is not enabled are dropped and counted in `dropped`. `stale: true` marks an item whose source closed or changed; clients dim it and offer only Dismiss, and put the explanation in `reason`. Core drops a stale item, counted in `dropped`, at the first publish more than 24 hours after the one that first marked it stale, and keeps dropping it while the provider publishes it stale. Publishing it without `stale` starts it over. `suggestions.error` messages are limited to 4096 bytes.
 
-Each `suggestions.set` replaces the provider's whole set, so an empty `items` clears it and an item left out disappears. `suggestions.error` records the failure on the provider and keeps the last published items; the next successful `suggestions.set` clears it. A user's dismissal is stored by provider and item `id`, survives republishing and never changes the source, so reuse an `id` only for the same suggestion.
+Each `suggestions.set` replaces the provider's whole set, so an empty `items` clears it and an item left out disappears. `suggestions.error` records the failure on the provider and keeps the last published items; the next successful `suggestions.set` clears it. A user's dismissal is stored by provider and item `id` and never changes the source, so reuse an `id` only for the same suggestion. A permanent dismissal (`scope: "item"`, the default) survives republishing. A trigger-scoped one (`scope: "trigger"`) hides only the occurrence published when the user dismissed it: the item stays hidden while it is republished unchanged and returns when a later publish changes what it shows or would start (`title`, `reason`, `preview`, `source_url`, `source_ref`, `variables`, `draft`). Changes to `author`, `project`, `mapping_key`, `criterion` or `stale` are not a new occurrence.
 
 ### Setup checks
 
@@ -530,21 +818,24 @@ Each call replaces the provider's whole list. It fails with invalid-params, and 
 
 ### Suggestions API
 
-Suggestions are stored per profile. The routes below list and act on them; only `POST /api/suggestions/start` creates a session. Mutations return 403 `read_only` in read-only mode and are refused in CityHall mode; the `GET` routes below stay readable in both, and so does `POST /api/suggestions/prepare`, which mutates nothing (CityHall's "Start with changes" needs it, and `POST /api/sessions` is allowed there). `start` is refused. Item bodies name an item by `{ "provider_id", "id" }`, since an `id` is only unique within a provider.
+Suggestions are stored per profile. The routes below list and act on them; only `POST /api/suggestions/start` and `start-batch` create sessions. Mutations return 403 `read_only` in read-only mode and are refused in CityHall mode; the `GET` routes below stay readable in both, and so does `POST /api/suggestions/prepare`, which mutates nothing (CityHall's "Start with changes" needs it, and `POST /api/sessions` is allowed there). `start` is refused. Item bodies name an item by `{ "provider_id", "id" }`, since an `id` is only unique within a provider.
 
 | Route | Body | Result |
 |---|---|---|
-| `GET /api/suggestions` | none | `{ profile?, providers: [{ id, name, enabled, status, error?, updated_at?, refreshing, sources: [{ criterion, label, description, variables, enabled, preset, customized }], checks: [{ id, label, status, detail, fix }] }], items, prefs: { homepage, sidebar, refresh_minutes, show_source_ref, provider_order } }` |
+| `GET /api/suggestions` | none | `{ profile?, providers: [{ id, name, enabled, status, error?, updated_at?, refreshing, sources: [{ criterion, label, description, variables, enabled, preset, customized }], checks: [{ id, label, status, detail, fix }] }], items, prefs: { homepage, sidebar, refresh_minutes, show_source_ref, provider_order }, setup_offered }`; `setup_offered` says whether the host may offer suggested-session setup |
 | `POST /api/suggestions/refresh` | none | `{ ok, notified }` |
 | `POST /api/suggestions/checks/run` | none | `{ ok, notified }` |
-| `POST /api/suggestions/dismiss` | `{ provider_id, id }` | `{ ok }` |
+| `POST /api/suggestions/push` | `{ title, prompt, reason?, project?, id?, pushed_by? }` | `{ ok, id }`; adds or replaces a built-in `builtin.agent` item. Used by `aoe suggest` and the `suggest_session` MCP tool |
+| `POST /api/suggestions/dismiss` | `{ provider_id, id, scope?: "item" \| "trigger", trigger? }` | `{ ok }`; an omitted `scope` is `"item"`. When `scope` is `"trigger"` and `trigger` is sent, a value that no longer matches the stored occurrence fails with 409 `stale_suggestion` and stores nothing |
 | `POST /api/suggestions/undismiss` | `{ provider_id, id }` | `{ ok }` |
 | `PATCH /api/suggestions/sources` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }` |
 | `PATCH /api/suggestions/prefs` | any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_enabled }` | `{ ok }` |
 | `GET /api/suggestions/presets` | none | `{ presets: [{ provider_id, criterion, customized, preset, defaults }] }`, one per declared source |
 | `PUT /api/suggestions/presets` | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults }` |
 | `DELETE /api/suggestions/presets?provider_id=&criterion=` | none | 204 |
+| `PUT /api/suggestions/auto-start` | `{ provider_id, criterion, enabled, cap? }` | `{ provider_id, criterion, auto_start: { cap } \| null }`; `cap` is 1 to 10, default 3; `builtin.agent` is refused with 400 |
 | `POST /api/suggestions/start` | `{ provider_id, id, project?: { path }, approve_hooks?, review_fingerprint? }` | 201 `{ session_id, title }` |
+| `POST /api/suggestions/start-batch` | `{ items: [{ provider_id, id }] }` (1 to 25) | 200 `{ results: [{ provider_id, id, status, body }] }`; each `status` and `body` is what `start` answers for that item |
 | `POST /api/suggestions/fix` | `{ provider_id }` | `{ ok, notified }` |
 | `POST /api/suggestions/prepare` | `{ provider_id, id }` | `{ title, initial_prompt, customized, source_ref, project, extra_projects, tool, view, yolo, sandbox, worktree }`; `view` is `structured` or `terminal` |
 | `GET /api/suggestions/mappings` | none | `{ mappings: [{ provider_id, mapping_key, projects }] }` |
@@ -558,7 +849,7 @@ Providers are off until switched on. A provider with no stored switch is listed 
 
 `suggestions.error` may carry a `fix`: a `label` (non-empty, at most 64 bytes) shown on a button beside the error, and a `method` named `suggestions.fix.<name>` (at most 64 bytes, `a-z 0-9 . _ -`). Anything else fails with invalid params and stores nothing. `POST /api/suggestions/fix` sends that method, with `{}`, to the provider's worker as a notification; clients never choose the method, and the route fails with 400 `validation_failed` when the provider has no fix. The worker should open its own fix flow and publish again afterwards. The fix is dropped on the provider's next `suggestions.set` or `suggestions.error`. `GET /api/suggestions` lists `uses_agent: true` and `fix: { label }` (error only) on a provider; the method is never exposed. The route is denied in read-only (403 `read_only`) and CityHall mode.
 
-A provider's `status` is `pending` before its first publish, `ok`, or `error`. Uninstalling a plugin, or updating it to a build whose `[suggestions]` block differs, clears its items, checks and status so it is `pending` again until its next publish; source switches, dismissals, presets, mappings and Session links are kept. Each item is the published item plus `provider_id` and `dismissed`; dismissed items are still returned. Items of a disabled source or provider are hidden, and `refresh` skips a disabled provider. `updated_at` is Unix seconds of the provider's last report. `refresh`, a `sources` change and a `refresh_minutes` change send `suggestions.refresh` to the affected workers.
+A provider's `status` is `pending` before its first publish, `ok`, or `error`. Uninstalling a plugin, or updating it to a build whose `[suggestions]` block differs, clears its items, checks and status so it is `pending` again until its next publish; source switches, dismissals, presets, mappings and Session links are kept. Each item is the published item plus `provider_id`, `dismissed`, `trigger` (the occurrence's hash, echoed on a trigger-scoped dismissal), and, while dismissed, `dismissal`: `"item"` for a permanent dismissal or `"trigger"` for one that ends when the item's content changes; dismissed items are still returned. Items of a disabled source or provider are hidden, and `refresh` skips a disabled provider. `updated_at` is Unix seconds of the provider's last report. `refresh`, a `sources` change and a `refresh_minutes` change send `suggestions.refresh` to the affected workers.
 
 `refreshing` is true while a refresh the host requested is unanswered, for at most two minutes, and is not stored. Each item has `resolved_project: { name, path }`, or `null`, the registered project a [mapping](#project-mappings) or the unambiguous `project` hint resolves to; group by `path`, never by the provider's `project` text.
 
@@ -568,7 +859,7 @@ A provider's `status` is `pending` before its first publish, `ok`, or `error`. U
 
 A preset is stored per profile and criterion: `{ agent, view: "structured" | "terminal", worktree, sandbox, yolo, prompt }`. Without a stored one (`customized: false`) a kind follows `defaults`: the profile's new-session settings, with the plugin's own prompt (`prompt: null`). `prepare` and `start` take `agent`, `view`, `worktree`, `sandbox` and `yolo` from the preset, and `customized` says whether one is stored. A non-null `prompt` is a template that replaces the provider's `draft.prompt` in `initial_prompt`, nowhere else. `{name}` expands to the item's variable of that name, scanning left to right (`{a{pr_number}}` becomes `{a42}`); unknown names and stray braces stay as typed, and expanded values are never scanned again. An empty or blank prompt gives an empty `initial_prompt`, so a client must then omit it when creating the session, which rejects a blank one. A prompt and its expansion are each limited to 64 KiB; `prepare` and `start` fail with 400 `validation_failed` when the expansion is longer. `PUT` replaces the whole preset and checks that the agent exists. `DELETE` resets the kind and checks neither provider nor criterion, so a preset of a disabled plugin can still be reset, and resetting an absent one succeeds. `GET` and `PUT /presets` list `project_overrides`: the preset fields (`agent`, `view`, `worktree`, `sandbox`, `yolo`) whose default differs in at least one registered Project, because Start resolves defaults per Project (repo config and the Project's worktree and sandbox overrides). `defaults` is the profile's; an editor should mark those fields rather than claim one value.
 
-`POST /api/suggestions/start` creates the Session from the item's kind preset and Project, in the profile the daemon serves. CityHall mode refuses the route. `project` first links the item's repo (its `mapping_key`) to that registered Project: it becomes the primary, the repo's other mapped Projects stay behind it, up to the 16-Project mapping cap (any no longer registered are dropped), and the link stays if the start then fails. Repository hooks are a security gate: when the Project's hooks or MCP servers are not yet approved, nothing is created and the answer is 409 `hooks_need_trust` with `{ commands: { on_create, on_launch, on_destroy }, needs_mcp_trust, mcp_summaries, review_fingerprint }`; `mcp_summaries` are the redacted one-line summaries of the repo's MCP servers. Repeat the call with `approve_hooks: true` and that `review_fingerprint` to approve and start in one step; a configuration that changed since the review is refused with 409 `trust_changed`, and `approve_hooks` without a fingerprint is 400 `validation_failed`. The answer is 201 once the Session exists, like `POST /api/sessions`. A failure answers 422 `start_failed` with `{ reason, hint, retryable }`, and 400 `no_project` (`hint: "link_project"`) when the repo is not linked to a Project.
+`POST /api/suggestions/start` creates the Session from the item's kind preset and Project, in the profile the daemon serves. CityHall mode refuses the route. `project` first links the item's repo (its `mapping_key`) to that registered Project: it becomes the primary, the repo's other mapped Projects stay behind it, up to the 16-Project mapping cap (any no longer registered are dropped), and the link stays if the start then fails. Repository hooks are a security gate: when the Project's hooks or MCP servers are not yet approved, nothing is created and the answer is 409 `hooks_need_trust` with `{ commands: { on_create, on_launch, on_destroy }, needs_mcp_trust, mcp_summaries, review_fingerprint }`; `mcp_summaries` are the redacted one-line summaries of the repo's MCP servers. Repeat the call with `approve_hooks: true` and that `review_fingerprint` to approve and start in one step; a configuration that changed since the review is refused with 409 `trust_changed`, and `approve_hooks` without a fingerprint is 400 `validation_failed`. The answer is 201 once the Session exists, like `POST /api/sessions`. A failure answers 422 `start_failed` with `{ reason, hint, retryable }`, and 400 `no_project` (`hint: "link_project"`) when the repo is not linked to a Project. `POST /api/suggestions/start-batch` runs that start for each listed item in order, never approving a hooks review, so one item's refusal (a hooks review, no Project, a failure) never stops the rest; CityHall mode refuses it too.
 
 An item has one primary Session. The first create that carries `suggestion` (`start`, or `POST /api/sessions` from "Start with changes") claims it under the new Session's id, allocated before the create; a second gets 409 `already_started` with `{ session_id }`, the winner's id, which may still be provisioning. `session_id` is omitted when the caller cannot see that Session (CityHall does not see terminal Sessions or one still being created). A claim holds while its start is in flight, however long the create runs. One left by a crash is settled by the next start if its Session was persisted, and taken over if not. A failed create, even one whose client disconnected, frees the claim, so Try again works. Trashing the Session frees it; archiving keeps it. A create without `suggestion` ("Start another") takes no link.
 
@@ -602,6 +893,7 @@ id = "my_pane"
 | `icon` | string | no | Page only. A [lucide](https://lucide.dev/icons/) kebab-case icon name. |
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
+| `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
 | Slot | Scope | Renders |
 |---|---|---|
@@ -609,7 +901,7 @@ id = "my_pane"
 | `header-start` | global | A chip beside the logo in the dashboard top bar, hidden below the `md` breakpoint and with the wordmark on the compact sidebar rail (requires `api_version >= 17`). |
 | `card` | global | A card on the dashboard overview. |
 | `sort-key` | global | A named sort option over a `row-column` value. |
-| `filter-facet` | global | A named filter over a `row-column` value. |
+| `filter-facet` | global | A named filter over a `row-column` value, shown as a section of the sidebar's [Filter menu](guides/web/dashboard.md). |
 | `row-badge` | per-session | A badge on the session row. |
 | `row-column` | per-session | A text column on the session row. |
 | `detail-badge` | per-session | A badge in the session detail view. |
@@ -651,7 +943,7 @@ A request is `{ "aoeBridge": 1, "id", "method", "params"? }`, where `id` is a nu
 | `sessions.list` | none | `session.read` | The sessions, in the rows a worker's [`sessions.list`](#session-listing) returns |
 | `plugins.uiState` | none | `session.read` | The `GET /api/plugins/ui-state` body, including other plugins' entries |
 | `action` | `{ "method", "params"?, "sessionId"? }` | not read-only or CityHall | `{ "baselineRevision" }`; the call goes to this plugin's own worker, as a [pane action](#pane-actions) does |
-| `openSession` | `{ "id" }` | none | `null`; the dashboard navigates to the session, or shows it below the page, with its side panels, when the user turned on split view |
+| `openSession` | `{ "id", "newTab"? }` | none | `null`; the dashboard navigates to the session, or shows it below the page, with its side panels, when the user turned on split view. With `newTab: true` (a boolean; anything else is `invalid_params`) it opens the session's normal page, `/session/<id>`, in a new browser tab instead, split view or not, and leaves the page where it is. The browser may block the new tab unless the call follows a user click in the page, so send it from the click handler; a plugin can't tell if it was blocked. An older host ignores `newTab` |
 | `session.archive` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; archives the session and stops its pane |
 | `session.trash` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; moves the session to the trash and stops its pane |
 | `session.contextMenu` | `{ "id", "x", "y", "items"? }` | `session.read` | The picked item's `id`, or `null`. Opens the sidebar's session menu at frame coordinates `x`, `y`, clamped to the frame; every action in it is the user's own and follows the dashboard's modes, and it ignores clicks for 300 ms after opening so a page cannot time one onto an item. `items`, at most 20 `{ "id", "label" }`, are appended to the menu under the page's title. Resolves when the menu closes |
@@ -751,7 +1043,7 @@ A `pane` entry renders a dockable tool-window, pushed with `ui.state.set`:
 | `body` | string | The simple form: plain text, used only when `blocks` is absent. |
 | `blocks` | array | The block list (below). Takes precedence over `body`. |
 | `default_location` | string | `right` or `bottom`. The dock it first opens in; the user can move it after. |
-| `icon` | string | Lucide name for the activity-bar / dock-tab icon. A manifest `icon_asset` outranks it. |
+| `icon` | string | Lucide name for the pane-menu and dock-tab icon. A manifest `icon_asset` outranks it. |
 | `footer` | table | A status line pinned below the scrolling block list: `text` left, tone-colored `value` right, plus an optional `icon`. Requires `api_version >= 12`. |
 
 The payload is capped at 64 KiB. Everything but `blocks` is validated strictly; `blocks` is opaque JSON, and **each surface renders the kinds it knows and drops the rest.** That forward-compatibility contract cuts both ways: a new kind needs no host change, but an older host renders nothing for it, so a pane that depends on a newer kind should say so with `api_version` and `aoe_version`.
@@ -790,6 +1082,16 @@ An `href` renders as a link only when it is an `http(s)` URL or a path starting 
 **`columns`** lays its `children` out in equal fractions, and a single child spans the full width, so eliding one card collapses the row cleanly.
 
 **`action`** forwards `method` to the worker (see [Pane actions](#pane-actions)); with `href` and no `method` it is a link-out button. `disabled` renders it inert and non-navigating, and `variant: "primary"` gives the brand-filled treatment.
+
+#### Lazy panes
+
+Every pushed `pane` entry rides in each `GET /api/plugins/ui-state` poll, whether or not anyone has the pane open. A pane with `lazy = true` (`api_version >= 29`) avoids that: the worker pushes only a small stub per session with `ui.state.set`, such as `{ "title": "PR Watch" }`, and the dashboard asks for the content when the pane is opened.
+
+The host sends the worker the request `ui.pane.render` with `{ "id", "session_id" }` and waits up to 5 seconds for the reply, which is a pane payload held to the same rules and 64 KiB cap as a pushed one. It is served as `GET /api/plugins/{id}/panes/{pane_id}?session_id=` and is never stored in the snapshot.
+
+The dashboard fetches when the pane opens and again whenever the plugin's UI revision for that session moves, so a worker refreshes an open pane by pushing its stub again. A render already in flight is not cancelled by a moved revision: its result is shown and one more render follows. Of the stub only `title`, `icon` and `default_location` carry over, and the rendered payload is laid over them; the stub's `blocks`, `body` and `footer` never mix with the rendered content, whichever form either side uses.
+
+A pane that has not been rendered yet shows an error, and a failed render is retried a few times with growing delays. A failed refresh of a pane that did render keeps the last content on screen and is retried the same way, without showing an error. After the daemon may have been replaced (a failed poll that recovers, or a revision that goes backwards), the last content is dropped and the pane renders again. The TUI reads the snapshot only and shows just the stub.
 
 #### Pane actions
 

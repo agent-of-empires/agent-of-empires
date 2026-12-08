@@ -24,42 +24,63 @@ const KEY_REVEAL =
 export function SettingRow({
   descriptor: d,
   placement,
-  hideKey = false,
+  group = false,
+  compact = false,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
   placement: ControlPlacement;
-  /** The setup wizard leaves out config keys. */
-  hideKey?: boolean;
+  /** A composite control with no one element to focus: the row names it as a group instead of labelling it. */
+  group?: boolean;
+  /** The setup wizard shows only the label and control: no tags, summary or config key. */
+  compact?: boolean;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
-  const row: RowLabel = { labelId: `${id}-label`, controlId: `${id}-control` };
+  const tags = compact ? [] : settingTags(d);
+  const locked = d.web_write.policy === "requires_elevation";
+  const metaId = `${id}-meta`;
+  const summaryId = `${id}-summary`;
+  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary && !compact ? summaryId : null]
+    .filter(Boolean)
+    .join(" ");
+  const row: RowLabel = {
+    labelId: `${id}-label`,
+    controlId: `${id}-control`,
+    describedBy: describedBy || undefined,
+  };
   const key = settingKey(d);
+  const Text = group ? "div" : "label";
   const [copied, copy] = useCopy();
 
   return (
-    <div className="group grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-0.5 py-2.5 sm:pointer-fine:-mx-2 sm:pointer-fine:rounded-md sm:pointer-fine:px-2 sm:pointer-fine:hover:bg-surface-850">
-      <label htmlFor={row.controlId} className="col-start-1 block min-w-0">
+    <div className="group grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-0.5 py-3 sm:pointer-fine:-mx-2 sm:pointer-fine:rounded-md sm:pointer-fine:px-2 sm:pointer-fine:hover:bg-surface-700/30">
+      <Text {...(group ? {} : { htmlFor: row.controlId })} className="col-start-1 block min-w-0">
         <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-          <span id={row.labelId} className="text-sm text-text-primary">
+          <span id={row.labelId} className="text-[15px] md:text-sm text-text-primary">
             {d.label}
           </span>
-          {settingTags(d).map((tag) => (
-            <span
-              key={tag}
-              className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] leading-4 text-text-dim"
-            >
-              {tag}
-            </span>
-          ))}
-          {d.web_write.policy === "requires_elevation" && (
-            <Lock role="img" aria-label="Asks for the passphrase" className="h-[13px] w-[13px] text-text-dim" />
-          )}
+          <span id={metaId} className="contents">
+            {tags.map((tag) => (
+              <span
+                key={tag}
+                className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] leading-4 text-text-dim"
+              >
+                {tag}
+              </span>
+            ))}
+            {locked && (
+              <Lock role="img" aria-label="Asks for the passphrase" className="h-[13px] w-[13px] text-text-dim" />
+            )}
+          </span>
         </span>
-        {d.summary && <span className="mt-0.5 block text-[13px] leading-normal text-text-secondary">{d.summary}</span>}
-      </label>
-      {!hideKey && (
+        {d.summary && !compact && (
+          <span id={summaryId} className="mt-0.5 block text-[13px] leading-normal text-text-secondary">
+            {d.summary}
+          </span>
+        )}
+      </Text>
+      {!compact && (
         <div className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] text-text-dim ${KEY_REVEAL}`}>
           <span className="truncate">{key}</span>
           <button

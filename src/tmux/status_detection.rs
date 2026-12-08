@@ -28,6 +28,8 @@ pub struct DetectionPlan<'a> {
     profile: &'a str,
     rules_tool: &'a str,
     detector: Option<&'static Detector>,
+    /// Reads the mode line even when configured rules decide the status.
+    mode_detector: &'static Detector,
 }
 
 impl<'a> DetectionPlan<'a> {
@@ -38,7 +40,25 @@ impl<'a> DetectionPlan<'a> {
             profile,
             rules_tool,
             detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
+            mode_detector: detector,
         })
+    }
+
+    /// Configured rules carry no identity or age bound, so a verdict from them cannot be reused.
+    pub fn uses_configured_rules(&self) -> bool {
+        self.detector.is_none()
+    }
+
+    /// Identifies the detector in force; differs when an alias edit swaps it.
+    pub fn detector_id(&self) -> Option<usize> {
+        self.detector
+            .map(|detector| std::ptr::from_ref(detector) as usize)
+    }
+
+    /// True when a manifest rule other than a hook or the title can read idle; a sandboxed resume
+    /// is watched until it does, so adding one changes that agent's resume timing.
+    pub fn screen_can_read_idle(&self) -> bool {
+        self.detector.is_some_and(Detector::screen_can_read_idle)
     }
 
     pub fn capture_policy(&self) -> CapturePolicy {
@@ -46,6 +66,13 @@ impl<'a> DetectionPlan<'a> {
             super::detect::plain_capture_policy,
             Detector::capture_policy,
         )
+    }
+
+    /// Hook ages at which a manifest rule's verdict can change without a hook write.
+    pub fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
+        self.detector
+            .into_iter()
+            .flat_map(|detector| detector.hook_age_bounds())
     }
 
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
@@ -65,12 +92,16 @@ impl<'a> DetectionPlan<'a> {
                 visible: true,
                 rule: "configured_status_rule",
                 diagnostic: None,
+                mode: self.mode_detector.mode_label(clean),
             };
         }
-        self.detector
-            .map_or_else(Detection::idle_by_default, |detector| {
-                detector.detect(clean, observation)
-            })
+        self.detector.map_or_else(
+            || Detection {
+                mode: self.mode_detector.mode_label(clean),
+                ..Detection::idle_by_default()
+            },
+            |detector| detector.detect(clean, observation),
+        )
     }
 }
 
@@ -157,6 +188,23 @@ mod tests {
         assert_eq!(detection.status, Some(Status::Waiting));
         assert_eq!(detection.rule, "configured_status_rule");
 
+        // Configured rules decide the status, never whether the mode line is read.
+        let rule = "\u{2500}".repeat(40);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        for (body, status) in [
+            ("deploy to prod?", Status::Waiting),
+            ("turn over", Status::Idle),
+        ] {
+            let screen =
+                format!("{body}\n{rule}\n\u{276F} \n{rule}\n  \u{23F5}\u{23F5} auto mode on");
+            let detection = plan.detect(&screen, &Observation::new("", None, true));
+            assert_eq!(
+                (detection.status, detection.mode),
+                (Some(status), Some("auto mode on")),
+                "{body}"
+            );
+        }
+
         let idle_screen = "turn over\n";
         let titled =
             DetectionPlan::for_manifest("no-rules-profile-for-title-test", "claude", "claude")
@@ -169,6 +217,37 @@ mod tests {
             Status::Idle,
             "the same capture without the title is what the CLI used to report"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn detection_plan_forwards_the_manifest_hook_age_bounds() {
+        const PROFILE: &str = "hook-bounds-test";
+        let secs = std::time::Duration::from_secs;
+        let manifest = super::super::detect::detector("claude").expect("claude has a manifest");
+        let mut expected: Vec<_> = manifest.hook_age_bounds().collect();
+        expected.sort();
+        assert_eq!(expected, [secs(30), secs(900)], "fixture invariant");
+
+        let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        let mut bounds: Vec<_> = plan.hook_age_bounds().collect();
+        bounds.sort();
+        assert_eq!(bounds, expected);
+
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("x".to_string()),
+            regex: None,
+        }];
+        super::super::status_rules::install_from_config(PROFILE, &config);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        assert_eq!(plan.hook_age_bounds().count(), 0);
     }
 
     fn claude_rule_matches(rule: &str, content: &str) -> bool {
@@ -2756,6 +2835,43 @@ enter to select · esc to cancel";
             detect_via_manifest("claude", &stale, "", idle_hook()),
             Status::Idle
         );
+    }
+
+    #[test]
+    fn test_claude_background_work_survives_focus_mode_suffix() {
+        for (rule, status) in [
+            (
+                "background_agent_wait",
+                "✻ Waiting for 1 background agent to finish",
+            ),
+            (
+                "background_monitor",
+                "✻ Sautéed for 39s · 1 monitor still running",
+            ),
+            (
+                "background_mcp_task",
+                "✻ Ran 3 tools · 2 MCP tasks still running",
+            ),
+        ] {
+            for suffix in [
+                " · 1 message hidden (/focus to show)",
+                " · 3 messages hidden (/focus to show)",
+            ] {
+                let pane = format!(
+                    "{status}{suffix}\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ auto mode on (shift+tab to cycle) · ↓ to manage"
+                );
+                assert!(claude_rule_matches(rule, &pane), "{rule}: {pane}");
+                assert_eq!(
+                    detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                    Status::Running,
+                    "{rule}: {pane}"
+                );
+            }
+        }
     }
 
     #[test]

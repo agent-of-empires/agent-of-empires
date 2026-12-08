@@ -13,7 +13,7 @@ describe("MobileLiveTerminal screen alignment", () => {
     [true, true],
     // Paired shells top-align like a normal terminal.
     [false, false],
-  ])("bottomAlign=%s uses mt-auto: %s", (bottomAlign, mtAuto) => {
-    expect(renderLiveTerminal({ bottomAlign }).content().className.includes("mt-auto")).toBe(mtAuto);
+  ])("chatStyle=%s uses mt-auto: %s", (chatStyle, mtAuto) => {
+    expect(renderLiveTerminal({ chatStyle }).content().className.includes("mt-auto")).toBe(mtAuto);
   });
 });

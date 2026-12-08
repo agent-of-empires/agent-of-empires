@@ -569,7 +569,7 @@ fn reselecting_the_current_tool_keeps_its_edits() {
 
     // The footer and row advertise the digits while the Tool row has focus.
     let screen = screen_of(&mut dialog, 100, 40);
-    assert!(screen.contains("[2] opencode  →"), "{screen}");
+    assert!(screen.contains("[2] OpenCode  →"), "{screen}");
     assert!(screen.contains("1-3 pick"), "{screen}");
 }
 
@@ -1216,6 +1216,7 @@ kind = "always"
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: Vec::new(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..Default::default()
@@ -1562,6 +1563,68 @@ fn structured_default_reseeds_only_until_the_user_decides() {
     }
 }
 
+/// Each Agent can carry its own default view, so another Agent's view is not its own.
+#[test]
+#[serial_test::serial]
+fn switching_agent_reseeds_the_view_from_that_agents_default() {
+    use crate::session::config::StructuredView;
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = StructuredView::Terminal;
+        config.acp.structured_view_agents = vec!["codex".to_string()];
+    })
+    .expect("config");
+
+    let mut dialog = NewSessionDialog::new_with_config(
+        vec!["claude", "codex"],
+        TEST_PATH.to_string(),
+        Config::default(),
+    );
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(!dialog.structured_value(), "claude keeps terminal view");
+
+    dialog.set_tool("codex");
+    dialog.set_structured_capable(true);
+    assert!(dialog.structured_value(), "codex opens structured view");
+
+    // A hand-set view outlives the switch, so the Agent's default cannot override it.
+    dialog.set_structured(false);
+    dialog.set_tool("claude");
+    dialog.set_tool("codex");
+    dialog.set_structured_capable(true);
+    assert!(!dialog.structured_value(), "the user's choice survives");
+}
+
+/// The bundled adapter is only an ACP agent, so its tool cannot run as a
+/// terminal command. Submitting it with Structured off would launch `aoe-agent`
+/// as a terminal tool, so the view cannot be turned off.
+#[test]
+fn the_bundled_agent_cannot_leave_the_structured_view() {
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    let mut dialog = NewSessionDialog::new_with_tools(vec![bundle], TEST_PATH.to_string());
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(
+        dialog.structured_value(),
+        "the bundled agent starts structured"
+    );
+
+    dialog.set_structured(false);
+    assert!(
+        dialog.structured_value(),
+        "aoe-agent has no terminal command, so the view cannot be turned off"
+    );
+
+    // A native tool keeps the toggle.
+    let mut native = single_tool_dialog();
+    native.set_structured_capable(true);
+    native.apply_structured_default();
+    native.set_structured(false);
+    assert!(!native.structured_value());
+}
+
 /// Init a repo with one commit so it has a branch to list.
 fn branch_picker_repo_in(parent: &std::path::Path) -> std::path::PathBuf {
     let dir = parent.join("repo");
@@ -1817,7 +1880,8 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
 
     // Browsing to the project applies its override without resetting other edits.
     let mut dialog = multi_tool_dialog();
-    dialog.tool_index = 1;
+    // A hand-picked tool owns the choice; only an automatic one follows the path.
+    dialog.pick_tool(1);
     dialog.yolo_mode = true;
     dialog.focused_field = 0;
     dialog.path = Input::new(repo.path().to_string_lossy().to_string());
@@ -1837,7 +1901,7 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
     let unregistered = tempfile::tempdir().expect("unregistered dir");
     pick(&mut dialog, unregistered.path());
     assert!(!dialog.worktree_enabled);
-    dialog.focused_field = 4;
+    dialog.focused_field = dialog.field_indices().worktree;
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.worktree_enabled);
     pick(&mut dialog, unregistered.path());
@@ -1985,6 +2049,120 @@ fn test_scratch_ignores_the_retained_projects_sandbox_override() {
     dialog.sandbox_dirty = true;
     dialog.handle_key(ctrl_key(KeyCode::Char('t')));
     assert!(!dialog.sandbox_enabled, "manual choice survives scratch");
+}
+
+#[test]
+#[serial_test::serial]
+fn test_the_projects_agent_outranks_the_profile_default_and_leaves_with_the_project() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
+    fs::write(
+        app_dir.join("config.toml"),
+        "default_profile = \"default\"\n\n[session]\ndefault_tool = \"codex\"\n",
+    )
+    .expect("global config");
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let repo_path = repo.path().to_string_lossy().to_string();
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new("demo", &repo_path, crate::session::ProjectScope::Global)
+            .with_overrides(crate::session::ProjectOverrides {
+                default_tool: Some("opencode".into()),
+                ..Default::default()
+            }),
+        false,
+    )
+    .expect("register project");
+    let tools = vec!["claude", "codex", "opencode"];
+    let open_in = |dialog: &mut NewSessionDialog, path: &str| {
+        dialog.path = Input::default();
+        dialog.focused_field = dialog.field_indices().path;
+        type_str(dialog, path);
+        dialog.handle_key(key(KeyCode::Tab));
+    };
+
+    // A typed project path seeds its agent over the profile's default.
+    let mut dialog = NewSessionDialog::new_with_tools(tools.clone(), String::new());
+    open_in(&mut dialog, &repo_path);
+    assert_eq!(dialog.selected_tool(), "opencode");
+
+    // A path outside the registry takes the profile default.
+    let plain = tempfile::tempdir().expect("temp plain");
+    open_in(&mut dialog, &plain.path().to_string_lossy());
+    assert_eq!(dialog.selected_tool(), "codex");
+
+    // A hand-picked tool survives later path picks.
+    dialog.set_tool("claude");
+    open_in(&mut dialog, &repo_path);
+    assert_eq!(dialog.selected_tool(), "claude");
+
+    // Scratch owns no project, so the project's agent leaves with it.
+    let mut dialog = NewSessionDialog::new_with_tools(tools, repo_path);
+    dialog.reload_config_defaults();
+    assert_eq!(dialog.selected_tool(), "opencode");
+    dialog.handle_key(ctrl_key(KeyCode::Char('t')));
+    assert_eq!(
+        dialog.selected_tool(),
+        "codex",
+        "profile default in scratch"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_a_departed_project_falls_back_to_the_first_agent_without_a_profile_default() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
+    // No `session.default_tool`: nothing names an agent once the project goes.
+    fs::write(
+        app_dir.join("config.toml"),
+        "default_profile = \"default\"\n",
+    )
+    .expect("global config");
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let repo_path = repo.path().to_string_lossy().to_string();
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new("demo", &repo_path, crate::session::ProjectScope::Global)
+            .with_overrides(crate::session::ProjectOverrides {
+                default_tool: Some("opencode".into()),
+                ..Default::default()
+            }),
+        false,
+    )
+    .expect("register project");
+    let tools = vec!["claude", "codex", "opencode"];
+
+    let mut dialog = NewSessionDialog::new_with_tools(tools.clone(), repo_path.clone());
+    dialog.reload_config_defaults();
+    assert_eq!(dialog.selected_tool(), "opencode", "the project's agent");
+
+    // A path outside the registry has no project and no profile default to fall back to.
+    let plain = tempfile::tempdir().expect("temp plain");
+    dialog.path = Input::default();
+    dialog.focused_field = dialog.field_indices().path;
+    type_str(&mut dialog, &plain.path().to_string_lossy());
+    dialog.handle_key(key(KeyCode::Tab));
+    assert_eq!(
+        dialog.selected_tool(),
+        "claude",
+        "the ordinary fallback, not the departed project's agent"
+    );
+
+    // Scratch leaves the project too.
+    let mut dialog = NewSessionDialog::new_with_tools(tools, repo_path);
+    dialog.reload_config_defaults();
+    assert_eq!(dialog.selected_tool(), "opencode");
+    dialog.handle_key(ctrl_key(KeyCode::Char('t')));
+    assert_eq!(dialog.selected_tool(), "claude", "scratch fallback");
 }
 
 /// Registers a repo whose project asks for the sandbox, with the global default off, and returns the
@@ -2289,6 +2467,7 @@ fn source_session(tool: &str, sandboxed: bool, yolo: bool) -> Instance {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
     }
     inst
@@ -2610,6 +2789,57 @@ fn an_unresolved_project_waits_for_a_path_before_submitting() {
     assert_eq!(data.initial_prompt.as_deref(), Some("Review PR 4562"));
 }
 
+#[test]
+fn issue_text_row_shows_only_with_source_text_and_is_off_by_default() {
+    let mut blank = single_tool_dialog();
+    let mut no_text = single_tool_dialog();
+    let mut origin = github_origin();
+    origin.source_text = None;
+    no_text.set_suggestion("Review".to_string(), origin);
+    let mut with_text = single_tool_dialog();
+    with_text.set_suggestion("Review".to_string(), github_origin());
+    for (name, dialog, shown) in [
+        ("blank", &mut blank, false),
+        ("no source text", &mut no_text, false),
+        ("source text", &mut with_text, true),
+    ] {
+        let screen = screen_of(dialog, 100, 40);
+        assert_eq!(screen.contains("Issue text:"), shown, "{name}");
+        assert_eq!(
+            dialog.field_indices().issue_text != FieldIndices::ABSENT,
+            shown
+        );
+    }
+    assert!(screen_of(&mut with_text, 100, 40)
+        .contains("Add the GitHub issue to the prompt. Not checked by AoE."));
+
+    let data = submitted(with_text.handle_key(key(KeyCode::Enter)));
+    assert_eq!(data.issue_text, None, "off by default");
+    assert_eq!(data.initial_prompt.as_deref(), Some("Review"));
+
+    with_text.focused_field = with_text.field_indices().issue_text;
+    with_text.handle_key(key(KeyCode::Char(' ')));
+    let data = submitted(with_text.handle_key(key(KeyCode::Enter)));
+    assert_eq!(
+        data.issue_text.as_deref(),
+        Some("PR body: please review the \u{1b}[1mRFC\u{1b}[0m")
+    );
+    assert_eq!(
+        data.initial_prompt.as_deref(),
+        Some("Review"),
+        "prompt stays editable text only"
+    );
+}
+
+#[test]
+fn paste_on_a_non_text_row_leaves_the_title_alone() {
+    let mut dialog = single_tool_dialog();
+    dialog.set_suggestion("Review".to_string(), github_origin());
+    dialog.focused_field = dialog.field_indices().issue_text;
+    dialog.handle_paste("x");
+    assert_eq!(dialog.title.value(), "");
+}
+
 /// A suggestion with every row (From, Profile, Sandbox, the prompt line) fits
 /// 24 rows, with room for a three-line error: the layout drops spacer rows.
 #[test]
@@ -2643,4 +2873,111 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
     ] {
         assert!(all.contains(label), "{label}: {all}");
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
+    fs::write(
+        app_dir.join("config.toml"),
+        "default_profile = \"default\"\n\n[session]\ndefault_tool = \"codex\"\n",
+    )
+    .expect("global config");
+    let repo = tempfile::tempdir().expect("temp repo");
+    let repo_path = repo.path().to_string_lossy().to_string();
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new("demo", &repo_path, crate::session::ProjectScope::Global)
+            .with_overrides(crate::session::ProjectOverrides {
+                default_tool: Some("claude".into()),
+                ..Default::default()
+            }),
+        false,
+    )
+    .expect("register project");
+    let plain = tempfile::tempdir().expect("temp plain");
+    let plain_path = plain.path().to_string_lossy().to_string();
+    let open_in = |dialog: &mut NewSessionDialog, path: &str| {
+        dialog.path = Input::default();
+        dialog.focused_field = dialog.field_indices().path;
+        type_str(dialog, path);
+        dialog.handle_key(key(KeyCode::Tab));
+    };
+    let press_on = |dialog: &mut NewSessionDialog, field: usize| {
+        dialog.focused_field = field;
+        dialog.handle_key(key(KeyCode::Char(' ')));
+    };
+    let opt_out = |dialog: &mut NewSessionDialog| {
+        assert!(dialog.yolo_mode, "Yolo starts on");
+        press_on(dialog, dialog.field_indices().yolo);
+        assert!(!dialog.yolo_mode, "opted out");
+    };
+    // (form, submitted)
+    let yolo = |dialog: &NewSessionDialog| {
+        (
+            dialog.yolo_mode,
+            submitted(dialog.build_submit_result()).yolo_mode,
+        )
+    };
+    // The test constructors don't read the config, so set its Yolo default by hand.
+    let with_yolo_default = |tools: Vec<&str>, path: String| {
+        let mut dialog = NewSessionDialog::new_with_tools(tools, path);
+        dialog.yolo_mode_default = true;
+        dialog.reset_yolo();
+        dialog
+    };
+    // Codex first, so the project's claude is a switch.
+    let tools = vec!["codex", "claude"];
+
+    // The agent a path seeds, or the one it falls back to, keeps the opt-out.
+    let mut dialog = with_yolo_default(tools.clone(), String::new());
+    opt_out(&mut dialog);
+    open_in(&mut dialog, &repo_path);
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert_eq!(yolo(&dialog), (false, false), "the project's agent");
+    open_in(&mut dialog, &plain_path);
+    assert_eq!(dialog.selected_tool(), "codex");
+    assert_eq!(yolo(&dialog), (false, false), "the profile default");
+
+    // A hand-picked agent starts over from the default.
+    dialog.set_tool("claude");
+    assert_eq!(yolo(&dialog), (true, true), "a hand-picked agent");
+
+    // Without an opt-out the seeded agent still takes the default.
+    let mut dialog = with_yolo_default(tools, String::new());
+    open_in(&mut dialog, &repo_path);
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert_eq!(yolo(&dialog), (true, true), "no opt-out");
+
+    // Leaving the lock restores the opt-out: own-pi is always Yolo in the terminal view only.
+    let mut dialog = with_yolo_default(vec!["own-pi"], plain_path);
+    dialog
+        .agent_detect_as
+        .insert("own-pi".to_string(), "pi".to_string());
+    dialog
+        .agent_acp_cmd
+        .insert("own-pi".to_string(), "own-pi-acp".to_string());
+    dialog.set_structured_capable(true);
+    let structured = |dialog: &mut NewSessionDialog| {
+        press_on(dialog, dialog.field_indices().structured);
+    };
+    structured(&mut dialog);
+    assert!(dialog.structured_enabled);
+    opt_out(&mut dialog);
+    structured(&mut dialog);
+    assert_eq!(dialog.field_indices().yolo, FieldIndices::ABSENT, "locked");
+    assert_eq!(yolo(&dialog), (true, true), "the lock");
+    structured(&mut dialog);
+    assert_eq!(yolo(&dialog), (false, false), "the lock lifted");
+
+    // Reselecting the current agent keeps the opt-out through the lock.
+    dialog.set_tool("own-pi");
+    structured(&mut dialog);
+    structured(&mut dialog);
+    assert_eq!(yolo(&dialog), (false, false), "a reselected agent");
 }

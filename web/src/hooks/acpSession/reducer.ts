@@ -8,6 +8,7 @@ import {
   emptyAcpState,
   mergePrependedActivity,
   mergeServerRows,
+  mergeSnapshotRows,
   patchServerRow,
   reduceFrames,
   summarizeAnswers,
@@ -21,6 +22,7 @@ import {
   type PromptAttachmentInput,
   type QueuedPrompt,
   type ReducedState,
+  type StartupCause,
   type TranscriptDelta,
   type TranscriptRow,
 } from "../../lib/acpTypes";
@@ -42,7 +44,7 @@ export type Action =
     }
   | { kind: "prepend"; rows: ActivityRow[]; oldestSeq: number }
   | { kind: "handshake"; frames: AcpFrame[] }
-  | { kind: "transcript_snapshot"; rows: ActivityRow[] }
+  | { kind: "transcript_snapshot"; rows: ActivityRow[]; keepExisting?: boolean }
   | { kind: "transcript_append"; row: ActivityRow }
   | { kind: "transcript_patch"; row: ActivityRow }
   | { kind: "transcript_remove"; id: string }
@@ -58,7 +60,9 @@ export type Action =
   | { kind: "rollback_optimistic_prompt"; id: string }
   | { kind: "error"; message: string }
   // A launch the daemon refused and kept the prompt for: shown through the startup banner.
-  | { kind: "blocked_launch"; message: string }
+  | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
+  /** The prompt's POST ended: a refused launch can no longer arrive for it. */
+  | { kind: "prompt_answered"; promptId: string }
   | { kind: "clear_error" }
   | { kind: "approval_resolved_locally"; nonce: string }
   | {
@@ -240,7 +244,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
     }
     case "transcript_snapshot":
       if (action.rows.length === 0) return state;
-      return withServerRows(state, mergeServerRows(state.activity, action.rows));
+      return withServerRows(state, mergeSnapshotRows(state.activity, action.rows, action.keepExisting));
     case "transcript_append":
       return withServerRows(state, mergeServerRows(state.activity, [action.row]));
     case "transcript_patch":
@@ -272,8 +276,22 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return { ...state, lagged: false };
     case "error":
       return { ...state, lastError: action.message };
-    case "blocked_launch":
-      return { ...state, startupError: action.message };
+    case "blocked_launch": {
+      // A recovery event that landed while the refused response was in flight outranks it.
+      const { [action.promptId]: sentAt, ...promptRecoveries } = state.promptRecoveries;
+      if (sentAt !== undefined && sentAt !== state.startupRecoveries) return { ...state, promptRecoveries };
+      return {
+        ...state,
+        promptRecoveries,
+        startupError: action.message,
+        startupCause: action.cause,
+      };
+    }
+    case "prompt_answered": {
+      if (!(action.promptId in state.promptRecoveries)) return state;
+      const { [action.promptId]: _answered, ...promptRecoveries } = state.promptRecoveries;
+      return { ...state, promptRecoveries };
+    }
     case "clear_error":
       return { ...state, lastError: null };
     case "approval_resolved_locally": {
@@ -316,6 +334,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return {
         ...state,
         optimisticRows: state.optimisticRows.concat(row),
+        promptRecoveries: { ...state.promptRecoveries, [id]: state.startupRecoveries },
         startupError: null,
         startupCause: null,
         // A Retry still running keeps its line.

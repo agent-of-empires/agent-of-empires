@@ -1,6 +1,5 @@
 {
-  "$schema": "./coverage-matrix.schema.md",
-  "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
+  "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
       "id": "files.edit-eligibility-recovery",
@@ -42,7 +41,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible."
+      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -74,6 +73,21 @@
       "specs": ["tests/session-trash.spec.ts"],
       "components": ["web/src/App.tsx", "web/src/components/sidebar/TrashMenu.tsx"],
       "notes": "An unfinished Trash member remains reachable beside a live workspace sibling. Retry targets only the pending member and preserves the active live session route."
+    },
+    {
+      "id": "trash.terminal-no-ensure",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/TerminalSessionStack.test.tsx",
+        "src/components/__tests__/PairedShellPane.test.tsx"
+      ],
+      "components": [
+        "web/src/components/TerminalSessionStack.tsx",
+        "web/src/components/PairedTerminal.tsx",
+        "web/src/components/acp/SessionBanners.tsx"
+      ],
+      "notes": "Opening a trashed terminal Session sends no ensure and shows a restore-to-open notice instead of a live terminal."
     },
     {
       "id": "trash.restore-receipt-ordering",
@@ -116,6 +130,74 @@
       "notes": "The shell's Host/Container mode is per Session and terminal tab. Revealing it focuses at once only when it is shown and stays mounted; otherwise focus is latched and activateTab reveals the tab, opening a collapsed dock. The focus and the latch name that terminal, so with one shown in each dock, Cmd+` and Open Terminal never land in the other."
     },
     {
+      "id": "diff.scope",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/diff-scope.spec.ts",
+        "src/components/diff/__tests__/DiffScopePicker.test.tsx",
+        "src/components/diff/__tests__/DiffFileViewer.retry.test.tsx",
+        "src/hooks/useDiffFiles.test.ts",
+        "src/hooks/useDiffFilesRefetch.test.ts",
+        "src/hooks/useFileContents.test.ts",
+        "src/lib/__tests__/diffScope.test.ts",
+        "src/lib/__tests__/diffSelection.test.ts"
+      ],
+      "components": [
+        "web/src/components/diff/DiffScopePicker.tsx",
+        "web/src/components/diff/DiffFileList.tsx",
+        "web/src/components/diff/DiffFileViewer.tsx",
+        "web/src/hooks/useDiffFiles.ts",
+        "web/src/hooks/useFileContents.ts",
+        "web/src/lib/diffScope.ts"
+      ],
+      "notes": "Branch and Uncommitted switch the file list and the viewer's request scope; the base picker shows only for Branch. The pick is remembered per Session in this browser. Server scopes are covered by git::diff and server::api::sessions Rust tests."
+    },
+    {
+      "id": "dock.review-panel",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/review-panel.spec.ts",
+        "src/components/__tests__/MainViewTabs.test.tsx",
+        "src/lib/__tests__/rightDockMode.test.ts",
+        "src/lib/__tests__/paneLayout.test.ts"
+      ],
+      "components": [
+        "web/src/components/MainViewTabs.tsx",
+        "web/src/components/ContentSplit.tsx",
+        "web/src/components/Dock.tsx",
+        "web/src/lib/rightDockMode.ts",
+        "web/src/lib/panes.ts"
+      ],
+      "notes": "The right dock keeps Diff, Files, Background, plugins, then terminals in that order. A file picked in Diff or Files opens behind an Agent | file tab strip in the main area; Agent keeps the file open, the file tab returns to it, and its close button closes it. The right dock maximizes over the main area and restores. Between 768px and 1100px it is a modal sheet that takes focus, closes on Escape or a backdrop click, returns focus to its opener, and closes when a file is picked."
+    },
+    {
+      "id": "terminal.paired-shell-switcher",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/terminal-switcher.spec.ts",
+        "src/components/__tests__/TerminalSwitcher.test.tsx",
+        "src/components/__tests__/MobileRightPanelPicker.test.tsx",
+        "src/components/__tests__/MobileMainPane.test.tsx",
+        "src/lib/__tests__/pairedShells.test.ts",
+        "src/lib/__tests__/paneLayout.test.ts",
+        "src/lib/__tests__/panes.test.ts"
+      ],
+      "components": [
+        "web/src/components/TerminalSwitcher.tsx",
+        "web/src/components/PairedTerminal.tsx",
+        "web/src/components/Dock.tsx",
+        "web/src/components/MobileRightPanelPicker.tsx",
+        "web/src/components/MobileMainPane.tsx",
+        "web/src/lib/pairedShells.ts",
+        "web/src/lib/paneLayout.ts",
+        "web/src/lib/panes.ts"
+      ],
+      "notes": "A terminal tab opens in the right dock, stacked below the review panes, or in whichever dock already holds a terminal. A terminal tab is bound to one Session's shell (terminal:<sessionId>:<n>) and stays, still showing that shell, when the sidebar selects another Session; every Session shows the shared terminal tabs while its other panels stay per Session. v3 layouts bind their terminal tabs to the Session they belonged to. The dock switcher and Cmd/Ctrl+Shift+` list every live paired shell from the Daemon's auxiliary observations, the selected Session first; picking one focuses its tab or opens one. The phone picker lists the same shells and shows the pick in the paired view, with Host/Container in its header for sandboxed Sessions."
+    },
+    {
       "id": "app-shell.docks",
       "kind": "vitest",
       "risk": "medium",
@@ -135,7 +217,7 @@
       "risk": "high",
       "specs": ["tests/pane-docking.spec.ts"],
       "components": [
-        "web/src/components/ActivityBar.tsx",
+        "web/src/components/PanelControl.tsx",
         "web/src/components/Dock.tsx",
         "web/src/components/DockGroups.tsx",
         "web/src/components/BottomDock.tsx",
@@ -149,7 +231,11 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/settings-panels.spec.ts"],
-      "components": ["web/src/components/McpServers.tsx", "web/src/components/McpServerForm.tsx"]
+      "components": [
+        "web/src/components/McpServers.tsx",
+        "web/src/components/McpServerForm.tsx",
+        "web/src/components/panelParts.tsx"
+      ]
     },
     {
       "id": "settings.mcp-servers.handlers",
@@ -157,6 +243,71 @@
       "risk": "high",
       "specs": ["src/components/__tests__/McpServers.test.tsx", "src/lib/api.test.ts"],
       "components": ["web/src/components/McpServers.tsx", "web/src/components/McpServerForm.tsx"]
+    },
+    {
+      "id": "settings.mcp-login",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/mcp-login.spec.ts"],
+      "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
+      "notes": "A global http MCP server logs in against a loopback OAuth server whose consent page is another site, in token and passphrase mode: the browser's cookie-less cross-site redirect reaches the Daemon callback and the dialog finishes without a paste, shows as logged in, leaves no token or code in storage or the page, and logs out. The login button comes from the Daemon's probe of the server: a server that answers without a 401 shows no action, an unreachable one shows Check login with its reason."
+    },
+    {
+      "id": "settings.mcp-login.handlers",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/__tests__/McpLogin.test.tsx"],
+      "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
+      "notes": "Start and complete payloads, polling that continues while pasting, a cancel during start that withdraws the late attempt, CityHall refusing the server and login lists, Login required only for a login that needs one, no actions in CityHall mode, the action the Daemon names per server (Log in, Log in again, Check login with a refresh probe, none), a never-checked server offering Check login because the list sends no probe, disabled servers with the same actions, polling while a probe is pending, eligibility (aoe-owned http only), elevation, error-code mapping without the daemon's text, and secret hygiene after close."
+    },
+    {
+      "id": "settings.mcp-login.browser",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/mcp-login-dialog.spec.ts", "tests/cityhall-mode.spec.ts"],
+      "components": ["web/src/components/McpLogin.tsx"],
+      "notes": "Focus and Escape, the real passphrase prompt above the dialog, the read-only CityHall tab showing Login required without actions, and Check login re-probing a server whose login need is unknown."
+    },
+    {
+      "id": "settings.mcp-toggles",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/mcp-toggles.spec.ts"],
+      "components": [
+        "web/src/components/McpToggles.tsx",
+        "web/src/components/McpServers.tsx",
+        "web/src/hooks/useMcpToggles.ts",
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/sidebar/SessionMcpModal.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx"
+      ],
+      "notes": "A global server switched off with the control on its own row in the MCP servers list and switched back on for one Session persists across a reload, the row keeps its Off state, and the Session's dialog names the Session as the deciding layer."
+    },
+    {
+      "id": "settings.mcp-toggles.handlers",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/__tests__/McpToggles.test.tsx",
+        "src/components/__tests__/SessionMcpModal.test.tsx",
+        "src/components/__tests__/ProjectFormModal.test.tsx",
+        "src/components/__tests__/SessionRowMenuOrder.test.tsx",
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/__tests__/McpServers.test.tsx",
+        "src/components/__tests__/McpServerToggles.test.tsx"
+      ],
+      "components": [
+        "web/src/components/McpToggles.tsx",
+        "web/src/hooks/useMcpToggles.ts",
+        "web/src/components/sidebar/SessionMcpModal.tsx",
+        "web/src/components/ProjectFormModal.tsx",
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/sidebar/sessionActionTargets.ts",
+        "web/src/components/McpServers.tsx"
+      ],
+      "notes": "Inherit, on and off per layer with the deciding layer; PUT payload per layer; reset sends enabled null; unknown keys offer removal; plugin listing states, including one line per plugin that listed no servers; the shadowed-name note; the next-agent-start hint on a running Session; 403 elevation_required opens the passphrase prompt; read-only renders no controls; the Session menu entry only for structured-view Sessions and never in CityHall mode; a switched-off server stays in the MCP servers list as Off with edit and delete; on the global tab the default control sits on each own server's row (not on agent-native or project-local rows), a write reloads servers and toggles, and only plugin servers, unknown keys and silent plugins remain in the separate section, which is absent when empty."
     },
     {
       "id": "settings.skills-management",
@@ -220,6 +371,20 @@
       ]
     },
     {
+      "id": "mobile.session-menu-cycle-mode",
+      "kind": "vitest",
+      "risk": "medium",
+      "notes": "Phone ⋯ Cycle mode: one Shift+Tab per tap to the open Session's agent terminal only, menu kept open, the mode line's mode as 'Now:' (the spoken text leaves out the Shift+Tab hint); after a sent tap at a shown mode 'Now: switching…', unannounced, until agent_mode changes (a return to the old mode stays completed; another Session shows its own mode) or 6 s pass, with list refetches at 1 s and 2.5 s; a repeated identical refusal blanks the live region and restores it 100 ms later, and a different note inside that gap wins; no line without agent_mode, also after a tap (no pending state), and 'current mode not shown' announced when it goes. A tap is never queued: while the socket is down, ownership is unknown or another window owns it, nothing is sent (also after reconnecting) and the item shows and announces why until a tap that sends or a Session change. Each detail is compared with the last one announced (A, B, A announces A); a tap's feedback never crosses to another Session's item.",
+      "specs": [
+        "src/lib/cycleMode.test.ts",
+        "src/components/__tests__/OverflowMenu.test.tsx",
+        "src/components/__tests__/LiveTerminalView.terminalKeys.test.tsx",
+        "src/hooks/useLiveTerminal.test.ts",
+        "src/hooks/useCycleModeTap.test.ts"
+      ],
+      "components": ["web/src/lib/cycleMode.ts", "web/src/lib/terminalKeys.ts", "web/src/hooks/useCycleModeTap.ts"]
+    },
+    {
       "id": "dashboard.summary-excludes-trash",
       "kind": "vitest",
       "risk": "medium",
@@ -227,11 +392,16 @@
       "components": ["web/src/components/Dashboard.tsx"]
     },
     {
-      "id": "dashboard.mobile-recent-sessions",
+      "id": "mobile.session-stack",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["src/components/__tests__/DashboardRecentSessions.test.tsx", "tests/dashboard.spec.ts"],
-      "components": ["web/src/components/Dashboard.tsx"]
+      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts"],
+      "components": [
+        "web/src/components/TopBar.tsx",
+        "web/src/components/OverflowMenu.tsx",
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/App.tsx"
+      ]
     },
     {
       "id": "app-shell.dashboard-update-banner",
@@ -267,7 +437,9 @@
         "src/hooks/useMobileViewportLock.test.ts",
         "src/components/__tests__/LiveTerminalView.recover.test.tsx",
         "src/components/__tests__/LiveTerminalView.restart.test.tsx",
-        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx"
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
+        "src/hooks/useMobileKeyboard.test.ts",
+        "src/components/__tests__/MobileLiveTerminal.submitKeyboard.test.tsx"
       ],
       "components": [
         "web/src/App.tsx",
@@ -434,7 +606,11 @@
         "tests/live-terminal-compose.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
         "src/components/__tests__/LiveTerminalView.compose.test.tsx",
+        "src/components/__tests__/LiveTerminalView.composeReconnect.test.tsx",
+        "src/hooks/useLiveTerminal.test.ts",
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
         "src/components/__tests__/MobileTerminalToolbar.test.tsx",
+        "src/components/__tests__/TerminalTypingBar.test.tsx",
         "src/components/__tests__/ArrowJoystick.test.tsx",
         "src/components/settings/__tests__/MobileKeysSettings.test.tsx",
         "tests/live-terminal-forward-scrollbar.spec.ts",
@@ -452,9 +628,12 @@
         "web/src/components/settings/MobileKeysSettings.tsx",
         "web/src/components/TerminalSettings.tsx",
         "web/src/hooks/useHoldRepeat.ts",
+        "web/src/hooks/useLiveTerminal.ts",
         "web/src/lib/terminalToolbarKeys.ts",
-        "web/src/lib/arrowJoystick.ts"
-      ]
+        "web/src/lib/arrowJoystick.ts",
+        "web/src/components/TerminalTypingBar.tsx"
+      ],
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; the default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold ends when its terminal is deselected and doesn't resume, and a right or middle button never holds. A row stored before the default changed that still equals the old default follows the new one, once."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -462,7 +641,30 @@
       "risk": "high",
       "specs": ["src/components/__tests__/ArrowJoystick.test.tsx"],
       "components": ["web/src/components/ArrowJoystick.tsx"],
-      "notes": "A held repeat stops on pad release, an off-pad pointerup or pointercancel, window blur, pagehide, a hidden page, and unmount. A fresh primary press of the same pointer type ends a gesture whose release was lost, including one reusing the lost pointer's ID, and the new drag moves from its own origin. A second finger, its release, or a primary pointer of another type leaves the held gesture repeating."
+      "notes": "A held repeat stops on pad release, an off-pad pointerup or pointercancel, window blur, pagehide, a hidden page, unmount, and the pad turning disabled, which LiveTerminalView does when the socket closes or the terminal is deselected; a disabled pad starts nothing. The pad captures the pointer, and a 10px move sends nothing where a 13px one sends the arrow. A fresh primary press of the same pointer type ends a gesture whose release was lost, including one reusing the lost pointer's ID, and the new drag moves from its own origin. A second finger, its release, or a primary pointer of another type leaves the held gesture repeating."
+    },
+    {
+      "id": "terminal.arrow-joystick-row",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/ArrowJoystick.test.tsx",
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx"
+      ],
+      "components": [
+        "web/src/components/ArrowJoystick.tsx",
+        "web/src/components/TerminalTypingBar.tsx",
+        "web/src/components/LiveTerminalView.tsx"
+      ],
+      "notes": "The joystick is the bottom row's last control with the keyboard closed and open, and nothing floats over the terminal. Before the socket opens it keeps its slot with its arrow buttons disabled. The setting off removes the pad and the buttons together. The pad is hidden from assistive tech; a group of four buttons, Up, Down, Left and Right, each sends its arrow once, and sends nothing while disabled. A drag held on a terminal that goes inactive stops repeating."
+    },
+    {
+      "id": "terminal.arrow-joystick-row-browser",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/live-terminal-compose.spec.ts"],
+      "components": ["web/src/components/ArrowJoystick.tsx", "web/src/components/TerminalTypingBar.tsx"],
+      "notes": "On a touch phone viewport the 48px pad sits at the end of the bottom row, after Compose, on the row's centre line and inside the viewport. A touch drag that starts on it sends Arrow up while still on the pad, then Arrow left once it moves 90px left, off the pad. The arrow buttons take no space until Tab from Compose focuses Up; then they show as a cluster above the pad, each a 44px target and the topmost element at its centre even with Back to live showing in that corner, and Enter on Up sends one Arrow up."
     },
     {
       "id": "terminal.mobile-ctrl-consumption",
@@ -658,7 +860,7 @@
       "id": "auth.token-entry",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/auth.spec.ts"],
+      "specs": ["tests/live/auth.spec.ts", "src/lib/token.test.ts"],
       "components": ["web/src/components/TokenEntryPage.tsx", "web/src/lib/token.ts"]
     },
     {
@@ -667,7 +869,7 @@
       "risk": "medium",
       "specs": ["src/lib/fetchInterceptor.test.ts"],
       "components": ["web/src/lib/fetchInterceptor.ts"],
-      "notes": "A 401 for a request sent under no token or the previous one, landing after Connect saved and verified a new token, leaves the new token and fires no TOKEN_EXPIRED_EVENT; a 401 under the current token still expires the session. A rotated X-Aoe-Token is adopted only while the request's token is still the stored one, so a slow response cannot overwrite a newer token (#5574)."
+      "notes": "A 401 for a request sent under no token or the previous one, landing after Connect saved and verified a new token, leaves the new token and fires no TOKEN_EXPIRED_EVENT; a 401 under the current token still expires the session. A rotated X-Aoe-Token is adopted only while the request's token is still the stored one, so a slow response cannot overwrite a newer token (#5574). A request that sends its own `Authorization` header neither adopts a rotated `X-Aoe-Token` nor fires `TOKEN_EXPIRED_EVENT` on a 401, with or without a stored token."
     },
     {
       "id": "auth.token-rotation",
@@ -768,18 +970,12 @@
       "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
-      "id": "settings.startup-recovery-wake",
+      "id": "sessions.startup-recovery",
       "kind": "live-playwright",
       "risk": "high",
-      "specs": ["tests/live/settings-persistence.spec.ts", "tests/live/startup-recovery.spec.ts"],
-      "components": [
-        "web/src/components/SettingsView.tsx",
-        "web/src/components/settings/SchemaSection.tsx",
-        "src/session/config/mod.rs",
-        "src/server/api/sessions/lifecycle.rs",
-        "src/server/startup_recovery.rs"
-      ],
-      "notes": "The real schema switch defaults off, validates boolean PATCH values, persists per profile, and resets to machine inheritance. Missing Idle/Waiting/Running panes still resume; opted-in default/custom text, empty opt-out, profile precedence, failed resume, and unchanged explicit API/CLI restart wake behavior use private fake agents."
+      "specs": ["tests/live/startup-recovery.spec.ts"],
+      "components": ["src/server/api/sessions/lifecycle.rs", "src/server/startup_recovery.rs"],
+      "notes": "Missing Idle/Waiting/Running panes resume at Daemon startup, in any profile, and a failed resume leaves no pane. For terminal sessions, neither recovery nor an API or CLI restart types anything into the agent; Structured restarts are not covered here. Uses private fake agents."
     },
     {
       "id": "settings.list-field",
@@ -929,7 +1125,7 @@
       "id": "telemetry.feature-usage-signals",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/onboarding.spec.ts", "tests/diff-comments.spec.ts"],
+      "specs": ["tests/live/onboarding.spec.ts", "tests/diff-comments.spec.ts", "src/hooks/useDiffFiles.test.ts"],
       "components": [
         "web/src/hooks/useDiffFiles.ts",
         "web/src/components/diff/comments/SendCommentsDialog.tsx",
@@ -944,10 +1140,10 @@
       "components": [
         "web/src/lib/featureUse.ts",
         "web/src/App.tsx",
-        "web/src/hooks/useSidebarPrefs.ts",
-        "web/src/components/command-palette/CommandPalette.tsx"
+        "web/src/components/command-palette/CommandPalette.tsx",
+        "web/src/hooks/app/useSidebarModel.ts"
       ],
-      "notes": "Sort picker, attention shortcut and palette cheat codes post their registry names to /api/telemetry/feature-use."
+      "notes": "The view menu, attention shortcut and palette cheat codes post their registry names to /api/telemetry/feature-use."
     },
     {
       "id": "settings.theme-persistence-passphrase",
@@ -1051,6 +1247,7 @@
         "web/src/components/settings/SettingsSearch.tsx",
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/DiffSettings.tsx",
         "web/src/index.css"
       ]
     },
@@ -1060,12 +1257,16 @@
       "risk": "medium",
       "specs": [
         "src/components/settings/__tests__/settingsSearchIndex.test.ts",
-        "src/components/settings/__tests__/SettingsSearch.test.tsx"
+        "src/components/settings/__tests__/SettingsSearch.test.tsx",
+        "src/components/settings/__tests__/settingsSearchRows.test.ts"
       ],
       "components": [
         "web/src/components/settings/SettingsSearch.tsx",
-        "web/src/components/settings/settingsSearchIndex.ts"
-      ]
+        "web/src/components/settings/settingsSearchIndex.ts",
+        "web/src/components/settings/settingsSearchRows.ts",
+        "web/src/components/settings/settingsSidebar.ts"
+      ],
+      "notes": "A row is found by its label, the summary it shows, its section and its field, not by the developer description. A field's web_tab, when the dashboard knows it, picks the jump tab over its section's. #5838."
     },
     {
       "id": "suggestions.review-and-start",
@@ -1091,7 +1292,8 @@
         "web/src/hooks/useSuggestions.ts",
         "web/src/components/session-wizard/HooksTrustDialog.tsx",
         "web/src/components/SuggestionMappingWizard.tsx"
-      ]
+      ],
+      "notes": "A second Start with changes does not swap an open New session dialog's suggestion link. Start in… and the pre-trust note keep focus where the user moved it while a result was pending. A stalled mapping save times out, says it may have saved, and the wizard reloads what stuck. Selected rows start one after another and a failure does not stop the rest (SuggestionsView.test.tsx). Dismiss hides only the published trigger, and a dismissed row can be made permanent; a permanent dismissal offers no Forever, and the undo bar drops it once made permanent (SuggestionsView.test.tsx, api.suggestions.test.ts)."
     },
     {
       "id": "sidebar.suggested",
@@ -1099,7 +1301,7 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/SidebarSuggestions.test.tsx"],
       "components": ["web/src/components/sidebar/SidebarSuggestions.tsx", "web/src/components/WorkspaceSidebar.tsx"],
-      "notes": "The Suggested Group shows only while prefs.sidebar is on, and appears without a remount when the pref changes in Settings."
+      "notes": "The Suggested Group shows only while prefs.sidebar is on, and appears without a remount when the pref changes in Settings. A visible view re-reads the snapshot every minute (every 2 s while a provider refreshes), and a Refresh from any view notifies every mounted one."
     },
     {
       "id": "suggestions.cityhall-read-only",
@@ -1121,7 +1323,12 @@
         "src/components/__tests__/SuggestionsSetup.test.tsx",
         "src/components/__tests__/DashboardSetupHint.test.tsx"
       ],
-      "components": ["web/src/components/SuggestionsSetupHint.tsx", "web/src/components/SuggestionsSetupSheet.tsx"]
+      "components": [
+        "web/src/components/SuggestionsSetupHint.tsx",
+        "web/src/components/SuggestionsSetupSheet.tsx",
+        "web/src/components/SuggestionsAgentGuide.tsx"
+      ],
+      "notes": "With only the built-in Agent provider, the Home section and /suggestions explain that any session can suggest work and offer a prompt to paste (DashboardSuggestions.test.tsx)."
     },
     {
       "id": "suggestions.live-persistence",
@@ -1144,12 +1351,14 @@
         "web/src/components/settings/SuggestionsSettings.tsx",
         "web/src/components/settings/PluginSettingsSections.tsx",
         "web/src/components/settings/SuggestionPresetEditor.tsx",
+        "web/src/components/settings/SuggestionAutoStart.tsx",
         "web/src/components/settings/SuggestionLinkedRepos.tsx",
         "web/src/components/settings/TemplateEditor.tsx",
         "web/src/components/settings/suggestionsShared.tsx",
         "web/src/components/settings/useSuggestionsSnapshot.ts",
         "web/src/lib/suggestionTemplate.ts"
-      ]
+      ],
+      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row. Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it."
     },
     {
       "id": "settings.advanced-fold",
@@ -1162,6 +1371,14 @@
         "web/src/components/settings/SchemaSection.tsx"
       ],
       "notes": "The Updates tab shows the Daemon port (`serve.port`) under a Daemon heading; editing it saves `{ serve: { port } }` through the normal settings path. Global only; a new value applies after a stop and start. The same block renders the Funnel port select (`serve.funnel_port`) from the schema with no web code of its own. Folder-ignore entries (`sandbox.volume_ignores`) are checked client-side from the schema's `volume_ignore_list` rule: an absolute path, a `:` or a `..` segment is rejected inline and not saved, while a relative entry such as node_modules saves as `{ sandbox: { volume_ignores } }`. Port mappings (`sandbox.port_mappings`) reject a port above 65535 on either side inline and keep the draft, while `65535:65535` saves as `{ sandbox: { port_mappings } }`."
+    },
+    {
+      "id": "settings.default-instructions",
+      "kind": "deferred",
+      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6169",
+      "risk": "low",
+      "reason": "Schema only: Default instructions (`session.default_instructions`) renders as a generic optional_text field with no web code of its own; that widget's save path is covered by settings.advanced-fold. Which prompt takes the text is covered by the Rust default_instructions tests in server::session_service.",
+      "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
       "id": "settings.global-migration-and-persistence",
@@ -1179,6 +1396,13 @@
         "src/hooks/__tests__/useSettingsCommands.test.tsx"
       ],
       "components": ["web/src/components/SettingsView.tsx", "web/src/hooks/useSettingsCommands.ts"]
+    },
+    {
+      "id": "settings.mcp-enabled",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/settings/__tests__/McpEnabledSetting.test.tsx"],
+      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/FormFields.tsx"]
     },
     {
       "id": "settings.shared-credential",
@@ -1313,7 +1537,7 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/Toasts.test.tsx"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "A timed toast (plain, session or link) lasts 6 s but pauses while hovered or focused, including focus moving between its own controls. It resumes once both are released and stays at least 2 s more. Action toasts never time out."
+      "notes": "A timed toast (plain, session or link) lasts 6 s but pauses while hovered or focused, including focus moving between its own controls. It resumes once both are released and stays at least 2 s more. Action toasts never time out. An info action toast (such as Undo) stays when its action returns false, and its caller can dismiss it."
     },
     {
       "id": "notifications.status-sounds",
@@ -1332,7 +1556,7 @@
         "web/src/lib/soundPlayer.ts",
         "web/src/App.tsx"
       ],
-      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes; a sound that comes while it is suspended stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`)."
+      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes; a sound that comes while it is suspended stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`). An Idle entered from Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled Retry's rollback) ended no turn and never sounds, as the server's idle push rule; an Idle after a turn does."
     },
     {
       "id": "notifications.linked-toasts",
@@ -1348,7 +1572,7 @@
       "risk": "medium",
       "specs": ["tests/toast-keyboard.spec.ts"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "In a real browser, a session push toast and a plugin ui.open_url link toast are reached with Tab (the opener first, Dismiss after it); Enter or Space opens the target exactly once (window.open and the open-session event are counted), and Dismiss from the keyboard removes the toast without opening anything."
+      "notes": "In a real browser, a session push toast and a plugin ui.open_url link toast are reached with Tab (the opener first, Dismiss after it); Enter or Space opens the target exactly once (window.open and the open-session event are counted), and Dismiss from the keyboard removes the toast without opening anything. Activating a toast never leaves focus on the page body: it moves to the next toast's opener, else an earlier one, else the control focused before the keyboard entered the toast column."
     },
     {
       "id": "settings.security-readonly",
@@ -1385,9 +1609,11 @@
         "src/components/__tests__/SidebarGroupHeader.test.tsx",
         "src/lib/__tests__/sidebarSort.test.ts",
         "src/hooks/__tests__/useCommandActions.test.tsx",
-        "src/lib/__tests__/shortcuts.test.ts"
+        "src/lib/__tests__/shortcuts.test.ts",
+        "src/hooks/__tests__/useAttentionJump.test.tsx"
       ],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"]
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"],
+      "notes": "Header counts, the Needs you filter and jump-to-next count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen."
     },
     {
       "id": "sidebar.group-expand",
@@ -1403,7 +1629,7 @@
         "web/src/components/sidebar/SessionRow.tsx",
         "web/src/components/WorkspaceSidebar.tsx"
       ],
-      "notes": "A worktree row that collapsed more than one session into itself can expand into a full, indented row per session behind a guide line, instead of leaving every session but the row's picked one unreachable. Each expanded row has its own click-to-navigate (a modified click never selects the group), single-session context menu, optimistic triage and active-session marking; none of them read or write the group's selection or triage state. Expanded rows hide in the compact rail. On the group axis one workspace is split across groups under a single id, so every slice's children reconcile their optimistic overrides, and a later canonical update is not masked by a stale pin. A session keeps reconciling after its siblings leave, so a worktree going 2 -> 1 -> 2 sessions does not resurrect a stale override."
+      "notes": "A worktree row that collapsed more than one session into itself can expand into a full, indented row per session behind a guide line, instead of leaving every session but the row's picked one unreachable. Each expanded row has its own click-to-navigate (a modified click never selects the group), single-session context menu, optimistic triage and active-session marking; none of them read or write the group's selection or triage state. Expanded rows hide in the compact rail. Under Groups one workspace is split across groups under a single id, so every slice's children reconcile their optimistic overrides, and a later canonical update is not masked by a stale pin. A session keeps reconciling after its siblings leave, so a worktree going 2 -> 1 -> 2 sessions does not resurrect a stale override."
     },
     {
       "id": "app-shell.mobile-chrome-collapse",
@@ -1425,6 +1651,7 @@
       "id": "sidebar.terminal-focus-handoff",
       "kind": "mocked-playwright",
       "risk": "medium",
+      "notes": "Ctrl+Q opens the closed mobile drawer and focuses the active session without sending a terminal control byte.",
       "specs": [
         "tests/terminal-focus-shortcut.spec.ts",
         "tests/acp-retained-focus-sidebar-nav.spec.ts",
@@ -1434,6 +1661,7 @@
         "web/src/App.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/SessionRow.tsx",
+        "web/src/components/acp/StructuredView.tsx",
         "web/src/hooks/useKeyboardShortcuts.ts",
         "web/src/lib/shortcuts.ts"
       ]
@@ -1446,23 +1674,20 @@
       "components": ["web/src/components/TopBar.tsx"]
     },
     {
-      "id": "app-shell.topbar-attention-badges",
+      "id": "app-shell.topbar-needs-you-badge",
       "kind": "vitest",
       "risk": "low",
       "specs": [
         "src/components/__tests__/TopBar.test.tsx",
-        "src/lib/__tests__/session.test.ts",
-        "src/hooks/useAttentionCounts.test.tsx",
-        "src/lib/__tests__/contrastColor.test.ts",
-        "src/lib/__tests__/attentionBadgeColors.test.ts"
+        "src/hooks/useNeedsYouCount.test.tsx",
+        "tests/sidebar-view.spec.ts"
       ],
       "components": [
         "web/src/components/TopBar.tsx",
-        "web/src/lib/session.ts",
-        "web/src/hooks/useAttentionCounts.ts",
-        "web/src/lib/contrastColor.ts",
-        "web/src/lib/attentionBadgeColors.ts"
-      ]
+        "web/src/hooks/useNeedsYouCount.ts",
+        "web/src/lib/sidebarSort.ts"
+      ],
+      "notes": "The sidebar toggle, and a phone's Show sessions button, show one needs-you count, counting what the headers count: Waiting, Error, urgent, plugin-flagged, and unread while the unread indicator is on (the TUI's needs_you). The desktop toggle shows it only while the sidebar is hidden; its accessible name and a persistent live region carry the count (#5896)."
     },
     {
       "id": "app-shell.topbar-header-start",
@@ -1475,8 +1700,8 @@
       "id": "app-shell.activity-bar",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/ActivityBar.test.tsx", "src/components/__tests__/PaneIcon.test.tsx"],
-      "components": ["web/src/components/ActivityBar.tsx", "web/src/components/PaneIcon.tsx"]
+      "specs": ["src/components/__tests__/PanelControl.test.tsx", "src/components/__tests__/PaneIcon.test.tsx"],
+      "components": ["web/src/components/PanelControl.tsx", "web/src/components/PaneIcon.tsx"]
     },
     {
       "id": "app-shell.tips-badge",
@@ -1637,11 +1862,13 @@
         "src/components/session-wizard/__tests__/CreateFailureBox.test.tsx",
         "src/components/session-wizard/createFailureView.test.ts",
         "src/components/__tests__/Toasts.test.tsx",
-        "src/hooks/__tests__/useWizardReopen.test.tsx"
+        "src/hooks/__tests__/useWizardReopen.test.tsx",
+        "src/components/__tests__/DialogLoading.test.tsx"
       ],
       "components": [
         "web/src/components/DirectoryBrowser.tsx",
         "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/DialogLoading.tsx",
         "web/src/components/session-wizard/LaunchFooter.tsx",
         "web/src/components/session-wizard/steps/AgentPickerEssentials.tsx",
         "web/src/components/session-wizard/steps/AgentPanel.tsx",
@@ -1652,6 +1879,7 @@
         "web/src/components/session-wizard/steps/projectPicker.ts",
         "web/src/components/session-wizard/steps/ProjectSearchList.tsx",
         "web/src/components/session-wizard/WizardRows.tsx",
+        "web/src/components/session-wizard/StructuredViewReason.tsx",
         "web/src/components/session-wizard/steps/SandboxPanel.tsx",
         "web/src/components/session-wizard/steps/LaunchFields.tsx",
         "web/src/components/session-wizard/CreateFailureBox.tsx",
@@ -1659,7 +1887,7 @@
         "web/src/components/Toasts.tsx",
         "web/src/hooks/app/useWizardReopen.ts"
       ],
-      "notes": "The View row is a Structured view | Terminal view radio group: arrow keys move the selection, Structured view is disabled with the reason for an agent that can't run it, and with \"ACP adapter not installed\" when the /api/agents row for the selected Profile and project (path, or scratch) has acp_create_ready false, Sandbox is off and there is no command override, so a project whose repository hook installs the adapter stays Structured; a list fetched for another project leaves Structured available until the new project's answer arrives, except for an agent that only the repository's agent_detect_as makes ACP-capable, and the create's acp_adapter_missing refusal shows its message in the error box; acp_create_ready true counts as ACP-capable unless acp_allowed is false; at 375px the summary wraps under the label and segments, and Launch without Sandbox with no host adapter focuses Terminal view in view without sending. The Yolo mode row says what each value does and is locked on for an Agent whose /api/agents?profile= row for the selected Profile has always_yolo (Terminal view) or acp_always_yolo (Structured view), so a custom agent with its own adapter and an always-Yolo base locks only in Terminal view; the create sends the user's value and the server forces it; until /api/agents answers for that Profile (retried on failure) the row promises neither value and Launch waits, and a list loaded for another Profile is not used; a 404 profile_not_found is not retried and the footer asks for another Profile, with the Profile row shown even when only one is left; the unavailable Sandbox names the configured Container runtime from /api/docker/status. A refused create shows a box with its title, failed step, one recovery action per code and its reference, outlines the row it blames, and takes focus; Retry re-reads /api/docker/status, and every relaunch, Launch without Sandbox included, uses a new idempotency key. A failed on_create hook also offers Create without setup, which resends that once with skip_on_create under a new key, and closes the wizard on a 201. A background refusal toasts with Reopen, which stays until used or dismissed, stays in view when the toasts overflow the column, and restores the form as sent and the box, with the hook output the create printed after the wizard closed; while another wizard is open, Reopen asks to close it first and the toast stays. A backgrounded create polls its progress only until it settles. An adopted create toasts plainly. A reopened wizard sends its own form, never another wizard's unresolved create, shows an agent-list error beside the box, and applies only the newest runtime check. The wizard is a modal dialog named by its heading; Tab and Shift+Tab wrap inside it, Tab from focus left behind it enters it, closing returns focus to the opener, and a touch device starts focus on Close."
+      "notes": "The View row is a Structured view | Terminal view radio group: arrow keys move the selection, Structured view is disabled for an agent that can't run it, with a sentence under the row naming the Agent and the cause (not on the machine's allowed Agents list, a custom Agent with no Structured view command, no ACP adapter, or an adapter not installed where the Daemon runs) that also describes the disabled radio; outside read-only and CityHall dashboards it offers the fix: Change in Settings opens the allowed Agents field, a custom Agent is pointed to the terminal app's Settings, and Show install command reveals acp_install_command with Copy; the sentence and its fix wrap inside the dialog at 1280px and 375px (#5999). The adapter counts as not installed when the /api/agents row for the selected Profile and project (path, or scratch) has acp_create_ready false, Sandbox is off and there is no command override, so a project whose repository hook installs the adapter stays Structured; a list fetched for another project leaves Structured available until the new project's answer arrives, except for an agent that only the repository's agent_detect_as makes ACP-capable, and the create's acp_adapter_missing refusal shows its message in the error box; acp_create_ready true counts as ACP-capable unless acp_allowed is false; at 375px the summary wraps under the label and segments, and Launch without Sandbox with no host adapter focuses Terminal view in view without sending. The Yolo mode row says what each value does and is locked on for an Agent whose /api/agents?profile= row for the selected Profile has always_yolo (Terminal view) or acp_always_yolo (Structured view), so a custom agent with its own adapter and an always-Yolo base locks only in Terminal view; the create sends the user's value and the server forces it; until /api/agents answers for that Profile (retried on failure) the row promises neither value and Launch waits, and a list loaded for another Profile is not used; a 404 profile_not_found is not retried and the footer asks for another Profile, with the Profile row shown even when only one is left; the unavailable Sandbox names the configured Container runtime from /api/docker/status. A refused create shows a box with its title, failed step, one recovery action per code and its reference, outlines the row it blames, and takes focus; Retry re-reads /api/docker/status, and every relaunch, Launch without Sandbox included, uses a new idempotency key. A failed on_create hook also offers Create without setup, which resends that once with skip_on_create under a new key, and closes the wizard on a 201. A background refusal toasts with Reopen, which stays until used or dismissed, stays in view when the toasts overflow the column, and restores the form as sent and the box, with the hook output the create printed after the wizard closed; while another wizard is open, Reopen asks to close it first and the toast stays. A backgrounded create polls its progress only until it settles. An adopted create toasts plainly. A reopened wizard sends its own form, never another wizard's unresolved create, shows an agent-list error beside the box, and applies only the newest runtime check. The wizard is a modal dialog named by its heading; Tab and Shift+Tab wrap inside it, Tab from focus left behind it enters it, closing returns focus to the opener, and a touch device starts focus on Close. A preset's sandbox choice (Start with changes) wins over the Project's override and the profile default on load, and changing Profile resets it."
     },
     {
       "id": "wizard.structured-view-exposure",
@@ -1679,6 +1907,24 @@
         "web/src/hooks/useSessions.ts"
       ],
       "notes": "acp.structured_view = auto or structured preselects structured in the wizard, while terminal preselects terminal; off hides the wizard toggle and sidebar switch to structured view, including across profile changes, import exit and pin responses."
+    },
+    {
+      "id": "wizard.issue-text",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
+        "src/components/session-wizard/createRequest.test.ts",
+        "src/components/session-wizard/wizardReducer.test.ts",
+        "src/components/__tests__/SuggestionsView.test.tsx"
+      ],
+      "components": [
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/createRequest.ts",
+        "web/src/components/session-wizard/wizardReducer.ts",
+        "web/src/components/SuggestionsView.tsx"
+      ],
+      "notes": "The Issue text switch shows only when the prefill source carries text, starts off, and its hint wraps under the row. On sends issue_text without changing the prompt; off omits it. The From strip never shows the source text, and Start with changes keeps it out of initial_prompt. A background failure's Reopen restores the switch and a retry sends the same issue_text."
     },
     {
       "id": "wizard.create-progress",
@@ -1806,6 +2052,20 @@
       ]
     },
     {
+      "id": "wizard.project-agent-override",
+      "notes": "A Project's default_tool is the agent the wizard starts on: it outranks the Profile's session.default_tool and a remembered last-used tool, a hand-picked or prefilled agent outranks it, a Project that sets none inherits the Profile's, and leaving for scratch drops it.",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/session-wizard/wizardReducer.test.ts",
+        "src/components/session-wizard/__tests__/SessionWizard.projectWorktreeOverride.test.tsx"
+      ],
+      "components": [
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/wizardReducer.ts"
+      ]
+    },
+    {
       "id": "wizard.sandbox-image-status",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -1820,7 +2080,7 @@
         "web/src/components/session-wizard/useSandboxImageRowStatus.ts",
         "web/src/lib/api.ts"
       ],
-      "notes": "With Sandbox on and available, the row leads with /api/sandbox/image-status for the image the wizard will use (sandboxImage, seeded from the Profile's sandbox.default_image; empty asks for the default): Update available, Up to date, Couldn't check for updates (check_failed), Downloads on launch (unknown with reason not_pulled), and Update status unknown for any other unknown reason, a refusal such as unknown_image for an edited image that isn't configured, or no answer; then ' · <image>'. The first answered check of an opening sends fresh=true; an edit waits 500 ms after the last keystroke and asks from the cache, and a late answer for a previous image is dropped. Off, blocked or before the Profile's defaults settle, the row asks nothing. At 375px the status stays whole and only the image truncates."
+      "notes": "With Sandbox on and available, the row leads with /api/sandbox/image-status for the image the wizard will use (sandboxImage, seeded from the Profile's sandbox.default_image; empty asks for the default): Update available, Up to date, Couldn't check for updates (check_failed), Downloads on launch (unknown with reason not_pulled), and Update status unknown for any other unknown reason, a refusal such as unknown_image for an edited image that isn't configured, or no answer; then ' · <image>'. The first answered check of an opening sends fresh=true; an edit waits 500 ms after the last keystroke and asks from the cache, and a late answer for a previous image is dropped. While the image downloads it re-checks every 2 s, and every 10 s otherwise, so a pull that starts while the dialog is open shows, until the dialog closes. Off, blocked or before the Profile's defaults settle, the row asks nothing. At 375px the status stays whole and only the image truncates."
     },
     {
       "id": "wizard.pull-latest-image",
@@ -1840,9 +2100,10 @@
         "web/src/components/session-wizard/pullLatestImage.ts",
         "web/src/components/session-wizard/createRequest.ts",
         "web/src/components/session-wizard/createFailureView.ts",
-        "web/src/components/session-wizard/CreateProgressView.tsx"
+        "web/src/components/session-wizard/CreateProgressView.tsx",
+        "web/src/components/session-wizard/WaitForUpdateChoice.tsx"
       ],
-      "notes": "\"Pull latest image first\" shows under the rows only for a Structured view Sandbox whose image status is available; Terminal view, other states and refusals show the row status only. It is checked by default, unchecked once the update was dismissed, and Launch sends pull_latest_image only while it is checked. When the Daemon won't pull (pull_blocked), it is disabled and shows pull_command with Copy and 'Run this on the Daemon's machine, then reopen this dialog.' The create shows 'Pulling latest image' with a few-minutes hint. A failed pull (sandbox_image_update_failed), or a create-time refusal because pulling was turned off (pull_disabled) or the image is no longer configured (unknown_image), shows 'Couldn't pull the latest image', 'The session wasn't created.' and the server's message, with 'Launch with current image', which unchecks the box and resends under a new key; unchecking it by hand also clears the box. After a failed pull, at 375px and 1280px, the relaunch action and the whole checkbox stay in view."
+      "notes": "\"Pull latest image first\" shows under the rows only for a Structured view Sandbox whose image status is available; Terminal view, other states and refusals show the row status only. It is checked by default, unchecked once the update was dismissed, and Launch sends pull_latest_image only while it is checked. When the Daemon won't pull (pull_blocked), it is disabled and shows pull_command with Copy and 'Run this on the Daemon's machine, then reopen this dialog.' The create shows 'Pulling latest image' with a few-minutes hint. A failed pull (sandbox_image_update_failed), or a create-time refusal because pulling was turned off (pull_disabled) or the image is no longer configured (unknown_image), shows 'Couldn't pull the latest image', 'The session wasn't created.' and the server's message, with 'Launch with current image', which unchecks the box and resends under a new key; unchecking it by hand also clears the box. After a failed pull, at 375px and 1280px, the relaunch action and the whole checkbox stay in view. While a pull of the image runs (#5751) over a local image, whatever its update state, the checkbox gives way to a 'Sandbox image' radio group: 'Wait for the update' (default; Launch sends pull_latest_image to join the download, and the create reads 'Waiting for the sandbox image update…'; each send decides that from the download at that moment, network retries included, so a resend or a retry after it ended reads 'Pulling latest image') or 'Start now on the current image'. A first pull (not_pulled) offers no image option, since the create joins that download. With nothing to offer there is no image option at all."
     },
     {
       "id": "wizard.agent-lifecycle",
@@ -1953,7 +2214,8 @@
         "web/src/components/session-wizard/profileDefaults.ts",
         "web/src/components/session-wizard/steps/AgentPanel.tsx",
         "web/src/components/session-wizard/wizardReducer.ts"
-      ]
+      ],
+      "notes": "acp.structured_view_agents names Agents whose new Sessions open in Structured view: the list outranks the profile-wide acp.structured_view for those Agents, every other Agent keeps the profile setting, and off still hides Structured view. Switching the Agent re-seeds the view unless the user chose one, including a project's Agent and a list arriving after the settings."
     },
     {
       "id": "wizard.profile-agent-defaults",
@@ -2407,18 +2669,6 @@
       ]
     },
     {
-      "id": "sidebar.restart-for-update",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/components/__tests__/SessionRowSiblingTargets.test.tsx", "src/lib/restartForUpdate.test.ts"],
-      "components": [
-        "web/src/components/sidebar/sessionActionTargets.ts",
-        "web/src/components/sidebar/SessionRowMenu.tsx",
-        "web/src/components/sidebar/SessionActions.tsx",
-        "web/src/lib/restartForUpdate.ts"
-      ]
-    },
-    {
       "id": "sidebar.recreate-container",
       "kind": "vitest",
       "risk": "high",
@@ -2459,7 +2709,7 @@
       "risk": "low",
       "specs": ["src/components/sidebar/filterGroups.test.ts"],
       "components": ["web/src/components/sidebar/filterGroups.ts"],
-      "notes": "The Snoozed & archived footer lists Workspaces newest archived_at (or snoozed_until) first across every group, whatever the sidebar sort; ties keep group order."
+      "notes": "The Snoozed & archived footer lists archived Workspaces newest archived_at first, then snoozed ones soonest snoozed_until first, across every group regardless of the sidebar sort. Trashed sessions do not affect the order. Shift+click ranges follow that order, and ties keep group order."
     },
     {
       "id": "sidebar.group-reorder",
@@ -2508,6 +2758,8 @@
         "src/components/__tests__/WorkspaceSidebarTrash.test.tsx",
         "src/components/__tests__/TrashReadFailed.test.tsx",
         "tests/session-trash-read-failure.spec.ts",
+        "tests/session-trash.spec.ts",
+        "tests/live/session-list-revalidation.spec.ts",
         "tests/plugin-pages.spec.ts"
       ],
       "components": [
@@ -2520,7 +2772,7 @@
         "web/src/components/TrashReadFailed.tsx",
         "web/src/components/sidebar/TrashMenu.tsx"
       ],
-      "notes": "The polled session list omits trashed rows and reports their count, so the Trash control shows it before any row exists. Opening Trash, or opening a session absent from the list, fetches the trashed rows, which then follow every poll and drop out when restored. The orphan draft and comment sweep takes its ids from one complete snapshot when a trash exists. A slow trash read lands despite newer list revisions, with each row fenced by its own newer receipt, and a pushed status for a trashed row survives older reads. A row last observed at a newer revision is not rolled back by a delayed list read, and a trash read's omission is fenced the same way in both directions: it does not drop a held row with a newer receipt, and it is remembered so an older list read cannot bring the row back. The newest observation of each row outlives its omission from the list, so an older trash read cannot reinstall a row that was shown and then left. A standalone cold launch whose saved session is trashed resolves it through the trash lookup instead of dropping it. A failed or timed-out trash read keeps the known rows and, for an opened session the list does not carry, shows an error with Retry instead of the skeleton or a gone screen; the next read that lands clears it. The daemon answers an unchanged list or UI state with a header-only 304 that the browser turns back into the stored body (Rust tests `unchanged_listing_answers_not_modified_without_a_body`, `unchanged_ui_state_answers_not_modified_without_a_body`)."
+      "notes": "The polled session list omits trashed rows and reports their count, so the Trash control shows it before any row exists. Opening Trash, or opening a session absent from the list, fetches the trashed rows, which then follow every poll and drop out when restored. The orphan draft and comment sweep takes its ids from one complete snapshot when a trash exists, and is skipped after a failed first session list. A slow trash read lands despite newer list revisions, with each row fenced by its own newer receipt, and a pushed status for a trashed row survives older reads. A row last observed at a newer revision is not rolled back by a delayed list read, and a trash read's omission is fenced the same way in both directions: it does not drop a held row with a newer receipt, and it is remembered so an older list read cannot bring the row back. The newest observation of each row outlives its omission from the list, so an older trash read cannot reinstall a row that was shown and then left. A standalone cold launch whose saved session is trashed resolves it through the trash lookup instead of dropping it. A failed or timed-out trash read keeps the known rows and, for an opened session the list does not carry, shows an error with Retry instead of the skeleton or a gone screen; the next read that lands clears it. The daemon answers an unchanged list or UI state with a header-only 304 that the browser turns back into the stored body (Rust tests `unchanged_listing_answers_not_modified_without_a_body`, `unchanged_ui_state_answers_not_modified_without_a_body`)."
     },
     {
       "id": "sidebar.trash-row-context-menu",
@@ -2598,7 +2850,7 @@
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/sidebar-chrome.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/SidebarNav.tsx"]
     },
     {
       "id": "sidebar.reorder-stationary-click",
@@ -2631,8 +2883,8 @@
       "id": "sidebar.reorder-cross-group-noop",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-reorder.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
+      "specs": ["tests/sidebar-reorder.spec.ts", "src/components/sidebar/dnd.test.ts"],
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/dnd.ts"]
     },
     {
       "id": "sidebar.reorder-read-only",
@@ -2661,6 +2913,22 @@
       "risk": "high",
       "specs": ["tests/sidebar-reorder.spec.ts"],
       "components": ["web/src/components/WorkspaceSidebar.tsx"]
+    },
+    {
+      "id": "sidebar.reorder-group-headers",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/sidebar-reorder.spec.ts",
+        "src/hooks/__tests__/useSidebarModel.test.tsx",
+        "src/lib/groupOrder.test.ts"
+      ],
+      "components": [
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/dnd.ts",
+        "web/src/hooks/app/useSidebarModel.ts"
+      ],
+      "notes": "One POST /api/reorder carries the Group's shown siblings in their new order, and a sibling the sidebar does not show keeps its saved slot, also when a drag under Name or Newest first commits the headers on screen and switches to Custom. Under Repository a nested header takes its profile and shown siblings from its own Repository. A drop only lands among the dragged header's own siblings, Scratch and Multi-repo headers do not drag, a CityHall client still moves Group headers, and under Groups Ungrouped renders first, as ranges count it."
     },
     {
       "id": "story.sidebar-reorder-reload-persists",
@@ -2696,18 +2964,6 @@
       "risk": "high",
       "specs": ["src/lib/__tests__/longPress.test.ts"],
       "components": ["web/src/lib/longPress.ts", "web/src/components/WorkspaceSidebar.tsx"]
-    },
-    {
-      "id": "sidebar.favorite-indicator",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
-      "components": [
-        "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/components/sidebar/SessionRow.tsx",
-        "web/src/lib/sidebarMarks.ts"
-      ],
-      "reason": "Favorite markers remain distinct from pin in normal and compact rows, including favorite-to-nonfavorite updates, and explain themselves with a Tooltip rather than title."
     },
     {
       "id": "sidebar.unread-indicator",
@@ -2781,13 +3037,6 @@
       "components": []
     },
     {
-      "id": "sidebar.sort-hook",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/hooks/useSidebarPrefs.test.ts"],
-      "components": []
-    },
-    {
       "id": "sidebar.repo-groups-hook",
       "kind": "vitest",
       "risk": "medium",
@@ -2795,34 +3044,65 @@
       "components": []
     },
     {
-      "id": "sidebar.sort-toggle-ui",
+      "id": "sidebar.view-menu-ui",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/sidebar-sort-mode.spec.ts"],
+      "specs": [
+        "tests/sidebar-view.spec.ts",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx",
+        "src/components/__tests__/SidebarViewMenu.test.tsx"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/components/SidebarSortPicker.tsx",
+        "web/src/components/sidebar/SidebarViewMenu.tsx",
+        "web/src/components/ContextMenu.tsx",
         "web/src/components/Tooltip.tsx",
         "web/src/components/sidebar/SidebarToolbar.tsx"
-      ]
+      ],
+      "notes": "The List options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, and Show filter bar; the trigger marks the grouping and sort (#5896), and sidebar.list-options-name covers its name. On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
+    },
+    {
+      "id": "sidebar.new-group",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/sidebar-view.spec.ts",
+        "src/components/__tests__/NewGroupDialog.test.tsx",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/sidebar/NewGroupDialog.tsx",
+        "web/src/components/sidebar/SidebarViewMenu.tsx",
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/lib/api.ts"
+      ],
+      "notes": "\"+ New group…\" ends the Group by list under both groupings. Its dialog asks for a name and at least one Session of one profile, with the open Session checked, and creates the Group with them through POST /api/groups with `sessions`, so the dashboard never creates an empty Group; a refusal is named in the dialog (#5896). It lists only Sessions the Daemon can move: none being created or deleted, and only Structured view ones under CityHall; the Daemon refuses a trashed one with `session_trashed`. Tab stays in the dialog and closing it returns focus to its opener, the List options trigger when picked from the keyboard. On a read-only Daemon it stays reachable, aria-disabled and described by the reason line; offline it is disabled; under CityHall it is enabled."
     },
     {
       "id": "sidebar.popup-escape-keeps-selection",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SidebarSortPicker.test.tsx"],
+      "specs": ["src/components/__tests__/SidebarViewMenu.test.tsx"],
       "components": [
-        "web/src/components/SidebarSortPicker.tsx",
+        "web/src/components/sidebar/SidebarViewMenu.tsx",
         "web/src/components/useOutsideDismiss.ts",
         "web/src/components/sidebar/useSidebarSelection.ts"
       ]
     },
     {
-      "id": "sidebar.sort-live",
+      "id": "sidebar.shared-view-live",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-sort-mode.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/SidebarSortPicker.tsx"]
+      "specs": ["tests/sidebar-view.spec.ts", "src/hooks/__tests__/useSidebarModel.test.tsx"],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/hooks/useSessions.ts",
+        "web/src/hooks/app/useSidebarModel.ts",
+        "web/src/lib/sidebarView.ts",
+        "web/src/lib/sidebarReorder.ts"
+      ],
+      "notes": "The grouping and sort are the Daemon's (PATCH /api/sidebar-view): a pick shows at once and no poll older than its receipt undoes it, another Client's pick arrives on the next poll, a drag under Name or Newest first freezes the order on screen and switches to Custom once that order saves, unless another Client picked a sort since the drag began, and a write that never answers stops holding polls off. Newest first orders rows by their newest session and headers by their newest live one, as the TUI does. Sort and grouping writes, and ordering writes, reach the Daemon one at a time in the order made; a drag while a move is saving is refused with \"The last move is still saving\". A drag-switch to Custom also keeps the Group headers where they are and offers a \"Switched to Custom\" Undo toast once saved that writes back only what the change wrote and the previous sort, held while a write is saving and dropped by the next order or sort change or a read showing another Client's change. A write receipt from a restarted Daemon rejects reads still in flight from the old one. Undo and the rollback send the stored orders the change left as `base`, and Undo every write also the sort and Group order it replaces, so a refusal keeps another Client's newer choice with a notice, put back only the Groups the change listed, and say so when the restore fails; teardown withdraws the offer. When the switch to Custom fails after an order landed, the orders are put back with a notice, each write conditioned on the Group order the switch's landed moves left; when a write may have landed (5xx or no answer), nothing is put back and the list is read again with a notice. A switch whose Group headers no Group order can keep is refused before any write. Every view patch names `client: \"web\"`; when the TUI changes the grouping or sort between two Daemon reads and the rows on screen move, a notice says so (\"Sort changed in the TUI\"); the web's own changes, its refused picks falling back, and changes that move nothing stay silent. Picking a plugin sort PATCHes `web_plugin_sort` with its label and picking a built-in sort clears it, except where the Daemon refuses view writes; a failed marker write is retried on the next read; a keepalive PATCH clears it on pagehide, and so does the plugin sort going away or the next load of a tab whose marker the Daemon still shows."
     },
     {
       "id": "sidebar.plugin-sort-filter",
@@ -2831,9 +3111,26 @@
       "specs": ["tests/plugin-sort-filter.spec.ts"],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/components/SidebarSortPicker.tsx",
+        "web/src/components/sidebar/SidebarViewMenu.tsx",
+        "web/src/components/sidebar/FilterMenu.tsx",
         "web/src/components/plugin/PluginSlots.tsx"
-      ]
+      ],
+      "notes": "Facets are sections of the filter bar's Filter menu. A facet no row matches shows \"No Sessions match\" and says nothing passes the filters."
+    },
+    {
+      "id": "sidebar.filter-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/sidebar-filter-bar.spec.ts"],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/SidebarGroupHeader.tsx",
+        "web/src/components/sidebar/FilterMenu.tsx",
+        "web/src/components/sidebar/FilterChips.tsx",
+        "web/src/components/sidebar/useMenuFilters.ts"
+      ],
+      "notes": "The result line, header counts in Sessions on the result line's basis, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, and 44px phone targets. The Filter menu (#6451): Status, Agent, Project and plugin facet checkboxes with counts on the result line's basis, a chip per pick that removes it and hands focus on, Escape closing the popover without reaching the app, Clear all clearing picks and facets, and a pick combining with the text."
     },
     {
       "id": "plugins.link-navigation",
@@ -2848,11 +3145,20 @@
       "notes": "A plugin-supplied UI link's internal/external classification and path resolution (src/lib/pluginHref.ts) is unit-tested in src/lib/__tests__/pluginHref.test.ts; this covers the browser-level click behavior: an internal relative href navigates via the router (no full page load), a session-shaped href goes through the same session-selection flow a sidebar click uses, an external href opens a new tab, and a modified click is not intercepted."
     },
     {
+      "id": "plugins.lazy-pane",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/plugin-lazy-pane.spec.ts"],
+      "components": ["web/src/components/plugin/PluginPane.tsx", "web/src/hooks/useLazyPane.ts", "web/src/lib/api.ts"],
+      "notes": "The fetch on open, the rendered content and the failed state are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
+    },
+    {
       "id": "plugins.pages",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/plugin-pages.spec.ts"],
+      "specs": ["tests/plugin-pages.spec.ts", "src/lib/legacySessionRedirect.test.ts"],
       "components": [
+        "web/src/lib/legacySessionRedirect.ts",
         "web/src/components/plugin/PluginPageButtons.tsx",
         "web/src/components/plugin/PluginPageView.tsx",
         "web/src/components/plugin/PluginSessionMenu.tsx",
@@ -2863,7 +3169,7 @@
         "web/src/components/TopBar.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; the route hides the sidebar, mints a page ticket before framing, and Back pops history. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; with split view on, openSession shows the session below the page with its docks, in `?session=` rather than navigating, pushes the selection, maximizes over the page without reloading it, and Open full navigates; session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating in pluginBridge.test.ts; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome."
+      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; the route hides the sidebar, mints a page ticket before framing, and Back pops history. A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; with split view on, openSession shows the session below the page with its docks, in `?session=` rather than navigating, pushes the selection, maximizes over the page without reloading it, and Open full navigates; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` (unit-tested in legacySessionRedirect.test.ts, no browser reload spec); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating in pluginBridge.test.ts; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome."
     },
     {
       "id": "sidebar.plugin-row-slots",
@@ -2908,13 +3214,6 @@
       "components": ["web/src/lib/sidebarGroups.ts"]
     },
     {
-      "id": "sidebar.axis-hook",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/hooks/useSidebarPrefs.test.ts"],
-      "components": ["web/src/hooks/useSidebarAxis.ts"]
-    },
-    {
       "id": "sidebar.group-axis-live",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -2923,14 +3222,20 @@
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/hooks/useSessionGroups.ts",
         "web/src/lib/sidebarGroups.ts"
-      ]
+      ],
+      "notes": "Groups, picked in the view menu; the pick comes back from the Daemon after a reload and collapse stays per grouping."
     },
     {
       "id": "sidebar.nested-axis-pure",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/lib/__tests__/sidebarGroups.test.ts"],
-      "components": ["web/src/lib/sidebarGroups.ts"]
+      "specs": ["src/lib/__tests__/sidebarGroups.test.ts", "src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "components": [
+        "web/src/lib/sidebarGroups.ts",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/filterGroups.ts"
+      ],
+      "notes": "Under Repository a Group named after its repository has no header: its rows sit under the repo header after the ungrouped rows, never collapsed, still matched by the repository's name and kept by Needs you; other Groups nest (#5896)."
     },
     {
       "id": "sidebar.nested-axis-live",
@@ -2941,51 +3246,8 @@
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/hooks/useNestedSidebarGroups.ts",
         "web/src/lib/sidebarGroups.ts"
-      ]
-    },
-    {
-      "id": "sidebar.org-axis-pure",
-      "kind": "vitest",
-      "risk": "high",
-      "specs": ["src/lib/__tests__/sidebarGroups.test.ts"],
-      "components": ["web/src/lib/sidebarGroups.ts"]
-    },
-    {
-      "id": "sidebar.org-axis-hook",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/hooks/__tests__/sidebarGroupCollapse.test.tsx"],
-      "components": ["web/src/hooks/useOrgGroups.ts"]
-    },
-    {
-      "id": "sidebar.org-axis-live",
-      "kind": "mocked-playwright",
-      "risk": "high",
-      "specs": ["tests/sidebar-grouping.spec.ts"],
-      "components": [
-        "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/hooks/useOrgGroups.ts",
-        "web/src/lib/sidebarGroups.ts"
-      ]
-    },
-    {
-      "id": "sidebar.status-axis-pure",
-      "kind": "vitest",
-      "risk": "high",
-      "specs": ["src/lib/__tests__/sidebarGroups.test.ts"],
-      "components": ["web/src/lib/sidebarGroups.ts"]
-    },
-    {
-      "id": "sidebar.status-axis-live",
-      "kind": "mocked-playwright",
-      "risk": "high",
-      "specs": ["tests/sidebar-grouping.spec.ts"],
-      "components": [
-        "web/src/components/SidebarAxisPicker.tsx",
-        "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/hooks/useStatusGroups.ts",
-        "web/src/lib/sidebarGroups.ts"
-      ]
+      ],
+      "notes": "Repository: Groups nest under each repository header; ungrouped rows, and a Group named after its repository, sit straight under it."
     },
     {
       "id": "session.lifecycle",
@@ -3130,7 +3392,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/lib/acpTypes.ts"
       ],
-      "notes": "A prompt a plugin sent through sessions.message.send carries a \"Sent by plugin\" label instead of passing for the user's own; the server stamps the sender on the row, and Send now on a queued row names it so the daemon keeps that sender."
+      "notes": "A prompt a plugin sent through sessions.message.send carries a \"Sent by plugin\" label instead of passing for the user's own; the server stamps the sender on the row, and Send now on a queued row names it so the daemon keeps that sender. A prompt another session sent over MCP carries a \"Sent by session\" label with the first 8 characters of the sender id."
     },
     {
       "id": "acp.agent-message-boundaries",
@@ -3216,12 +3478,20 @@
       "notes": "A resumed background sub-agent shows running or waiting with Stop, and a second finish shows its stop reason with the first report under earlier output. Foreground and never-resumed cards are unchanged."
     },
     {
-      "id": "acp.tool-group-chunking",
+      "id": "acp.tool-group-folding",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/acp/activityMessages.test.ts", "src/components/acp/ThreadMessages.test.tsx"],
       "components": ["web/src/components/acp/activityMessages.ts", "web/src/components/acp/ThreadMessages.tsx"],
-      "notes": "Long tool-call runs fold into groups of at most 10 whose ids anchor on each chunk's first child (#3477, #2802); a group card re-render does not re-parse an unchanged payload."
+      "notes": "Consecutive tool calls and thinking fold into one uncapped group whose id anchors on its first call (#3477, #2802); thinking keeps its position before, between and after the calls, and a todo-only stretch splits at each thought; a group card re-render does not re-parse an unchanged payload."
+    },
+    {
+      "id": "acp.tool-group-thinking",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/acp-tool-group-thinking.spec.ts", "tests/acp-structured-view.spec.ts"],
+      "components": ["web/src/components/acp/GroupToolCards.tsx"],
+      "notes": "A long stretch of calls with leading, middle and trailing thoughts renders one actions card holding every Thinking block in order, and an opened card keeps its place when a long run folds."
     },
     {
       "id": "session.stop-dialog-keyboard",
@@ -3348,14 +3618,15 @@
       "id": "diff-comments.send-flow",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/diff-comments.spec.ts"],
+      "specs": ["tests/diff-comments.spec.ts", "src/components/diff/comments/__tests__/SendCommentsDialog.test.tsx"],
       "components": [
         "web/src/components/diff/comments/SendCommentsDialog.tsx",
         "web/src/components/diff/comments/CloseOnEscape.tsx",
         "web/src/components/diff/comments/CommentsBanner.tsx",
         "web/src/components/diff/comments/CommentForm.tsx",
         "web/src/components/diff/comments/CommentCard.tsx"
-      ]
+      ],
+      "notes": "A refused send shows the server's non-empty JSON message, and falls back to the status line and body when none is usable. The draft stays editable."
     },
     {
       "id": "diff-comments.terminal-send-flow",
@@ -3431,6 +3702,14 @@
         "web/src/components/acp/AcpRuntime.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ]
+    },
+    {
+      "id": "acp.cursor-recovery",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/hooks/acpSession/replay.test.ts", "src/hooks/useAcpSession.test.ts"],
+      "components": ["web/src/hooks/acpSession/replay.ts", "web/src/hooks/acpSession/useAcpConnection.ts"],
+      "notes": "A replay cursor outside the daemon's retained history, reported by REST lost or the cursor_outside_retained_history socket frame, resets state, reloads the tail once and adopts the daemon head. An overlap start below the window retries from the real cursor first."
     },
     {
       "id": "acp.clear-fold-remount",
@@ -3606,9 +3885,13 @@
       "id": "app-shell.panel-defaults",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/right-panel-persistence.spec.ts", "src/lib/__tests__/paneLayout.test.ts"],
-      "components": ["web/src/App.tsx", "web/src/components/ActivityBar.tsx", "web/src/components/TopBar.tsx"],
-      "notes": "Diff and terminal follow the Daemon's web.auto_open_* defaults (off) until the user changes a Session's tabs; nothing is saved on view, so a changed default reaches Sessions already viewed. A closed Diff shows its changed-file count."
+      "specs": [
+        "tests/right-panel-persistence.spec.ts",
+        "src/lib/__tests__/paneLayout.test.ts",
+        "src/lib/__tests__/panelDefaults.test.ts"
+      ],
+      "components": ["web/src/App.tsx", "web/src/components/PanelControl.tsx", "web/src/components/TopBar.tsx"],
+      "notes": "Diff and terminal follow the Daemon's web.auto_open_* settings until the user changes a Session's tabs; nothing is saved on view, so a changed default reaches Sessions already viewed. A closed Diff shows its changed-file count."
     },
     {
       "id": "devices",
@@ -3650,10 +3933,13 @@
     },
     {
       "id": "connectivity.sandbox-image-banner",
-      "kind": "vitest",
+      "kind": "mocked-playwright",
       "risk": "medium",
       "specs": [
+        "tests/sandbox-image-banner.spec.ts",
+        "tests/live/sandbox-image-pull.spec.ts",
         "src/components/__tests__/SandboxImageBanner.test.tsx",
+        "src/components/__tests__/SandboxPullChip.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
         "src/components/acp/__tests__/StartupErrorScreen.test.tsx",
         "src/lib/api.test.ts"
@@ -3661,8 +3947,12 @@
       "components": [
         "web/src/components/SandboxImageBanner.tsx",
         "web/src/hooks/useSandboxImageBanner.ts",
-        "web/src/components/acp/StartupErrorScreen.tsx"
-      ]
+        "web/src/components/acp/StartupErrorScreen.tsx",
+        "web/src/components/SandboxPullChip.tsx",
+        "web/src/components/SandboxImageProvider.tsx",
+        "web/src/components/TopBar.tsx"
+      ],
+      "notes": "A running pull (#5751) announces only its phase ('Downloading sandbox image…' or 'Unpacking sandbox image…') in one status node; the layer count beside it and the 2px bar on the bottom edge are aria-hidden. Cancel is one click once the Daemon has accepted the update or a status shows it running (before that it is disabled, 'Available once the Daemon confirms the download.'), names the image on the banner, and shows 'Update cancelled. Sessions keep the current image.' with Update now; a refused Cancel adds 'Couldn't cancel.' with the Daemon's message under Details, until a click or the pull's end; a status that names another image, or shows the Cancel's pull ended, drops the Cancel, so its reply, its Cancelling state and its refusal stay off that image's banner, even after the banner returns to its image and a second Cancel is out; a failed pull shows the Daemon's reason, with Retry and the runtime output under Details. × hides a running pull to the top-bar chip ('Image 3/7'), which brings it back; while a higher banner covers the pull, the chip stays, aria-disabled, and its name drops '. Show details'. Polls every 30 s while visible and an update can show, every 2 s while running or just after a create that pulls is sent. The spinner stops under reduced motion. At 375px and 1280px nothing scrolls sideways, and at 375px the Details and Why? panels open as a row of the banner, inside the phone's banner card."
     },
     {
       "id": "connectivity.disconnect-banner",
@@ -3670,6 +3960,41 @@
       "risk": "medium",
       "specs": ["tests/live/session-lifecycle.spec.ts"],
       "components": ["web/src/components/DisconnectBanner.tsx"]
+    },
+    {
+      "id": "connectivity.live-updates-delayed",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/hooks/useLiveUpdatesStatus.test.ts",
+        "src/hooks/useSessionStatusStream.test.ts",
+        "src/components/__tests__/LiveUpdatesStatus.test.tsx",
+        "src/components/__tests__/TopBar.test.tsx"
+      ],
+      "components": [
+        "web/src/hooks/useLiveUpdatesStatus.ts",
+        "web/src/hooks/useSessionStatusStream.ts",
+        "web/src/components/LiveUpdatesStatus.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/App.tsx"
+      ],
+      "notes": "#6426: with the status stream closed for 10 s while the sessions poll answers, the header says Live updates are delayed with Reconnect and Dismiss (a dot opening them on a phone). Reconnect redials at once with the backoff reset and refetches the list; Dismiss holds until the stream's next drop. An unreachable Daemon stays the red banner's, and its return redials the stream at once. The phone popover owns its Escape and returns focus to the dot; a notice removed with focus inside hands focus to the next header control."
+    },
+    {
+      "id": "connectivity.live-updates-delayed-browser",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/live-updates-status.spec.ts", "tests/top-bar.spec.ts"],
+      "components": ["web/src/components/LiveUpdatesStatus.tsx", "web/src/components/TopBar.tsx"],
+      "notes": "A 320px phone keeps the popover inside the viewport, a tap on its text doesn't dismiss it, Escape from a focused action returns focus to the dot, and a keyboard Dismiss leaves focus in the header."
+    },
+    {
+      "id": "connectivity.offline-shell",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/__tests__/sw.test.ts"],
+      "components": ["web/public/sw.js"],
+      "notes": "The service worker keeps the last app page a document navigation fetched and serves it, or a page with Try again, when the network fails; hashed /assets/ files are served from Cache Storage once fetched, and a Cache Storage failure never fails a fetched asset. Plugin page frames, /api/ navigations, non-GET and cross-origin requests go to the network."
     },
     {
       "id": "connectivity.lifecycle-fetch-toasts",
@@ -3706,7 +4031,7 @@
       "id": "acp.background-agents",
       "kind": "vitest",
       "risk": "medium",
-      "notes": "The Background pane: shells and sub-agents filtered by kind and grouped Running and Recent, a child's detail built from the same rows as its thread card, and Claude Workflow runs grouped by run and phase. A Workflow call stays a workflow card when a permission start retitles it, and reads \"Preparing workflow script\" until the call returns.",
+      "notes": "The Background pane: shells and sub-agents filtered by kind and grouped Running and Recent by task status (a workflow's task is not listed as a shell), a child's detail built from the same rows as its thread card, and Claude Workflow runs grouped by run and phase. A Workflow call stays a workflow card when a permission start retitles it, and reads \"Preparing workflow script\" until the call returns. A `_meta.aoe` workflow run lists as a progress row (label, count, bar) above shells and agents.",
       "specs": [
         "src/components/acp/__tests__/BackgroundAgentsPanel.test.tsx",
         "src/lib/acpTypes.reducer.test.ts",
@@ -3863,7 +4188,8 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/components/acp/AcpRuntime.tsx",
         "web/src/components/acp/ElicitationAnswerCard.tsx",
-        "web/src/components/acp/StructuredView.tsx"
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/UserReplyCard.tsx"
       ]
     },
     {
@@ -4127,10 +4453,19 @@
     },
     {
       "id": "acp.switch-agent-context-menu",
-      "kind": "vitest",
+      "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx", "src/lib/__tests__/switchAgentTrigger.test.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/acp/Composer.tsx"]
+      "specs": [
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SwitchToolDialog.test.tsx",
+        "src/lib/__tests__/switchAgentTrigger.test.ts",
+        "tests/sidebar-context-menu.spec.ts"
+      ],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/sidebar/SwitchToolDialog.tsx"
+      ]
     },
     {
       "id": "acp.switch-account",
@@ -4159,14 +4494,16 @@
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/SwitchViewDialog.tsx",
         "web/src/App.tsx"
-      ]
+      ],
+      "notes": "The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy."
     },
     {
       "id": "acp.switch-view-api",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/lib/api.test.ts", "src/lib/acpKeepContext.test.ts"],
-      "components": ["web/src/lib/api.ts", "web/src/lib/acpKeepContext.ts"]
+      "components": ["web/src/lib/api.ts", "web/src/lib/acpKeepContext.ts"],
+      "notes": "The keeps-context hint behind the switch confirmations says the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. acpKeepContext.test.ts covers the conditional hint."
     },
     {
       "id": "acp.keep-context-round-trip",
@@ -4199,7 +4536,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts"
       ],
-      "notes": "Web negotiates projection=web on initial and reconnect sockets, omitting only the duplicate reduced_state.background_agents field without an unchanged marker. Default and explicit full snapshots preserve native busy state. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. The hook reconnects from the last lifecycle seq with an empty raw replay and an agent-free Web snapshot, preserving the existing agent details. Rust query, projection and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
+      "notes": "Web sends protocol=<runtime version> and projection=web on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. The projection omits only the duplicate reduced_state.background_agents field without an unchanged marker. Default and explicit full snapshots preserve native busy state. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. The hook reconnects from the last lifecycle seq with an empty raw replay and an agent-free Web snapshot, preserving the existing agent details. Rust query, projection and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
     },
     {
       "id": "acp.drafts",
@@ -4569,14 +4906,13 @@
       "risk": "medium",
       "specs": [
         "src/components/acp/ToolCards.render.test.tsx",
-        "src/lib/agentProfiles.test.ts",
         "src/lib/acpTypes.test.ts",
         "src/components/acp/activityMessages.test.ts"
       ],
       "components": [
         "web/src/components/acp/ToolCards.tsx",
         "web/src/components/acp/AcpRuntime.tsx",
-        "web/src/lib/agentProfiles.ts",
+        "web/src/lib/agentProfile.ts",
         "web/src/lib/acpArgs.ts",
         "web/src/lib/acpTypes.ts",
         "web/src/components/acp/CoreToolCards.tsx",
@@ -4588,11 +4924,21 @@
       ]
     },
     {
-      "id": "acp.omp-profile",
+      "id": "acp.agent-profile",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/agentProfiles.test.ts"],
-      "components": ["web/src/lib/agentProfiles.ts"]
+      "specs": [
+        "src/lib/agentProfile.test.ts",
+        "src/lib/agentProfileContext.test.tsx",
+        "src/lib/memoryClassify.test.ts",
+        "tests/mobile-keyboard.spec.ts"
+      ],
+      "components": [
+        "web/src/lib/agentProfile.ts",
+        "web/src/lib/agentProfileContext.tsx",
+        "web/src/lib/memoryClassify.ts"
+      ],
+      "notes": "memoryClassify runs a profile regex over the last 1024 characters of a path, which keeps a long valid built-in path and bounds a plugin regex. tests/mobile-keyboard.spec.ts opens a session whose profile has an unsupported version and mobile_monitor_only set, and asserts the keyboard proxy takes focus after both sidebar (workspace) and in-app (session) selection."
     },
     {
       "id": "acp.compaction-reminder-banner",
@@ -4600,6 +4946,20 @@
       "risk": "medium",
       "specs": ["src/components/acp/CompactionReminderBanner.test.tsx"],
       "components": ["web/src/components/acp/CompactionReminderBanner.tsx"]
+    },
+    {
+      "id": "acp.integration-lost-banner",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/acp/__tests__/IntegrationLostBanner.test.tsx",
+        "src/hooks/acpSession/reducer.test.ts",
+        "src/components/sidebar/sessionQueuedReason.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/IntegrationLostBanner.tsx",
+        "web/src/components/sidebar/sessionQueuedReason.ts"
+      ]
     },
     {
       "id": "acp.context-primer-banner",
@@ -4675,7 +5035,7 @@
         "web/src/components/acp/RecoveryActionRow.tsx",
         "web/src/components/sidebar/RecreateContainerDialog.tsx"
       ],
-      "notes": "Headlines name the Agent from install-info (\"The Agent\" before it answers), say \"in this sandbox\" only for a sandboxed update, and drop \"ACP\"; the update's version line uses the unscoped package name. One button label, Update & restart. While the update runs only it shows: step 2 reads Updating inside the container or Updating <Agent> with the restart hint, the fallback command is hidden and Check again is disabled. A done step 1 is one line. A failed update gets its own Update failed card: npm's exit code on the version line, or the error text with no code, npm's output under Details, Try again, and the fallback command, which wraps and has a bordered Copy button; asserted at desktop and 375px with no sideways scroll. If installs are turned off after the failure, the card shows the permission step and the disabled Try again points at it; a stopped container reported after the failure gets the stopped-container steps instead of the card. The divider above Details is neutral. Steps follow install-info: installs allowed, read-only or CityHall, sandboxed, a stopped container (whose manual steps start with Check again, which starts it), npm-installable. Re-reads it on focus so a setting turned on in the TUI unlocks Update; the in-container command comes from the Daemon. Descriptive text uses text-text-subtle, with no text-text-secondary or text-text-dim classes, asserted across install-off, allowed, sandboxed, non-npm and protocol states. A sandboxed Session the Session menu could recreate (shared canRecreateContainer) gets Recreate container in every state once install-info confirms the Sandbox, never on read-only or CityHall; it opens the menu's confirmation, which fits at 375px, and Details describes it in the dialog's terms only where it's offered."
+      "notes": "Headlines name the Agent from install-info (\"The Agent\" before it answers), say \"in this sandbox\" only for a sandboxed update, and drop \"ACP\"; the update's version line uses the unscoped package name. One button label, Update & restart. While the update runs only it shows: step 2 reads Updating inside the container or Updating <Agent> with the restart hint, the fallback command is hidden and Check again is disabled. A done step 1 is one line. A failed update gets its own Update failed card: npm's exit code on the version line, or the error text with no code, npm's output under Details, Try again, and the fallback command, which wraps and has a bordered Copy button; asserted at desktop and 375px with no sideways scroll. If installs are turned off after the failure, the card shows the permission step and the disabled Try again points at it; a stopped container reported after the failure gets the stopped-container steps instead of the card. The divider above Details is neutral. Steps follow install-info: installs allowed, read-only or CityHall, sandboxed, a stopped container (whose manual steps start with Check again, which starts it), npm-installable. Re-reads it on focus so a setting turned on in the TUI unlocks Update; the in-container command comes from the Daemon. Descriptive text uses text-text-subtle, with no text-text-secondary or text-text-dim classes, asserted across install-off, allowed, sandboxed, non-npm and protocol states. A sandboxed Session the Session menu could recreate (shared canRecreateContainer) gets Recreate container in every state once install-info confirms the Sandbox, never on read-only or CityHall; it opens the menu's confirmation, which fits at 375px, and Details describes it in the dialog's terms only where it's offered. A protocol mismatch says which side is out of date from the Daemon's expected and received versions (its Debug form \"ProtocolVersion(2)\" or a bare 2): a newer adapter gets update-AoE steps with the Daemon's update_command (aoe update without one) and no Check again; an older one gets update-the-adapter steps, the Daemon's install command with where it runs (inside this Session's container for a sandboxed Session with no container command, including while install-info loads or when it doesn't answer, and otherwise where the Daemon runs; a stopped container's steps start with Check again, which starts it), and Check again. An adapter AoE can't install says so. Protocol, wrong-package and non-installable cards offer Use Terminal view, which opens the switch-view dialog without switching, never for observers or where the dashboard can't switch."
     },
     {
       "id": "acp.startup-error-banner",
@@ -4776,7 +5136,7 @@
         "web/src/hooks/acpSession/stateCache.ts",
         "web/src/lib/acpTypes.ts"
       ],
-      "notes": "Retry, and Install and retry once its install succeeds, replace the banner with the startup line (Starting <Agent>\u2026, with its elapsed count and Restart after 30s), also for a Session that ran before, and never show both; the Agent starting ends the line and shows the transcript. A startup error that ends the Retry with the same cause, after spawn failed: or restart spawn failed: and any reason code, brings the banner back as <Agent> still couldn't start with Same error as before., then the cause's own fix and actions. A refused Retry request fails the same way without its HTTP status. A reload, or a later error with no Retry, reads as a first failure again."
+      "notes": "Retry, and Install and retry once its install succeeds, replace the banner with the startup line (Starting <Agent>…, with its elapsed count and Restart after 30s), also for a Session that ran before, and never show both; the Agent starting ends the line and shows the transcript. A startup error that ends the Retry with the same cause, after spawn failed: or restart spawn failed: and any reason code, brings the banner back as <Agent> still couldn't start with Same error as before., then the cause's own fix and actions. A refused Retry request fails the same way without its HTTP status. A reload, or a later error with no Retry, reads as a first failure again."
     },
     {
       "id": "acp.startup-error-banner-retry-changed-cause",
@@ -4798,7 +5158,7 @@
         "web/src/hooks/acpSession/stateCache.ts",
         "web/src/lib/acpTypes.ts"
       ],
-      "notes": "Retry, and Install and retry once its install succeeds, replace the banner with the startup line (Starting <Agent>\u2026, with its elapsed count and Restart after 30s), also for a Session that ran before, and never show both; the Agent starting ends the line and shows the transcript. A startup error, or a refused Retry request, with a different cause brings the banner back as <Agent> still couldn't start with It failed differently this time: and the new cause's first line, then the new cause's fix and actions. Details hold the full error with Copy."
+      "notes": "Retry, and Install and retry once its install succeeds, replace the banner with the startup line (Starting <Agent>…, with its elapsed count and Restart after 30s), also for a Session that ran before, and never show both; the Agent starting ends the line and shows the transcript. A startup error, or a refused Retry request, with a different cause brings the banner back as <Agent> still couldn't start with It failed differently this time: and the new cause's first line, then the new cause's fix and actions. Details hold the full error with Copy."
     },
     {
       "id": "acp.empty-state-not-running",
@@ -4807,6 +5167,33 @@
       "specs": ["tests/acp-startup-error-banner.spec.ts", "tests/acp-structured-view.spec.ts"],
       "components": ["web/src/components/acp/StructuredView.tsx"],
       "notes": "An empty transcript under a startup error says <Agent> isn't running. and, during a Retry, <Agent> isn't running yet., with no starter prompts either way; the hint and starter prompts come back once the Agent starts. Archived and trashed Sessions show neither."
+    },
+    {
+      "id": "settings.sandbox-login",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/__tests__/SandboxLoginDialog.test.tsx",
+        "src/components/__tests__/SettingsView.sandboxLogin.test.tsx",
+        "src/components/acp/__tests__/StartupErrorBanner.test.tsx",
+        "src/components/acp/__tests__/SessionBanners.test.tsx",
+        "src/hooks/useAcpSession.test.ts",
+        "src/lib/acpTypes.test.ts"
+      ],
+      "components": [
+        "web/src/components/SandboxLoginDialog.tsx",
+        "web/src/components/acp/StartupErrorBanner.tsx",
+        "web/src/components/SettingsView.tsx"
+      ],
+      "notes": "Dialog request payloads and error codes run against MSW handlers shaped like the server contract in docs/api.md; the banner shows Log in only for the login-required startup code, and a prompt kept for the login (409 with queued_id) raises that banner. The `command` and `profile` a login-required startup event or 409 names reach the login the banner starts in its start request, so a session of another profile logs in that profile's file. Dialogs for one credential share a login: each leaves it with its own lease, and a lost answer to a code is settled by the outcome the server holds for that login id. The Settings row hides the button on a read-only server, drops another profile's status while the new one loads, and re-reads after an uncertain credential save is confirmed; the dialog yields Tab and Escape to the passphrase prompt and keeps the login after a too-large code."
+    },
+    {
+      "id": "settings.sandbox-login.browser",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/sandbox-login-dialog.spec.ts"],
+      "components": ["web/src/components/SandboxLoginDialog.tsx", "web/src/components/ElevationPrompt.tsx"],
+      "notes": "Initial focus, Tab order, focus and the typed value after a rejected code, Escape cancelling the login, and the real passphrase prompt a code raises sitting above the dialog and taking pointer clicks."
     },
     {
       "id": "acp.startup-error-banner-live",
@@ -4889,12 +5276,8 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/__tests__/ProjectsSection.test.tsx", "src/lib/__tests__/registeredProjects.test.ts"],
-      "components": [
-        "web/src/components/ProjectsSection.tsx",
-        "web/src/lib/registeredProjects.ts",
-        "web/src/lib/sidebarAxis.ts"
-      ],
-      "notes": "Where the grouping draws repository headers (By repo, By organization, By repo and group) the section is \"Projects, no sessions\" and lists unpinned Projects without a live group; By group draws none, so it is \"Projects\" and lists every registered Project once, pinned or with live sessions included, a pinned row marked ◆ (#5065). Compact is \"Projects\" on every axis. The per-axis rule is axisDrawsRepoHeaders, a Record over SidebarAxis."
+      "components": ["web/src/components/ProjectsSection.tsx", "web/src/lib/registeredProjects.ts"],
+      "notes": "Under Repository the section is \"Projects, no sessions\" and lists unpinned Projects without a live group; Groups draws no repository headers, so it is \"Projects\" and lists every registered Project once, pinned or with live sessions included, a pinned row marked ◆ (#5065). Compact is \"Projects\" under either grouping. A Project row names its Shift+F10 menu shortcut through aria-keyshortcuts and announces no menu (aria-haspopup); a read-only row carries neither (#6555)."
     },
     {
       "id": "story.settings-paired-terminal-sizing",
@@ -5078,7 +5461,7 @@
         "web/src/components/sidebar/GroupLists.tsx",
         "web/src/components/sidebar/keyboardNav.ts"
       ],
-      "notes": "Arrow keys over headers and rows on every axis, including nested and org lists; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, never the toggle, and not after focus moved elsewhere."
+      "notes": "Arrow keys over headers and rows under both groupings, including Repository's nested Groups, and j/k as Down/Up between session rows; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, never the toggle, and not after focus moved elsewhere. Arrowing up a scrolled list keeps the focused row clear of the pinned title row."
     },
     {
       "id": "story.sidebar-plan-progress",
@@ -5155,7 +5538,13 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/auth-sign-out.spec.ts"],
-      "components": ["web/src/components/OverflowMenu.tsx", "web/src/components/TopBar.tsx"]
+      "components": [
+        "web/src/components/OverflowMenu.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/App.tsx",
+        "web/src/hooks/acpSession/stateCache.ts"
+      ],
+      "notes": "Signing out returns to the passphrase screen and removes persisted ACP state, pending prompts, and completion markers from localStorage."
     },
     {
       "id": "story.modal-about",
@@ -5245,6 +5634,14 @@
         "web/src/hooks/useResolvedTheme.ts",
         "web/src/lib/themeWrites.ts"
       ]
+    },
+    {
+      "id": "settings.theme-cross-window-sync",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/theme-switch.spec.ts", "src/hooks/useResolvedTheme.test.tsx"],
+      "components": ["web/src/hooks/useResolvedTheme.ts", "web/src/hooks/useShikiTheme.ts", "web/src/lib/theme.ts"],
+      "notes": "A theme picked in one window repaints every other open window of the browser at once, including already-mounted syntax highlighting; a window refetches the theme when it becomes visible."
     },
     {
       "id": "story.settings-logging-level",
@@ -5523,6 +5920,14 @@
       "components": ["web/src/components/acp/StructuredView.tsx"]
     },
     {
+      "id": "acp.story.queue-clear-reconcile",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/hooks/useAcpSession.test.ts"],
+      "components": ["web/src/hooks/useAcpSession.ts"],
+      "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
+    },
+    {
       "id": "acp.story.queue-recall-arrow",
       "kind": "vitest",
       "risk": "medium",
@@ -5578,7 +5983,7 @@
       ]
     },
     {
-      "id": "acp.tool-output-media",
+      "id": "acp.tool-output-media.thread",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": [
@@ -5982,7 +6387,7 @@
         "web/src/components/ContextMenu.tsx",
         "web/src/components/plugin/PluginSessionMenu.tsx"
       ],
-      "notes": "The Session menu groups its items into tiers (quick row, Rename, Run, Start another, More, Settings, plugin items, Move to Trash…) with a separator only between tiers that show something, in the popover and the mobile sheet. Restart to update and Recreate container carry a second line as their description. The Notify hint shows only for Off and All. The heading adds the Session's status and view, or a count for a row with several. Read-only leaves only Notify."
+      "notes": "The Session menu groups its items into tiers (quick row, Rename, Run, Start another, More, Settings, plugin items, Move to Trash…) with a separator only between tiers that show something, in the popover and the mobile sheet. Recreate container carries a second line as its description. The Notify hint shows only for Off and All. The heading adds the Session's status and view, or a count for a row with several. Read-only leaves only Notify."
     },
     {
       "id": "sidebar.context-menu-clamp",
@@ -6178,6 +6583,7 @@
         "web/src/components/setup/ui.tsx",
         "web/src/components/setup/steps/ThemeTelemetryStep.tsx",
         "web/src/components/setup/steps/AgentsStep.tsx",
+        "web/src/components/setup/steps/FirstSessionStep.tsx",
         "web/src/hooks/useSetupStatus.ts",
         "web/src/hooks/useThemeMutation.ts",
         "web/src/lib/setup.ts",
@@ -6457,7 +6863,7 @@
         "web/src/lib/connectionState.ts",
         "web/src/components/TopBar.tsx"
       ],
-      "notes": "Browser: valid stale same epoch polls restore online state without admitting stale rows or settings; valid stale abandoned epoch polls restore online state without admitting stale rows or settings; a hung sessions poll aborts at its deadline and the next canonical poll restores online controls."
+      "notes": "Browser: valid stale same epoch polls restore online state without admitting stale rows or settings; valid stale abandoned epoch polls restore online state without admitting stale rows or settings; a hung sessions poll or status stream refresh aborts at its deadline and the next canonical poll restores online controls."
     },
     {
       "id": "sidebar.canonical-settings-receipts.unit",
@@ -6526,14 +6932,6 @@
       ]
     },
     {
-      "id": "terminal-switch-refusal-text",
-      "kind": "deferred",
-      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/5651",
-      "risk": "low",
-      "reason": "Copy-only: a refused switch to Terminal view still toasts the server's plain-text message, now reworded; the server pins the text in acp::view tests. The web dialog in the next #5651 PR brings the tested flow.",
-      "components": ["web/src/lib/api.ts", "web/src/App.tsx"]
-    },
-    {
       "id": "settings-restart-web-only-flags",
       "kind": "vitest",
       "risk": "medium",
@@ -6549,7 +6947,7 @@
         "web/src/components/settings/FormFields.tsx",
         "web/src/components/setup/steps/SandboxStep.tsx"
       ],
-      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. The setup wizard hides the key. Every control is named by its row label. #5302."
+      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. The setup wizard hides the key. Every control is named by its row label and described by its tags, lock and summary; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
     },
     {
       "id": "settings.row-key-reveal",
@@ -6573,6 +6971,103 @@
       "risk": "low",
       "reason": "A handoff owed from before the up-front refusal now ends in Terminal view with Error and the remedy instead of retrying, including when its cleanup resumes after a failure or restart. A live run can't produce that state: it needs a reservation made by a daemon without the refusal. Handler tests in acp::view cover the ending, the resumed cleanup and both remedies; the web flow that shows it comes with the #5651 switch dialog.",
       "components": ["web/src/lib/api.ts", "web/src/App.tsx"]
+    },
+    {
+      "id": "terminal.typing-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/terminal-typing-bar.spec.ts",
+        "tests/mobile-keyboard.spec.ts",
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
+        "src/components/__tests__/TerminalTypingBar.test.tsx",
+        "src/lib/__tests__/secretPrompt.test.ts"
+      ],
+      "components": [
+        "web/src/components/TerminalTypingBar.tsx",
+        "web/src/components/LiveTerminalView.tsx",
+        "web/src/lib/secretPrompt.ts"
+      ],
+      "notes": "On a phone, the bottom row's 48px Type in terminal button (Reply in terminal while the Agent waits, with no highlight) opens the keyboard inside the tap, and keys go straight into the agent's own prompt; nothing in the row mirrors them. While the keyboard is up the button steps aside for 'Typing in terminal' and a Hide keyboard button. It never opens the keyboard by itself. It and the key row are there, disabled, before the socket opens, so tmux's first size leaves room for both. A Compose button beside it opens the compose sheet (see terminal.compose-and-keys); it isn't offered at a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, judged from the frame alone, so a command echoed at the cursor that ends like a prompt ('echo password:') hides it too until the line changes. The hidden inputs drop what was typed when a prompt starts or ends. An arrow joystick, when given, goes last in the row. With no key row below it (an empty key list), the row keeps the key row's gap above the screen edge plus the home-indicator inset. #6433, #6470, #6446, #6561."
+    },
+    {
+      "id": "terminal.key-bar-visibility",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": [
+        "tests/key-bar-visibility.spec.ts",
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
+        "src/components/settings/__tests__/settingsSearchIndex.test.ts",
+        "src/hooks/__tests__/useSettingsCommands.test.tsx"
+      ],
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/LiveTerminalView.tsx",
+        "web/src/components/TerminalTypingBar.tsx",
+        "web/src/lib/mobileKeyBar.ts"
+      ],
+      "notes": "Settings › Terminal › Key bar, the Daemon's web.mobile_key_bar for every browser: Always (default, the compact row stays with the keyboard closed) or Only with keyboard (the row shows while the keyboard is up, and on the tap before it reports; once it has opened, closing it hides the row even if the input keeps focus). The typing bar stays either way, and with no key row below it, it keeps the row's gap above the screen edge plus the home-indicator inset. #6435."
+    },
+    {
+      "id": "settings.search-empty-state",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/settings-search.spec.ts"],
+      "components": ["web/src/components/settings/SettingsSearch.tsx"],
+      "notes": "While there's a query the field shows the result count and a clear button; the count is the one status region and, at zero, says what matched nothing. No match shows the empty state in the search panel, whose Clear search empties the field and keeps focus. #6413."
+    },
+    {
+      "id": "sidebar.waiting-rows",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/sidebar-waiting.spec.ts",
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SidebarGroupHeader.test.tsx",
+        "src/lib/__tests__/sessionRowChrome.test.ts"
+      ],
+      "components": [
+        "web/src/components/sidebar/SessionRow.tsx",
+        "web/src/components/sidebar/SidebarGroupHeader.tsx",
+        "web/src/lib/sessionRowChrome.ts"
+      ],
+      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line keeps only the branch. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
+    },
+    {
+      "id": "sidebar.row-actions",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/sidebar-row-actions.spec.ts",
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/lib/__tests__/sessionRowChrome.test.ts"
+      ],
+      "components": ["web/src/components/sidebar/SessionRow.tsx", "web/src/lib/sessionRowChrome.ts"],
+      "notes": "A desktop Session row has a ⋯ ('Actions for <title>'), shown on hover, on focus and always on the open row, that opens the row's right-click menu; Right-clicking the ⋯ opens the same menu, not the browser's. Shift+F10 or the ContextMenu key on a focused row or ⋯ opens it too, and closing returns focus to whichever opened it. The row stays lit while the pointer is on its ⋯. #6425."
+    },
+    {
+      "id": "acp.queued-strip-edit-hint",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
+      "components": ["web/src/components/acp/PromptStrips.tsx"],
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
+    },
+    {
+      "id": "sidebar.list-options-name",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": [
+        "tests/sidebar-view.spec.ts",
+        "src/components/__tests__/SidebarViewMenu.test.tsx",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx"
+      ],
+      "components": [
+        "web/src/components/sidebar/SidebarViewMenu.tsx",
+        "web/src/components/sidebar/SidebarToolbar.tsx",
+        "web/src/lib/sidebarView.ts"
+      ],
+      "notes": "The list options button is a plain sliders icon with no dot, neutral rather than amber while its menu is open. Its accessible name and tooltip say the view, such as \"List options: grouped, sorted by name\", naming a plugin sort by its label; on a 320px phone a long label wraps inside the viewport. Each current choice in the menu carries a ✓, a plugin sort included. The heading above the list reads Sessions under either grouping. #6448."
     }
   ]
 }

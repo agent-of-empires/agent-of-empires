@@ -3,6 +3,9 @@
 
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 
+import { CLAUDE_PROFILE } from "../../src/lib/__tests__/agentProfileFixtures";
+import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
+
 /** `prompt_id` is the client-minted id echoed on `UserPromptSent`. */
 export interface AcpPromptBody {
   text: string;
@@ -35,7 +38,7 @@ export interface AcpSessionMockOptions {
   rateLimitAutoResume?: boolean;
   /** Daemon control state sent on connect, over idle defaults; the only way a rate limit reaches the client. */
   reducedState?: Record<string, unknown>;
-  /** Extra `SessionResponse` fields, such as the agent's `clear_aliases` and `compact_aliases`. */
+  /** Extra `SessionResponse` fields, such as `agent_profile` (Claude's by default). */
   sessionFields?: Record<string, unknown>;
 }
 
@@ -81,6 +84,15 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
     };
   }
   openMessageGroup.id = null;
+  if (ev.AgentThoughtChunk) {
+    return {
+      id: `think-${seq}`,
+      group_id: nextGroup(),
+      kind: "thinking",
+      at: now,
+      text: String(ev.AgentThoughtChunk.text ?? ""),
+    };
+  }
   if (ev.UserPromptSent) {
     const promptId = ev.UserPromptSent.prompt_id;
     return {
@@ -237,6 +249,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
             ...(opts.acpSessionId ? { acp_session_id: opts.acpSessionId } : {}),
             ...(opts.importPending ? { import_pending: true } : {}),
             ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
+            agent_profile: CLAUDE_PROFILE,
             ...opts.sessionFields,
             claude_fullscreen: false,
           },
@@ -328,6 +341,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   });
   await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
     ws = route;
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
     const since = Number(new URL(route.url()).searchParams.get("since") ?? "0");
     for (const frame of frameLog) {
       // pushEvents owns these serialized sequence envelopes.

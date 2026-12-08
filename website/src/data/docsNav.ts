@@ -53,6 +53,7 @@ export const docsNav: NavSection[] = [
     title: "Structured View",
     items: [
       { title: "Overview", href: "/docs/structured-view/" },
+      { title: "Quickstart", href: "/docs/structured-view/quickstart/" },
       { title: "Interface", href: "/docs/structured-view/interface/" },
       { title: "Modes, Approvals & Models", href: "/docs/structured-view/controls/" },
       { title: "Troubleshooting", href: "/docs/structured-view/troubleshooting/" },
@@ -65,6 +66,7 @@ export const docsNav: NavSection[] = [
       { title: "HTTP API Reference", href: "/docs/api/" },
       { title: "Telemetry", href: "/docs/telemetry/" },
       { title: "Configuration", href: "/docs/guides/configuration/" },
+      { title: "Upgrades and Recovery", href: "/docs/upgrading/" },
       { title: "Plugins", href: "/docs/plugins/" },
       { title: "Plugin API Reference", href: "/docs/plugin-api/" },
     ],

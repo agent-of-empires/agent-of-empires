@@ -7,45 +7,34 @@ use tracing::warn;
 
 use super::{AgentCommandOverride, BroadcastSink, Supervisor, SupervisorError};
 use crate::acp::agent_policy::AgentPolicy;
-use crate::acp::agent_registry::{AgentRegistry, AgentSpec};
+use crate::acp::agent_registry::{AgentRegistry, AgentSpec, SpawnSpec};
 use crate::session::config::repo_config::resolve_config_with_repo_or_warn;
 
 impl<S: BroadcastSink> Supervisor<S> {
     pub async fn resolve_agent(&self, name: &str) -> Result<AgentSpec, SupervisorError> {
-        self.registry
-            .lock()
+        self.registry_snapshot()
             .await
             .get(name)
             .cloned()
             .ok_or_else(|| SupervisorError::UnknownAgent(name.into()))
     }
 
-    /// Resolve `name` against the registry, then the session's custom
-    /// `agent_acp_cmd`, then an `agent_detect_as` base. The bool is true for a
-    /// registry spec.
-    pub async fn resolve_agent_spec(
+    /// Resolve `name` against `registry` and the session's config, see
+    /// [`AgentRegistry::resolve_spec`].
+    pub fn resolve_agent_spec(
         &self,
+        registry: &AgentRegistry,
         name: &str,
         config: &crate::session::config::SessionConfig,
         policy: &AgentPolicy,
-    ) -> Result<(AgentSpec, bool), SupervisorError> {
+    ) -> Result<SpawnSpec, SupervisorError> {
         if !policy.allows(name) {
             return Err(SupervisorError::AgentNotAllowed(name.into()));
         }
-        if let Some(spec) = self.registry.lock().await.get(name).cloned() {
-            return Ok((spec, true));
-        }
-        if let Some(cmd) = config.agent_acp_cmd.get(name) {
-            let spec =
-                AgentSpec::from_acp_cmd(name, cmd).map_err(SupervisorError::InvalidAgentCommand)?;
-            return Ok((spec, false));
-        }
-        if let Some(base) = crate::acp::inherited_acp_base(name, &config.agent_detect_as) {
-            if let Some(spec) = self.registry.lock().await.get(&base).cloned() {
-                return Ok((spec, true));
-            }
-        }
-        Err(SupervisorError::UnknownAgent(name.into()))
+        registry
+            .resolve_spec(name, config)
+            .map_err(SupervisorError::InvalidAgentCommand)?
+            .ok_or_else(|| SupervisorError::UnknownAgent(name.into()))
     }
 
     /// Pick the agent name to spawn for an instance's tool.
@@ -59,24 +48,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         if let Some(name) = explicit_override.filter(|name| !name.is_empty()) {
             return name.to_string();
         }
-        if self.registry_has_agent(tool).await
-            || self
-                .custom_agent_has_acp_cmd(tool, profile, project_path)
-                .await
-        {
-            return tool.to_string();
-        }
-        if let Some(base) = self
-            .custom_agent_inherited_base(tool, profile, project_path)
-            .await
-        {
-            return base;
-        }
-        if tool == "claude" {
-            return "claude".into();
-        }
-        with_resolved_config(profile, project_path, |cfg| {
-            cfg.acp.resolved_default_agent().to_string()
+        let registry = self.registry_snapshot().await;
+        let tool = tool.to_string();
+        with_resolved_config(profile, project_path, move |cfg| {
+            crate::acp::pick_acp_agent_name(&registry, &cfg.session, &cfg.acp, &tool, None)
         })
         .await
         .unwrap_or_else(|| crate::session::config::DEFAULT_ACP_AGENT.to_string())
@@ -115,12 +90,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         .unwrap_or(false)
     }
 
+    /// The registry as of now: plugin agents follow installs, updates, grants and disables.
     pub async fn registry_snapshot(&self) -> AgentRegistry {
-        self.registry.lock().await.clone()
+        AgentRegistry::with_defaults()
     }
 
     pub async fn registry_has_agent(&self, name: &str) -> bool {
-        self.registry.lock().await.get(name).is_some()
+        self.registry_snapshot().await.get(name).is_some()
     }
 
     /// True iff `name` is a valid structured-view switch target for this profile and project.
@@ -160,18 +136,8 @@ pub(crate) struct Classified {
 }
 
 impl SessionAgent {
-    /// The agent's profile under resolved configuration, with any declared reset alias.
-    pub(crate) fn profile_with(
-        &self,
-        registry: &AgentRegistry,
-        session_config: &crate::session::config::SessionConfig,
-        default_agent: &str,
-    ) -> &'static crate::acp::agent_profiles::AgentProfile {
-        self.classify_with(registry, session_config, default_agent)
-            .profile
-    }
-
-    fn classify_with(
+    /// The agent and its profile under resolved configuration, with any declared reset alias.
+    pub(crate) fn classify_with(
         &self,
         registry: &AgentRegistry,
         session_config: &crate::session::config::SessionConfig,
@@ -193,7 +159,7 @@ impl SessionAgent {
         Classified { agent, profile }
     }
 
-    /// [`Self::profile_with`], naming the agent, for a session whose configuration resolves
+    /// [`Self::classify_with`] for a session whose configuration resolves
     /// from `profile` and `project_path`. A built-in worker skips the configuration read.
     pub(crate) async fn classify(self, profile: &str, project_path: &Path) -> Classified {
         use crate::acp::agent_profiles::{is_builtin, resolve};
@@ -325,6 +291,19 @@ pub(super) fn wrapper_substitution_for(
     Some((wrapper.to_string(), base))
 }
 
+/// The `(target, native)` keys of a generation: the agent it was launched as and the adapter
+/// it executes, which differ only for a wrapper that runs its base.
+pub(super) fn launch_keys<'a>(
+    agent: &'a str,
+    substitution: &'a Option<(String, String)>,
+) -> (&'a str, &'a str) {
+    substitution
+        .as_ref()
+        .map_or((agent, agent), |(wrapper, base)| {
+            (wrapper.as_str(), base.as_str())
+        })
+}
+
 pub(super) fn log_wrapper_substitution(session_id: &str, tool: &str, wrapper: &str, base: &str) {
     warn!(
         target: "acp.supervisor",
@@ -347,6 +326,7 @@ mod tests {
             args: args.iter().map(|s| s.to_string()).collect(),
             description: "test".into(),
             env_allowlist: None,
+            plugin_env: None,
         }
     }
 
@@ -480,10 +460,10 @@ mod tests {
     fn revoke_omp_takeover() {
         let plugin = crate::plugin::plugins_dir()
             .unwrap()
-            .join("acme.omp-cutover");
+            .join("aoe.omp-cutover");
         std::fs::remove_dir_all(&plugin).unwrap();
         crate::session::update_config(|config| {
-            config.plugins.remove("acme.omp-cutover");
+            config.plugins.remove("aoe.omp-cutover");
         })
         .unwrap();
         crate::plugin::reload_registry();
@@ -544,17 +524,17 @@ mod tests {
         ];
         for (restrict, allowed, name, want) in cases {
             let policy = AgentPolicy::for_test(restrict, allowed);
-            let got = sup.resolve_agent_spec(name, &cfg, &policy).await;
+            let got = sup.resolve_agent_spec(&AgentRegistry::with_defaults(), name, &cfg, &policy);
             let label = format!("restrict={restrict} allowed={allowed:?} name={name:?}");
             match want {
                 Want::Registry => {
-                    let (_, from_registry) = got.unwrap_or_else(|e| panic!("{label}: {e}"));
-                    assert!(from_registry, "{label}: expected a registry spec");
+                    let got = got.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    assert!(got.from_registry, "{label}: expected a registry spec");
                 }
                 Want::Custom(command) => {
-                    let (spec, from_registry) = got.unwrap_or_else(|e| panic!("{label}: {e}"));
-                    assert!(!from_registry, "{label}: expected a custom spec");
-                    assert_eq!(spec.command, command, "{label}");
+                    let got = got.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    assert!(!got.from_registry, "{label}: expected a custom spec");
+                    assert_eq!(got.spec.command, command, "{label}");
                 }
                 Want::NotAllowed => assert!(
                     matches!(got, Err(SupervisorError::AgentNotAllowed(ref n)) if n == name),
@@ -622,6 +602,54 @@ mod tests {
                 wrapper_substitution_for(&registry, tool, agent, from_registry, &detect_as),
                 None,
                 "{tool} -> {agent} ({from_registry}, {detect_as:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_executing_adapter_decides_credential_reference_support() {
+        let registry = AgentRegistry::with_defaults();
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // (agent, spec from registry, detect-as, expected executing adapter, expands refs)
+        for (agent, from_registry, detect_as, native, expands) in [
+            (
+                "work-claude",
+                true,
+                map(&[("work-claude", "claude")]),
+                "claude",
+                true,
+            ),
+            (
+                "work-claude",
+                true,
+                map(&[("work-claude", "codex")]),
+                "codex",
+                false,
+            ),
+            (
+                "work-claude",
+                false,
+                map(&[("work-claude", "claude")]),
+                "work-claude",
+                false,
+            ),
+            ("claude", true, map(&[("claude", "codex")]), "claude", true),
+            ("work-claude", true, HashMap::new(), "work-claude", false),
+        ] {
+            let substitution =
+                wrapper_substitution_for(&registry, agent, agent, from_registry, &detect_as);
+            let (target, got) = launch_keys(agent, &substitution);
+            assert_eq!(target, agent, "{agent} {detect_as:?}");
+            assert_eq!(got, native, "{agent} {detect_as:?}");
+            assert_eq!(
+                crate::acp::agent_profiles::resolve(got).expands_mcp_env_refs,
+                expands,
+                "{agent} {detect_as:?}"
             );
         }
     }

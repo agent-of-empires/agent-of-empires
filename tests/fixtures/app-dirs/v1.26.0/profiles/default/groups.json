@@ -1,0 +1,12 @@
+[
+  {
+    "name": "frontend",
+    "path": "frontend",
+    "collapsed": false
+  },
+  {
+    "name": "multi",
+    "path": "multi",
+    "collapsed": true
+  }
+]

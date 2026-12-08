@@ -256,6 +256,8 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         profile_namespace: Arc::new(RwLock::new(())),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
+        sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
+        web_plugin_sort: std::sync::Mutex::new(None),
         canonical_metadata: RwLock::new(super::reload::CanonicalMetadata {
             default_profile: "test".into(),
             ..Default::default()
@@ -272,6 +274,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         token_manager: Arc::new(TokenManager::new(token, Duration::from_secs(3600))),
         login_manager: Arc::new(login::LoginManager::new(None)),
         mcp_session_secret: None,
+        mcp_oauth_proxy_secret: None,
         passkey_manager: Arc::new(super::passkeys::PasskeyManager::in_memory()),
         rate_limiter: Arc::new(RateLimiter::new()),
         behind_tunnel: false,
@@ -293,6 +296,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
             crate::session::smart_rename::MAX_CONCURRENT,
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
+        retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -316,10 +320,19 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         acp_control_cache,
         acp_supervisor: supervisor,
         plugin_host: None,
+        mcp_auth: Arc::new(
+            crate::server::mcp_auth::LoginManager::new(
+                &crate::session::get_app_dir().expect("app dir"),
+                None,
+            )
+            .expect("MCP login manager"),
+        ),
+        mcp_callback_base: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
         push_enabled: false,
         web_config: crate::session::config::WebConfig::default(),
+        mcp_config: crate::session::config::McpConfig::default(),
         web_presence: std::sync::Mutex::new(HashMap::new()),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
@@ -447,6 +460,23 @@ pub async fn has_disk_watch_handle(state: &Arc<AppState>, profile: &str) -> bool
 
 pub fn build_router_for_test(state: Arc<AppState>) -> axum::Router {
     super::router::build_router(state)
+}
+
+pub async fn token_auth_failures_for_test(state: &Arc<AppState>, ip: std::net::IpAddr) -> u32 {
+    state
+        .rate_limiter
+        .failure_count(ip, super::rate_limit::AuthBudget::Token)
+        .await
+}
+
+#[cfg(target_os = "linux")]
+pub fn serve_sandbox_mcp_socket_for_test(
+    state: Arc<AppState>,
+    dir: &Path,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let socket = super::plugin_mcp_socket::bind_in(dir)?
+        .ok_or_else(|| anyhow::anyhow!("another process answers on the socket"))?;
+    Ok(tokio::spawn(super::plugin_mcp_socket::serve(state, socket)))
 }
 
 pub async fn disk_watch_handle_count(state: &Arc<AppState>) -> usize {
@@ -594,9 +624,20 @@ pub(crate) fn counting_failing_launcher() -> (
 /// event senders alive so the drains never see a close.
 #[cfg(test)]
 pub(crate) fn succeeding_launcher() -> crate::acp::supervisor::Launcher {
-    let senders: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<crate::acp::state::Event>>>> =
-        Default::default();
-    Arc::new(move |_config, id| {
+    succeeding_launcher_with_senders().0
+}
+
+#[cfg(test)]
+type WorkerSenders =
+    Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<crate::acp::state::Event>>>>;
+
+/// [`succeeding_launcher`], with each launched worker's event sender, in launch order.
+#[cfg(test)]
+pub(crate) fn succeeding_launcher_with_senders() -> (crate::acp::supervisor::Launcher, WorkerSenders)
+{
+    let senders: WorkerSenders = Default::default();
+    let launched = Arc::clone(&senders);
+    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, id| {
         let senders = Arc::clone(&senders);
         Box::pin(async move {
             let (client, tx, _cmds) =
@@ -604,7 +645,8 @@ pub(crate) fn succeeding_launcher() -> crate::acp::supervisor::Launcher {
             senders.lock().unwrap().push(tx);
             Ok(client)
         })
-    })
+    });
+    (launcher, launched)
 }
 
 /// Fail writes to this profile's sessions file while retaining readable rows.

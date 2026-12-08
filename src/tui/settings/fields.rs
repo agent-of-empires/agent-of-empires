@@ -39,9 +39,11 @@ pub enum SettingsCategory {
     Hooks,
     Web,
     Acp,
+    Mcp,
     Diff,
     Logging,
     Plugins,
+    Keybinds,
 }
 
 impl SettingsCategory {
@@ -62,14 +64,16 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "ACP",
+            Self::Mcp => "MCP",
             Self::Diff => "Diff",
             Self::Logging => "Logging",
             Self::Plugins => "Plugins",
+            Self::Keybinds => "Keybinds",
         }
     }
 
-    /// The `category` string the schema emits for this tab. `Hooks` has no
-    /// schema fields, so its name is only for completeness.
+    /// The `category` string the schema emits for this tab. `Hooks` and
+    /// `Keybinds` have no schema fields, so their names are only for completeness.
     fn schema_name(&self) -> &'static str {
         match self {
             Self::Theme => "Theme",
@@ -86,10 +90,12 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "Acp",
+            Self::Mcp => "Mcp",
             Self::Diff => "Diff",
             Self::Telemetry => "Telemetry",
             Self::Logging => "Logging",
             Self::Plugins => "Plugins",
+            Self::Keybinds => "Keybinds",
         }
     }
 }
@@ -137,6 +143,10 @@ pub enum FieldKind {
     /// One per-target logging-level row, carrying the index into
     /// [`crate::logging::KNOWN_SUB_TARGETS`].
     LoggingTarget(usize),
+    /// A `[keybinds]` action, by name; read-only.
+    Keybind(String),
+    /// An ignored `[keybinds]` entry, by name; read-only.
+    KeybindIgnored(String),
     /// Non-interactive divider rendered as a styled heading.
     SectionMarker,
 }
@@ -156,6 +166,8 @@ pub enum FieldValue {
     /// Non-interactive divider: label is the heading, description the
     /// subtitle. Navigation skips it; apply/clear no-op.
     SectionHeader,
+    /// Selectable but not editable; Enter and apply/clear no-op.
+    ReadOnly(String),
 }
 
 /// A setting field with metadata.
@@ -249,6 +261,8 @@ impl SettingField {
             FieldKind::Hook(h) => format!("hooks.{}", h.field()),
             FieldKind::HostEnvironment => "environment".to_string(),
             FieldKind::LoggingTarget(i) => format!("logging.targets.{i}"),
+            FieldKind::Keybind(name) => format!("keybinds.{name}"),
+            FieldKind::KeybindIgnored(name) => format!("keybinds.ignored.{name}"),
             FieldKind::SectionMarker => format!("__section.{}", self.label),
         }
     }
@@ -358,7 +372,7 @@ fn field_value_to_json_for_validation(value: &FieldValue) -> Value {
             json!(options.get(*selected).cloned().unwrap_or_default())
         }
         FieldValue::List(items) => json!(items),
-        FieldValue::SectionHeader => Value::Null,
+        FieldValue::SectionHeader | FieldValue::ReadOnly(_) => Value::Null,
     }
 }
 
@@ -380,6 +394,7 @@ fn value_display_string(value: &FieldValue) -> String {
         FieldValue::List(items) => format!("[{} items]", items.len()),
         FieldValue::OptionalText(v) => v.clone().unwrap_or_else(|| "(empty)".to_string()),
         FieldValue::SectionHeader => String::new(),
+        FieldValue::ReadOnly(v) => v.clone(),
     }
 }
 
@@ -523,7 +538,7 @@ fn installed_oneshot_agents() -> Vec<String> {
     let registry = crate::plugin::registry();
     for plugin in crate::plugin::agent_integration::catalog(
         &registry,
-        crate::agents::AGENTS.iter().map(|agent| agent.name),
+        crate::agents::builtin_tool_names(),
         config
             .session
             .custom_agents
@@ -562,9 +577,20 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             FieldValue::Select { selected, options }
         }
         "default-tool" => {
+            let mut agents: Vec<_> = crate::agents::listed_agents().collect();
+            let name = current.as_str();
+            // A taken-over native identity stays selectable so the stored default survives.
+            if let Some(native) = name.and_then(crate::agents::native_definition) {
+                if !agents.iter().any(|agent| agent.name == native.name) {
+                    agents.push(native);
+                }
+            }
             let mut options = vec!["Auto (first available)".to_string()];
-            options.extend(crate::agents::agent_names().iter().map(|n| n.to_string()));
-            let selected = crate::agents::settings_index_from_name(current.as_str());
+            options.extend(agents.iter().map(|agent| agent.display_name.to_string()));
+            let selected = agents
+                .iter()
+                .position(|agent| Some(agent.name) == name)
+                .map_or(0, |i| i + 1);
             FieldValue::Select { selected, options }
         }
         "smart-rename-agent" => {
@@ -688,11 +714,16 @@ fn custom_value_to_json(id: &str, value: &FieldValue) -> Value {
         ("theme-name", FieldValue::Select { selected, options }) => {
             json!(options.get(*selected).cloned().unwrap_or_default())
         }
-        ("default-tool", FieldValue::Select { selected, .. }) => {
-            match crate::agents::name_from_settings_index(*selected) {
-                Some(name) => json!(name),
-                None => Value::Null,
-            }
+        ("default-tool", FieldValue::Select { selected, options }) => {
+            // Persist from the rendered `options`, so a registry change between
+            // render and save cannot shift the pick.
+            let name = options
+                .get(*selected)
+                .filter(|_| *selected > 0)
+                .and_then(|label| {
+                    crate::agents::native_agents().find(|agent| agent.display_name == label)
+                });
+            name.map_or(Value::Null, |agent| json!(agent.name))
         }
         ("smart-rename-agent", FieldValue::Select { selected, options }) => {
             // Index 0 is "Same as session" (empty string), the rest agent
@@ -770,6 +801,11 @@ pub fn build_fields_for_category(
     // Lifecycle hooks are the entire Hooks tab (not schema-backed).
     if category == SettingsCategory::Hooks {
         return build_hook_rows(&ctx);
+    }
+    if category == SettingsCategory::Keybinds {
+        // `[keybinds]` is global, but the hotkey mode, leader and exit chord it is checked
+        // against can come from the profile, as they do for the running home view.
+        return build_keybind_rows(&crate::session::merge_configs(base.clone(), overrides));
     }
 
     let mut primary: Vec<SettingField> = Vec::new();
@@ -916,6 +952,87 @@ fn build_schema_row(
         has_override,
         inherited_display,
     }
+}
+
+/// The whole Keybinds tab: ignored `[keybinds]` entries, then every action's keys in the
+/// active hotkey mode.
+fn build_keybind_rows(config: &Config) -> Vec<SettingField> {
+    let (actions, warnings) = crate::tui::home::keybinds::describe(config);
+    let header = |label: &str, description: &str| SettingField {
+        kind: FieldKind::SectionMarker,
+        label: label.to_string(),
+        description: description.to_string(),
+        value: FieldValue::SectionHeader,
+        category: SettingsCategory::Keybinds,
+        has_override: false,
+        inherited_display: None,
+    };
+    let row = |kind: FieldKind, label: String, value: String, description: String| SettingField {
+        kind,
+        label,
+        description,
+        value: FieldValue::ReadOnly(value),
+        category: SettingsCategory::Keybinds,
+        has_override: false,
+        inherited_display: None,
+    };
+    let mut rows = Vec::new();
+    if !warnings.is_empty() {
+        rows.push(header(
+            "Ignored entries",
+            "These [keybinds] entries were not applied; their actions keep the default keys.",
+        ));
+        rows.extend(warnings.iter().map(|w| {
+            row(
+                FieldKind::KeybindIgnored(w.name.clone()),
+                w.name.clone(),
+                "ignored".to_string(),
+                w.reason.clone(),
+            )
+        }));
+    }
+    let mode = if config.session.strict_hotkeys {
+        "strict"
+    } else {
+        "standard"
+    };
+    rows.push(header(
+        "Keybinds",
+        &format!(
+            "Read-only, for the {mode} hotkey mode. To change one, map its action name to a \
+             list of keys under [keybinds] in config.toml; [] unbinds it."
+        ),
+    ));
+    rows.extend(actions.into_iter().map(|a| {
+        let mut value = if a.keys.is_empty() {
+            "unbound".to_string()
+        } else {
+            a.keys
+        };
+        if a.overridden {
+            value.push_str(" (custom)");
+        }
+        let default_keys = if a.default_keys.is_empty() {
+            "none"
+        } else {
+            &a.default_keys
+        };
+        let label = if a.title.is_empty() { a.name } else { a.title };
+        // The value row is one line wide; a custom list can be longer, so it is repeated in
+        // the wrapped description.
+        let keys = if a.overridden {
+            format!(" Keys: {value}.")
+        } else {
+            String::new()
+        };
+        row(
+            FieldKind::Keybind(a.name.to_string()),
+            label.to_string(),
+            value,
+            format!("Action name: {}.{keys} Default: {default_keys}.", a.name),
+        )
+    }));
+    rows
 }
 
 /// The three lifecycle-hook rows (the whole Hooks tab).
@@ -1205,8 +1322,11 @@ pub fn clear_override(field: &SettingField, profile: &mut ProfileConfig) {
                 clear_override_path(profile, section, field);
             }
         }
-        // Logging is global-only and section markers are non-interactive.
-        FieldKind::LoggingTarget(_) | FieldKind::SectionMarker => {}
+        // Logging and keybinds are global-only; section markers are non-interactive.
+        FieldKind::LoggingTarget(_)
+        | FieldKind::Keybind(_)
+        | FieldKind::KeybindIgnored(_)
+        | FieldKind::SectionMarker => {}
     }
 }
 
@@ -1312,6 +1432,92 @@ mod tests {
         ] {
             f.value = FieldValue::OptionalText(value.map(str::to_string));
             assert_eq!(f.validate().is_ok(), ok, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn keybinds_tab_lists_ignored_entries_then_effective_keys_read_only() {
+        let config = Config {
+            keybinds: [
+                ("stop", vec!["d", "F2"]),
+                ("restart", vec!["C-S-e"]),
+                ("bogus", vec!["F3"]),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+            .collect(),
+            ..Config::default()
+        };
+        let build_with = |profile: &ProfileConfig| {
+            let rows = build_fields_for_category(
+                SettingsCategory::Keybinds,
+                SettingsScope::Global,
+                &config,
+                profile,
+            );
+            assert!(rows
+                .iter()
+                .all(|f| matches!(f.value, FieldValue::ReadOnly(_) | FieldValue::SectionHeader)));
+            rows
+        };
+        let find = |rows: &[SettingField], ident: &str| {
+            rows.iter()
+                .position(|f| f.ident() == ident)
+                .unwrap_or_else(|| panic!("{ident} missing"))
+        };
+
+        // Standard mode: `d` is delete's, so stop's entry is ignored, under its own id.
+        let rows = build_with(&ProfileConfig::default());
+        let (ignored, header, stop) = (
+            find(&rows, "keybinds.ignored.stop"),
+            find(&rows, "__section.Keybinds"),
+            find(&rows, "keybinds.stop"),
+        );
+        assert!(ignored < header && header < stop);
+        assert_eq!(rows[ignored].display_value(), "ignored");
+        assert_eq!(rows[ignored].description, "d is bound to delete");
+        assert_eq!(
+            rows[find(&rows, "keybinds.ignored.bogus")].description,
+            "unknown action"
+        );
+        assert_eq!(rows[stop].display_value(), "x");
+        let restart = &rows[find(&rows, "keybinds.restart")];
+        assert_eq!(restart.display_value(), "Ctrl+Shift+E (custom)");
+        assert!(restart.description.contains("Keys: Ctrl+Shift+E (custom)."));
+        assert_eq!(
+            rows[find(&rows, "keybinds.plugins")].display_value(),
+            "unbound"
+        );
+
+        // The profile's strict mode applies, as in the home view: `d` is free there.
+        let strict: ProfileConfig = toml::from_str("[session]\nstrict_hotkeys = true\n").unwrap();
+        let rows = build_with(&strict);
+        assert!(rows.iter().all(|f| f.ident() != "keybinds.ignored.stop"));
+        assert_eq!(
+            rows[find(&rows, "keybinds.stop")].display_value(),
+            "d, F2 (custom)"
+        );
+        assert!(rows[find(&rows, "__section.Keybinds")]
+            .description
+            .contains("strict"));
+    }
+
+    #[test]
+    fn mcp_tab_lists_its_global_only_field_under_global_scope_only() {
+        let profile = ProfileConfig::default();
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Mcp,
+                SettingsScope::Global,
+                &profile
+            )),
+            ["mcp.enabled"]
+        );
+        for scope in [SettingsScope::Profile, SettingsScope::Repo] {
+            assert!(
+                build(SettingsCategory::Mcp, scope, &profile).is_empty(),
+                "{scope:?}"
+            );
         }
     }
 
@@ -1614,6 +1820,32 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn default_tool_keeps_a_taken_over_agent_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+
+        let value = custom_value_from_json("default-tool", &json!("claude"));
+        let FieldValue::Select { selected, options } = &value else {
+            panic!("default tool should be a Select");
+        };
+        assert_ne!(*selected, 0, "{options:?}");
+        assert_eq!(
+            custom_value_to_json("default-tool", &value),
+            json!("claude")
+        );
+    }
+
+    #[test]
     fn default_tool_options_mirror_the_agent_registry() {
         let fields = build(
             SettingsCategory::Agents,
@@ -1626,13 +1858,10 @@ mod tests {
         };
         // Skip the leading "Auto" entry; the rest must mirror the registry.
         let tool_options: Vec<&str> = options.iter().skip(1).map(|s| s.as_str()).collect();
-        let agent_names = crate::agents::agent_names();
-        for name in &agent_names {
-            assert!(tool_options.contains(name), "missing agent {name}");
-        }
-        for option in &tool_options {
-            assert!(agent_names.contains(option), "unknown agent {option}");
-        }
+        let display_names: Vec<&str> = crate::agents::listed_agents()
+            .map(|agent| agent.display_name)
+            .collect();
+        assert_eq!(tool_options, display_names);
     }
 
     #[test]

@@ -55,14 +55,15 @@ test.describe("Live terminal tap-to-click (mobile)", () => {
   });
 
   test("a tap on a wrapped continuation row reports the pane column", async ({ page }) => {
-    // Wider than the phone's render width, so the line wraps.
+    // Wider than the phone's render width, so the line wraps. It is the pane's last row, so its continuation is
+    // the bottom rendered row and stays in view however tall the pane is.
     const long = Array.from({ length: 160 }, (_, i) => String.fromCharCode(97 + (i % 26))).join("");
-    const handle = await mount(page, ["top", long]);
+    const handle = await mount(page, [...Array<string>(22).fill(""), "top", long]);
     const rows = liveContent(page).locator(":scope > div:not([aria-hidden])");
     await expect.poll(() => rows.count()).toBeGreaterThan(25);
-    const firstWrapWidth = (await rows.nth(1).innerText()).length;
+    const firstWrapWidth = (await rows.nth(23).innerText()).length;
     expect(firstWrapWidth).toBeLessThan(long.length);
-    await tapFirstCell(page, rows.nth(2));
-    await expect.poll(() => sgrReports(handle)[0]).toBe(`\x1b[<0;${firstWrapWidth + 1};2M`);
+    await tapFirstCell(page, rows.nth(24));
+    await expect.poll(() => sgrReports(handle)[0]).toBe(`\x1b[<0;${firstWrapWidth + 1};24M`);
   });
 });

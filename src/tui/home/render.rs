@@ -12,9 +12,8 @@ use super::bindings::ActionId;
 use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
-    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_FAVORITE,
-    ICON_IDLE, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD,
+    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
+    ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
@@ -35,23 +34,26 @@ fn session_offset(created_at: &Timestamp) -> usize {
 /// Build the list-pane title. `prefix` is the leading label ("aoe", "Terminals",
 /// "Tool: <name>"); `profile` is `Some(name)` only when a real filter is active, so the
 /// default all-profiles state drops the `[<profile>]` segment. Group and sort state hang
-/// off the prefix as `· project` / `· <sort label>`, each dropped when it is the default.
+/// off the prefix as `· groups` / `· name`, each dropped when it is the default, unless a
+/// web plugin sort applies, which names the sort this view keeps.
 fn compose_list_title(
     prefix: &str,
     profile: Option<&str>,
     group_by: GroupByMode,
     sort_order: SortOrder,
+    web_plugin_sort: bool,
 ) -> String {
     let mut suffix = String::new();
-    match group_by {
-        GroupByMode::Project => suffix.push_str(" · project"),
-        GroupByMode::Org => suffix.push_str(" · org"),
-        GroupByMode::Status => suffix.push_str(" · status"),
-        GroupByMode::Manual => {}
-    }
-    if sort_order != SortOrder::default() {
+    if group_by != GroupByMode::default() {
         suffix.push_str(" · ");
-        suffix.push_str(sort_order.label());
+        suffix.push_str(&group_by.label().to_lowercase());
+    }
+    if sort_order != SortOrder::default() || web_plugin_sort {
+        suffix.push_str(" · ");
+        suffix.push_str(&sort_order.label().to_lowercase());
+    }
+    if web_plugin_sort {
+        suffix.push_str(" (plugin sort on web)");
     }
     let profile_tag = match profile {
         Some(name) => format!(" [{}]", name),
@@ -491,7 +493,6 @@ enum SunkRow {
 /// row; see [`SunkRow`].
 fn decorate_row(
     inst: &crate::session::Instance,
-    in_attention: bool,
     seed: RowSeed,
     sunk: SunkRow,
     theme: &Theme,
@@ -515,17 +516,14 @@ fn decorate_row(
         // is the textual cue, so this is a dim color with no italic modifier.
         icon = sunk_icon;
         style = Style::default().fg(theme.dimmed);
-    } else if in_attention && (inst.is_snoozed() || inst.is_ignored()) {
-        // Snooze and ignore decoration is Attention-only; elsewhere the row paints its
-        // real state. Ignored rows stay present and live, unlike archive and trash.
+    } else if inst.is_snoozed() || inst.is_ignored() {
+        // Ignored rows stay present and live, unlike archive and trash.
         icon = sunk_icon;
         style = Style::default()
             .fg(theme.dimmed)
             .add_modifier(Modifier::ITALIC)
             .add_modifier(Modifier::DIM);
-    } else if in_attention && inst.is_urgent() {
-        // Urgent decoration is Attention-only: the flag persists in other modes, but the
-        // cross-tier promoter visual only means something when tiers order the list.
+    } else if inst.is_urgent() {
         style = Style::default()
             .fg(theme.error)
             .add_modifier(Modifier::BOLD)
@@ -533,15 +531,13 @@ fn decorate_row(
     }
 
     // Prefix priority: archive (none) > snooze (`z `) > ignore (`i `) > urgent (`! `).
-    // Snooze, ignore and urgent are Attention-only so other sorts show no decoration
-    // for state the user did not opt into.
     let title_text = if inst.is_archived() || inst.is_trashed() {
         Cow::Owned(inst.title.clone())
-    } else if in_attention && inst.is_snoozed() {
+    } else if inst.is_snoozed() {
         Cow::Owned(format!("z {}", inst.title))
-    } else if in_attention && inst.is_ignored() {
+    } else if inst.is_ignored() {
         Cow::Owned(format!("i {}", inst.title))
-    } else if in_attention && inst.is_urgent() {
+    } else if inst.is_urgent() {
         Cow::Owned(format!("! {}", inst.title))
     } else {
         Cow::Owned(inst.title.clone())
@@ -614,10 +610,10 @@ fn render_placeholder(frame: &mut Frame, area: Rect, theme: &Theme, placeholder:
     frame.render_widget(para, area);
 }
 
-fn press_hint(theme: &Theme, key: &'static str, tail: &'static str) -> Line<'static> {
+fn press_hint(theme: &Theme, key: impl Into<String>, tail: &'static str) -> Line<'static> {
     Line::from(vec![
         Span::styled("Press ", Style::default().fg(theme.dimmed)),
-        Span::styled(key, Style::default().fg(theme.hint).bold()),
+        Span::styled(key.into(), Style::default().fg(theme.hint).bold()),
         Span::styled(tail, Style::default().fg(theme.dimmed)),
     ])
 }
@@ -1039,11 +1035,11 @@ fn plan_plugin_statuses<'a>(
     plan
 }
 
-/// The activity column's text: remaining snooze under Attention sort, else the age of a
+/// The activity column's text: remaining snooze, else the age of a
 /// resting (Idle or Unknown) row, else blank. `last_accessed_at` is only a fallback for a
 /// missing `idle_entered_at`; on an active row it reads as idle time.
-fn row_age(inst: &crate::session::Instance, in_attention: bool) -> String {
-    if let Some(remaining) = in_attention.then(|| inst.snooze_remaining()).flatten() {
+fn row_age(inst: &crate::session::Instance) -> String {
+    if let Some(remaining) = inst.snooze_remaining() {
         return format_snooze_remaining(remaining);
     }
     if !matches!(inst.status, Status::Idle | Status::Unknown) {
@@ -1064,6 +1060,7 @@ impl HomeView {
         // Hidden bars and takeover views must not retain clickable regions.
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
+        self.telemetry_ask_targets.clear();
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
             self.footer_hover = None;
@@ -1186,9 +1183,14 @@ impl HomeView {
             || self.status_flash_text().is_some()
             || (self.live_send.is_some() && self.live_send_pending_leader);
         let has_update_bar = update_bar.is_some();
+        // Live send relays `+` and `-` to the agent, so the question waits until it ends.
+        let show_telemetry_ask = self.telemetry_ask && !self.is_live_send_capturing();
         let mut constraints = vec![Constraint::Min(0)];
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
+        }
+        if show_telemetry_ask {
+            constraints.push(Constraint::Length(1));
         }
         if has_status_bar {
             constraints.push(Constraint::Length(1));
@@ -1203,6 +1205,11 @@ impl HomeView {
 
         let mut next_row = 1;
         let last_prompt_idx = last_prompt.as_ref().map(|_| {
+            let i = next_row;
+            next_row += 1;
+            i
+        });
+        let telemetry_ask_idx = show_telemetry_ask.then(|| {
             let i = next_row;
             next_row += 1;
             i
@@ -1312,6 +1319,9 @@ impl HomeView {
         if let (Some(idx), Some(text)) = (last_prompt_idx, last_prompt.as_deref()) {
             self.render_last_prompt_footer(frame, main_chunks[idx], theme, text);
         }
+        if let Some(idx) = telemetry_ask_idx {
+            self.render_telemetry_ask(frame, main_chunks[idx], theme);
+        }
         if let Some(idx) = status_idx {
             self.render_status_bar(frame, main_chunks[idx], theme);
         } else if !self.live_send_pending_leader && self.hovered_link().is_some() {
@@ -1371,20 +1381,24 @@ impl HomeView {
             group_delete_options_dialog,
             rename_dialog,
             worktree_name_dialog,
+            sandbox_login_dialog,
+            mcp_login_dialog,
+            new_group_dialog,
             restart_dialog,
             hooks_install_dialog,
             volume_ignores_glob_dialog,
             repo_trust_dialog,
-            intro_dialog,
+            welcome_dialog,
             no_agents_dialog,
             changelog_dialog,
-            telemetry_consent_dialog,
             tips_dialog,
         );
         if let Some(view) = &self.connections_view {
             let web = self.connections_web_state(Some(view.web()));
             let daemon = self.daemon_attention();
+            let reason = self.version_skew_detail();
             if let Some(view) = &mut self.connections_view {
+                view.set_reason(reason);
                 view.refresh(daemon, web);
             }
         }
@@ -1535,20 +1549,21 @@ impl HomeView {
     fn render_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: ListLayout) {
         self.list_area = area;
         let profile = self.active_profile_display();
-        let mut title = match &self.view_mode {
-            ViewMode::Structured => {
-                compose_list_title("aoe", profile, self.group_by, self.sort_order)
-            }
-            ViewMode::Terminal => {
-                compose_list_title("Terminals", profile, self.group_by, self.sort_order)
-            }
-            ViewMode::Tool(name) => compose_list_title(
-                &format!("Tool: {}", name),
-                profile,
-                self.group_by,
-                self.sort_order,
-            ),
+        let prefix = match &self.view_mode {
+            ViewMode::Structured => "aoe".to_owned(),
+            ViewMode::Terminal => "Terminals".to_owned(),
+            ViewMode::Tool(name) => format!("Tool: {name}"),
         };
+        let mut title = compose_list_title(
+            &prefix,
+            profile,
+            self.group_by,
+            self.sort_order,
+            self.web_plugin_sort,
+        );
+        if self.needs_you_only {
+            title.insert_str(title.len() - 1, " · needs you");
+        }
         if !self.legacy_duplicate_reports.is_empty() {
             // Fail-closed surface (#3459): ambiguous copies are hidden from
             // the list, so without this marker the loss is silent.
@@ -1681,7 +1696,8 @@ impl HomeView {
         self.shelf_inner_area = shelf_region;
 
         let hover_idx = self.hovered_index();
-        let favorite_gutter = self.favorite_gutter();
+        let pin_gutter = self.pin_gutter();
+        let needs_you = self.needs_you_counts();
 
         // --- Workspace list (every row before the shelf) ---
         let list_visible_height = if self.search_bar_visible() {
@@ -1718,13 +1734,14 @@ impl HomeView {
             let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
             let is_match =
                 !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-            let mut line = self.render_item_line(
+            let mut line = self.render_list_line(
                 item,
                 is_selected,
                 is_match,
                 theme,
                 inner.width,
-                favorite_gutter,
+                pin_gutter,
+                &needs_you,
             );
             // Selection wins over hover, so the already-selected row under the
             // mouse keeps the brighter selected background.
@@ -1799,13 +1816,14 @@ impl HomeView {
                 let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
                 let is_match =
                     !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-                let mut line = self.render_item_line(
+                let mut line = self.render_list_line(
                     item,
                     is_selected,
                     is_match,
                     theme,
                     inner.width,
-                    favorite_gutter,
+                    pin_gutter,
+                    &needs_you,
                 );
                 if is_selected || is_hovered {
                     let pad = (inner.width as usize).saturating_sub(line.width());
@@ -1898,14 +1916,16 @@ impl HomeView {
             || self.group_delete_options_dialog.is_some()
             || self.rename_dialog.is_some()
             || self.worktree_name_dialog.is_some()
+            || self.sandbox_login_dialog.is_some()
+            || self.mcp_login_dialog.is_some()
+            || self.new_group_dialog.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
-            || self.intro_dialog.is_some()
+            || self.welcome_dialog.is_some()
             || self.no_agents_dialog.is_some()
             || self.changelog_dialog.is_some()
-            || self.telemetry_consent_dialog.is_some()
             || self.tips_dialog.is_some()
             || self.info_dialog.is_some()
             || self.profile_picker_dialog.is_some()
@@ -1922,18 +1942,13 @@ impl HomeView {
             || serve_open
     }
 
-    /// Reserve the favorite gutter on every row while any session is a pinned favorite,
-    /// so titles stay aligned and collapsing a group does not shift the list. Favorite
-    /// pins under Attention sort, or in any sort with favorites-first on (the
-    /// `Context::FavoritesUsable` predicate).
-    pub(super) fn favorite_gutter(&self) -> bool {
-        (self.sort_order == SortOrder::Attention || crate::session::favorites_first())
-            && self
-                .instances
-                .values()
-                .any(crate::session::is_live_favorite)
+    /// Reserve the pin gutter on every row while any session is pinned, so titles stay
+    /// aligned and collapsing a group does not shift the list.
+    pub(super) fn pin_gutter(&self) -> bool {
+        self.instances.values().any(crate::session::is_live_pin)
     }
 
+    #[cfg(test)]
     pub(super) fn render_item_line(
         &self,
         item: &Item,
@@ -1941,15 +1956,33 @@ impl HomeView {
         is_match: bool,
         theme: &Theme,
         list_width: u16,
-        favorite_gutter: bool,
+        pin_gutter: bool,
+    ) -> Line<'static> {
+        let needs_you = self.needs_you_counts();
+        self.render_list_line(
+            item,
+            is_selected,
+            is_match,
+            theme,
+            list_width,
+            pin_gutter,
+            &needs_you,
+        )
+    }
+
+    /// One list row, with `attention` counted once for the frame.
+    #[allow(clippy::too_many_arguments)]
+    fn render_list_line(
+        &self,
+        item: &Item,
+        is_selected: bool,
+        is_match: bool,
+        theme: &Theme,
+        list_width: u16,
+        pin_gutter: bool,
+        attention: &super::rows::NeedsYouCounts,
     ) -> Line<'static> {
         let indent = get_indent(item.depth());
-
-        // Snooze and urgent visuals render only under Attention sort, so the sidebar
-        // stays clean for users who don't run a triage workflow. Archive is universal:
-        // it is a lifecycle action and its rows live in the pinned Archived section in
-        // every sort mode.
-        let in_attention = self.sort_order == SortOrder::Attention;
 
         use std::borrow::Cow;
 
@@ -1972,6 +2005,7 @@ impl HomeView {
                 // pinned project reads as deliberate rather than stale. Project view
                 // only; the registry lookup is keyed by the header label.
                 let pinned = self.group_by == GroupByMode::Project
+                    && !path.contains('/')
                     && !crate::session::is_synthetic_project_header(path)
                     && self.is_project_label_pinned(name);
                 // Top-level shelf section headers get a leading type glyph so they read
@@ -2001,12 +2035,24 @@ impl HomeView {
                     })
                     .map(|p| format!("[{p}] "))
                     .unwrap_or_default();
-                let text = if let Some(glyph) = section_glyph {
-                    Cow::Owned(format!("{} {} ({})", glyph, name, session_count))
-                } else if pinned {
-                    Cow::Owned(format!("{} ({}) {}", name, session_count, ICON_PINNED))
+                let needs_you = if section_glyph.is_some()
+                    || crate::session::is_within_archived_section(path)
+                {
+                    0
                 } else {
-                    Cow::Owned(format!("{}{} ({})", profile_tag, name, session_count))
+                    attention.under(path, profile.as_deref(), self.group_by)
+                };
+                let session_count = if needs_you > 0 {
+                    format!("{session_count}) \u{25cf}{needs_you}")
+                } else {
+                    format!("{session_count})")
+                };
+                let text = if let Some(glyph) = section_glyph {
+                    Cow::Owned(format!("{} {} ({}", glyph, name, session_count))
+                } else if pinned {
+                    Cow::Owned(format!("{} ({} {}", name, session_count, ICON_PINNED))
+                } else {
+                    Cow::Owned(format!("{}{} ({}", profile_tag, name, session_count))
                 };
                 let mut style = Style::default().fg(theme.group).bold();
                 // Shelf headers and their nested project sub-folders sit below the sort
@@ -2137,7 +2183,7 @@ impl HomeView {
                             )
                         }
                     };
-                    decorate_row(inst, in_attention, seed, sunk, theme)
+                    decorate_row(inst, seed, sunk, theme)
                 } else {
                     (
                         "?",
@@ -2149,17 +2195,17 @@ impl HomeView {
         };
 
         let mut line_spans = Vec::with_capacity(6);
-        if favorite_gutter {
-            let favorited = matches!(item, Item::Session { id, .. }
-                if self.get_instance(id).is_some_and(crate::session::is_live_favorite));
-            line_spans.push(if favorited {
-                let star_style = Style::default().fg(theme.favorite);
+        if pin_gutter {
+            let pinned = matches!(item, Item::Session { id, .. }
+                if self.get_instance(id).is_some_and(crate::session::is_live_pin));
+            line_spans.push(if pinned {
+                let pin_style = Style::default().fg(theme.accent);
                 Span::styled(
-                    format!("{ICON_FAVORITE} "),
+                    format!("{ICON_PINNED} "),
                     if is_selected {
-                        selected_row_style(star_style, theme)
+                        selected_row_style(pin_style, theme)
                     } else {
-                        star_style
+                        pin_style
                     },
                 )
             } else {
@@ -2229,18 +2275,13 @@ impl HomeView {
         let terminal_badge = (self.view_mode == ViewMode::Structured
             && self.paired_terminal_running_for_display(inst))
         .then(|| format!(" {ICON_TERMINAL}"));
-        // Paint must not fork tmux, so this skips the resume gate the menu applies.
-        let update_badge = (!inst.is_structured()
-            && crate::session::update_restart::binary_updated(inst))
-        .then_some(" [update]");
         // Its on_create hooks were skipped at creation, so their setup never ran.
         let setup_badge = inst.created_without_setup.then_some(" [no setup]");
         let badge_width = badge_text.map_or(0, |s| s.len())
             + terminal_badge.as_ref().map_or(0, |s| s.len())
-            + update_badge.map_or(0, |s| s.len())
             + setup_badge.map_or(0, |s| s.len());
         let age = if self.show_activity_age {
-            row_age(inst, in_attention)
+            row_age(inst)
         } else {
             String::new()
         };
@@ -2298,17 +2339,6 @@ impl HomeView {
 
         if let Some(badge) = terminal_badge {
             let badge_style = Style::default().fg(theme.terminal_active);
-            line_spans.push(Span::styled(
-                badge,
-                if is_selected {
-                    selected_row_style(badge_style, theme)
-                } else {
-                    badge_style
-                },
-            ));
-        }
-        if let Some(badge) = update_badge {
-            let badge_style = Style::default().fg(theme.waiting);
             line_spans.push(Span::styled(
                 badge,
                 if is_selected {
@@ -2560,17 +2590,22 @@ impl HomeView {
                 .get_instance(&id)
                 .is_some_and(|inst| self.paired_terminal_running_for_display(inst))
         {
-            let key = if self.strict_hotkeys { "Ctrl+T" } else { "T" };
-            // Live mode forwards `T` to the agent; only the leader reaches the swap.
+            let key = self.key_label(ActionId::AttachTerminal);
+            // Live mode forwards the attach key to the agent; only the leader reaches the swap.
             let how = match self.live_send.as_ref().map(|state| state.leader) {
                 Some(Some(leader)) => {
-                    format!("Press {} then t", live_send::display_chord(leader))
+                    Some(format!("Press {} then t", live_send::display_chord(leader)))
                 }
-                Some(None) => format!("Exit live mode, then press {key}"),
-                None => format!("Press {key}"),
+                _ if key.is_empty() => None,
+                Some(None) => Some(format!("Exit live mode, then press {key}")),
+                None => Some(format!("Press {key}")),
+            };
+            let text = match how {
+                Some(how) => format!("No terminal running. {how} to start one."),
+                None => "No terminal running.".to_string(),
             };
             frame.render_widget(
-                Paragraph::new(format!("No terminal running. {how} to start one."))
+                Paragraph::new(text)
                     .style(Style::default().fg(theme.dimmed))
                     .alignment(Alignment::Center),
                 rect,
@@ -2634,6 +2669,7 @@ impl HomeView {
                 theme,
                 compact,
                 false,
+                &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
             );
         }
         frame.buffer_mut().set_style(
@@ -2734,6 +2770,9 @@ impl HomeView {
             worker.set_vt_enabled(self.preview_vt_enabled(desired.as_deref()));
             worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
             self.preview_capture_worker = Some(worker);
+        }
+        if let Some(worker) = self.preview_capture_worker.as_ref() {
+            worker.set_native_input_lease(self.session_feed.native_input_lease());
         }
         if self.preview_capture_target != desired {
             if let Some(worker) = self.preview_capture_worker.as_ref() {
@@ -3403,8 +3442,8 @@ impl HomeView {
             // Advertise the info-header toggle: `i` gates the header in every view mode
             // (Agent's worktree-flavored one, Terminal/Tool's minimal one), so the hint
             // applies everywhere except the compact branch, whose title is taken.
-            let key = if self.strict_hotkeys { "I" } else { "i" };
-            let hint_text = if split.is_some() {
+            let key = self.key_label(ActionId::TogglePreviewInfo);
+            let hint_text = if split.is_some() || key.is_empty() {
                 String::new()
             } else if show_info {
                 format!(" hide info with {key} ")
@@ -3798,6 +3837,7 @@ impl HomeView {
                             theme,
                             compact,
                             show_info,
+                            &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
                         );
                     }
                 } else {
@@ -3856,6 +3896,7 @@ impl HomeView {
                             theme,
                             compact,
                             show_info,
+                            &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
                         );
                     }
                 } else {
@@ -4144,7 +4185,7 @@ impl HomeView {
             return;
         }
 
-        let key = if self.strict_hotkeys { "Z" } else { "z" };
+        let key = self.key_label(ActionId::ToggleArchive);
         let parked = if title.is_empty() {
             "This session is parked. Its agent was stopped.".to_string()
         } else {
@@ -4158,7 +4199,7 @@ impl HomeView {
                 heading: "Archived",
                 body: parked.into(),
                 inst,
-                hint: Some(press_hint(theme, key, " to unarchive it.")),
+                hint: (!key.is_empty()).then(|| press_hint(theme, key, " to unarchive it.")),
                 wrap: true,
             },
         );
@@ -4257,6 +4298,17 @@ impl HomeView {
         }
     }
 
+    /// The action's primary key in the active hotkey mode, or "" when it is unbound.
+    pub(super) fn key_label(&self, id: ActionId) -> String {
+        super::bindings::label(id, self.strict_hotkeys)
+    }
+
+    /// "Press <activate key> {tail}", or nothing when activation is unbound.
+    fn activate_hint(&self, theme: &Theme, tail: &'static str) -> Option<Line<'static>> {
+        let key = self.key_label(ActionId::Activate);
+        (!key.is_empty()).then(|| press_hint(theme, key, tail))
+    }
+
     /// Calm placeholder for a pane that is simply gone (the generic gone-error), in
     /// place of the red crash error; the row's status icon still signals the state.
     fn render_stopped_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -4268,7 +4320,7 @@ impl HomeView {
                 heading: "Stopped",
                 body: "This session isn't running.".into(),
                 inst: None,
-                hint: Some(press_hint(theme, "Enter", " to start it.")),
+                hint: self.activate_hint(theme, " to start it."),
                 wrap: false,
             },
         );
@@ -4305,7 +4357,7 @@ impl HomeView {
                 heading: "Structured view",
                 body: body.into(),
                 inst: None,
-                hint: Some(press_hint(theme, "Enter", " to open the transcript.")),
+                hint: self.activate_hint(theme, " to open the transcript."),
                 wrap: false,
             },
         );
@@ -4537,10 +4589,18 @@ impl HomeView {
         let mk_key =
             |key: &str| -> Vec<Span<'static>> { vec![Span::styled(key.to_string(), key_style)] };
 
-        // Key a footer button synthesizes on click, for the few entries outside the registry.
-        let kc = |c: char| Some(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        let kenter = Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let ktab = Some(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        // The activation keys, shown as one-cell glyphs while on their defaults.
+        let activation = |id: ActionId, default: &str, glyph: &str| {
+            let label = super::bindings::label(id, strict);
+            let label = if label == default {
+                glyph.to_string()
+            } else {
+                label.replace("Ctrl+", "^")
+            };
+            (super::bindings::key_event(id, strict), label)
+        };
+        let (kenter, enter_label) = activation(ActionId::Activate, "Enter", "↵");
+        let (ktab, tab_label) = activation(ActionId::ActivateAlt, "Tab", "⇥ ");
         // Click key and compact label (`^G`) for an action's chord in the active mode.
         let bound = |id: ActionId| {
             (
@@ -4590,7 +4650,9 @@ impl HomeView {
             // On a session row Enter and Tab are complements: `default_attach_mode` routes
             // Enter to live-send or tmux attach and Tab does the other, so both labels resolve
             // here and can never advertise the same action. Acp rows ignore the setting and
-            // keep the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // keep the plain "Attach" label. The Suggested row takes both keys into its pane,
+            // so it advertises only Enter and the hints never repeat a label. Mirrors
+            // `HelpOverlay`'s wording.
             let on_suggested = self.on_suggested_row();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {
@@ -4635,21 +4697,24 @@ impl HomeView {
                 ));
                 // No key hint where neither key enters live mode; the row's hints stay.
                 let (click, key) = match self.live_key(self.selected_session.as_deref()?)? {
-                    live_send::LiveKey::Tab => (ktab, "Tab"),
-                    live_send::LiveKey::Enter => (kenter, "↵"),
+                    live_send::LiveKey::Tab => (
+                        ktab,
+                        super::bindings::label(ActionId::ActivateAlt, strict).replace("Ctrl+", "^"),
+                    ),
+                    live_send::LiveKey::Enter => (kenter, enter_label.clone()),
                 };
-                groups.push((0, click, mk(key, "take control")));
+                click?;
+                groups.push((0, click, mk(&key, "take control")));
                 Some(click)
             });
-            if let Some(enter_action_text) = enter_action_text {
-                // U+21B5 keeps Enter to one display cell without shortening its action label.
+            if let (Some(enter_action_text), Some(_)) = (enter_action_text, kenter) {
                 if live_key != Some(kenter) {
-                    groups.push((0, kenter, mk("↵", enter_action_text)));
+                    groups.push((0, kenter, mk(&enter_label, enter_action_text)));
                 }
             }
-            if let Some(tab_action_text) = tab_action_text {
+            if let (Some(tab_action_text), Some(_)) = (tab_action_text, ktab) {
                 if live_key != Some(ktab) {
-                    groups.push((2, ktab, mk("⇥ ", tab_action_text)));
+                    groups.push((2, ktab, mk(&tab_label, tab_action_text)));
                 }
             }
 
@@ -4680,16 +4745,22 @@ impl HomeView {
                 }
             }
 
-            // New session: bare `n` is the usual chord, but while a committed search borrows
-            // `n` for cycling, advertise Shift+N (which still creates, #3038). Strict mode
-            // already uses `N`.
-            let new_uses_shift = committed_search && !strict;
-            let (click, key) = if new_uses_shift {
-                (kc('N'), "N".to_string())
-            } else {
-                bound(ActionId::NewSession)
+            // New session: while a committed search claims a New chord for cycling, advertise
+            // one it leaves free, else new-from-selection (Shift+N by default), which still
+            // creates (#3038) but only from a selected session or group.
+            let new_key = |id| {
+                let shadow = committed_search.then_some(ActionId::SearchNext);
+                super::bindings::key_event_unshadowed(id, shadow, strict)
             };
-            groups.push((1, click, mk(&key, "New")));
+            let has_selection = self.selected_session.is_some() || self.selected_group.is_some();
+            let new = new_key(ActionId::NewSession).or_else(|| {
+                has_selection
+                    .then(|| new_key(ActionId::NewFromSelection))
+                    .flatten()
+            });
+            if let Some((event, label)) = new {
+                groups.push((1, Some(event), mk(&label.replace("Ctrl+", "^"), "New")));
+            }
 
             // Priority 1 is the core daily workflow (new, message, the web dashboard), which
             // survives the greedy pack at ~80 cols; del stays at p3 and can drop first.
@@ -4701,39 +4772,28 @@ impl HomeView {
                 let (click, key) = bound(ActionId::Delete);
                 groups.push((3, click, mk(&key, "Del")));
             }
-            // Archive / Snooze render only in Attention sort: they shape the Attention queue
-            // and do nothing visible elsewhere, so they would just take footer space.
-            let in_attention = self.sort_order == SortOrder::Attention;
-            if in_attention && !on_suggested {
-                if !self.flat_items.is_empty() {
-                    let (click, key) = bound(ActionId::ToggleArchive);
-                    groups.push((1, click, mk(&key, "Archive")));
-                }
-                if self.selected_session.is_some() {
-                    let (click, key) = bound(ActionId::ToggleSnooze);
-                    groups.push((1, click, mk(&key, "Snooze")));
-                }
-            }
-            // Fav follows the key's own gate (`Context::FavoritesUsable`), so the footer
-            // advertises it wherever `f` actually does something.
-            if self.selected_session.is_some()
-                && (in_attention || crate::session::favorites_first())
-            {
-                let (click, key) = bound(ActionId::ToggleFavorite);
-                groups.push((2, click, mk(&key, "Fav")));
+            if self.selected_session.is_some() {
+                let (click, key) = bound(ActionId::ToggleSnooze);
+                groups.push((1, click, mk(&key, "Snooze")));
+                let (click, key) = bound(ActionId::TogglePin);
+                groups.push((2, click, mk(&key, "Pin")));
             }
 
-            // Committed-search cue: `n` cycles matches and `Esc` clears (#3038). The `[i/N]`
-            // counter lives on the search bar, so it isn't duplicated here. Priority 0 so it
-            // survives the pack; clicking it cycles to the next match.
+            // Committed-search cue: search-next cycles matches and `Esc` clears (#3038). The
+            // `[i/N]` counter lives on the search bar, so it isn't duplicated here. Priority 0
+            // so it survives the pack; clicking it cycles to the next match, or clears the
+            // search when search-next is unbound.
             if committed_search {
-                let hint = vec![
-                    Span::styled("n", key_style),
-                    Span::styled(" next ", desc_style),
-                    Span::styled("Esc", key_style),
-                    Span::styled(" clear", desc_style),
-                ];
-                groups.push((0, kc('n'), hint));
+                let (click, key) = bound(ActionId::SearchNext);
+                let mut hint = Vec::new();
+                if click.is_some() {
+                    hint.push(Span::styled(key, key_style));
+                    hint.push(Span::styled(" next ", desc_style));
+                }
+                hint.push(Span::styled("Esc", key_style));
+                hint.push(Span::styled(" clear", desc_style));
+                let esc = Some(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                groups.push((0, click.or(esc), hint));
             }
 
             let (click, key) = bound(ActionId::SearchStart);
@@ -4764,7 +4824,9 @@ impl HomeView {
                     mk("Esc", "Sessions"),
                 ));
             } else {
-                groups.push((0, kenter, mk("↵", "Read")));
+                if kenter.is_some() {
+                    groups.push((0, kenter, mk(&enter_label, "Read")));
+                }
                 let (click, key) = bound(ActionId::ToggleArchive);
                 groups.push((0, click, mk(&key, "Restore")));
                 let (click, key) = bound(ActionId::Delete);
@@ -4947,6 +5009,64 @@ impl HomeView {
         let bar = Paragraph::new(Line::from(Span::styled(text, update_style)))
             .style(Style::default().bg(theme.selection));
         frame.render_widget(bar, area);
+    }
+
+    fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let key = Style::default().fg(theme.accent).bold();
+        let hint = Style::default().fg(theme.hint);
+        // A key Home binds elsewhere is not offered; its label stays clickable.
+        let answer = |c: char, label: &'static str| {
+            if self.home_takes_char(c) {
+                vec![Span::styled(label, key)]
+            } else {
+                vec![
+                    Span::styled(c.to_string(), key),
+                    Span::styled(format!(" {label}"), hint),
+                ]
+            }
+        };
+        let share = answer('+', "share");
+        let separator = Span::styled(" · ", hint);
+        let decline = answer('-', "no");
+        let answers =
+            share.iter().chain(&decline).map(Span::width).sum::<usize>() + separator.width();
+        // A narrow row keeps both answers visible over the full question.
+        let full = " Share anonymous usage counts? ";
+        let text = if full.len() + answers <= area.width as usize {
+            full
+        } else {
+            " Usage counts? "
+        };
+        let question = Span::styled(text, Style::default().fg(theme.text));
+
+        let mut x = area.x.saturating_add(question.width() as u16);
+        for (opt_in, spans) in [(true, &share[..]), (false, &decline[..])] {
+            let width = spans.iter().map(Span::width).sum::<usize>() as u16;
+            let rect = Rect {
+                x,
+                y: area.y,
+                width,
+                height: 1,
+            }
+            .intersection(area);
+            if !rect.is_empty() {
+                self.telemetry_ask_targets.push((opt_in, rect));
+            }
+            x = x.saturating_add(width + separator.width() as u16);
+        }
+
+        let mut spans = vec![question];
+        spans.extend(share);
+        spans.push(separator);
+        spans.extend(decline);
+        spans.push(Span::styled(
+            "  ·  counts only, never prompts or paths",
+            Style::default().fg(theme.dimmed),
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.selection)),
+            area,
+        );
     }
 }
 
@@ -5325,57 +5445,53 @@ mod tests {
 
     #[test]
     fn compose_list_title_cases() {
-        use crate::session::config::GroupByMode::{Manual, Org, Project};
-        use crate::session::config::SortOrder::{LastActivity, Newest, Oldest, AZ, ZA};
-        // Newest and Manual are the defaults and add no suffix; the profile tag shows only
+        use crate::session::config::GroupByMode::{Group, Project};
+        use crate::session::config::SortOrder::{Custom, Name, Newest};
+        // Repository and Custom are the defaults and add no suffix; the profile tag shows only
         // while a profile filter is active.
         let cases = [
-            ("aoe", None, Manual, Newest, " aoe "),
+            ("aoe", None, Project, Custom, false, " aoe "),
             (
                 "aoe",
                 Some("my-profile"),
-                Manual,
-                Newest,
+                Project,
+                Custom,
+                false,
                 " aoe [my-profile] ",
             ),
-            ("aoe", None, Project, Newest, " aoe · project "),
-            ("aoe", None, Org, Newest, " aoe · org "),
-            ("aoe", None, Manual, LastActivity, " aoe · Recent "),
-            ("aoe", None, Manual, Oldest, " aoe · Oldest "),
-            ("aoe", None, Manual, ZA, " aoe · Z-A "),
+            ("aoe", None, Group, Custom, false, " aoe · groups "),
+            ("aoe", None, Project, Name, false, " aoe · name "),
+            ("aoe", None, Project, Newest, false, " aoe · newest first "),
+            ("aoe", None, Group, Name, false, " aoe · groups · name "),
+            (
+                "Terminals",
+                Some("work"),
+                Group,
+                Name,
+                false,
+                " Terminals [work] · groups · name ",
+            ),
+            // A web plugin sort names the sort this view keeps, the default included.
             (
                 "aoe",
                 None,
                 Project,
-                LastActivity,
-                " aoe · project · Recent ",
+                Custom,
+                true,
+                " aoe · custom (plugin sort on web) ",
             ),
             (
                 "aoe",
-                Some("alpha"),
-                Manual,
-                LastActivity,
-                " aoe [alpha] · Recent ",
-            ),
-            (
-                "aoe",
-                Some("alpha"),
-                Project,
-                LastActivity,
-                " aoe [alpha] · project · Recent ",
-            ),
-            ("Tool: foo", None, Manual, AZ, " Tool: foo · A-Z "),
-            (
-                "Terminals",
-                Some("work"),
-                Project,
-                Newest,
-                " Terminals [work] · project ",
+                None,
+                Group,
+                Name,
+                true,
+                " aoe · groups · name (plugin sort on web) ",
             ),
         ];
-        for (prefix, profile, group_by, sort, expected) in cases {
+        for (prefix, profile, group_by, sort, plugin, expected) in cases {
             assert_eq!(
-                compose_list_title(prefix, profile, group_by, sort),
+                compose_list_title(prefix, profile, group_by, sort, plugin),
                 expected,
                 "{prefix} {profile:?} {group_by:?} {sort:?}"
             );
@@ -5678,19 +5794,15 @@ mod tests {
             (Status::Error, ""),
         ] {
             inst.status = status;
-            assert_eq!(row_age(&inst, false), expected, "{status:?}");
+            assert_eq!(row_age(&inst), expected, "{status:?}");
         }
         inst.idle_entered_at = None;
         inst.status = Status::Idle;
-        assert_eq!(row_age(&inst, false), "5m", "falls back to last access");
+        assert_eq!(row_age(&inst), "5m", "falls back to last access");
 
         inst.status = Status::Running;
         inst.snooze(30);
-        assert_eq!(row_age(&inst, false), "", "snooze hidden outside Attention");
-        assert!(
-            !row_age(&inst, true).is_empty(),
-            "snooze shown under Attention"
-        );
+        assert!(!row_age(&inst).is_empty(), "snooze shows on a running row");
     }
 
     /// The bracketed tag must occupy `max_width + 2` cells as the renderer paints them:

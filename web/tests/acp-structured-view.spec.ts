@@ -19,6 +19,9 @@ import { iPhone13 } from "./helpers/viewports";
 const composerBox = (page: Page) => page.getByRole("textbox", { name: /Send a message/i });
 const acpViewport = (page: Page) => page.getByTestId("acp-viewport");
 
+// A frame is ~16ms at 60fps, so this caps a stability wait near 10s.
+const MAX_STABLE_FRAMES = 600;
+
 /** The element's horizontal overflow, in px. */
 const overflowX = (locator: Locator) =>
   locator.evaluate((el) => (el as HTMLElement).scrollWidth - (el as HTMLElement).clientWidth);
@@ -390,7 +393,7 @@ test.describe("structured view conversation font size (coarse pointer)", () => {
 
     await page.setViewportSize({ width: 900, height: 800 });
     await expect.poll(() => fontSizeOf(body)).toBe("20px");
-    expect(await fontSizeOf(heading)).toBe("28.6px");
+    await expect.poll(() => fontSizeOf(heading)).toBe("28.6px");
   });
 });
 
@@ -472,7 +475,7 @@ test("a read-only server sends no telemetry seen-ping", async ({ page }) => {
   const mock = await mockAcpSession(page, { about: { read_only: true } });
 
   await page.goto("/");
-  await expect(page.locator("header")).toBeVisible();
+  await expect(page.locator('[role="navigation"][aria-label="Sessions sidebar"]')).toBeAttached();
   await waitForResponseBody(page, "/api/about");
   await expect(page.getByTestId("sidebar-session-row")).toHaveCount(1);
   await observeFor(page, 500, async () => {
@@ -503,6 +506,29 @@ test.describe("tool run folding", () => {
         return Math.round(distance);
       })
       .toBe(px);
+
+  // Resolves with the locator's y once it is unchanged across two frames. A fold commits before the
+  // transcript's resize correction runs, so a one-shot read can land on the transient position.
+  const settledY = (locator: Locator) =>
+    locator.evaluate(
+      (el, maxFrames) =>
+        new Promise<number>((resolve, reject) => {
+          let last = Number.NaN;
+          let frames = 0;
+          const sample = () => {
+            const y = el.getBoundingClientRect().y;
+            if (y === last) resolve(y);
+            else if (++frames > maxFrames)
+              reject(new Error(`y not stable after ${maxFrames} frames: y=${y}, last=${last}`));
+            else {
+              last = y;
+              requestAnimationFrame(() => requestAnimationFrame(sample));
+            }
+          };
+          sample();
+        }),
+      MAX_STABLE_FRAMES,
+    );
 
   // An unfinished turn: the agent is busy, so its trailing run may still grow.
   const liveTurn = { UserPromptSent: { text: "go", prompt_id: "p-fold" } };
@@ -726,9 +752,9 @@ test.describe("tool run folding", () => {
       .toBeLessThanOrEqual(1);
   });
 
-  // 13 calls fold into chunks of 10 and 3. The first visible card is a header the
-  // fold swallows; the reader's open card sits in the other chunk and must hold.
-  test("an opened card holds its place when a run spanning two chunks folds", async ({ page }) => {
+  // 13 calls fold into one group. The first visible card is swallowed by the
+  // fold; the reader's open card sits further down the run and must hold.
+  test("an opened card holds its place when a long run folds", async ({ page }) => {
     const output = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
     const calls = Array.from({ length: 13 }, (_, i) => i + 1);
     const mock = await mockAcpSession(page, {
@@ -763,16 +789,15 @@ test.describe("tool run folding", () => {
 
     // Enough text that the transcript can still scroll after the fold.
     mock.pushEvents([agentMessageChunk(Array.from({ length: 60 }, (_, i) => `After ${i + 1}.`).join("\n\n"))]);
-    await expect(page.getByText("10 actions")).toBeVisible();
-    await expect(page.getByText("3 actions")).toBeVisible();
+    await expect(page.getByText("13 actions")).toBeVisible();
 
     await expect(opened).toContainText("line 1");
-    const after = await opened.boundingBox();
+    const after = await settledY(opened);
 
-    expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(after - before!.y)).toBeLessThanOrEqual(1);
     await expect(page.getByText("After 60.", { exact: true })).toBeVisible({ timeout: 10_000 });
-    const afterText = await opened.boundingBox();
-    expect(Math.abs(afterText!.y - after!.y)).toBeLessThanOrEqual(1);
+    const afterText = await settledY(opened);
+    expect(Math.abs(afterText - after)).toBeLessThanOrEqual(1);
   });
 
   // The fold lands while following the bottom. Anchors it left behind must not

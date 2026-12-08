@@ -1,5 +1,7 @@
 //! Small crate-internal utilities shared across modules.
 
+pub(crate) mod open_url;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Whether `url` is a plain web URL, the only kind aoe hands to a browser.

@@ -370,6 +370,30 @@ pub(crate) fn cancel(key: &PullKey, backstop: Duration) -> PullState {
     ended.unwrap_or_else(|| PullState::Running(lock(&flight.progress).snapshot()))
 }
 
+/// Holds a fake pull until its kill. After 10 s it fails the pull as timed out, so a kill that
+/// never comes fails the test's outcome instead of leaving the flight stuck for the whole process.
+#[cfg(test)]
+pub(crate) fn until_killed(kill: &CancellationToken) -> Result<()> {
+    until_killed_within(kill, Duration::from_secs(10))
+}
+
+#[cfg(test)]
+fn until_killed_within(kill: &CancellationToken, limit: Duration) -> Result<()> {
+    let give_up = Instant::now() + limit;
+    while !kill.is_cancelled() {
+        if Instant::now() >= give_up {
+            return Err(DockerError::ImagePullFailed {
+                runtime: "test",
+                image: "fake".into(),
+                detail: format!("the kill never came within {limit:?}"),
+                reason: PullFailureReason::Timeout,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 /// How many callers are waiting on `key`'s running pull; 0 when none is running.
 #[cfg(test)]
 pub(crate) fn waiters_for_test(key: &PullKey) -> usize {
@@ -412,6 +436,33 @@ mod tests {
             detail: "stderr".into(),
             reason,
         }
+    }
+
+    #[test]
+    fn until_killed_gives_up_at_its_limit() {
+        let killed = CancellationToken::new();
+        killed.cancel();
+        assert!(within("a killed wait", move || until_killed_within(
+            &killed, DEADLINE
+        ))
+        .is_ok());
+        let limit = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        let never = CancellationToken::new();
+        let outcome = within("an unkilled wait", move || {
+            until_killed_within(&never, limit)
+        });
+        assert!(
+            matches!(
+                outcome,
+                Err(DockerError::ImagePullFailed {
+                    reason: PullFailureReason::Timeout,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+        assert!(started.elapsed() >= limit);
     }
 
     #[test]
@@ -496,9 +547,7 @@ mod tests {
         let pull = move |pull: &PullContext| {
             let kill = pull.kill;
             token_tx.send(kill.clone()).unwrap();
-            while !kill.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            until_killed(kill)?;
             dying_tx.send(()).unwrap();
             exit_rx.recv().unwrap();
             Err(DockerError::Cancelled("pull".into()))
@@ -553,9 +602,7 @@ mod tests {
         let (started_tx, started) = mpsc::channel();
         let first = join_with(cancelled.clone(), move |pull: &PullContext| {
             started_tx.send(()).unwrap();
-            while !pull.kill.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            until_killed(pull.kill)?;
             Err(DockerError::Cancelled("pull".into()))
         });
         let second = join_with(cancelled.clone(), |_: &PullContext| Ok(()));
@@ -610,9 +657,7 @@ mod tests {
         let (killed_tx, killed) = mpsc::channel();
         let (release_tx, release) = mpsc::channel::<()>();
         let first = join_with(retried.clone(), move |pull: &PullContext| {
-            while !pull.kill.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            until_killed(pull.kill)?;
             killed_tx.send(()).unwrap();
             let _ = release.recv();
             Err(DockerError::Cancelled("pull".into()))
@@ -662,9 +707,7 @@ mod tests {
         let first = join_with(dropped.clone(), move |pull: &PullContext| {
             let kill = pull.kill;
             token_tx.send(kill.clone()).unwrap();
-            while !kill.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            until_killed(kill)?;
             Err(DockerError::Cancelled("pull".into()))
         });
         let kill = token_rx.recv_timeout(DEADLINE).expect("the pull starts");

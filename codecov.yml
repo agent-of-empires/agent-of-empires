@@ -45,9 +45,12 @@ codecov:
 # One flag per test type. Each CI job uploads its own LCOV with its own
 # flag, and Codecov merges them server-side into the combined coverage
 # report (see https://docs.codecov.com/docs/flags). All three jobs run on
-# every PR, so no carryforward: carried-forward sessions count toward
-# `after_n_builds` above, so with carryforward on a single upload satisfied
-# the gate and codecov/patch was posted from partial coverage.
+# every PR the Tests change gate marks as web (a non-Markdown change under web/,
+# or any change under acp-worker/ or .github/), so no carryforward: carried-forward sessions
+# count toward `after_n_builds` above, so with carryforward on a single upload
+# satisfied the gate and codecov/patch was posted from partial coverage. On
+# other PRs the gate skips vitest and playwright-mocked, so Codecov posts
+# nothing, even when live Playwright runs for a Rust change.
 flags:
   vitest:
     paths:
@@ -131,7 +134,7 @@ component_management:
         - "web/src/components/StopSessionDialog.tsx"
         - "web/src/components/SessionGroupModal.tsx"
         - "web/src/components/BulkActionBar.tsx"
-        - "web/src/components/SidebarSortPicker.tsx"
+        - "web/src/components/sidebar/SidebarViewMenu.tsx"
         - "web/src/components/TopBar.tsx"
         - "web/src/components/ProjectsView.tsx"
 
@@ -153,7 +156,7 @@ component_management:
         - "web/src/components/MobileMainPane.tsx"
         - "web/src/components/MobileRightPanelPicker.tsx"
         - "web/src/components/MobileTerminalToolbar.tsx"
-        - "web/src/components/KeyboardFab.tsx"
+        - "web/src/components/TerminalTypingBar.tsx"
 
     # ============================================================
     # DIRECTORY BROWSER + CONNECTED DEVICES + DISCONNECT BANNER

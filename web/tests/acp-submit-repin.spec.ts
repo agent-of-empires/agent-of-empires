@@ -6,6 +6,7 @@ import {
   stopped,
   waitForComposerConnected,
 } from "./helpers/acpMock";
+import { waitForInitialPin } from "./helpers/pin";
 
 // User story (#3993): on a desktop browser the reader is no longer stuck to the
 // bottom (they scrolled up, or a growing composer dropped the pin). Sending a
@@ -22,6 +23,7 @@ test("sending a prompt re-pins the transcript and follows the reply", async ({ p
   const viewport = page.getByTestId("acp-viewport");
   const isPinned = () => viewport.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 16);
   await expect.poll(() => viewport.evaluate((el) => el.scrollHeight > el.clientHeight + 40)).toBe(true);
+  await waitForInitialPin(viewport, "history line 119");
   await viewport.evaluate((el) => {
     el.dispatchEvent(new WheelEvent("wheel", { deltaY: -300, bubbles: true }));
     el.scrollTop = 0;

@@ -21,6 +21,8 @@ enum Commands {
     GenSettingsKeys,
     /// Generate the web dashboard's live-stream wire types from the Rust ones
     GenLiveWire,
+    /// Generate the web dashboard's runtime protocol constant from the daemon's
+    GenRuntimeProtocol,
     /// Generate the published `_meta.aoe` JSON Schema from the Rust types
     GenMetaSchema,
     /// Check that contrib skill files reference valid CLI commands
@@ -42,8 +44,8 @@ struct DevArgs {
     /// backend stays on 127.0.0.1 and is reached through Vite's proxy.
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
-    /// Watch `src/**`, `Cargo.toml`, and `Cargo.lock`; on change rebuild and
-    /// restart `aoe serve` (Vite stays up). Unix-only, same as the base command.
+    /// Watch Rust sources and Cargo manifests in the root package and Daemon
+    /// client. Rebuild and restart `aoe serve` while Vite stays up. Unix only.
     #[arg(long)]
     watch: bool,
 }
@@ -54,6 +56,7 @@ fn main() {
         Commands::GenDocs => generate_cli_docs(),
         Commands::GenSettingsKeys => generate_settings_keys(),
         Commands::GenLiveWire => generate_live_wire(),
+        Commands::GenRuntimeProtocol => generate_runtime_protocol(),
         Commands::GenMetaSchema => generate_meta_schema(),
         Commands::CheckSkill => check_skill(),
         Commands::Dev(dev) => run_dev(dev),
@@ -66,78 +69,6 @@ fn run_dev(_args: DevArgs) {
     std::process::exit(1);
 }
 
-#[cfg(unix)]
-fn build_web() -> bool {
-    use std::process::Command;
-    eprintln!("[xtask dev] building aoe --features web...");
-    Command::new("cargo")
-        .args(["build", "--features", "web"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or_else(|e| {
-            eprintln!("[xtask dev] failed to run cargo build: {e}");
-            false
-        })
-}
-
-#[cfg(unix)]
-fn host_is_loopback(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1") || host.starts_with("127.")
-}
-
-#[cfg(unix)]
-fn child_exited(child: &mut std::process::Child) -> bool {
-    matches!(child.try_wait(), Ok(Some(_)))
-}
-
-#[cfg(unix)]
-fn terminate_group(child: &mut std::process::Child, grace: std::time::Duration) {
-    use nix::sys::signal::{killpg, Signal};
-    use nix::unistd::Pid;
-    use std::time::{Duration, Instant};
-    if child_exited(child) {
-        let _ = child.wait();
-        return;
-    }
-    let pid = Pid::from_raw(child.id() as i32);
-    let _ = killpg(pid, Signal::SIGTERM);
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if child_exited(child) {
-            let _ = child.wait();
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = killpg(pid, Signal::SIGKILL);
-    let _ = child.wait();
-}
-
-#[cfg(unix)]
-fn wait_for_port(port: u16, timeout: std::time::Duration) {
-    use std::net::TcpListener;
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    eprintln!("[xtask dev] port {port} still busy after waiting; respawning anyway");
-}
-
-#[cfg(unix)]
-fn is_watch_relevant(path: &Path) -> bool {
-    if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-        return true;
-    }
-    matches!(
-        path.file_name().and_then(|n| n.to_str()),
-        Some("Cargo.toml") | Some("Cargo.lock")
-    )
-}
-
 /// Each child runs in its own process group so one Ctrl-C tears the whole tree down.
 #[cfg(unix)]
 fn run_dev(args: DevArgs) {
@@ -147,12 +78,25 @@ fn run_dev(args: DevArgs) {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    if !build_web() {
+    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_string());
+    let target_dir = Path::new(&target_dir);
+    if !build_backend() {
         std::process::exit(1);
     }
 
-    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_string());
-    let bin = Path::new(&target_dir).join("debug").join("aoe");
+    if web_deps_stale(Path::new("web")) {
+        eprintln!("[xtask dev] installing web dependencies (npm --prefix web ci)...");
+        let installed = Command::new("npm")
+            .args(["--prefix", "web", "ci"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !installed {
+            eprintln!("[xtask dev] `npm --prefix web ci` failed; run it directly to see why");
+            std::process::exit(1);
+        }
+    }
+
+    let bin = target_dir.join("debug").join("aoe");
 
     let shutdown = Arc::new(AtomicBool::new(false));
     {
@@ -169,6 +113,8 @@ fn run_dev(args: DevArgs) {
         Command::new(&bin)
             .args([
                 "serve",
+                "--no-open",
+                "--foreground",
                 "--no-auth",
                 "--behind-proxy",
                 "--allowed-host",
@@ -265,6 +211,9 @@ fn run_dev(args: DevArgs) {
             .watch(Path::new("src"), RecursiveMode::Recursive)
             .expect("failed to watch src/");
         watcher
+            .watch(Path::new("aoe-daemon-client"), RecursiveMode::Recursive)
+            .expect("failed to watch aoe-daemon-client/");
+        watcher
             .watch(Path::new("."), RecursiveMode::NonRecursive)
             .expect("failed to watch project root");
         Some(watcher)
@@ -309,7 +258,7 @@ fn run_dev(args: DevArgs) {
                 if Instant::now() >= at {
                     rebuild_at = None;
                     eprintln!("[xtask dev] change detected; rebuilding aoe...");
-                    if build_web() {
+                    if build_backend() {
                         if let Some(mut old) = serve.take() {
                             terminate_group(&mut old, Duration::from_secs(2));
                         }
@@ -332,8 +281,98 @@ fn run_dev(args: DevArgs) {
     }
 }
 
+/// Vite serves the dashboard, so `AOE_SKIP_WEB_BUILD` skips the npm bundle
+/// while `web` keeps `aoe.web` registered.
+#[cfg(unix)]
+fn build_backend() -> bool {
+    use std::process::Command;
+    eprintln!(
+        "[xtask dev] building aoe --features web (bundle skipped, Vite serves the dashboard)..."
+    );
+    Command::new("cargo")
+        .args(["build", "--features", "web"])
+        .env("AOE_SKIP_WEB_BUILD", "1")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or_else(|e| {
+            eprintln!("[xtask dev] failed to run cargo build: {e}");
+            false
+        })
+}
+
+/// Same rule as build.rs `maybe_install_web_deps`, which a build without `web` skips.
+#[cfg(unix)]
+fn web_deps_stale(web: &Path) -> bool {
+    let mtime = |path: &Path| path.metadata().and_then(|m| m.modified()).ok();
+    let Some(marker) = mtime(&web.join("node_modules/.package-lock.json")) else {
+        return true;
+    };
+    ["package.json", "package-lock.json"]
+        .iter()
+        .any(|file| mtime(&web.join(file)).is_some_and(|at| at > marker))
+}
+
+#[cfg(unix)]
+fn host_is_loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1") || host.starts_with("127.")
+}
+
+#[cfg(unix)]
+fn child_exited(child: &mut std::process::Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+#[cfg(unix)]
+fn terminate_group(child: &mut std::process::Child, grace: std::time::Duration) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    use std::time::{Duration, Instant};
+    if child_exited(child) {
+        let _ = child.wait();
+        return;
+    }
+    let pid = Pid::from_raw(child.id() as i32);
+    let _ = killpg(pid, Signal::SIGTERM);
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if child_exited(child) {
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = killpg(pid, Signal::SIGKILL);
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn wait_for_port(port: u16, timeout: std::time::Duration) {
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("[xtask dev] port {port} still busy after waiting; respawning anyway");
+}
+
+#[cfg(unix)]
+fn is_watch_relevant(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        return true;
+    }
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("Cargo.toml") | Some("Cargo.lock")
+    )
+}
+
 fn generate_cli_docs() {
-    let markdown = clap_markdown::help_markdown::<agent_of_empires::cli::Cli>();
+    let markdown =
+        strip_empty_subcommands(&clap_markdown::help_markdown::<agent_of_empires::cli::Cli>());
 
     let docs_dir = Path::new("docs/cli");
     fs::create_dir_all(docs_dir).expect("Failed to create docs/cli directory");
@@ -342,6 +381,26 @@ fn generate_cli_docs() {
     fs::write(&output_path, markdown).expect("Failed to write CLI reference");
 
     println!("Generated CLI documentation at {}", output_path.display());
+}
+
+/// clap-markdown prints the heading even when every child is hidden.
+fn strip_empty_subcommands(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if *line == "###### **Subcommands:**" {
+            let next = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
+            if !next.is_some_and(|l| l.starts_with("* ")) {
+                continue;
+            }
+        }
+        out.push(*line);
+    }
+    let mut joined = out.join("\n");
+    if markdown.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 const LIVE_WIRE_PATH: &str = "web/src/lib/generated/liveWire.ts";
@@ -357,7 +416,23 @@ fn generate_live_wire() {
     println!("Generated live wire types at {}", path.display());
 }
 
-const META_SCHEMA_PATH: &str = "assets/aoe-meta-v1.schema.json";
+const RUNTIME_PROTOCOL_PATH: &str = "web/src/lib/generated/runtimeProtocol.ts";
+
+fn runtime_protocol_ts() -> String {
+    format!(
+        "// Generated by `cargo xtask gen-runtime-protocol`. Do not edit.\n\nexport const RUNTIME_PROTOCOL_VERSION = {};\n",
+        agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION
+    )
+}
+
+fn generate_runtime_protocol() {
+    let path = Path::new(RUNTIME_PROTOCOL_PATH);
+    fs::create_dir_all(path.parent().unwrap()).expect("Failed to create generated directory");
+    fs::write(path, runtime_protocol_ts()).expect("Failed to write runtime protocol constant");
+    println!("Generated runtime protocol constant at {}", path.display());
+}
+
+const META_SCHEMA_PATH: &str = "assets/aoe-meta-v3.schema.json";
 
 fn generate_meta_schema() {
     fs::write(
@@ -780,12 +855,69 @@ mod skill_check_tests {
             "an alias must not also be advertised as a canonical command"
         );
     }
+
+    #[test]
+    fn empty_subcommand_sections_are_dropped() {
+        let h = "###### **Subcommands:**";
+        let cases = [
+            (
+                format!("## a\n\n{h}\n\n\n## b\n"),
+                "## a\n\n\n\n## b\n".to_string(),
+            ),
+            (format!("## a\n\n{h}\n"), "## a\n\n".to_string()),
+            (
+                format!("## a\n\n{h}\n\n<hr/>\n"),
+                "## a\n\n\n<hr/>\n".to_string(),
+            ),
+            (
+                format!("## a\n\n{h}\n\n* `x` - y\n"),
+                format!("## a\n\n{h}\n\n* `x` - y\n"),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(super::strip_empty_subcommands(&input), want, "{input:?}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::is_watch_relevant;
+    use super::{is_watch_relevant, web_deps_stale};
     use std::path::Path;
+
+    #[test]
+    fn web_deps_are_stale_when_the_npm_marker_is_missing_or_older() {
+        use std::time::{Duration, SystemTime};
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let new = old + Duration::from_secs(60);
+        // (marker mtime, lockfile mtime, stale)
+        let cases = [
+            (None, old, true),
+            (Some(old), new, true),
+            (Some(new), old, false),
+        ];
+        for (marker, lock, stale) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let touch = |rel: &str, at: SystemTime| {
+                let path = dir.path().join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_modified(at)
+                    .unwrap();
+            };
+            touch("package.json", old);
+            touch("package-lock.json", lock);
+            if let Some(at) = marker {
+                touch("node_modules/.package-lock.json", at);
+            }
+            assert_eq!(
+                web_deps_stale(dir.path()),
+                stale,
+                "marker {marker:?}, lock {lock:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_rust_sources_and_cargo_manifests_trigger_a_rebuild() {
@@ -796,6 +928,8 @@ mod tests {
             "Cargo.toml",
             "./Cargo.lock",
             "/abs/repo/Cargo.toml",
+            "aoe-daemon-client/src/lib.rs",
+            "aoe-daemon-client/Cargo.toml",
         ] {
             assert!(is_watch_relevant(Path::new(relevant)), "{relevant}");
         }
@@ -819,5 +953,21 @@ mod settings_keys_tests {
     fn groups_sorts_and_dedupes_fields_by_section() {
         let ts = settings_keys_ts([("b", "y"), ("a", "z"), ("a", "x"), ("a", "x")].into_iter());
         assert!(ts.contains("  a: \"x\" | \"z\";\n  b: \"y\";\n"), "{ts}");
+    }
+}
+
+#[cfg(test)]
+mod runtime_protocol_tests {
+    use super::{runtime_protocol_ts, RUNTIME_PROTOCOL_PATH};
+
+    #[test]
+    fn committed_web_constant_matches_the_daemon() {
+        let path = format!("{}/../{RUNTIME_PROTOCOL_PATH}", env!("CARGO_MANIFEST_DIR"));
+        let committed = std::fs::read_to_string(&path).expect("read runtimeProtocol.ts");
+        assert_eq!(
+            committed,
+            runtime_protocol_ts(),
+            "stale {RUNTIME_PROTOCOL_PATH}: run `cargo xtask gen-runtime-protocol`"
+        );
     }
 }

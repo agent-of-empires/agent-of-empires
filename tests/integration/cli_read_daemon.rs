@@ -96,6 +96,207 @@ fn assert_refused(output: &Output, code: &str) {
     assert!(!stderr.contains("Started aoe daemon"), "{stderr}");
 }
 
+#[test]
+#[parallel]
+fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
+    let fixture = Fixture::new();
+    let main = fixture.app.join("profiles/main/sessions.json");
+    let other = fixture.app.join("profiles/other/sessions.json");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let mut rows: Vec<Instance> = serde_json::from_slice(&std::fs::read(&main).unwrap()).unwrap();
+    rows[0].archive();
+    std::fs::write(&other, serde_json::to_vec(&rows).unwrap()).unwrap();
+    rows[0].unarchive();
+    rows[0].trash();
+    let mut marked = Instance::new("Already\npinned\u{1b}", "/isolated/marked");
+    marked.id = "marked-row".into();
+    marked.view = View::Structured;
+    marked.pin();
+    rows.push(marked);
+    std::fs::write(&main, serde_json::to_vec(&rows).unwrap()).unwrap();
+    let before = std::fs::read(&main).unwrap();
+
+    let run = |verb, id| fixture.run(&["--no-autostart", "session", verb, id]);
+    let pinned = |path: &std::path::Path| {
+        let rows: Vec<Instance> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        rows[0].is_pinned()
+    };
+    assert_refused(&run("pin", "daemon-only-row"), "aoe serve");
+    assert_refused(&run("unpin", "marked-row"), "aoe serve");
+    assert_eq!(std::fs::read(&main).unwrap(), before);
+    assert!(!pinned(&main));
+    fixture.assert_not_started();
+
+    let start = fixture.run(&["serve", "--core-only", "--read-only"]);
+    assert!(start.status.success(), "{start:?}");
+    assert_refused(&run("pin", "daemon-only-row"), "read-only");
+    assert_refused(&run("unpin", "marked-row"), "read-only");
+    let stored: Vec<Instance> = serde_json::from_slice(&std::fs::read(&main).unwrap()).unwrap();
+    assert!(stored
+        .iter()
+        .find(|row| row.id == "marked-row")
+        .unwrap()
+        .is_pinned());
+    assert!(!pinned(&main));
+    let stop = fixture.run(&["serve", "--stop"]);
+    assert!(stop.status.success(), "{stop:?}");
+
+    let start = fixture.run(&["serve", "--core-only"]);
+    assert!(start.status.success(), "{start:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let output = fixture
+            .command(&["session", "pin", "daemon-only-row"])
+            .env("AOE_DAEMON_URL", std::ffi::OsString::from_vec(vec![0xff]))
+            .output()
+            .unwrap();
+        assert_refused(&output, "AOE_DAEMON_URL must be valid UTF-8");
+        assert!(!pinned(&main));
+    }
+    assert_refused(&run("pin", "missing"), "Session not found: missing");
+    let ambiguous = run("pin", "");
+    assert_refused(&ambiguous, "matches 2 sessions");
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("Alreadypinned)"));
+    assert!(!ambiguous.stderr.contains(&0x1b));
+    let output = run("pin", "marked-row");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"Pinned: Alreadypinned\n");
+    let output = run("pin", "Disk must not answer");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"Pinned: Disk must not answer\n");
+    assert!(pinned(&main));
+    assert!(!pinned(&other));
+    let output = run("unpin", "daemon-only");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"Unpinned: Disk must not answer\n");
+    assert!(!pinned(&main));
+    let stored: Vec<Instance> = serde_json::from_slice(&std::fs::read(&main).unwrap()).unwrap();
+    assert!(stored
+        .iter()
+        .find(|row| row.id == "daemon-only-row")
+        .unwrap()
+        .is_trashed());
+    let output = fixture.run(&[
+        "--no-autostart",
+        "-p",
+        "other",
+        "session",
+        "pin",
+        "Disk must not answer",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<Instance> = serde_json::from_slice(&std::fs::read(&other).unwrap()).unwrap();
+    assert!(rows[0].is_pinned());
+    assert!(!rows[0].is_archived());
+    assert!(!pinned(&main));
+}
+
+#[tokio::test]
+#[parallel]
+async fn pin_requires_cursor_support_and_never_replays_a_patch() {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::response::IntoResponse;
+
+    let fixture = Fixture::new();
+    for (epoch, revision, patch_revision, title, diagnostic) in [
+        (
+            false,
+            false,
+            Some("7"),
+            Some("Unconfirmed"),
+            "Upgrade the Daemon",
+        ),
+        (
+            true,
+            false,
+            Some("7"),
+            Some("Unconfirmed"),
+            "mutation acknowledgment does not match",
+        ),
+        (
+            false,
+            true,
+            Some("7"),
+            Some("Unconfirmed"),
+            "mutation acknowledgment does not match",
+        ),
+        (
+            true,
+            true,
+            Some("7"),
+            Some("Unconfirmed"),
+            "Pin outcome may be unknown",
+        ),
+        (true, true, Some("8"), None, "Pin outcome may be unknown"),
+        (true, true, None, None, "Pin outcome may be unknown"),
+    ] {
+        let (requests, seen) = std::sync::mpsc::channel();
+        let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let requests = requests.clone();
+            async move {
+                let method = request.method().as_str().to_owned();
+                let path = request.uri().path().to_owned();
+                requests.send((method.clone(), path)).unwrap();
+                if method == "GET" {
+                    let mut response = axum::Json(serde_json::json!({
+                        "protocol_version": RUNTIME_PROTOCOL_VERSION,
+                        "epoch": "test-epoch",
+                        "namespace": "test",
+                        "local_owner": false,
+                        "profiles": ["main"],
+                        "read_only": false,
+                        "cityhall_mode": false,
+                        "health": {"state": "healthy"},
+                        "interaction_capabilities": {"mutations": true, "native_interaction": false}
+                    }))
+                    .into_response();
+                    if epoch {
+                        response
+                            .headers_mut()
+                            .insert(RUNTIME_EPOCH_HEADER, "test-epoch".parse().unwrap());
+                    }
+                    if revision {
+                        response
+                            .headers_mut()
+                            .insert(RUNTIME_REVISION_HEADER, "7".parse().unwrap());
+                    }
+                    response
+                } else if let Some(patch_revision) = patch_revision {
+                    (
+                        [
+                            (RUNTIME_EPOCH_HEADER, "test-epoch"),
+                            (RUNTIME_REVISION_HEADER, patch_revision),
+                        ],
+                        axum::Json(serde_json::json!({"title": title})),
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::GATEWAY_TIMEOUT.into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut command =
+            fixture.command(&["--daemon-url", &url, "session", "pin", "daemon-only-row"]);
+        let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        assert_refused(&output, diagnostic);
+        let mut expected: Vec<(String, String)> = vec![("GET".into(), "/api/runtime".into())];
+        if epoch && revision {
+            expected.push(("PATCH".into(), "/api/sessions/by-selector/pin".into()));
+        }
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), expected);
+        fixture.assert_not_started();
+        server.abort();
+    }
+}
+
 #[tokio::test]
 #[parallel]
 async fn unreachable_selected_targets_never_answer_from_disk() {
@@ -278,7 +479,7 @@ fn legacy_publication_artifacts_are_ignored() {
 #[tokio::test]
 #[parallel]
 async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
-    use agent_of_empires::daemon::{DaemonClient, RUNTIME_PROTOCOL_VERSION};
+    use agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
     use std::process::Stdio;
     use std::time::Duration;
     use tokio::net::UnixDatagram;
@@ -324,7 +525,8 @@ async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
             std::fs::read_to_string(log_path).unwrap()
         )
     });
-    let client = DaemonClient::new_unix(fixture.app.join("daemon/api.sock")).unwrap();
+    let client =
+        agent_of_empires::daemon::local_unix_client(fixture.app.join("daemon/api.sock")).unwrap();
     let ready = client.runtime_info().await.unwrap();
     assert_eq!(ready.protocol_version, RUNTIME_PROTOCOL_VERSION);
     assert_eq!(
@@ -606,7 +808,7 @@ fn configured_alias_does_not_choose_an_unlisted_startup_profile() {
     ignore = "macOS local reads exercise shared acquisition during reuse"
 )]
 async fn read_reuse_does_not_require_an_unadopted_startup_profile() {
-    use agent_of_empires::daemon::{DaemonClient, RuntimeHealth};
+    use agent_of_empires::daemon::RuntimeHealth;
     use fs2::FileExt;
 
     let fixture = Fixture::new();
@@ -617,7 +819,8 @@ async fn read_reuse_does_not_require_an_unadopted_startup_profile() {
     .unwrap();
     let started = fixture.run(&["list", "--json"]);
     assert!(started.status.success(), "{started:?}");
-    let client = DaemonClient::new_unix(fixture.app.join("daemon/api.sock")).unwrap();
+    let client =
+        agent_of_empires::daemon::local_unix_client(fixture.app.join("daemon/api.sock")).unwrap();
     let before = client.runtime_info().await.unwrap();
     assert_eq!(before.health, RuntimeHealth::Healthy);
     assert_eq!(before.profiles, ["main"]);

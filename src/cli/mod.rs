@@ -30,9 +30,11 @@ pub mod serve;
 pub mod session;
 pub mod session_move;
 pub mod settings;
+pub mod setup;
 pub mod skill;
 pub mod sounds;
 pub mod status;
+pub mod suggest;
 pub mod telemetry;
 pub mod theme;
 pub mod tmux;
@@ -61,8 +63,9 @@ pub(crate) fn lifecycle_notice_line(indent: &str, notice: &str) -> String {
     }
 }
 
+use crate::daemon::{lookup_session, SessionRef};
 use crate::session::Instance;
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 /// A client for the Daemon, auto-started when none runs (ADR 0004).
 pub(crate) async fn daemon_client() -> Result<crate::acp::client::HttpClient> {
@@ -97,85 +100,52 @@ pub(crate) async fn runtime_write(
         .await?)
 }
 
-/// The fields `resolve_session` matches an identifier against.
-pub trait SessionRef {
-    fn id(&self) -> &str;
-    fn title(&self) -> &str;
-    fn project_path(&self) -> &str;
-}
-
-impl<T: SessionRef + ?Sized> SessionRef for &T {
-    fn id(&self) -> &str {
-        T::id(self)
-    }
-    fn title(&self) -> &str {
-        T::title(self)
-    }
-    fn project_path(&self) -> &str {
-        T::project_path(self)
-    }
-}
-
-impl SessionRef for Instance {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn title(&self) -> &str {
-        &self.title
-    }
-    fn project_path(&self) -> &str {
-        &self.project_path
-    }
-}
-
-impl SessionRef for crate::daemon::SessionResponse {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn title(&self) -> &str {
-        &self.title
-    }
-    fn project_path(&self) -> &str {
-        &self.project_path
-    }
-}
-
 pub fn resolve_session<'a, S: SessionRef>(identifier: &str, instances: &'a [S]) -> Result<&'a S> {
-    if let Some(inst) = instances.iter().find(|i| i.id() == identifier) {
-        return Ok(inst);
-    }
+    lookup_session(identifier, instances.iter().enumerate())
+        .map(|(_, row)| row)
+        .map_err(|error| session_lookup_error_for_cli(error, identifier))
+}
 
-    let prefix_matches: Vec<&S> = instances
-        .iter()
-        .filter(|i| i.id().starts_with(identifier))
-        .collect();
-    match prefix_matches.len() {
-        0 => {}
-        1 => return Ok(prefix_matches[0]),
-        _ => {
-            let mut candidates: Vec<String> = prefix_matches
+pub(crate) fn terminal_text(value: &str) -> std::borrow::Cow<'_, str> {
+    let Some((start, _)) = value.char_indices().find(|(_, ch)| ch.is_control()) else {
+        return std::borrow::Cow::Borrowed(value);
+    };
+    let mut clean = String::with_capacity(value.len());
+    clean.push_str(&value[..start]);
+    clean.extend(value[start..].chars().filter(|ch| !ch.is_control()));
+    std::borrow::Cow::Owned(clean)
+}
+
+fn session_lookup_error_for_cli(
+    error: crate::daemon::SessionLookupError,
+    identifier: &str,
+) -> anyhow::Error {
+    use crate::daemon::SessionLookupError;
+
+    match error {
+        SessionLookupError::NotFound => {
+            anyhow::anyhow!("Session not found: {}", terminal_text(identifier))
+        }
+        SessionLookupError::ProfileNotFound(profile) => {
+            anyhow::anyhow!("Profile '{}' does not exist", terminal_text(&profile))
+        }
+        SessionLookupError::Ambiguous { count, candidates } => {
+            let mut lines: Vec<_> = candidates
                 .iter()
-                .map(|i| format!("  {} ({})", i.id(), i.title()))
+                .map(|(id, title)| format!("  {} ({})", terminal_text(id), terminal_text(title)))
                 .collect();
-            candidates.sort();
-            bail!(
+            lines.sort_unstable();
+            if count > lines.len() {
+                lines.push(format!("  ({} more)", count - lines.len()));
+            }
+            anyhow::anyhow!(
                 "Ambiguous session identifier {:?} matches {} sessions:\n{}\nUse a longer prefix or the full ID.",
                 identifier,
-                prefix_matches.len(),
-                candidates.join("\n")
-            );
+                count,
+                lines.join("\n")
+            )
         }
     }
-
-    if let Some(inst) = instances.iter().find(|i| i.title() == identifier) {
-        return Ok(inst);
-    }
-
-    if let Some(inst) = instances.iter().find(|i| i.project_path() == identifier) {
-        return Ok(inst);
-    }
-
-    bail!("Session not found: {}", identifier)
 }
 
 pub fn truncate(s: &str, max: usize) -> String {

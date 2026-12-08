@@ -183,6 +183,13 @@ pub enum AcpCommands {
     Cancel {
         /// Acp session id.
         session: String,
+        /// Cancel only if the turn that began at this event seq is still
+        /// running (the `turn_seq` of the session state); otherwise exit
+        /// nonzero and change nothing. The Daemon checks the turn before
+        /// it forwards the cancel, so a turn that ends and is replaced
+        /// during that write can still receive it.
+        #[arg(long, value_name = "SEQ")]
+        if_turn_seq: Option<u64>,
     },
     /// Stream the agent broadcast for a session to stdout as JSON
     /// lines (one frame per line). Press Ctrl-C to stop.
@@ -221,10 +228,9 @@ pub enum AcpCommands {
     /// keeping the conversation. Accounts are tool names with their own
     /// `[session.agent_config_dir]`; the transcript is copied into the new
     /// account's store and the worker resumes it. A session parked on a
-    /// rate limit continues with the interrupted prompt; otherwise it gets
-    /// the usual restart wake message. Refuses, changing nothing, where the
-    /// swap would start a fresh conversation (not Claude, no recorded
-    /// conversation, other agent).
+    /// rate limit continues with the interrupted prompt. Refuses, changing
+    /// nothing, where the swap would start a fresh conversation (not Claude,
+    /// no recorded conversation, other agent).
     SwitchAccount {
         /// Acp session id.
         session: String,
@@ -298,7 +304,10 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             deny,
             option,
         } => approve(&session, &nonce, always, deny, option).await,
-        AcpCommands::Cancel { session } => cancel(&session).await,
+        AcpCommands::Cancel {
+            session,
+            if_turn_seq,
+        } => cancel(&session, if_turn_seq).await,
         AcpCommands::Tail { session, since } => tail(&session, since).await,
         AcpCommands::Attach { session } => attach(&session).await,
         AcpCommands::SwitchAgent {
@@ -543,69 +552,74 @@ fn adapters_to_install(requested: &[String], all: bool) -> Result<Vec<&'static s
         .collect())
 }
 
+/// Resolve the Node an in-tree adapter runs on, downloading the pinned runtime
+/// when none qualifies, then install each named adapter into `app_dir`. Shared
+/// by `doctor --fix` and `aoe setup` so the two cannot drift. Returns whether
+/// every install succeeded.
+pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'static str]) -> bool {
+    let needs_sources = wanted
+        .iter()
+        .any(|binary| crate::acp::adapters::ships_sources(binary));
+    let node = match node::resolve_for("", app_dir, needs_sources) {
+        Ok(node) => {
+            println!("Node available: {} ({})", node.path.display(), node.version);
+            Some(node)
+        }
+        Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
+            println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
+            match node::download(app_dir).await {
+                Ok(node) => {
+                    println!("Installed Node {} at {}", node.version, node.path.display());
+                    Some(node)
+                }
+                Err(e) => {
+                    println!("Node download failed: {e}");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            println!("Cannot probe Node: {e}");
+            None
+        }
+    };
+    let Some(node) = node else {
+        return false;
+    };
+    let mut all_installed = true;
+    for binary in wanted {
+        println!("Installing bundled ACP adapter {binary}...");
+        match crate::acp::adapters::install(app_dir, &node, binary) {
+            Ok(()) => println!("{binary} ready."),
+            Err(e) => {
+                println!("{binary} install failed: {e}");
+                all_installed = false;
+            }
+        }
+    }
+    all_installed
+}
+
 async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool) -> Result<()> {
     if fix {
         match crate::session::get_app_dir() {
             Err(e) => println!(
                 "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
             ),
-            Ok(app_dir) => {
-                let needs_sources =
-                    adapters_to_install(&adapter, all_adapters).is_ok_and(|wanted| {
-                        wanted
-                            .iter()
-                            .any(|b| crate::acp::adapters::ships_sources(b))
-                    });
-                let node = match node::resolve_for("", &app_dir, needs_sources) {
-                    Ok(node) => {
-                        println!("Node available: {} ({})", node.path.display(), node.version);
-                        Some(node)
-                    }
-                    Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
-                        println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
-                        match node::download(&app_dir).await {
-                            Ok(node) => {
-                                println!(
-                                    "Installed Node {} at {}",
-                                    node.version,
-                                    node.path.display()
-                                );
-                                Some(node)
-                            }
-                            Err(e) => {
-                                println!("Node download failed: {e}");
-                                None
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        println!("Cannot probe Node: {e}");
-                        None
-                    }
-                };
-                if let Some(node) = node {
-                    match adapters_to_install(&adapter, all_adapters) {
-                        Err(unknown) => println!(
-                            "Unknown adapter(s): {}. Valid values: {}.",
-                            unknown.join(", "),
-                            crate::acp::adapters::BUNDLED_ADAPTERS
-                                .iter()
-                                .map(|a| a.binary)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                        Ok(wanted) => {
-                            for binary in wanted {
-                                println!("Installing bundled ACP adapter {binary}...");
-                                match crate::acp::adapters::install(&app_dir, &node, binary) {
-                                    Ok(()) => println!("{binary} ready."),
-                                    Err(e) => println!("{binary} install failed: {e}"),
-                                }
-                            }
-                        }
-                    }
+            Ok(app_dir) => match adapters_to_install(&adapter, all_adapters) {
+                Err(unknown) => println!(
+                    "Unknown adapter(s): {}. Valid values: {}.",
+                    unknown.join(", "),
+                    crate::acp::adapters::BUNDLED_ADAPTERS
+                        .iter()
+                        .map(|a| a.binary)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Ok(wanted) => {
+                    install_adapters(&app_dir, &wanted).await;
                 }
-            }
+            },
         }
         for gate in crate::acp::agent_compat::version_gates() {
             if skip_gate_check(gate.binary, find_in_path(gate.binary).is_some()) {
@@ -884,20 +898,6 @@ pub(crate) async fn stop_all_workers(timeout_secs: u64) -> Result<usize> {
     let targets = worker_registry::list()?;
     stop_worker_records(&targets, timeout_secs).await?;
     Ok(targets.len())
-}
-
-/// Stops a structured session's runner from outside the daemon, then retires the scope its
-/// record names, then the record itself, so a failed scope retirement can be retried. The
-/// scope is left alone when the stop fails, so a runner the supervisor still owns is not
-/// cut off. A record that cannot be parsed fails the call instead of counting as no runner.
-pub(crate) async fn stop_runner(session_id: &str) -> Result<()> {
-    use crate::process::worker_registry;
-    if let Some(record) = worker_registry::load_strict(session_id)? {
-        settle_worker(&record, 5).await?;
-        crate::process::systemd::retire_scopes(session_id, std::slice::from_ref(&record.scope))?;
-        worker_registry::retire_selected(&record)?;
-    }
-    Ok(())
 }
 
 /// The stop intent goes first so the supervisor reads a user stop, not a crash to respawn.
@@ -1191,7 +1191,6 @@ async fn status(session: &str, json: bool) -> Result<()> {
             "session_id": session,
             "highest_seq": probe.highest_seq,
             "lowest_seq": probe.lowest_seq,
-            "lost": probe.lost,
             "daemon_source": format!("{:?}", endpoint.source),
         });
         println!("{}", serde_json::to_string_pretty(&blob)?);
@@ -1262,10 +1261,17 @@ async fn approve(
     Ok(())
 }
 
-async fn cancel(session: &str) -> Result<()> {
+async fn cancel(session: &str, if_turn_seq: Option<u64>) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    client.cancel(session).await.map_err(map_http)?;
+    let disposition = client
+        .cancel(session, if_turn_seq)
+        .await
+        .map_err(map_http)?;
+    if disposition == "cancelling" {
+        println!("cancel already in progress; nothing more was sent.");
+        return Ok(());
+    }
     println!(
         "{}",
         cancel_confirmation_message(crate::acp::acp_client::CANCEL_ESCALATION_GRACE.as_secs())
@@ -1340,8 +1346,11 @@ async fn tail(session: &str, since: u64) -> Result<()> {
             Ok(WsMessage::Lagged) => {
                 eprintln!("warning: ring buffer lagged; some events lost. Refetch with `aoe acp history <session>`.");
             }
+            Ok(WsMessage::CursorOutsideRetainedHistory) => {
+                eprintln!("warning: cursor outside retained history; some events lost.");
+            }
             Ok(WsMessage::TranscriptSnapshot(_))
-            | Ok(WsMessage::TranscriptDelta(_))
+            | Ok(WsMessage::TranscriptDelta { .. })
             | Ok(WsMessage::ReducedState { .. }) => {}
             Err(e) => {
                 eprintln!("ws error: {e}");
@@ -1370,7 +1379,6 @@ fn map_http(e: HttpError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::CommandExt;
 
     /// A pruned log (first retained seq 5) served in two pages of two frames.
     #[tokio::test]
@@ -1409,128 +1417,6 @@ mod tests {
         let texts: Vec<_> = got.entries.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["m5", "m6", "m7", "m8"]);
         assert!(got.partial);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn stop_runner_fences_resume_ends_the_runner_then_releases_the_scope() {
-        use crate::process::worker_registry;
-        let tmp = tempfile::TempDir::with_prefix_in("aoe-stop-runner-", "/tmp").unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let child = std::process::Command::new("sleep")
-            .arg("60")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let child = std::rc::Rc::new(std::cell::RefCell::new(child));
-        worker_registry::save(&worker_registry::WorkerRecord::new(
-            "sess-stop".into(),
-            pid,
-            tmp.path().join("sock"),
-            "aoe-agent".into(),
-            "aoe-agent".into(),
-            std::path::PathBuf::from("/repo"),
-            None,
-            vec![],
-            vec![],
-            None,
-            None,
-        ))
-        .unwrap();
-        let released = std::rc::Rc::new(std::cell::Cell::new(false));
-        let _probe = crate::process::systemd::release_probe::install({
-            let released = released.clone();
-            let child = child.clone();
-            move |id| {
-                assert_eq!(id, "sess-stop");
-                // `try_wait` reaps; `is_pid_alive` would still see a zombie.
-                assert!(
-                    child.borrow_mut().try_wait().unwrap().is_some(),
-                    "scope released while the runner was alive"
-                );
-                released.set(true);
-            }
-        });
-
-        stop_runner("sess-stop").await.unwrap();
-
-        assert!(worker_registry::load("sess-stop").unwrap().is_none());
-        assert!(
-            worker_registry::stop_requested("sess-stop"),
-            "the stop intent must fence an automatic respawn"
-        );
-        assert!(released.get());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn stop_runner_keeps_the_scope_when_the_stop_fails() {
-        use crate::process::worker_registry;
-        let _app = crate::session::test_support::isolate_app_dir();
-        worker_registry::save(&worker_registry::WorkerRecord::new(
-            "untracked-prime".into(),
-            i32::MAX as u32,
-            worker_registry::socket_path_for("untracked-prime").unwrap(),
-            "prime-agent".into(),
-            "prime-agent".into(),
-            "/tmp".into(),
-            None,
-            vec![],
-            vec![],
-            None,
-            None,
-        ))
-        .unwrap();
-        let _probe = crate::process::systemd::release_probe::install(|id| {
-            panic!("scope of {id} released after a failed stop")
-        });
-
-        assert!(stop_runner("untracked-prime").await.is_err());
-        assert!(worker_registry::load("untracked-prime").unwrap().is_some());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn stop_runner_fails_on_a_record_it_cannot_parse() {
-        use crate::process::worker_registry;
-        let _app = crate::session::test_support::isolate_app_dir();
-        let record = worker_registry::record_path("garbled").unwrap();
-        std::fs::write(&record, b"{ not json").unwrap();
-        let _probe = crate::process::systemd::release_probe::install(|id| {
-            panic!("scope of {id} released without a provable stop")
-        });
-
-        assert!(stop_runner("garbled").await.is_err());
-        assert!(record.exists(), "the evidence must stay for recovery");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn stop_runner_keeps_the_record_when_the_scope_cannot_be_retired() {
-        use crate::process::worker_registry::{self, ScopeOwnership};
-        let _app = crate::session::test_support::isolate_app_dir();
-        let mut record = worker_registry::WorkerRecord::new(
-            "scope-stuck".into(),
-            i32::MAX as u32,
-            worker_registry::socket_path_for("scope-stuck").unwrap(),
-            "aoe-agent".into(),
-            "aoe-agent".into(),
-            "/tmp".into(),
-            None,
-            vec![],
-            vec![],
-            None,
-            None,
-        );
-        record.scope = ScopeOwnership::Unresolved;
-        worker_registry::save(&record).unwrap();
-
-        assert!(stop_runner("scope-stuck").await.is_err());
-        assert!(
-            worker_registry::load("scope-stuck").unwrap().is_some(),
-            "the record names the scope, so it must outlive a failed retirement"
-        );
     }
 
     #[cfg(unix)]

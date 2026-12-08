@@ -11,10 +11,12 @@
 //! convert it to a GIF via `agg`. Recordings are saved to
 //! `target/e2e-media/`. Both `asciinema` and `agg` must be on `$PATH`.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -119,7 +121,7 @@ pub fn tmux_available() -> bool {
 macro_rules! require_tmux {
     () => {
         if !$crate::harness::tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            agent_of_empires::test_require::skip_or_fail("tmux not available");
             return;
         }
     };
@@ -150,7 +152,7 @@ pub fn node_available() -> bool {
 macro_rules! require_node {
     () => {
         if !$crate::harness::node_available() {
-            eprintln!("Skipping test: node not available");
+            agent_of_empires::test_require::skip_or_fail("node not available");
             return;
         }
     };
@@ -166,7 +168,7 @@ pub fn python_available() -> bool {
 macro_rules! require_python3 {
     () => {
         if !$crate::harness::python_available() {
-            eprintln!("Skipping test: python3 not available");
+            agent_of_empires::test_require::skip_or_fail("python3 not available");
             return;
         }
     };
@@ -176,11 +178,7 @@ pub(crate) use require_python3;
 /// Ephemeral port not yet issued to another test in this process. The
 /// bind-then-drop TOCTOU window remains for unrelated processes.
 pub fn pick_free_port() -> u16 {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-
-    static ISSUED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-    let issued = ISSUED.get_or_init(|| Mutex::new(HashSet::new()));
+    let issued = issued_ports();
 
     for _ in 0..64 {
         let port = {
@@ -192,6 +190,28 @@ pub fn pick_free_port() -> u16 {
         }
     }
     panic!("could not find an unissued ephemeral port after 64 attempts");
+}
+
+/// Binds a port accepted by `serve.last_port` and keeps it reserved in this process.
+pub fn bind_saved_port(host: Ipv4Addr) -> TcpListener {
+    const MIN_PORT: u16 = 49152;
+    let mut issued = issued_ports().lock().expect("issued ports mutex");
+
+    for port in MIN_PORT..=u16::MAX {
+        if issued.contains(&port) {
+            continue;
+        }
+        if let Ok(listener) = TcpListener::bind((host, port)) {
+            issued.insert(port);
+            return listener;
+        }
+    }
+    panic!("could not bind an unissued saved port on {host}");
+}
+
+fn issued_ports() -> &'static Mutex<HashSet<u16>> {
+    static ISSUED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    ISSUED.get_or_init(Mutex::default)
 }
 
 /// True while `pid` runs. An exited process waiting to be reaped counts as gone, since a
@@ -212,7 +232,7 @@ pub fn pid_alive(pid: i32) -> bool {
 }
 
 /// Poll until the daemon accepts a TCP connection on `port`. The parent
-/// `aoe serve --daemon` returns as soon as it has spawned the child, so a
+/// `aoe serve` returns as soon as it has spawned the child, so a
 /// successful exit doesn't prove the child bound the port; this is the
 /// real signal that the daemon is up.
 pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
@@ -259,6 +279,37 @@ pub fn write_executable(path: &Path, content: &str) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
             .unwrap_or_else(|e| panic!("chmod {}: {e}", path.display()));
     }
+}
+
+/// Strip inherited OMP and Pi store routing from every spawned process and
+/// give the panes a login shell that keeps `path_bin` first on `PATH`, so a
+/// fake `omp` there runs against the harness home rather than the caller's store.
+pub fn install_path_preserving_test_shell(h: &mut TuiTestHarness, path_bin: &Path) {
+    for key in [
+        "NODE_ENV",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "PI_CODING_AGENT_DIR",
+        "PI_CODING_AGENT_SESSION_DIR",
+        "PI_CONFIG_DIR",
+        "OMP_CODING_AGENT_DIR",
+        "OMP_CODING_AGENT_SESSION_DIR",
+        "OMP_CONFIG_DIR",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "AOE_INSTANCE_ID",
+    ] {
+        h.remove_env(key);
+    }
+    let shell = h.home_path().join("omp-test-shell");
+    write_executable(
+        &shell,
+        &format!(
+            "#!/bin/sh\n[ \"${{1-}}\" = -l ] && shift\nexport PATH={}:\"$PATH\"\nexec /bin/sh \"$@\"\n",
+            shell_words::quote(path_bin.to_str().expect("UTF-8 OMP test PATH"))
+        ),
+    );
+    h.set_env("SHELL", shell.to_str().expect("UTF-8 OMP test shell"));
 }
 
 /// Create a git repo with one empty commit on `main`, isolated from user git config.
@@ -392,8 +443,10 @@ pub struct TuiTestHarness {
     /// Exported on every spawned process (tmux session and `run_cli`).
     extra_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     extra_env_remove: Vec<String>,
-    /// Prepended to PATH ahead of the `claude` stub.
+    /// Prepended to PATH ahead of the stub dir.
     extra_path_dirs: Vec<PathBuf>,
+    /// Replace the inherited system PATH with `<home>/sys-bin`.
+    isolate_host_path: bool,
     /// Stop structured view workers and attempt daemon shutdown during teardown.
     stop_daemon_on_drop: bool,
     /// When true, `install_acp_shim` bakes `FAKE_ACP_FORK_FAIL=1` into the shim
@@ -410,8 +463,8 @@ const ESCAPE_CSI_U: &[&str] = &["1b", "5b", "32", "37", "75"];
 
 #[allow(dead_code)]
 impl TuiTestHarness {
-    /// Create a new harness with an isolated `$HOME` and a fake `claude` stub
-    /// so tool detection succeeds.
+    /// Create a new harness with an isolated `$HOME`, a `fake-agent` PATH stub,
+    /// and `fake-agent` as the default tool.
     pub fn new(test_name: &str) -> Self {
         let home_dir = TempDir::new().expect("failed to create temp home");
         Self::with_home(test_name, home_dir)
@@ -438,17 +491,15 @@ impl TuiTestHarness {
         // Path to unique tmux socket for this test.
         let socket_path = home_dir.path().join("tmux.sock");
 
-        // Create fake `claude` and `fake-agent` scripts so `which` succeeds.
+        // Create a `fake-agent` script so `which` succeeds.
         let stub_path = stub_dir.path().to_path_buf();
-        for name in ["claude", "fake-agent"] {
-            let stub = stub_path.join(name);
-            std::fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("write agent stub");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-                    .expect("chmod agent stub");
-            }
+        let stub = stub_path.join("fake-agent");
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("write agent stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod agent stub");
         }
 
         // Pre-seed config.toml to skip the welcome dialog and update checks.
@@ -465,6 +516,9 @@ impl TuiTestHarness {
         let config_content = format!(
             r#"[updates]
 update_check_mode = "off"
+
+[session]
+default_tool = "fake-agent"
 
 [acp]
 structured_view = "off"
@@ -525,17 +579,20 @@ last_seen_version = "{}"
             ],
             extra_env_remove: Vec::new(),
             extra_path_dirs: Vec::new(),
+            isolate_host_path: false,
             stop_daemon_on_drop: false,
             acp_fork_fail: false,
         }
     }
 
-    /// Build the PATH with structured view shim dirs (if any) and the stub
-    /// directory prepended so the fake agent / fake `claude` is found.
-    /// `extra_path_dirs` come first so an installed ACP shim shadows the
-    /// exit-0 `claude` stub.
+    /// Build the PATH with `extra_path_dirs` first, then the stub directory,
+    /// so installed shims shadow the exit-0 stubs.
     fn env_path(&self) -> String {
-        let system_path = std::env::var("PATH").unwrap_or_default();
+        let system_path = if self.isolate_host_path {
+            self.home_path().join("sys-bin").display().to_string()
+        } else {
+            std::env::var("PATH").unwrap_or_default()
+        };
         let mut parts: Vec<String> = self
             .extra_path_dirs
             .iter()
@@ -544,6 +601,37 @@ last_seen_version = "{}"
         parts.push(self.stub_path.display().to_string());
         parts.push(system_path);
         parts.join(":")
+    }
+
+    /// Hide host-installed agent CLIs: the system PATH shrinks to symlinks for
+    /// the tools aoe needs, and `$SHELL` probes run without a login profile, so
+    /// tool auto-selection only sees the fake agent.
+    /// Returns false, leaving the PATH untouched, when a needed tool is missing.
+    pub fn isolate_host_path(&mut self) -> bool {
+        let system_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut tools = Vec::new();
+        for tool in ["tmux", "git", "sh", "which"] {
+            let Some(real) = std::env::split_paths(&system_path)
+                .map(|dir| dir.join(tool))
+                .find(|candidate| candidate.is_file())
+            else {
+                return false;
+            };
+            tools.push((tool, real));
+        }
+        let bin = self.home_path().join("sys-bin");
+        std::fs::create_dir_all(&bin).expect("create sys-bin");
+        for (tool, real) in tools {
+            std::os::unix::fs::symlink(real, bin.join(tool)).expect("symlink system tool");
+        }
+        let shell = self.home_path().join("isolated-shell");
+        write_executable(
+            &shell,
+            "#!/bin/sh\n[ \"${1-}\" = -lc ] && { shift; exec /bin/sh -c \"$@\"; }\nexec /bin/sh \"$@\"\n",
+        );
+        self.set_env("SHELL", shell.to_str().expect("UTF-8 isolated shell path"));
+        self.isolate_host_path = true;
+        true
     }
 
     /// Tear the TUI's own tmux session down so a test can `spawn_tui` again and assert on
@@ -592,11 +680,11 @@ last_seen_version = "{}"
         self.acp_fork_fail = true;
     }
 
-    /// Install the shared Node fake-ACP agent as the `claude`,
+    /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
     /// `claude-agent-acp`, and `aoe-agent` commands on PATH. The structured view
-    /// supervisor resolves the `claude` tool key to the `claude-agent-acp`
-    /// command via `AgentRegistry`, so all three names must point at the
-    /// fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
+    /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
+    /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
+    /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
     /// shim (the daemon -> runner -> node spawn chain does not reliably
     /// propagate process env). Also sets the runner-socket timeout high
     /// so a contended CI box doesn't trip the spawn deadline.
@@ -651,7 +739,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["claude", "claude-agent-acp", "aoe-agent"] {
+        for name in ["fake-agent", "claude", "claude-agent-acp", "aoe-agent"] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
@@ -683,6 +771,14 @@ last_seen_version = "{}"
         }
         self.extra_path_dirs.push(bin.clone());
         bin
+    }
+
+    /// Install a no-op `claude` and make it the default tool. For tests that
+    /// need an agent allowed in worktrees or sandboxes, which the host-only
+    /// `fake-agent` refuses.
+    pub fn use_claude_agent(&mut self) {
+        self.install_path_command("claude");
+        self.append_config("[session]\ndefault_tool = \"claude\"");
     }
 
     /// Install a PATH stub that records the argv it was invoked with to
@@ -725,7 +821,7 @@ last_seen_version = "{}"
         self.stop_daemon_on_drop = true;
     }
 
-    /// Start `aoe serve --daemon --no-auth` on a free port and wait for it to bind.
+    /// Start `aoe serve --no-auth` in the background on a free port and wait for it to bind.
     pub fn start_daemon(&self) -> u16 {
         self.start_daemon_with(&["--no-auth", "--behind-proxy", "--allowed-host", "127.0.0.1"])
     }
@@ -734,7 +830,7 @@ last_seen_version = "{}"
     pub fn start_daemon_with(&self, args: &[&str]) -> u16 {
         let port = pick_free_port();
         let port_s = port.to_string();
-        self.run_cli_ok(&[&["serve", "--daemon", "--port", &port_s], args].concat());
+        self.run_cli_ok(&[&["serve", "--port", &port_s], args].concat());
         assert!(
             wait_for_port(port, Duration::from_secs(10)),
             "daemon never bound port {port}"
@@ -747,7 +843,7 @@ last_seen_version = "{}"
         parse_session_id(&self.run_cli_ok(&[&["add"], args].concat()))
     }
 
-    /// Start a daemon and add a `claude --structured-view` session titled
+    /// Start a daemon and add a `fake-agent --structured-view` session titled
     /// `title` over a fresh git project; returns the daemon port and session id.
     pub fn start_structured_session(&self, title: &str) -> (u16, String) {
         let project = self.project_path();
@@ -758,7 +854,7 @@ last_seen_version = "{}"
             "-t",
             title,
             "-c",
-            "claude",
+            "fake-agent",
             "--structured-view",
         ]);
         (port, id)
@@ -791,7 +887,32 @@ last_seen_version = "{}"
     pub fn append_config(&self, toml: &str) {
         let path = app_dir_in(self.home_path()).join("config.toml");
         let seeded = std::fs::read_to_string(&path).expect("read seeded config");
-        std::fs::write(&path, format!("{seeded}\n{toml}\n")).expect("write config.toml");
+        // Merge when both sides parse so a test can extend a table the harness
+        // seeds (`[session]`); unparsable input is appended verbatim for tests
+        // that exercise invalid config.
+        let merged = match (seeded.parse::<toml::Table>(), toml.parse::<toml::Table>()) {
+            (Ok(mut base), Ok(extra)) => {
+                merge_toml(&mut base, extra);
+                toml::to_string(&base).expect("serialize merged config")
+            }
+            _ => format!("{seeded}\n{toml}\n"),
+        };
+        std::fs::write(&path, merged).expect("write config.toml");
+    }
+
+    /// Remove the seeded `session.default_tool` so tests can exercise tool
+    /// auto-selection.
+    pub fn clear_default_tool(&self) {
+        let path = app_dir_in(self.home_path()).join("config.toml");
+        let mut config: toml::Table = std::fs::read_to_string(&path)
+            .expect("read seeded config")
+            .parse()
+            .expect("parse seeded config");
+        if let Some(toml::Value::Table(session)) = config.get_mut("session") {
+            session.remove("default_tool");
+        }
+        std::fs::write(&path, toml::to_string(&config).expect("serialize config"))
+            .expect("write config.toml");
     }
 
     pub fn sessions_path(&self) -> PathBuf {
@@ -974,6 +1095,7 @@ last_seen_version = "{}"
             .env_remove("NO_COLOR")
             .env_remove("AOE_NO_AUTOSTART")
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)))
             .output()
             .expect("failed to run tmux new-session");
@@ -1020,7 +1142,7 @@ last_seen_version = "{}"
     /// later client cannot override them. A bare `Command::new("tmux")`
     /// pre-create therefore pins the *real* environment onto the server and
     /// `spawn`'s env is silently ignored: the TUI reads the real `$HOME`
-    /// (no seeded `config.toml` or `sessions.json`, so a first-run intro over
+    /// (no seeded `config.toml` or `sessions.json`, so a first-run welcome over
     /// an empty list) and talks to the wrong tmux socket.
     pub fn tmux_new_detached(&self, name: &str, cmd: &str) {
         let output = Command::new("tmux")
@@ -1034,6 +1156,7 @@ last_seen_version = "{}"
             .env("TERM", "xterm-256color")
             .env_remove("NO_COLOR")
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)))
             .output()
             .expect("failed to run tmux new-session");
@@ -1484,6 +1607,16 @@ last_seen_version = "{}"
             .env_remove("AOE_DAEMON_TOKEN")
             // The harness creates only the `default` profile.
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
+            // AoE reads the Claude store from this before `$HOME/.claude`.
+            .env_remove("CLAUDE_CONFIG_DIR")
+            // Host supervisor markers would hold `aoe serve` in the foreground.
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("XPC_SERVICE_NAME")
+            // `aoe serve` opens a browser by default; record it instead of launching one.
+            .env(
+                "AOE_OPEN_URL_TO",
+                self.home_dir.path().join("browser-opens.txt"),
+            )
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &self.extra_env_remove {
             command.env_remove(key);
@@ -1672,14 +1805,15 @@ last_seen_version = "{}"
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// Run the CLI, expect exit code 1, and return stderr.
     pub fn run_cli_err(&self, args: &[&str]) -> String {
+        self.run_cli_exit(1, args)
+    }
+
+    /// Run the CLI, expect exactly `code` and no panic, and return stderr.
+    pub fn run_cli_exit(&self, code: i32, args: &[&str]) -> String {
         let output = self.run_cli(args);
-        assert!(
-            !output.status.success(),
-            "aoe {args:?} unexpectedly succeeded.\nstdout: {}",
-            String::from_utf8_lossy(&output.stdout),
-        );
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        assert_exit(&output, code, args)
     }
 
     /// Tear down every session on this test's private tmux socket.
@@ -1690,6 +1824,21 @@ last_seen_version = "{}"
             .arg("kill-server")
             .output();
     }
+}
+
+/// Assert `output` exited with `code` without panicking; return stderr.
+/// A bare `!success()` check would accept a panic (exit 101).
+fn assert_exit(output: &Output, code: i32, args: &[&str]) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code() == Some(code)
+            && !stdout.contains("panicked at")
+            && !stderr.contains("panicked at"),
+        "aoe {args:?} expected exit {code} without a panic, got {:?}.\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code(),
+    );
+    stderr.into_owned()
 }
 
 impl Drop for TuiTestHarness {
@@ -1754,6 +1903,23 @@ fn tui_input_barrier_handles_shell_metacharacters_in_home() {
     harness.wait_for_exit(Duration::from_secs(5));
 }
 
+#[test]
+#[serial_test::parallel]
+fn cli_commands_drop_the_callers_claude_config_dir_unless_a_test_sets_it() {
+    require_tmux!();
+    let mut harness = TuiTestHarness::new("claude_config_dir");
+    let env = |harness: &TuiTestHarness| {
+        harness
+            .cli_command(&["--version"])
+            .get_envs()
+            .find(|(key, _)| *key == "CLAUDE_CONFIG_DIR")
+            .map(|(_, value)| value.map(ToOwned::to_owned))
+    };
+    assert_eq!(env(&harness), Some(None));
+    harness.set_env("CLAUDE_CONFIG_DIR", "/seeded");
+    assert_eq!(env(&harness), Some(Some("/seeded".into())));
+}
+
 #[cfg(unix)]
 #[test]
 #[serial_test::parallel]
@@ -1770,6 +1936,7 @@ fn tui_launch_sets_autostart_policy_on_a_running_tmux_server() {
             .env("XDG_CONFIG_HOME", harness.home_path().join(".config"))
             .env("PATH", harness.env_path())
             .env_remove("AOE_NO_AUTOSTART")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(harness.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &harness.extra_env_remove {
             tmux.env_remove(key);
@@ -1855,7 +2022,8 @@ fn tui_launch_isolates_daemon_endpoint_from_the_tmux_server() {
             let mut tmux = harness.tmux();
             tmux.env("HOME", harness.home_path())
                 .env("XDG_CONFIG_HOME", harness.home_path().join(".config"))
-                .env("PATH", harness.env_path());
+                .env("PATH", harness.env_path())
+                .env_remove("CLAUDE_CONFIG_DIR");
             for (key, value) in &harness.extra_env {
                 tmux.env(key, value);
             }
@@ -1889,5 +2057,44 @@ fn tui_launch_isolates_daemon_endpoint_from_the_tmux_server() {
             vec![expected; panes],
             "server hostile {hostile}, set_env {explicit:?}"
         );
+    }
+}
+
+/// Recursively merge `extra` into `base`; scalar and array values in `extra` win.
+fn merge_toml(base: &mut toml::Table, extra: toml::Table) {
+    for (key, value) in extra {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base_table)), toml::Value::Table(extra_table)) => {
+                merge_toml(base_table, extra_table);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::parallel]
+fn assert_exit_rejects_panics_and_wrong_codes() {
+    use std::os::unix::process::ExitStatusExt;
+    let out = |status: i32, stderr: &str| Output {
+        status: std::process::ExitStatus::from_raw(status << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    assert_eq!(
+        assert_exit(&out(1, "Error: nope"), 1, &["x"]),
+        "Error: nope"
+    );
+    for (case, code) in [
+        (out(101, "thread 'main' panicked at src/x.rs:1"), 1),
+        (out(1, "thread 'main' panicked at src/x.rs:1"), 1),
+        (out(2, "usage"), 1),
+        (out(1, "Error"), 2),
+    ] {
+        let res = std::panic::catch_unwind(|| assert_exit(&case, code, &["x"]));
+        assert!(res.is_err());
     }
 }

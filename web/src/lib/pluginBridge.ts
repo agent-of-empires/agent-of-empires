@@ -25,7 +25,7 @@ export type BridgeCall =
   | { method: "sessions.list" }
   | { method: "plugins.uiState" }
   | { method: "action"; action: string; params: Record<string, unknown>; sessionId?: string }
-  | { method: "openSession"; sessionId: string }
+  | { method: "openSession"; sessionId: string; newTab: boolean }
   | { method: "session.archive" | "session.trash"; sessionId: string }
   | { method: "session.contextMenu"; sessionId: string; x: number; y: number; items: PageMenuItem[] };
 
@@ -97,7 +97,15 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
       },
     },
   ],
-  ["openSession", { parse: ({ id }) => (isText(id) ? { method: "openSession", sessionId: id } : null) }],
+  [
+    "openSession",
+    {
+      parse: ({ id, newTab }) =>
+        isText(id) && (newTab === undefined || typeof newTab === "boolean")
+          ? { method: "openSession", sessionId: id, newTab: newTab === true }
+          : null,
+    },
+  ],
   ["session.archive", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.archive") }],
   ["session.trash", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.trash") }],
   // Not `mutates`: the user picks every action in the host's own menu, which applies the dashboard's modes itself.

@@ -361,6 +361,36 @@ mod tests {
         }
     }
 
+    /// Binds `address`, then holds the same port bound but not listening on the
+    /// other loopback family. The client's connect there is refused and falls
+    /// through to the listener, and no other process can answer on that port.
+    async fn bind_holding_sibling_port(
+        address: &str,
+    ) -> (tokio::net::TcpListener, tokio::net::TcpSocket) {
+        for _ in 0..32 {
+            let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let (sibling_ip, sibling) = if local.is_ipv6() {
+                (
+                    std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
+                    tokio::net::TcpSocket::new_v4().unwrap(),
+                )
+            } else {
+                (
+                    std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+                    tokio::net::TcpSocket::new_v6().unwrap(),
+                )
+            };
+            if sibling
+                .bind(std::net::SocketAddr::new(sibling_ip, local.port()))
+                .is_ok()
+            {
+                return (listener, sibling);
+            }
+        }
+        panic!("no port free on both loopback families for {address}");
+    }
+
     #[tokio::test]
     async fn localhost_login_ignores_hostile_dns_for_both_address_families() {
         struct HostileDns;
@@ -372,7 +402,8 @@ mod tests {
             }
         }
         for address in ["127.0.0.1:0", "[::1]:0"] {
-            let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+            // The named binding keeps the sibling socket open to the end of the iteration; `_` would drop it.
+            let (listener, _sibling_port_guard) = bind_holding_sibling_port(address).await;
             let port = listener.local_addr().unwrap().port();
             let router = axum::Router::new().route(
                 "/api/login",
@@ -399,10 +430,17 @@ mod tests {
                 .await;
             server.abort();
             let _ = server.await;
+            let response = response.unwrap();
+            let (status, peer, headers) = (
+                response.status(),
+                response.remote_addr(),
+                response.headers().clone(),
+            );
+            let body = response.text().await.unwrap_or_default();
             assert_eq!(
-                response.unwrap().status(),
+                status,
                 StatusCode::NO_CONTENT,
-                "{address}"
+                "{address} on port {port}: answered by {peer:?} with {headers:?} {body:?}"
             );
         }
     }
@@ -801,6 +839,8 @@ pub(crate) mod test_daemon {
                 protocol_version: crate::daemon::RUNTIME_PROTOCOL_VERSION,
                 app_version: None,
                 cli_creation: true,
+                cli_set_base_selection: false,
+                cli_set_worktree_name: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

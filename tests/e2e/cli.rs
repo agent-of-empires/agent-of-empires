@@ -603,6 +603,8 @@ fn cli_add_resolves_tool_and_command_from_config() {
         config: &'static str,
         /// Installed on PATH before the add, for availability checks.
         path_command: Option<&'static str>,
+        /// Drop the harness-seeded default so auto-selection is exercised.
+        clear_default_tool: bool,
         args: &'static [&'static str],
         expect: Vec<(&'static str, Value)>,
     }
@@ -611,13 +613,15 @@ fn cli_add_resolves_tool_and_command_from_config() {
             name: "no config picks the only available tool",
             config: "",
             path_command: None,
+            clear_default_tool: true,
             args: &[],
-            expect: vec![("tool", json!("claude"))],
+            expect: vec![("tool", json!("fake-agent"))],
         },
         Case {
             name: "default_tool sets tool and command",
             config: "[session]\ndefault_tool = \"opencode\"",
             path_command: None,
+            clear_default_tool: false,
             args: &[],
             expect: vec![("tool", json!("opencode")), ("command", json!("opencode"))],
         },
@@ -625,36 +629,39 @@ fn cli_add_resolves_tool_and_command_from_config() {
             name: "--cmd overrides default_tool",
             config: "[session]\ndefault_tool = \"opencode\"",
             path_command: None,
-            args: &["--cmd", "claude"],
-            expect: vec![("tool", json!("claude"))],
+            clear_default_tool: false,
+            args: &["--cmd", "fake-agent"],
+            expect: vec![("tool", json!("fake-agent"))],
         },
         Case {
             name: "config extra args and command override",
-            config: "[session]\ndefault_tool = \"claude\"\n\
-                     agent_extra_args = { claude = \"--verbose --debug\" }\n\
-                     agent_command_override = { claude = \"my-custom-claude\" }",
+            config: "[session]\ndefault_tool = \"fake-agent\"\n\
+                     agent_extra_args = { fake-agent = \"--verbose --debug\" }\n\
+                     agent_command_override = { fake-agent = \"my-custom-agent\" }",
             path_command: None,
+            clear_default_tool: false,
             args: &[],
             expect: vec![
                 ("extra_args", json!("--verbose --debug")),
-                ("command", json!("my-custom-claude")),
+                ("command", json!("my-custom-agent")),
             ],
         },
         Case {
             name: "CLI flags beat config",
-            config: "[session]\ndefault_tool = \"claude\"\n\
-                     agent_extra_args = { claude = \"--from-config\" }\n\
-                     agent_command_override = { claude = \"config-claude\" }",
+            config: "[session]\ndefault_tool = \"fake-agent\"\n\
+                     agent_extra_args = { fake-agent = \"--from-config\" }\n\
+                     agent_command_override = { fake-agent = \"config-agent\" }",
             path_command: None,
+            clear_default_tool: false,
             args: &[
                 "--extra-args",
                 "from-cli-extra",
                 "--cmd-override",
-                "cli-claude",
+                "cli-agent",
             ],
             expect: vec![
                 ("extra_args", json!("from-cli-extra")),
-                ("command", json!("cli-claude")),
+                ("command", json!("cli-agent")),
             ],
         },
         Case {
@@ -662,6 +669,7 @@ fn cli_add_resolves_tool_and_command_from_config() {
             name: "--cmd availability uses the override binary",
             config: "[session]\nagent_command_override = { qwen = \"qwen-plannotator\" }",
             path_command: Some("qwen-plannotator"),
+            clear_default_tool: false,
             args: &["--cmd", "qwen"],
             expect: vec![
                 ("tool", json!("qwen")),
@@ -672,6 +680,7 @@ fn cli_add_resolves_tool_and_command_from_config() {
             name: "yolo_mode_default",
             config: "[session]\nyolo_mode_default = true",
             path_command: None,
+            clear_default_tool: false,
             args: &[],
             expect: vec![("yolo_mode", json!(true))],
         },
@@ -679,26 +688,29 @@ fn cli_add_resolves_tool_and_command_from_config() {
             name: "--yolo flag",
             config: "",
             path_command: None,
+            clear_default_tool: false,
             args: &["--yolo"],
             expect: vec![("yolo_mode", json!(true))],
         },
         Case {
             name: "custom agent keeps its command, extra args, and detect_as",
             config: "[session]\ncustom_agents = { custom = \"bash -lc true\" }\n\
-                     agent_detect_as = { custom = \"claude\" }",
+                     agent_detect_as = { custom = \"fake-agent\" }",
             path_command: None,
+            clear_default_tool: false,
             args: &["--tool", "custom", "--extra-args", "--flag value"],
             expect: vec![
                 ("tool", json!("custom")),
                 ("command", json!("bash -lc true")),
                 ("extra_args", json!("--flag value")),
-                ("detect_as", json!("claude")),
+                ("detect_as", json!("fake-agent")),
             ],
         },
         Case {
             name: "custom agent without a detect_as mapping",
             config: "[session]\ncustom_agents = { custom = \"bash -lc true\" }",
             path_command: None,
+            clear_default_tool: false,
             args: &["--tool", "custom"],
             expect: vec![("tool", json!("custom")), ("detect_as", json!(""))],
         },
@@ -706,10 +718,11 @@ fn cli_add_resolves_tool_and_command_from_config() {
             name: "built-in --tool accepts --cmd-override",
             config: "",
             path_command: None,
-            args: &["--tool", "claude", "--cmd-override", "custom-claude"],
+            clear_default_tool: false,
+            args: &["--tool", "fake-agent", "--cmd-override", "custom-agent"],
             expect: vec![
-                ("tool", json!("claude")),
-                ("command", json!("custom-claude")),
+                ("tool", json!("fake-agent")),
+                ("command", json!("custom-agent")),
             ],
         },
     ];
@@ -718,6 +731,16 @@ fn cli_add_resolves_tool_and_command_from_config() {
         let mut h = TuiTestHarness::new("cli_add_config");
         if let Some(command) = case.path_command {
             h.install_path_command(command);
+        }
+        if case.clear_default_tool {
+            h.clear_default_tool();
+            if !h.isolate_host_path() {
+                eprintln!(
+                    "skipping '{}': a required system tool is missing",
+                    case.name
+                );
+                continue;
+            }
         }
         if !case.config.is_empty() {
             h.append_config(case.config);
@@ -936,7 +959,7 @@ fn cli_add_rejects_invalid_requests() {
         Case {
             name: "--tool conflicts with --cmd",
             config: "",
-            args: &["add", "$PROJECT", "--tool", "custom", "--cmd", "claude"],
+            args: &["add", "$PROJECT", "--tool", "custom", "--cmd", "fake-agent"],
             forbid: None,
         },
         Case {
@@ -982,7 +1005,7 @@ fn cli_add_rejects_invalid_requests() {
         assert!(!out.status.success(), "{}: must exit non-zero", case.name);
         if case.forbid.is_some() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            for alternative in ["custom", "claude"] {
+            for alternative in ["custom", "fake-agent"] {
                 assert!(
                     stderr.contains(alternative),
                     "missing safe alternative {alternative}: {stderr}"
@@ -1112,7 +1135,8 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
 #[test]
 #[parallel]
 fn cli_mcp_add_edit_remove_flow() {
-    let h = TuiTestHarness::new("cli_mcp_add_edit_remove");
+    let mut h = TuiTestHarness::new("cli_mcp_add_edit_remove");
+    h.use_claude_agent();
     let home = h.home_path();
     std::fs::write(
         home.join(".claude.json"),
@@ -1472,7 +1496,8 @@ fn cli_rename_and_rm_move_the_agent_tmux_session() {
 #[parallel]
 fn cli_add_workspace_runs_effective_on_create_hooks() {
     for repo_hooks in [true, false] {
-        let h = TuiTestHarness::new("cli_workspace_hooks");
+        let mut h = TuiTestHarness::new("cli_workspace_hooks");
+        h.use_claude_agent();
         let project_a = h.home_path().join("project-a");
         let project_b = h.home_path().join("project-b");
         init_git_repo(&project_a);
@@ -1572,12 +1597,263 @@ fn cli_add_skip_on_create_keeps_a_session_whose_setup_fails() {
     );
 }
 
+#[test]
+#[parallel]
+fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_worktree_rename");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    let profile = app.join("profiles/work");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.toml"),
+        "[session]\ntie_workdir_to_name = false\n",
+    )
+    .unwrap();
+    let repo = h.project_path();
+    init_git_repo(&repo);
+    let repo = repo.to_str().unwrap();
+    h.add_session(&[repo, "-t", "Same title"]);
+    let default_rows = h.read_sessions();
+    h.run_cli_ok(&[
+        "--profile",
+        "work",
+        "add",
+        repo,
+        "-t",
+        "Same title",
+        "-w",
+        "original",
+        "-b",
+    ]);
+    let sessions = profile.join("sessions.json");
+    let rows: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
+    let original = Path::new(rows[0]["project_path"].as_str().unwrap());
+    let refused = h.run_cli_err(&[
+        "session",
+        "set-worktree-name",
+        "Same title",
+        "--name",
+        "refused",
+    ]);
+    assert!(refused.contains("not managed by aoe"), "{refused}");
+    let external_parent = h.home_path().join("external-parent");
+    std::fs::create_dir(&external_parent).unwrap();
+    let external_parent = external_parent.canonicalize().unwrap();
+    let external = external_parent.join("external-leaf");
+    for (action, destination) in [("unlock", None), ("move", Some(external.as_path()))] {
+        let output = Command::new("git")
+            .args(["-C", repo, "worktree", action])
+            .arg(original)
+            .args(destination)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let new_path = external_parent.join("feature-final");
+    let output = h.run_cli_ok(&[
+        "--profile",
+        "work",
+        "session",
+        "set-worktree-name",
+        "Same title",
+        "--name",
+        "feature/final",
+        "--rename-branch",
+    ]);
+    assert_eq!(
+        output.trim(),
+        format!(
+            "✓ Worktree moved to: {}\n  Branch renamed to: feature/final",
+            new_path.display()
+        ),
+    );
+    assert!(!external.exists());
+    let checkout = git2::Repository::open(&new_path).unwrap();
+    assert_eq!(
+        checkout.head().unwrap().shorthand().unwrap(),
+        "feature/final"
+    );
+    let rows: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
+    assert_eq!(rows[0]["title"], "Same title");
+    assert_eq!(rows[0]["project_path"], new_path.to_str().unwrap());
+    assert_eq!(rows[0]["worktree_info"]["branch"], "feature/final");
+    assert_eq!(h.read_sessions(), default_rows);
+
+    let refused = h.run_cli_err(&[
+        "--profile",
+        "work",
+        "session",
+        "set-worktree-name",
+        "Same title",
+        "--name",
+        "main",
+        "--rename-branch",
+    ]);
+    assert!(
+        refused.contains("conflicts with the requested edit"),
+        "{refused}"
+    );
+    assert_eq!(
+        checkout.head().unwrap().shorthand().unwrap(),
+        "feature/final"
+    );
+    assert!(!external_parent.join("main").exists());
+    let stored: Value = serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
+    assert_eq!(stored, rows);
+
+    let id = rows[0]["id"].as_str().unwrap();
+    set_cli_tmux_context(&mut h, id, "Same title");
+    let refused = h.run_cli_err(&["session", "set-worktree-name", "--name", "refused"]);
+    assert!(refused.contains("not in the selected profile"), "{refused}");
+    assert!(new_path.is_dir());
+    assert!(!external_parent.join("refused").exists());
+    let unrelated = h.home_path().join("different-tmux.sock");
+    h.set_env("AOE_TMUX_SOCKET", unrelated.to_str().unwrap());
+    let local_path = external_parent.join("local-leaf");
+    let output = h.run_cli_ok(&[
+        "--profile",
+        "work",
+        "session",
+        "set-worktree-name",
+        "--name",
+        "local-leaf",
+    ]);
+    assert_eq!(
+        output.trim(),
+        format!("✓ Worktree moved to: {}", local_path.display())
+    );
+    assert!(!new_path.exists());
+    let checkout = git2::Repository::open(local_path).unwrap();
+    assert_eq!(
+        checkout.head().unwrap().shorthand().unwrap(),
+        "feature/final"
+    );
+}
+
+#[tokio::test]
+#[parallel]
+async fn cli_set_worktree_name_sanitizes_remote_bootstrap_and_snapshot_errors() {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::{http::StatusCode, routing::get, Json, Router};
+
+    for snapshot in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/api/runtime", get(move || async move {
+                if snapshot {
+                    use axum::response::IntoResponse;
+                    (
+                        [(RUNTIME_EPOCH_HEADER, "epoch"), (RUNTIME_REVISION_HEADER, "1")],
+                        Json(json!({
+                            "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+                            "namespace": "fixture", "local_owner": false, "profiles": ["default"],
+                            "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+                            "cli_set_worktree_name": true,
+                            "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    use axum::response::IntoResponse;
+                    (StatusCode::BAD_REQUEST, "bootstrap\u{1b}diagnostic").into_response()
+                }
+            }))
+            .route("/api/runtime/snapshot", get(|| async {
+                (StatusCode::BAD_REQUEST, "snapshot\u{1b}diagnostic")
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = tokio::task::spawn_blocking(move || {
+            TuiTestHarness::new_in_tmp("cli_worktree_remote_error").run_cli_err(&[
+                "--daemon-url",
+                &url,
+                "session",
+                "set-worktree-name",
+                "example",
+                "--name",
+                "edited",
+            ])
+        })
+        .await
+        .unwrap();
+        server.abort();
+        let stage = if snapshot { "snapshot" } else { "bootstrap" };
+        assert!(error.contains(&format!("{stage}diagnostic")), "{error:?}");
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+    }
+}
+
+#[test]
+#[parallel]
+fn cli_set_worktree_name_never_writes_without_its_daemon() {
+    let mut h = TuiTestHarness::new_in_tmp("cli_worktree_offline");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    h.append_config("[session]\ntie_workdir_to_name = false\n");
+    let repo = h.project_path();
+    init_git_repo(&repo);
+    let id = h.add_session(&[repo.to_str().unwrap(), "-w", "original", "-b"]);
+    h.run_cli_ok(&["serve", "--stop"]);
+    let before = h.read_sessions();
+    let path = Path::new(before[0]["project_path"].as_str().unwrap());
+    let command = [
+        "session",
+        "set-worktree-name",
+        &id,
+        "--name",
+        "refused",
+        "--rename-branch",
+    ];
+    let error = h.run_cli_err(&[&["--no-autostart"][..], &command].concat());
+    assert!(error.contains("autostart is disabled"), "{error}");
+    assert_eq!(h.read_sessions(), before);
+    assert!(path.is_dir());
+    assert!(!path.with_file_name("refused").exists());
+    let error = h.run_cli_err(&[
+        "--daemon-url",
+        "http://127.0.0.1:0",
+        "session",
+        "set-worktree-name",
+        "--name",
+        "refused",
+    ]);
+    assert!(
+        error.contains("Specify a session ID or title when using a remote Daemon"),
+        "{error}"
+    );
+    let error = h.run_cli_err(&[&["--daemon-url", "http://127.0.0.1:0"][..], &command].concat());
+    assert!(
+        error.contains("endpoint") || error.contains("transport"),
+        "{error}"
+    );
+    assert_eq!(h.read_sessions(), before);
+
+    h.run_cli_ok(&["serve", "--core-only", "--read-only", "--daemon"]);
+    let error = h.run_cli_err(&command);
+    assert!(error.contains("read-only"), "{error}");
+    assert_eq!(h.read_sessions(), before);
+    let checkout = git2::Repository::open(path).unwrap();
+    assert_eq!(checkout.head().unwrap().shorthand().unwrap(), "original");
+    assert!(!path.with_file_name("refused").exists());
+}
+
 /// #969: `aoe add -w <branch>` without `-b` attaches to an existing worktree
 /// rather than bailing on the path collision, and does not claim ownership.
 #[test]
 #[parallel]
 fn cli_add_attaches_to_existing_worktree() {
-    let h = TuiTestHarness::new("cli_attach_existing");
+    let mut h = TuiTestHarness::new("cli_attach_existing");
+    h.use_claude_agent();
     let project = h.home_path().join("attach-project");
     init_git_repo(&project);
     let project = project.to_str().unwrap();
@@ -1621,7 +1897,8 @@ fn cli_add_sanitizes_or_ignores_the_explicit_worktree_branch() {
         ),
         ("   ", None),
     ] {
-        let h = TuiTestHarness::new("cli_branch_sanitize");
+        let mut h = TuiTestHarness::new("cli_branch_sanitize");
+        h.use_claude_agent();
         let project = h.home_path().join("branch-project");
         init_git_repo(&project);
         h.run_cli_ok(&[
@@ -1711,7 +1988,7 @@ fn cli_scratch_session_provisions_and_purges_its_dir() {
 #[parallel]
 fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
     let mut h = TuiTestHarness::new("cli_add_effort");
-    h.install_path_command("claude");
+    h.install_path_command("fake-agent");
     h.install_path_command("claude-agent-acp");
 
     h.run_cli_ok(&[
@@ -1720,7 +1997,7 @@ fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
         "-t",
         "Effort",
         "-c",
-        "claude",
+        "fake-agent",
         "--structured-view",
         "--effort",
         " high ",
@@ -1739,7 +2016,7 @@ fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
         ),
         (&["--effort", "high"][..], "needs the structured view"),
     ] {
-        let mut args = vec!["add", "--scratch", "-t", "Refused", "-c", "claude"];
+        let mut args = vec!["add", "--scratch", "-t", "Refused", "-c", "fake-agent"];
         args.extend_from_slice(extra);
         let out = h.run_cli(&args);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1996,7 +2273,7 @@ fn cli_migration_34_37_43_persists_policy_and_second_run_bytes() {
             "title":"Retained legacy session",
             "project_path":h.project_path().to_str().unwrap(),
             "created_at":"2026-10-10T00:00:00Z",
-            "tool":"claude",
+            "tool":"fake-agent",
             "trashed_at":"2026-10-11T00:00:00Z",
             "trash_lifecycle_id":identity,
             "lifecycle_generation":7,
@@ -2173,7 +2450,7 @@ fn cli_agent_probe_does_not_block_daemon_requests() {
         ),
     );
     h.set_env("SHELL", &shell);
-    h.append_config("[session]\nagent_command_override = { claude = \"aoe-review-missing\" }");
+    h.append_config("[session]\nagent_command_override = { fake-agent = \"aoe-review-missing\" }");
     let port = h.start_daemon();
     let project = h.project_path();
     let mut pending = GatedCli::spawn(
@@ -2183,7 +2460,7 @@ fn cli_agent_probe_does_not_block_daemon_requests() {
             "-t",
             "probe",
             "--cmd",
-            "claude",
+            "fake-agent",
         ]),
         release,
     );
@@ -2291,7 +2568,8 @@ fn cli_launch_waits_for_a_hook_beyond_the_read_timeout() {
 #[test]
 #[parallel]
 fn cli_repo_base_uses_original_symlink_names_without_hiding_ambiguity() {
-    let h = TuiTestHarness::new("cli_repo_base_alias");
+    let mut h = TuiTestHarness::new("cli_repo_base_alias");
+    h.use_claude_agent();
     let primary = h.home_path().join("primary");
     let added = h.home_path().join("api");
     let other = h.home_path().join("other");
@@ -2467,7 +2745,8 @@ fn cli_review_boundary_sigint_during_launch_preserves_the_created_session() {
 #[test]
 #[parallel]
 fn cli_review_boundary_repo_base_from_a_linked_worktree() {
-    let h = TuiTestHarness::new("cli_linked_repo_base");
+    let mut h = TuiTestHarness::new("cli_linked_repo_base");
+    h.use_claude_agent();
     let primary = h.home_path().join("principal");
     init_git_repo(&primary);
     let repo = git2::Repository::open(&primary).unwrap();
@@ -2564,6 +2843,7 @@ fn cli_sandbox_images_preserve_normalization_and_default_fallback() {
         (Some(""), "   ", automatic),
     ] {
         let mut h = TuiTestHarness::new("cli_sandbox_image");
+        h.use_claude_agent();
         let bin = h.install_path_command("docker");
         write_executable(
             &bin.join("docker"),
@@ -2596,6 +2876,7 @@ fn cli_sandbox_images_preserve_normalization_and_default_fallback() {
 fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
     for (default_sandbox, create_hook) in [(false, false), (true, false), (false, true)] {
         let mut h = TuiTestHarness::new_in_tmp("cli_deferred_sandbox");
+        h.use_claude_agent();
         h.stop_daemon_on_drop();
         let engine_down = h.home_path().join("engine-down");
         let container_effect = h.home_path().join("container-effect");
@@ -2631,7 +2912,7 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
                 shell_words::quote(launch_effect.to_str().unwrap())
             ),
         ));
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         std::fs::write(&engine_down, "").unwrap();
         let project = h.project_path();
         let mut args = vec![
@@ -2671,4 +2952,229 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         assert!(!launch_effect.exists());
         assert!(!container_effect.exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_group_move_refuses_to_write_without_a_daemon() {
+    let h = TuiTestHarness::new_in_tmp("cli_group_move_offline");
+    let row =
+        agent_of_empires::session::Instance::new("offline", h.project_path().to_str().unwrap());
+    std::fs::write(h.sessions_path(), serde_json::to_vec(&[row]).unwrap()).unwrap();
+    h.run_cli_ok(&["migrate"]);
+    let sessions = h.sessions_path();
+    let groups = sessions.with_file_name("groups.json");
+    let before = (
+        std::fs::read(&sessions).unwrap(),
+        std::fs::read(&groups).ok(),
+    );
+
+    let error = h.run_cli_err(&["--no-autostart", "group", "move", "offline", "team/new"]);
+    assert!(error.contains("no local daemon is running"), "{error}");
+    assert_eq!(
+        (std::fs::read(sessions).unwrap(), std::fs::read(groups).ok()),
+        before
+    );
+    assert!(!app_dir_in(h.home_path()).join("serve.pid").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[parallel]
+async fn cli_group_move_keeps_empty_groups_in_the_selected_profile() {
+    use agent_of_empires::daemon::{local_unix_client, RUNTIME_EPOCH_HEADER};
+    use agent_of_empires::session::Instance;
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_group_move_online");
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    let mut main = Instance::new("shared title", h.project_path().to_str().unwrap());
+    main.group_path = "default-only".into();
+    let mut target = Instance::new("shared title", h.project_path().to_str().unwrap());
+    target.id = "ab100000-0000-4000-8000-000000000000".into();
+    let mut peer = Instance::new("other session", h.project_path().to_str().unwrap());
+    peer.id = "ab200000-0000-4000-8000-000000000000".into();
+    let id = target.id.clone();
+    std::fs::write(h.sessions_path(), serde_json::to_vec(&[main]).unwrap()).unwrap();
+    let work = app.join("profiles/work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(
+        work.join("sessions.json"),
+        serde_json::to_vec(&[target, peer]).unwrap(),
+    )
+    .unwrap();
+    h.append_config("default_profile = \"work\"");
+    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+
+    let socket = app.join("daemon/api.sock");
+    let daemon = local_unix_client(&socket).unwrap();
+    let epoch = daemon.runtime_info().await.unwrap().epoch;
+    let http = reqwest::Client::builder()
+        .unix_socket(socket.as_path())
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://localhost/api/sessions/{id}/group");
+    let invalid = http
+        .patch(&url)
+        .json(&json!({"group": 42}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let diagnostic = invalid.text().await.unwrap();
+    assert!(diagnostic.contains("group: invalid type"), "{diagnostic}");
+
+    let stored_group = || {
+        let rows: Value =
+            serde_json::from_slice(&std::fs::read(work.join("sessions.json")).unwrap()).unwrap();
+        crate::harness::session_by_title(&rows, "shared title")["group_path"].clone()
+    };
+    let groups_before = std::fs::read(work.join("groups.json")).ok();
+
+    for (group, count) in [("web/temporary", Some(1)), ("", None)] {
+        let response = http
+            .patch(&url)
+            .json(&json!({"group": group, "destination": 42}))
+            .send()
+            .await
+            .unwrap();
+        let body: Value = response.error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(body["group_path"], group);
+        assert!(body.get("outcome").is_none());
+        assert_eq!(stored_group(), group);
+        assert_eq!(std::fs::read(work.join("groups.json")).ok(), groups_before);
+        let groups = json_out(&h, &["--profile", "work", "group", "list", "--json"]);
+        let temporary = groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == "web/temporary");
+        assert_eq!(
+            temporary.map(|row| row["session_count"].as_u64().unwrap()),
+            count
+        );
+    }
+
+    let before = std::fs::read(work.join("sessions.json")).unwrap();
+    let move_body =
+        json!({"destination": {"profile": "work", "path": "refused"}, "identifier": &id});
+    for path in [
+        agent_of_empires::session::TRASH_SECTION_PATH,
+        agent_of_empires::session::ARCHIVED_SECTION_PATH,
+        agent_of_empires::session::SCRATCH_GROUP_PATH,
+    ] {
+        let response = http
+            .patch(&url)
+            .header(RUNTIME_EPOCH_HEADER, &epoch)
+            .json(&json!({"destination": {"profile": "work", "path": path}, "identifier": &id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+    let destination = r#"{"profile":"work","path":"refused"}"#;
+    for body in [
+        format!(
+            r#"{{"identifier":"{id}","destination":{destination},"destination":{destination}}}"#
+        ),
+        format!(r#"{{"identifier":"{id}","identifier":"{id}","destination":{destination}}}"#),
+        format!(
+            r#"{{"identifier":"{id}","destination":{{"profile":"work","path":"refused","path":"other"}}}}"#
+        ),
+        format!(r#"{{"group":42,"identifier":"{id}","destination":{destination}}}"#),
+    ] {
+        let response = http
+            .patch(&url)
+            .header(RUNTIME_EPOCH_HEADER, &epoch)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+    }
+    for request_epoch in [None, Some("stale-epoch")] {
+        let mut request = http.patch(&url).json(&move_body);
+        if let Some(epoch) = request_epoch {
+            request = request.header(RUNTIME_EPOCH_HEADER, epoch);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()["aoe-error-code"],
+            "runtime_epoch_mismatch"
+        );
+    }
+    for (profile, identifier) in [
+        ("default", id.as_str()),
+        ("work", "ab"),
+        ("work", "other session"),
+    ] {
+        let response = http
+            .patch(&url)
+            .header(RUNTIME_EPOCH_HEADER, &epoch)
+            .json(&json!({"destination": {"profile": profile, "path": "refused"}, "identifier": identifier}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(response.headers()["aoe-error-code"], "stale_target");
+    }
+    let error = h.run_cli_err(&["--profile", "work", "group", "move", "ab", "refused"]);
+    assert!(error.contains("Ambiguous session identifier"), "{error}");
+    assert_eq!(std::fs::read(work.join("sessions.json")).unwrap(), before);
+    assert_eq!(std::fs::read(work.join("groups.json")).ok(), groups_before);
+
+    let moved = h.run_cli_ok(&[
+        "--profile",
+        "work",
+        "group",
+        "move",
+        " shared title ",
+        " team/nested ",
+    ]);
+    assert_eq!(moved.trim(), "✓ Moved session to group: team/nested");
+    let work_groups = || json_out(&h, &["--profile", "work", "group", "list", "--json"]);
+    assert!(work_groups()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| { row["path"] == "team/nested" && row["session_count"] == 1 }));
+
+    let cleared = h.run_cli_ok(&["group", "move", &id, ""]);
+    assert_eq!(cleared.trim(), "✓ Moved session from 'team/nested' to ''");
+    assert_eq!(stored_group(), "");
+    let groups = work_groups();
+    for path in ["team", "team/nested"] {
+        assert!(
+            groups
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["path"] == path && row["session_count"] == 0 }),
+            "{path} absent or occupied: {groups}"
+        );
+    }
+    let default_groups = json_out(&h, &["--profile", "default", "group", "list", "--json"]);
+    assert!(default_groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["path"] != "team"));
+    assert_eq!(
+        crate::harness::session_by_title(&h.read_sessions(), "shared title")["group_path"],
+        "default-only"
+    );
 }

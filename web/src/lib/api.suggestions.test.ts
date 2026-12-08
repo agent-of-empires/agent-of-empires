@@ -4,7 +4,9 @@ import {
   dismissSuggestion,
   fetchSuggestions,
   prepareSuggestion,
+  putSuggestionMapping,
   refreshSuggestions,
+  restoreSuggestion,
   updateSuggestionSource,
 } from "./api";
 import { onSuggestionsChanged } from "./suggestionEvents";
@@ -18,8 +20,9 @@ describe("suggestion API", () => {
 
     await fetchSuggestions();
     await refreshSuggestions();
-    await dismissSuggestion("gh", "1", true);
-    await dismissSuggestion("gh", "1", false);
+    await dismissSuggestion("gh", "1", "item");
+    await dismissSuggestion("gh", "1", "trigger", "occurrence");
+    await restoreSuggestion("gh", "1");
     await updateSuggestionSource("gh", "assigned", false);
     await prepareSuggestion("gh", "1");
 
@@ -28,6 +31,11 @@ describe("suggestion API", () => {
       ["/api/suggestions", "GET", undefined],
       ["/api/suggestions/refresh", "POST", undefined],
       ["/api/suggestions/dismiss", "POST", JSON.stringify({ provider_id: "gh", id: "1" })],
+      [
+        "/api/suggestions/dismiss",
+        "POST",
+        JSON.stringify({ provider_id: "gh", id: "1", scope: "trigger", trigger: "occurrence" }),
+      ],
       ["/api/suggestions/undismiss", "POST", JSON.stringify({ provider_id: "gh", id: "1" })],
       [
         "/api/suggestions/sources",
@@ -36,6 +44,18 @@ describe("suggestion API", () => {
       ],
       ["/api/suggestions/prepare", "POST", JSON.stringify({ provider_id: "gh", id: "1" })],
     ]);
+  });
+
+  it("gives up on a stalled mapping save and says it may have applied", async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await putSuggestionMapping("gh", "acme/web", ["/w/web"]);
+    expect(result).toMatchObject({ ok: false, stale: false });
+    expect(!result.ok && result.error).toMatch(/timed out.*may have saved/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("flags a 409 as stale and surfaces the server message", async () => {

@@ -4,7 +4,7 @@
 use super::subagents::BackgroundReport;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
-use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord};
+use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::v1::schema::{
     ContentBlock, SessionId, SessionNotification, SessionUpdate,
@@ -20,7 +20,7 @@ use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
 use crate::acp::acp_client::lifecycle::{
     forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
-use crate::acp::acp_client::rate_limit::record_rate_limit_report;
+use crate::acp::acp_client::rate_limit::{record_rate_limit_report, AgentTurnText};
 use crate::acp::acp_client::session_identity::SessionIngress;
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
 use crate::acp::acp_client::tool_context::{
@@ -28,9 +28,10 @@ use crate::acp::acp_client::tool_context::{
     ToolContextCache,
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
+use crate::acp::acp_client::turns::TurnTracker;
 use crate::acp::acp_client::update_events::{
-    map_update_to_events, qualify_compaction_id, restored_wake_tool_event, AgentMessageDedup,
-    CompactionFold, CompactionTracker,
+    lifecycle_events, map_update_to_events, qualify_compaction_id, restored_wake_tool_event,
+    AgentMessageDedup, CompactionFold, CompactionTracker,
 };
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
@@ -75,6 +76,7 @@ pub(super) struct Shared {
     pub(super) prompt_epoch: AtomicU64,
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
+    pub(super) turns: Arc<TurnTracker>,
     /// Reset epochs (unix seconds) per rejected quota window. Cleared at each
     /// prompt and drained when a turn parks; a window that later reports a
     /// non-rejected status is removed (#3028, #3152).
@@ -87,6 +89,7 @@ pub(super) struct Shared {
     pub(super) context_reset_emitted: AtomicBool,
     /// Scoped to one turn; see `AgentMessageDedup` (#2281).
     pub(super) agent_msg_dedup: std::sync::Mutex<AgentMessageDedup>,
+    pub(super) agent_turn_text: std::sync::Mutex<AgentTurnText>,
     compaction: std::sync::Mutex<CompactionTracker>,
     pub(super) tool_context_cache: ToolContextCache,
     /// Merged snapshot per subagent session; see `subagents.rs`.
@@ -101,6 +104,8 @@ pub(super) struct Shared {
     bg_transcript_source: TranscriptSource,
     pub(super) bg_tasks: Arc<ActiveTasks>,
     pub(super) aoe: AoeIngress,
+    /// The agent closed the transport, as opposed to any other connection error.
+    pub(super) transport_closed: AtomicBool,
     claude_home: Option<std::path::PathBuf>,
 }
 
@@ -142,6 +147,7 @@ impl Shared {
             prompt_epoch: AtomicU64::new(0),
             lifecycle_tx,
             between_prompt: BetweenPromptTracker::default(),
+            turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             cancel_deadline: state.cancel_deadline.clone(),
             #[cfg(test)]
@@ -149,6 +155,7 @@ impl Shared {
             adopted_completion_tx: watch::channel(None).0,
             context_reset_emitted: AtomicBool::new(false),
             agent_msg_dedup: Default::default(),
+            agent_turn_text: Default::default(),
             compaction: Default::default(),
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
             subagents: Default::default(),
@@ -158,6 +165,7 @@ impl Shared {
             bg_transcript_source,
             bg_tasks: Arc::default(),
             aoe: AoeIngress::default(),
+            transport_closed: AtomicBool::new(false),
             claude_home,
         }
     }
@@ -188,26 +196,65 @@ impl Shared {
             )
             .await;
         } else {
-            self.arm_for_subagent_activity();
+            self.arm_for_subagent_activity().await;
         }
     }
 
-    pub(super) fn arm_for_subagent_activity(&self) {
-        self.between_prompt.observe(
+    pub(super) async fn arm_for_subagent_activity(&self) {
+        let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
+        let armed = self.between_prompt.observe(
             Some(&LifecycleSignal::SubagentActivity),
             None,
             now_ms(),
-            self.adopted_turn_active.load(Ordering::Relaxed),
+            adopted,
             &self.terminal_claim,
         );
+        if armed && !adopted {
+            self.start_turn().await;
+        }
+    }
+
+    /// Records a new turn and publishes its start, so it precedes the turn's
+    /// first event.
+    pub(super) async fn start_turn(&self) -> TurnIdentity {
+        let identity = self.turns.begin();
+        // An adopted turn inherits the cancel grace its predecessor armed.
+        if self.cancel_deadline.lock().unwrap().is_some() {
+            self.turns.begin_cancel(None);
+        }
+        self.emit(Event::TurnStarted {
+            generation: identity.generation,
+            ordinal: identity.ordinal,
+        })
+        .await;
+        identity
     }
 
     pub(super) async fn emit(&self, event: Event) {
+        self.observe_turn_text(&event);
         let _ = self.event_tx.send(event).await;
     }
 
+    pub(super) fn observe_turn_text(&self, event: &Event) {
+        self.agent_turn_text
+            .lock()
+            .expect("agent turn text mutex poisoned")
+            .observe(event);
+    }
+
     /// A claimed terminal must reach the drain even if SDK teardown cancels its caller.
-    pub(super) async fn publish_terminal(&self, reason: String, preceding: Vec<Event>) {
+    /// `owner` is the turn this terminal ends, read before a newer turn could begin.
+    pub(super) async fn publish_terminal(
+        &self,
+        owner: Option<TurnIdentity>,
+        reason: String,
+        preceding: Vec<Event>,
+    ) {
+        // Ended before `Stopped` is visible, so no cancel can claim a finished turn.
+        self.turns.end(owner);
+        self.observe_turn_text(&Event::Stopped {
+            reason: reason.clone(),
+        });
         let event_tx = self.event_tx.clone();
         let publication = tokio::spawn(async move {
             for event in preceding {
@@ -288,6 +335,7 @@ impl Shared {
         // still proves the agent is alive.
         self.last_event_at.store(now_ms(), Ordering::Relaxed);
         self.settle_discarded().await;
+        let _gate = self.aoe.lifecycle_gate.lock().await;
         let epoch = self.prompt_epoch.load(Ordering::Relaxed);
         let ingested = self
             .aoe
@@ -301,18 +349,28 @@ impl Shared {
     pub(super) async fn settle_discarded(&self) {
         let skipped = self.ingress.take_discarded_adapter_frames();
         if skipped > 0 {
+            let _gate = self.aoe.lifecycle_gate.lock().await;
             let ingested = self.aoe.skip_frames(skipped, now_ms());
             self.handle_ingested(ingested).await;
         }
     }
 
+    /// The caller holds `lifecycle_gate` from before `ingest` admitted the
+    /// leases until the last event is emitted.
     async fn handle_ingested(&self, ingested: Ingested) {
         let (frames, lost) = match ingested {
             Ingested::Deliver(frames) => (frames, None),
-            Ingested::Lost(reason) => (Vec::new(), Some(reason)),
-            Ingested::DeliverThenLost(frames, reason) => (frames, Some(reason)),
+            Ingested::Lost(reason, finished) => (Vec::new(), Some((reason, finished))),
+            Ingested::DeliverThenLost(frames, reason, finished) => {
+                (frames, Some((reason, finished)))
+            }
         };
         for frame in frames {
+            // Straight to the log: the `BackgroundTask*` interception in
+            // `handle_adapter_notification` is for Claude's tool results.
+            for event in frame.lifecycle.iter().flat_map(lifecycle_events) {
+                self.emit(event).await;
+            }
             self.handle_adapter_notification(
                 frame.notification,
                 frame.local_prompt_signals,
@@ -320,7 +378,10 @@ impl Shared {
             )
             .await;
         }
-        if let Some(reason) = lost {
+        if let Some((reason, finished)) = lost {
+            for event in finished {
+                self.emit(event).await;
+            }
             tracing::warn!(
                 target: "acp.protocol",
                 session = %self.session_label,
@@ -442,12 +503,13 @@ impl Shared {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
         }
         let prompt_active = self.prompt_in_flight.load(Ordering::Relaxed);
+        let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         if !prompt_active
             && self.between_prompt.observe(
                 lifecycle.as_ref(),
                 wakeup.as_ref(),
                 now_ms(),
-                self.adopted_turn_active.load(Ordering::Relaxed),
+                adopted,
                 &self.terminal_claim,
             )
         {
@@ -456,6 +518,10 @@ impl Shared {
                 session = %self.session_label,
                 "between-prompt watchdog armed for an agent-initiated turn"
             );
+            // An adopted turn already started when it was adopted.
+            if !adopted {
+                self.start_turn().await;
+            }
         }
         self.capture_rate_limit(&notification.update);
         let session_id = notification.session_id.0.to_string();
@@ -523,7 +589,7 @@ impl Shared {
             } = &mut event
             {
                 if let Some(command) = shell_command(&self.tool_context_cache, call) {
-                    *description = command;
+                    *description = Some(command);
                 }
             }
             if let Event::BackgroundTaskStarted {
@@ -567,6 +633,9 @@ impl Shared {
                 &mut event,
                 &update_for_tool_context,
             );
+            if !suppressing {
+                self.observe_turn_text(&event);
+            }
             if self.event_tx.send(event).await.is_err() {
                 break;
             }

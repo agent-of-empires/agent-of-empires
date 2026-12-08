@@ -28,8 +28,6 @@ function renderFailed(
     onRestore = undefined as (() => Promise<boolean>) | undefined,
   } = {},
 ) {
-  // As App derives both from one Session.
-  const recreateContainerTitle = block === null ? "my-session" : undefined;
   const requests: string[] = [];
   vi.stubGlobal(
     "fetch",
@@ -63,8 +61,7 @@ function renderFailed(
         snoozedUntil={null}
         dismissError={vi.fn()}
         onSwitchToTerminal={vi.fn()}
-        recreateContainerTitle={recreateContainerTitle}
-        recreateContainerBlock={block}
+        recreateContainer={{ block, title: "my-session" }}
         onRestore={onRestore}
         newSession={{ project: "proj", open: openNew }}
       />

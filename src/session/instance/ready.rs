@@ -202,8 +202,10 @@ impl Instance {
     ///   longer be running a shell, so a keystroke doesn't land in the boot
     ///   prompt that runs before the agent binary takes over.
     pub(crate) fn wait_for_pane_ready(&self, session: &tmux::Session) {
+        // A wrapper's pane process is unrecognisable to `is_pane_running_shell`,
+        // but a plugin launch runs the program its declaration names.
         let shell_check_unreliable = self.expects_shell()
-            || self.has_command_override()
+            || !self.launches_agent_itself()
             || crate::hooks::read_hook_status(&self.id).is_some();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
         loop {
@@ -263,7 +265,7 @@ mod tests {
     #[serial_test::serial]
     fn test_ensure_pane_ready_alive_pane_is_noop() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -286,10 +288,10 @@ mod tests {
                 "60",
             ])
             .status();
-        if !created.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("tmux new-session failed; skipping");
-            return;
-        }
+        assert!(
+            created.map(|s| s.success()).unwrap_or(false),
+            "tmux new-session failed"
+        );
         crate::tmux::refresh_session_cache();
 
         inst.status = Status::Running;

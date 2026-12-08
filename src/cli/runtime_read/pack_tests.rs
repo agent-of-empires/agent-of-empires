@@ -58,6 +58,7 @@ fn required_nullable_fields_reject_omission_but_accept_null() {
                 "/data/sessions/0/agent_session_id",
                 "/data/sessions/0/parent_session_id",
                 "/data/sessions/0/worktree",
+                "/data/sessions/0/base_branch_override",
                 "/data/sessions/0/worktree/base_branch",
             ],
         ),

@@ -1,9 +1,9 @@
 [workspace]
-members = [".", "xtask", "aoe-settings-derive", "aoe-plugin-api"]
+members = [".", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-client", "aoe-featured-pins"]
 
 [package]
 name = "agent-of-empires"
-version = "1.26.0"
+version = "1.27.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]
@@ -40,19 +40,20 @@ tui-input = "0.15"
 # drops the unused HTML renderer.
 pulldown-cmark = { version = "0.13", default-features = false }
 
-# Async runtime
-tokio = { version = "1.52", features = ["full"] }
+# Async runtime. `test-util` matches the test build so both share one tokio (#5797).
+tokio = { version = "1.52", features = ["full", "test-util"] }
 
 # Settings single-source-of-truth derive (#1692)
 aoe-settings-derive = { path = "aoe-settings-derive" }
 
 # Plugin manifest and capability types (#268)
 aoe-plugin-api = { path = "aoe-plugin-api" }
+aoe-daemon-client = { path = "aoe-daemon-client" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_ignored = "0.1"
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
 ts-rs = { version = "12", optional = true }
 serde-saphyr = "1.3"
 granit-parser = { version = "1.3", features = ["std"] }
@@ -76,8 +77,6 @@ indexmap = "2"
 thiserror = "2.0"
 anyhow = "1.0"
 
-# Time handling
-time = { version = "0.3.55", features = ["parsing"] }
 # Resolves the IANA zone a usage-limit message names; the bundled database keeps it host-independent.
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
@@ -122,6 +121,10 @@ rattles = "0.3"
 # Regex
 regex = "1.10"
 
+# Pin test-only feature unification so tests reuse the build's artifacts (#5797).
+regex-automata = { version = "0.4", default-features = false, features = ["nfa", "perf"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
+
 # Git operations
 git2 = "0.21"
 
@@ -146,13 +149,10 @@ tempfile = "3.14"
 which = "8.0"
 
 # SQLite
-rusqlite = "0.41"
+rusqlite = "0.43"
 
 axum = { version = "0.8", features = ["ws"] }
-# hyper/TokioIo reuse the UID/PID-verified UnixStream, including builds without `web`.
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-# Cross-platform browser launcher: `aoe serve --open`, the plugin host's
+# Cross-platform browser launcher: `aoe serve` startup, the plugin host's
 # `ui.open_url`, and structured-view link activation.
 webbrowser = "1"
 tower-http = { version = "0.7", features = ["compression-gzip", "compression-zstd", "fs"] }
@@ -183,7 +183,7 @@ getrandom = "0.4"
 agent-client-protocol = { version = "5", features = ["unstable_end_turn_token_usage", "unstable_plan_operations", "unstable_session_fork", "unstable_subagents"] }
 
 # Semver parsing for ACP adapter compatibility checks (see src/acp/agent_compat.rs).
-semver = "1"
+semver = { version = "1", features = ["serde"] }
 
 # Tar stream handling: the structured view's bundled-Node fallback (with xz2
 # for tar.xz) and external plugin install (with flate2 for tar.gz). The
@@ -199,13 +199,14 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["r
 # beneath a Dir so a component swapped after the containment check cannot
 # escape the intended root.
 cap-std = "4.0.2"
-rmcp = { version = "3.5.1", features = ["transport-streamable-http-server"] }
+rmcp = { version = "3.5.1", features = ["auth", "transport-streamable-http-server"] }
 schemars = "1"
+oauth2 = { version = "5.0.0", default-features = false }
 
 # Unix-only: O_NOFOLLOW for capability-safe filesystem operations.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["signal", "process", "net", "fs", "resource", "dir", "user", "poll", "hostname"] }
+nix = { version = "0.32", features = ["signal", "process", "net", "fs", "resource", "dir", "user", "poll", "hostname"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
@@ -243,14 +244,11 @@ serve = ["web"]
 typescript = ["dep:ts-rs"]
 
 [dev-dependencies]
+hyper = { version = "1", features = ["http1"] }
 serial_test = "4.0"
-jsonschema = { version = "0.59.0", default-features = false }
+jsonschema = { version = "0.61.2", default-features = false }
 syn = { version = "3.0", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
-# Test-only tokio clock control (`start_paused`), so the token-rotation
-# loop's grace deadline can be asserted without sleeping through it.
-# `cargo build` and released binaries never enable `test-util`.
-tokio = { version = "1.52", features = ["test-util"] }
 # Integration tests are separate crates and don't inherit the normal
 # `serde_json` dependency; the acp-runner orphan test parses a worker
 # registry record to mutate its pid structurally.

@@ -403,10 +403,11 @@ fn select_only_click_honors_per_profile_override() {
 #[serial]
 fn double_click_still_attaches_under_select_only() {
     // Defensive: `SelectOnly` changes only single-click, so double-click must still
-    // activate through `default_attach_mode` (Tmux by default), locking the separation
+    // activate through `default_attach_mode` (pinned to Tmux here), locking the separation
     // between the two settings.
     use crate::session::config::{update_config, ClickAction};
     let mut env = create_test_env_with_sessions(3);
+    pin_tmux_attach();
     setup_inner(&mut env);
     env.view.cursor = 0;
     env.view.update_selected();
@@ -443,6 +444,7 @@ fn double_click_tears_down_live_send_before_tmux_attach() {
     // worker is stranded against a pane we are leaving and detaching returns to live mode.
     use crate::session::config::{update_config, ClickAction};
     let mut env = create_test_env_with_sessions(3);
+    pin_tmux_attach();
     setup_inner(&mut env);
     env.view.cursor = 0;
     env.view.update_selected();
@@ -468,10 +470,16 @@ fn double_click_tears_down_live_send_before_tmux_attach() {
     });
 
     let t0 = std::time::Instant::now();
-    // Seed last_click so the next click within the threshold is treated
-    // as the second click of a double-click on the same row.
-    env.view.last_click = Some((t0, 5, 3));
+    // Seed last_click so the next click within the threshold is treated as the second
+    // click of a double-click, but only on the same session.
+    env.view.last_click = Some((t0, 5, 3, Some("another-session".into())));
     let t1 = t0 + std::time::Duration::from_millis(100);
+    assert_ne!(
+        env.view.handle_click_at(t1, 5, 3),
+        Some(crate::tui::app::Action::AttachSession(expected_id.clone())),
+        "a row that now holds another session is not a double-click"
+    );
+    env.view.last_click = Some((t0, 5, 3, Some(expected_id.clone())));
     let action = env.view.handle_click_at(t1, 5, 3);
 
     assert_eq!(
@@ -598,6 +606,7 @@ fn preview_double_click_attaches_like_sidebar() {
     use std::time::{Duration, Instant};
 
     let mut env = create_test_env_with_sessions(3);
+    pin_tmux_attach();
     env.view.preview_area = Rect::new(30, 0, 100, 40);
     env.view.cursor = 1;
     env.view.update_selected();
@@ -735,6 +744,7 @@ fn double_click_activates_clicked_row_even_if_cursor_moved_between_clicks() {
     use std::time::{Duration, Instant};
 
     let mut env = create_test_env_with_sessions(3);
+    pin_tmux_attach();
     setup_inner(&mut env);
     env.view.cursor = 0;
     env.view.update_selected();

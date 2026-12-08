@@ -4,6 +4,8 @@ import { act } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { vi } from "vitest";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
+import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
+import { CLAUDE_PROFILE } from "../../lib/__tests__/agentProfileFixtures";
 
 export class FakeWebSocket {
   static CONNECTING = 0;
@@ -36,11 +38,18 @@ export class FakeWebSocket {
 
   send(): void {}
 
-  open(): void {
+  /** Transport open without the daemon hello. */
+  openRaw(): void {
     act(() => {
       this.readyState = FakeWebSocket.OPEN;
       this.onopen?.(new Event("open"));
     });
+  }
+
+  /** Transport open followed by the daemon's hello. */
+  open(version: number = RUNTIME_PROTOCOL_VERSION): void {
+    this.openRaw();
+    this.message({ kind: "protocol", version });
   }
 
   drop(): void {
@@ -103,4 +112,4 @@ export async function flushAsync(ticks = 10): Promise<void> {
 }
 
 export const profileWrapper = ({ children }: { children: ReactNode }) =>
-  createElement(AgentProfileProvider, { toolKey: "claude", children });
+  createElement(AgentProfileProvider, { profile: CLAUDE_PROFILE, children });

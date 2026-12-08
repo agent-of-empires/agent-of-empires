@@ -1,14 +1,15 @@
 import { memo, useId, useRef, useState } from "react";
 import { Folder } from "lucide-react";
-import { archivableWorkspaces, type SidebarGroup } from "../../lib/sidebarGroups";
+import { archivableWorkspaces, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { STATUS_DOT_CLASS } from "../../lib/session";
 import { usePluginAttention } from "../../lib/pluginUiContext";
+import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
 import {
   attentionBadgeText,
   workspaceAttentionCount,
   workspaceErrorCount,
-  workspaceIsSunk,
+  workspaceWaitingCount,
 } from "../../lib/sidebarSort";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { OFFLINE_TITLE } from "../../lib/connectionState";
@@ -19,11 +20,16 @@ import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMar
 import { useContextMenu } from "../useContextMenu";
 import { FoldChevron, PlusIcon } from "../icons";
 import { DISABLED_ICON_BUTTON } from "./styles";
+import { rowSessionCount, type SessionTest } from "./filterGroups";
 import { NAV_ITEM, onSidebarArrowKey, refocusNearbyWhenRemoved } from "./keyboardNav";
 import type { DragHandleProps } from "./types";
 
 interface Props {
   group: SidebarGroup;
+  /** The rows the list shows under this header, which its counts and pills follow; defaults to every row. */
+  rows?: SidebarWorkspaceView[];
+  /** Which Sessions the count includes; every Session when unset. */
+  countSession?: SessionTest;
   hasActiveChild: boolean;
   onClick: () => void;
   onNewSession: () => void;
@@ -43,6 +49,7 @@ interface Props {
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props) {
   const { group, hasActiveChild, onClick, onNewSession, offline, dragHandle, rowsId } = props;
   const pluginAttention = usePluginAttention();
+  const unreadCounts = useUnreadIndicatorEnabled();
   const archivableCount = props.onArchiveAll ? archivableWorkspaces(group).length : 0;
   const canPin = !!props.onPin && group.capabilities.create === "repo" && !!group.repoPath && !group.pinned;
   const canUnpin = !!props.onUnpin && group.kind === "repo" && group.pinned;
@@ -56,7 +63,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const compact = useSidebarCompact();
 
   const dotClass = STATUS_DOT_CLASS[group.status === "active" ? "Running" : "Idle"] ?? "bg-status-idle";
-  const rowClass = `hover:bg-surface-800/50 ${hasActiveChild ? "border-l-2 border-session-active" : ""}`;
+  // A straight edge: the header's rounding would curve the bar into a bracket.
+  const rowClass = `hover:bg-surface-800/50 ${hasActiveChild ? "border-l-2 border-session-active rounded-l-none" : ""}`;
   // Like a Session row's glyph: the header button takes focus and is described by the dot.
   const [dotTip, setDotTip] = useState<"hover" | "focus" | null>(null);
   const dotTipId = useId();
@@ -75,13 +83,16 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
     </Tooltip>
   );
 
-  // Sunk workspaces render in the footer, so they do not count toward the visible total.
-  const sessionCount = group.workspaces.filter((v) => !workspaceIsSunk(v.workspace)).length;
-  const attentionCount = group.workspaces.reduce(
-    (n, v) => n + workspaceAttentionCount(v.workspace, pluginAttention),
+  const shown = props.rows ?? group.workspaces;
+  const sessionCount = rowSessionCount(shown, props.countSession);
+  const attentionCount = shown.reduce(
+    (n, v) => n + workspaceAttentionCount(v.workspace, pluginAttention, unreadCounts),
     0,
   );
-  const errorCount = group.workspaces.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
+  const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
+  // Waiting gets its own amber pill; the red one counts the rest of attention.
+  const waitingCount = shown.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
+  const otherAttention = attentionCount - waitingCount;
 
   return (
     <>
@@ -97,7 +108,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               }
             : undefined
         }
-        className={`group flex items-center gap-2 ${compact ? "px-2" : "px-3"} py-2 transition-colors duration-75 text-text-secondary ${rowClass}`}
+        className={`group flex items-center gap-2 ${compact ? "px-2" : "px-2.5"} py-1.5 mt-1 rounded-md transition-colors duration-75 text-text-secondary ${rowClass}`}
         // The whole row activates the drag; `attributes` would add a role and a second tab stop.
         ref={(el) => {
           rowRef.current = el;
@@ -183,24 +194,48 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             )
           )}
           <span
-            className="text-[13px] md:text-[14px] font-medium truncate flex-1"
+            className="text-[13px] max-md:text-[15px] font-medium truncate flex-1"
             title={group.groupPath ?? group.repoPath}
           >
             {group.displayName}
           </span>
-          {attentionCount > 0 && (
-            <Tooltip text={attentionBadgeText(attentionCount, errorCount)}>
-              <span
-                className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] font-semibold leading-[1.25rem] tabular-nums text-white text-center"
-                data-testid="sidebar-group-attention-badge"
-                aria-label={`${attentionCount} needing attention`}
-              >
-                {attentionCount}
-              </span>
-            </Tooltip>
+          {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
+          {(otherAttention > 0 || waitingCount > 0) && (
+            <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
+              {otherAttention > 0 && (
+                <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
+                  <span
+                    className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] font-semibold leading-[1.25rem] tabular-nums text-white text-center"
+                    data-testid="sidebar-group-attention-badge"
+                    aria-label={`${otherAttention} needing attention`}
+                  >
+                    {otherAttention}
+                  </span>
+                </Tooltip>
+              )}
+              {waitingCount > 0 && (
+                <Tooltip text={`${waitingCount} waiting for you`}>
+                  <span
+                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] tabular-nums text-status-waiting ${
+                      compact
+                        ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
+                        : "inline-flex items-center gap-1 h-[18px] font-medium"
+                    }`}
+                    data-testid="sidebar-group-waiting-badge"
+                  >
+                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-waiting" />}
+                    <span aria-hidden="true">{waitingCount}</span>
+                    <span className="sr-only">{waitingCount} waiting for you</span>
+                  </span>
+                </Tooltip>
+              )}
+            </span>
           )}
           {!compact && (
-            <span className="shrink-0 text-[12px] tabular-nums text-text-dim" data-testid="sidebar-group-session-count">
+            <span
+              className="shrink-0 text-[12px] max-md:text-[14px] tabular-nums text-text-dim"
+              data-testid="sidebar-group-session-count"
+            >
               ({sessionCount})
             </span>
           )}
@@ -210,7 +245,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             <button
               onClick={onNewSession}
               disabled={offline}
-              className={`w-8 h-8 flex items-center justify-center shrink-0 rounded-md transition-colors text-text-muted hover:text-text-secondary hover:bg-surface-700/50 cursor-pointer ${DISABLED_ICON_BUTTON}`}
+              // Shown on hover or focus, as Claude Code desktop and Conductor show row actions; always on touch.
+              className={`w-8 h-8 flex items-center justify-center shrink-0 rounded-md transition-[color,opacity] text-text-muted hover:text-text-secondary hover:bg-surface-700/50 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100 ${DISABLED_ICON_BUTTON}`}
               aria-label={`New session in ${group.displayName}`}
             >
               <PlusIcon size={14} strokeWidth="2.5" round={false} />

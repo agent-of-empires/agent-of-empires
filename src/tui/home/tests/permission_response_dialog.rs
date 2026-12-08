@@ -62,6 +62,43 @@ fn a_opens_permission_dialog_only_for_supported_agents() {
     }
 }
 
+/// While a plugin takes `claude` over, a row that retains the native command keeps the
+/// native keys; a row running the plugin's command never takes them.
+#[test]
+#[serial]
+fn takeover_gives_native_keys_only_to_the_retained_native_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+    crate::session::test_support::install_agent_plugin(
+        "aoe.claude",
+        "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+    );
+    assert!(crate::agents::get_agent("claude").is_none());
+
+    for (command, opens) in [("claude", true), ("claude-next", false)] {
+        let mut env = create_test_env_empty();
+        let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+        env.view.mutate_instance(&id, |inst| {
+            inst.status = Status::Idle;
+            inst.command = command.to_string();
+        });
+        env.view.selected_session = Some(id.clone());
+        let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+        assert_eq!(
+            env.view.permission_response_dialog.is_some(),
+            opens,
+            "{command}"
+        );
+        if opens {
+            assert!(matches!(
+                env.view.pending_permission_response,
+                Some(PermissionResponseTarget::Terminal(ref target)) if *target == id
+            ));
+        }
+    }
+}
+
 #[test]
 #[serial]
 fn structured_session_reuses_the_permission_dialog() {
@@ -224,6 +261,7 @@ fn integration_snapshot(
         provider_version: "1.0.0".to_string(),
         provider_session_id: "provider-session".to_string(),
         writer_pid: std::process::id(),
+        launch_id: None,
         revision: 1,
         status: AgentIntegrationStatus::Waiting,
         reply_keys: vec!["F12".to_string()],

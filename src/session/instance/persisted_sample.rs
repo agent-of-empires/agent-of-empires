@@ -1,0 +1,274 @@
+//! Fully populated `sessions.json` row for the persisted-shape snapshot. Add every new
+//! `Option`, collection or skipped-when-default field here.
+
+use super::Instance;
+use crate::session::test_support::round_trip_sample;
+use serde_json::{json, Value};
+
+pub(crate) fn instance() -> Value {
+    let when = "2026-01-02T03:04:05Z";
+    let binding = json!({
+        "agent": "claude",
+        "stores": ["/store"],
+        "configuration": [{"filesystem": "host", "path": "/cfg"}],
+        "cwd": "/work",
+        "cwd_filesystem": "host",
+        "filesystem": "host",
+        "exported_default_store": true,
+    });
+    let conversation = json!({
+        "session_id": "sid",
+        "execution": binding,
+        "provenance": "observed",
+        "transcript_path": "/t.jsonl",
+    });
+    let omp = json!({
+        "layout": {
+            "sessions": "/s",
+            "managed_sessions": "/m",
+            "terminal_sessions": "/t",
+            "kind": "managed",
+        },
+        "launched_at_ms": 5_000_000_000_u64,
+        "launch_id": "l",
+        "launch_marker": "m",
+        "routing_fingerprint": "f",
+        "container_runtime": "docker",
+    });
+    let container = json!({
+        "runtime": crate::containers::persisted_sample(),
+        "name": "aoe-c",
+        "id": "cid",
+        "mounts": [{"host_path": "/h", "container_path": "/c", "read_only": true}],
+        "shadow_mounts": ["/shadow"],
+    });
+    let active = json!({
+        "launch_id": "l",
+        "binding": binding,
+        "capture": {"Omp": omp},
+        "container": container,
+        "container_cwd": "/workspace",
+    });
+    let state = json!({
+        "tool": "claude",
+        "session_id": "sid",
+        "binding": conversation,
+        "intent": {"kind": "Use", "value": "sid"},
+        "resume_binding": conversation,
+        "active": active,
+        "pi_session_path": "/pi",
+    });
+    let scopes = json!([{"state": "owned", "unit": "u"}, {"state": "unscoped"}]);
+    let prime = json!({"state": "owned", "runtime": crate::process::prime::persisted_sample()});
+
+    let terminal_handoff = json!({
+        "id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
+        "profile": "default",
+        "profile_identity": [5_000_000_000_u64, 5_000_000_001_u64],
+        "generation": 5_000_000_000_u64,
+        "target_generation": 5_000_000_000_u64,
+        "stage": "retirement_pending",
+        "context": {"mode": "keep", "native_store": binding},
+        "source_acp_session_id": "acp",
+        "source_event_seq": 5_000_000_000_u64,
+        "final_event_seq": 5_000_000_000_u64,
+        "source_conversation": state,
+        "runner": {
+            "state": "captured",
+            "pid": 4_000_000_000_u32,
+            "generation": 5_000_000_000_u64,
+            "birth_fingerprint": {"boot": vec![0u8; 32], "process": vec![0u8; 32]},
+            "prime": prime,
+            "scopes": scopes,
+        },
+        "unborn_fence": {
+            "producer_epoch": 5_000_000_000_u64,
+            "producer_id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
+            "source_generation": 5_000_000_000_u64,
+            "fence_generation": 2,
+        },
+        "terminal": state,
+        "outcome": "continue",
+        "launch_required": true,
+        "launch_started": true,
+        "launch": {
+            "generation": 5_000_000_000_u64,
+            "prior": state,
+            "launched": state,
+            "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
+            "omp_capture_metadata": omp,
+            "confirm_desired_conversation": true,
+        },
+        "selector_ended": true,
+    });
+
+    let mut row = json!({
+        "id": "abcd1234",
+        "title": "title",
+        "mcp_toggles": {"docs": false},
+        "terminal_scopes": scopes,
+        "last_auto_title": "auto",
+        "first_launch_names_agent": true,
+        "smart_rename_attempted": true,
+        "project_path": "/project",
+        "group_path": "g",
+        "parent_session_id": "parent",
+        "command": "claude",
+        "extra_args": "--x",
+        "tool": "claude",
+        "detect_as": "claude",
+        "yolo_mode": true,
+        "status": "running",
+        "created_at": when,
+        "last_accessed_at": when,
+        "idle_entered_at": when,
+        "launch_executable": "/bin/claude",
+        "archived_at": when,
+        "ignored_at": when,
+        "snoozed_until": when,
+        "unread": true,
+        "idle_dormant_since": when,
+        "pinned_at": when,
+        "trashed_at": when,
+        "trash_lifecycle_id": "trash",
+        "failed_purge": {
+            "lifecycle_generation": 5_000_000_000_u64,
+            "trashed_at": when,
+            "trash_lifecycle_id": "trash",
+            "forced": true,
+        },
+        "pre_trash_project_path": "/before",
+        "lifecycle_reservation": {"op": "launch", "generation": 5_000_000_000_u64, "at": when},
+        "terminal_handoff": terminal_handoff,
+        "plugin_meta": {"aoe.web": {"key": "value"}},
+        "created_by_plugin": "aoe.web",
+        "plugin_create_idempotency": {"key": "k", "payload_hash": "h"},
+        "suggestion": {"provider_id": "p", "id": "i", "profile": "default"},
+    });
+    let rest = json!({
+        "pending_initial_turn": {
+            "text": "go",
+            "attachments": [{
+                "id": "a", "kind": "image", "mime_type": "image/png", "name": "n.png", "size": 5_000_000_000_u64,
+            }],
+            "synthesized": true,
+            "error": "e",
+            "error_code": "c",
+            "id": "turn",
+            "origin": "tui",
+        },
+        "queued_prompts": [{
+            "id": "q",
+            "seq": 5_000_000_000_u64,
+            "text": "t",
+            "attachments": [{"id": "a", "kind": "audio", "mime_type": "audio/wav", "size": 5_000_000_000_u64}],
+            "created_at": when,
+            "origin_device": "d",
+            "origin_plugin": "p",
+            "origin_session": "s",
+            "origin": "cli",
+        }],
+        "queued_prompt_next_seq": 5_000_000_000_u64,
+        "acp_mode_id": "plan",
+        "scratch": true,
+        "created_without_setup": true,
+        "worktree_info": {
+            "branch": "b",
+            "main_repo_path": "/repo",
+            "managed_by_aoe": true,
+            "created_at": when,
+            "base_branch": "main",
+        },
+        "workspace_info": {
+            "branch": "b",
+            "workspace_dir": "/ws",
+            "repos": [{
+                "name": "r",
+                "source_path": "/src",
+                "branch": "b",
+                "worktree_path": "/wt",
+                "main_repo_path": "/repo",
+                "managed_by_aoe": true,
+                "branch_preexisting": true,
+                "base_branch": "main",
+                "base_branch_override": "dev",
+                "diff_base_generation": 5_000_000_000_u64,
+            }],
+            "created_at": when,
+            "cleanup_on_delete": false,
+        },
+        "sandbox_info": {
+            "enabled": true,
+            "container_id": "cid",
+            "image": "ubuntu",
+            "container_name": "aoe-c",
+            "extra_env": ["A=1"],
+            "custom_instruction": "careful",
+            "container_workdir": "/w",
+            "before_start_hook_env": ["B"],
+            "provider": "docker",
+        },
+        "sandbox_pin": {"runtime": crate::containers::persisted_sample(), "container_id": "cid"},
+        "sandbox_store_generation": 200_u8,
+        "sandbox_store_transition_paths": [{"source": "/a", "destination": "/b"}],
+        "sandbox_content_policy": 200_u8,
+        "sandbox_content_resets": [{
+            "slot": "s",
+            "transaction": "t",
+            "tool": "claude",
+            "agent": "claude",
+            "roots": ["/r"],
+            "recovery": ["/rec"],
+            "terminal": {"pending": true, "generation": 5_000_000_000_u64},
+            "structured": {"pending": true, "generation": 5_000_000_000_u64},
+            "retired_terminal": "sid",
+            "retired_terminal_binding": conversation,
+            "retired_structured": ["sid"],
+            "retired_import": true,
+        }],
+    });
+    let rest2 = json!({
+        "terminal_info": {"created": true},
+        "agent_session_id": "sid",
+        "agent_session_binding": conversation,
+        "resume_binding": conversation,
+        "active_execution": active,
+        "sandbox_launch": {"launch_id": "l", "container": container},
+        "omp_capture_generation": "g",
+        "lifecycle_generation": 5_000_000_000_u64,
+        "prior_tool_session_ids": {"claude": {
+            "agent_session_id": "sid",
+            "agent_session_binding": conversation,
+            "pi_session_path": "/pi",
+            "acp_session_id": "acp",
+        }},
+        "resume_probe_failed_sid": "sid",
+        "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
+        "notify_on_waiting": true,
+        "notify_on_idle": true,
+        "notify_on_error": true,
+        "callback_url": "https://example.com/hook",
+        "idempotency_key": "key",
+        "base_branch_override": "dev",
+        "diff_base_generation": 5_000_000_000_u64,
+        "view": "structured",
+        "agent_name": "claude",
+        "agent_model": "opus",
+        "agent_provider": "anthropic",
+        "acp_effort": "high",
+        "acp_model_config": {"k": "v"},
+        "acp_session_id": "acp",
+        "import_pending": true,
+        "fork_pending": "parent",
+        "terminal_rebind_pending": true,
+        "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
+        "pi_session_path": "/pi",
+        "retroactive_capture_excludes": [conversation],
+    });
+    for part in [rest, rest2] {
+        row.as_object_mut()
+            .unwrap()
+            .extend(part.as_object().unwrap().clone());
+    }
+    round_trip_sample::<Instance>(row)
+}

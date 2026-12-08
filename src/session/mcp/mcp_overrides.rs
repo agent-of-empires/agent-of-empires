@@ -88,46 +88,15 @@ fn read_root(content: &str) -> Result<Map<String, Value>> {
     }
 }
 
-/// Apply a mutation to the `mcpServers` object of the global `mcp.json` under an
-/// exclusive lock, preserving every other server and any unknown top-level keys.
-/// The closure's return value is passed back to the caller, so an existence
-/// check and the mutation it gates run inside the same lock (no check-then-act
-/// race against a concurrent surface write).
-fn mutate_servers<T>(mutate: impl FnOnce(&mut Map<String, Value>) -> T) -> Result<T> {
-    let path = global_mcp_path()?;
-    crate::session::storage::LockedDataFile::open(&path)?
-        .update(
-            read_root,
-            |root| Ok(serde_json::to_string_pretty(root)?),
-            |root| -> Result<T> {
-                let mut servers = take_servers(root)?;
-                let out = mutate(&mut servers);
-                root.insert("mcpServers".into(), Value::Object(servers));
-                Ok(out)
-            },
-        )?
-        .map(|(result, _)| result)
-}
-
-/// Take the `mcpServers` object out of the parsed root, defaulting a missing key
-/// to an empty map and rejecting a non-object value.
-fn take_servers(root: &mut Map<String, Value>) -> Result<Map<String, Value>> {
-    match root.remove("mcpServers") {
-        Some(Value::Object(m)) => Ok(m),
-        Some(_) => anyhow::bail!("mcpServers in global mcp.json is not an object"),
-        None => Ok(Map::new()),
-    }
-}
-
 /// Insert or replace a server in the global `mcp.json` by name. Used by both
 /// keep-on-removal ("keep") and conflict resolution ("AoE wins"): the promoted
 /// definition then resolves with provenance `global` and shadows any
 /// same-named agent-native server.
-pub fn upsert_global_server(server: &ProjectMcpServer) -> Result<()> {
+pub fn upsert_global_server(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
     let entry = server_to_entry(server);
-    let name = server.name.clone();
-    mutate_servers(move |servers| {
-        servers.insert(name, entry);
+    with_user_server(&server.name, |servers| {
+        servers.insert(server.name.clone(), entry);
+        Ok(())
     })
 }
 
@@ -135,8 +104,19 @@ pub fn upsert_global_server(server: &ProjectMcpServer) -> Result<()> {
 fn with_global_servers<R, E: From<anyhow::Error>>(
     mutate: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<R, E>,
 ) -> std::result::Result<R, E> {
+    with_locked_global(|servers, _| mutate(servers))
+}
+
+/// Like `with_global_servers`, also handing `mutate` the locked file.
+fn with_locked_global<R, E: From<anyhow::Error>>(
+    mutate: impl FnOnce(
+        &mut Map<String, Value>,
+        &crate::session::storage::LockedDataFile,
+    ) -> std::result::Result<R, E>,
+) -> std::result::Result<R, E> {
     let path = global_mcp_path()?;
-    crate::session::storage::LockedDataFile::open(&path)?
+    let locked = crate::session::storage::LockedDataFile::open(&path)?;
+    locked
         .update(
             read_root,
             |root| Ok(serde_json::to_string_pretty(root)?),
@@ -146,10 +126,26 @@ fn with_global_servers<R, E: From<anyhow::Error>>(
                     .or_insert_with(|| Value::Object(Map::new()))
                     .as_object_mut()
                     .context("mcpServers in global mcp.json is not an object")?;
-                mutate(servers)
+                mutate(servers, &locked)
             },
         )?
         .map(|(result, _)| result)
+}
+
+/// `with_global_servers` for user-driven writes of `name`: a bundle-owned entry is refused
+/// before any mutation. Only `reconcile_cityhall_servers` may write managed entries.
+fn with_user_server<R>(
+    name: &str,
+    mutate: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<R, McpWriteError>,
+) -> std::result::Result<R, McpWriteError> {
+    with_global_servers(|servers| {
+        if servers.get(name).is_some_and(is_cityhall_managed) {
+            return Err(McpWriteError::ReadOnly(format!(
+                "\"{name}\" is owned by the CityHall config bundle; change it there"
+            )));
+        }
+        mutate(servers)
+    })
 }
 
 /// A secret-bearing key/value. `value: None` keeps the stored value on edit.
@@ -183,16 +179,21 @@ pub enum McpServerInput {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum McpWriteError {
     /// The caller's input is wrong.
+    #[error("{0}")]
     Invalid(String),
     /// A global server with that name already exists.
+    #[error("{0}")]
     Exists(String),
     /// No such server in any layer.
+    #[error("{0}")]
     NotFound(String),
     /// The server exists but lives in a layer AoE does not own.
+    #[error("{0}")]
     ReadOnly(String),
+    #[error(transparent)]
     Io(anyhow::Error),
 }
 
@@ -207,11 +208,7 @@ fn invalid<T>(message: impl Into<String>) -> std::result::Result<T, McpWriteErro
 }
 
 fn validate_name(name: &str) -> std::result::Result<(), McpWriteError> {
-    let mut chars = name.chars();
-    let ok = name.len() <= 128
-        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if ok {
+    if aoe_plugin_api::is_valid_mcp_server_name(name) {
         Ok(())
     } else {
         invalid("server name must be 1-128 chars of letters, digits, '.', '_' or '-', starting with a letter or digit")
@@ -227,10 +224,25 @@ fn check_text(label: &str, value: &str) -> std::result::Result<(), McpWriteError
     Ok(())
 }
 
+/// An RFC 9110 token: ASCII letters, digits and ``!#$%&'*+-.^_`|~``.
+fn check_header_name(name: &str) -> std::result::Result<(), McpWriteError> {
+    let token = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    if token {
+        Ok(())
+    } else {
+        invalid("header name must be an RFC 9110 token")
+    }
+}
+
 fn check_url(url: &str) -> std::result::Result<(), McpWriteError> {
     check_text("url", url)?;
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return invalid("url must start with http:// or https://");
+    let valid = reqwest::Url::parse(url)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    if !valid {
+        return invalid("url must be an http:// or https:// URL with a host");
     }
     Ok(())
 }
@@ -323,7 +335,7 @@ pub fn create_global_server(
     input: &McpServerInput,
 ) -> std::result::Result<ProjectMcpServer, McpWriteError> {
     validate_name(name)?;
-    with_global_servers(|servers| {
+    with_user_server(name, |servers| {
         if servers.contains_key(name) {
             return Err(McpWriteError::Exists(name.to_string()));
         }
@@ -347,10 +359,8 @@ pub fn update_global_server_with(
     name: &str,
     input: impl FnOnce(Option<&ProjectMcpServer>) -> std::result::Result<McpServerInput, McpWriteError>,
 ) -> std::result::Result<ProjectMcpServer, McpWriteError> {
-    with_global_servers(|servers| {
-        if !servers.contains_key(name) {
-            return Err(missing(name));
-        }
+    with_user_server(name, |servers| {
+        require_present(servers, name)?;
         let stored = stored_server(servers, name);
         let input = input(stored.as_ref())?;
         let server = build_server(name, &input, stored.as_ref())?;
@@ -372,9 +382,132 @@ pub fn update_global_server_with(
     })
 }
 
+/// Entry key marking a server a CityHall bundle owns, so the next apply can replace or remove it.
+const MANAGED_KEY: &str = "_aoe";
+const CITYHALL_OWNER: &str = "cityhall";
+
+fn is_cityhall_managed(entry: &Value) -> bool {
+    entry
+        .get(MANAGED_KEY)
+        .and_then(|m| m.get("managed_by"))
+        .and_then(Value::as_str)
+        == Some(CITYHALL_OWNER)
+}
+
+fn into_anyhow(error: McpWriteError) -> anyhow::Error {
+    match error {
+        McpWriteError::Invalid(m)
+        | McpWriteError::Exists(m)
+        | McpWriteError::NotFound(m)
+        | McpWriteError::ReadOnly(m) => anyhow::anyhow!(m),
+        McpWriteError::Io(e) => e,
+    }
+}
+
+/// Makes the CityHall-managed entries of the global `mcp.json` exactly `wanted` (HTTP servers
+/// only). Stale managed entries are removed; retained ones keep their unknown keys; unmarked
+/// entries are untouched.
+/// All-or-nothing: an invalid item, a duplicate name or a clash with an unmarked server leaves
+/// the file unchanged. Errors never include header values. Returns the names it removed.
+pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::with_capacity(wanted.len());
+    for server in wanted {
+        let ProjectMcpTransport::Http { url, headers } = &server.transport else {
+            anyhow::bail!("MCP server \"{}\" is not an http server", server.name);
+        };
+        let check = || -> std::result::Result<(), McpWriteError> {
+            validate_name(&server.name)?;
+            check_url(url)?;
+            for (name, value) in headers {
+                check_header_name(name)?;
+                check_text("header value", value)?;
+            }
+            Ok(())
+        };
+        check()
+            .map_err(into_anyhow)
+            .with_context(|| format!("MCP server \"{}\"", server.name))?;
+        if !seen.insert(server.name.as_str()) {
+            anyhow::bail!("duplicate MCP server name \"{}\"", server.name);
+        }
+        let Value::Object(mut entry) = server_to_entry(server) else {
+            unreachable!("server_to_entry returns an object")
+        };
+        entry.insert(
+            MANAGED_KEY.into(),
+            serde_json::json!({ "managed_by": CITYHALL_OWNER }),
+        );
+        entries.push((server.name.clone(), Value::Object(entry)));
+    }
+
+    let path = global_mcp_path()?;
+    if !path.exists() && entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_locked_global(|servers, locked| -> Result<Vec<String>> {
+        for (name, _) in &entries {
+            if servers.get(name).is_some_and(|e| !is_cityhall_managed(e)) {
+                anyhow::bail!("MCP server \"{name}\" already exists and is not bundle-managed");
+            }
+        }
+        // An unchanged file is never rewritten, so a looser mode would survive; the file
+        // holds tokens. A refused apply must leave the mode alone too.
+        locked.restrict_to_owner()?;
+        let mut removed = Vec::new();
+        servers.retain(|name, entry| {
+            let keep =
+                !is_cityhall_managed(entry) || entries.iter().any(|(wanted, _)| wanted == name);
+            if !keep {
+                removed.push(name.clone());
+            }
+            keep
+        });
+        for (name, entry) in entries {
+            let Value::Object(mut fresh) = entry else {
+                unreachable!("entries hold objects")
+            };
+            match servers.get_mut(&name) {
+                Some(Value::Object(existing)) => {
+                    let mut merged = existing.clone();
+                    for key in TRANSPORT_KEYS {
+                        merged.remove(key);
+                    }
+                    // The retained marker keeps its other keys (e.g. an audit id).
+                    fresh.remove(MANAGED_KEY);
+                    merged.extend(fresh);
+                    // Key order is not content: an unchanged entry must not rewrite the file.
+                    if merged != *existing {
+                        *existing = merged;
+                    }
+                }
+                _ => {
+                    servers.insert(name, Value::Object(fresh));
+                }
+            }
+        }
+        Ok(removed)
+    })
+}
+
 /// Removes a global server, leaving everything else in the file as is.
 pub fn delete_global_server(name: &str) -> std::result::Result<(), McpWriteError> {
-    with_global_servers(|servers| servers.remove(name).map(drop).ok_or_else(|| missing(name)))
+    with_user_server(name, |servers| {
+        require_present(servers, name)?;
+        servers.remove(name);
+        Ok(())
+    })
+}
+
+fn require_present(
+    servers: &Map<String, Value>,
+    name: &str,
+) -> std::result::Result<(), McpWriteError> {
+    if servers.contains_key(name) {
+        Ok(())
+    } else {
+        Err(missing(name))
+    }
 }
 
 /// Marker for a name absent from the global file; `classify_missing` refines it.
@@ -392,9 +525,11 @@ pub fn classify_missing(
     let McpWriteError::NotFound(name) = error else {
         return error;
     };
-    let in_other_layer = super::mcp_model::resolve_surface(agent, profile, cwd)
+    let view = super::mcp_model::resolve_surface(agent, profile, cwd, None);
+    let in_other_layer = view
         .effective
         .iter()
+        .chain(&view.disabled)
         .any(|s| s.def.name == name);
     if in_other_layer {
         McpWriteError::ReadOnly(format!(
@@ -425,6 +560,183 @@ mod tests {
                 env: Default::default(),
             },
         }
+    }
+
+    fn http(name: &str, url: &str, headers: &[(&str, &str)]) -> ProjectMcpServer {
+        ProjectMcpServer {
+            name: name.into(),
+            transport: ProjectMcpTransport::Http {
+                url: url.into(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bundle_managed_servers_refuse_every_user_write() {
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = r#"{ "mcpServers": {
+            "owned": { "type": "http", "url": "https://o", "headers": {"A": "SECRET"},
+                       "_aoe": {"managed_by": "cityhall"} },
+            "mine": { "command": "m" }
+        } }"#;
+        std::fs::write(&path, before).unwrap();
+        let input = stdio_input("x", vec![]);
+
+        let errors = [
+            create_global_server("owned", &input).unwrap_err(),
+            update_global_server("owned", &input).unwrap_err(),
+            delete_global_server("owned").unwrap_err(),
+            upsert_global_server(&stdio("owned", "x")).unwrap_err(),
+        ];
+        for err in errors {
+            let McpWriteError::ReadOnly(m) = err else {
+                panic!("expected ReadOnly, got {err:?}");
+            };
+            assert!(m.contains("owned") && !m.contains("SECRET"), "{m}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        upsert_global_server(&stdio("mine", "m1")).unwrap();
+        update_global_server("mine", &stdio_input("m2", vec![])).unwrap();
+        delete_global_server("mine").unwrap();
+        assert!(matches!(
+            delete_global_server("gone"),
+            Err(McpWriteError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn check_url_needs_an_http_scheme_and_a_host() {
+        for (url, ok) in [
+            ("https://e/mcp", true),
+            ("http://localhost:8080", true),
+            ("https://", false),
+            ("ftp://e/mcp", false),
+            ("e/mcp", false),
+        ] {
+            assert_eq!(check_url(url).is_ok(), ok, "{url}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_keeps_unknown_keys_on_retained_managed_servers() {
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{ "mcpServers": {
+                "keep": { "type": "http", "url": "https://old", "headers": {"A": "1"},
+                          "timeout": 30,
+                          "_aoe": {"managed_by": "cityhall", "audit_id": "A"} },
+                "stale": { "type": "http", "url": "https://s", "_aoe": {"managed_by": "cityhall"} },
+                "mine": { "command": "m" }
+            } }"#,
+        )
+        .unwrap();
+
+        let removed =
+            reconcile_cityhall_servers(&[http("keep", "https://new", &[("B", "2")])]).unwrap();
+        assert_eq!(removed, vec!["stale"]);
+
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["mcpServers"],
+            serde_json::json!({
+                "keep": { "type": "http", "url": "https://new", "headers": {"B": "2"},
+                          "timeout": 30,
+                          "_aoe": {"managed_by": "cityhall", "audit_id": "A"} },
+                "mine": { "command": "m" }
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_refusing_a_name_clash_keeps_the_file_bytes_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = r#"{ "mcpServers": { "a": { "command": "mine" } } }"#;
+        std::fs::write(&path, before).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "mode was {:o}", mode & 0o777);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_leaves_a_directory_at_the_path_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "mode was {:o}", mode & 0o777);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_restricts_the_target_of_a_symlinked_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = path.parent().unwrap().join("elsewhere.json");
+        for servers in [vec![http("a", "https://a", &[])], vec![]] {
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&target, r#"{ "mcpServers": {} }"#).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+
+            reconcile_cityhall_servers(&servers).unwrap();
+
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode was {:o}", mode & 0o777);
+            assert_eq!(std::fs::read_link(&path).unwrap(), target);
+            let root: Value =
+                serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+            assert_eq!(
+                root["mcpServers"].as_object().unwrap().contains_key("a"),
+                !servers.is_empty()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_refuses_a_dangling_symlink() {
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = path.parent().unwrap().join("missing.json");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
+
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
     }
 
     #[test]

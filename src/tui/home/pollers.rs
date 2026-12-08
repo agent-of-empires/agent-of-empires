@@ -138,7 +138,7 @@ impl HomeView {
             self.update_selected();
             changed = true;
         }
-        if let Some((key, answer)) = polled.started {
+        for (key, answer) in polled.started {
             self.apply_start_answer(key, answer);
             changed = true;
         }
@@ -159,6 +159,22 @@ impl HomeView {
         };
         // Enter opens a started item only in the pane.
         let opens = if shown { " · Enter opens it" } else { "" };
+        if let Some(step) = self.suggestions_feed.batch_answer(&key, &answer) {
+            if let StartAnswer::Started { session_id, .. }
+            | StartAnswer::AlreadyStarted(Some(session_id)) = &answer
+            {
+                self.suggestions_feed.link_started(&key, session_id);
+                self.rebuild_flat_items_keeping_cursor();
+                self.update_selected();
+            }
+            if let Some(note) = step.failure {
+                self.suggestions_feed.failed = Some((key, note));
+            }
+            if let Some(summary) = step.summary {
+                say(self, summary, false);
+            }
+            return;
+        }
         match answer {
             StartAnswer::Started { session_id, title } => {
                 self.suggestions_feed.link_started(&key, &session_id);
@@ -237,7 +253,7 @@ impl HomeView {
     pub(super) fn start_suggestion(&mut self, start: Start) {
         match self.suggestion_dialog(start) {
             Ok(dialog) => {
-                self.suggestions_focused = false;
+                self.unfocus_suggestions();
                 self.new_dialog = Some(dialog);
             }
             Err(message) => {
@@ -272,13 +288,17 @@ impl HomeView {
             Some(path) => dialog.set_path(path),
             None => dialog.require_path(),
         }
-        dialog.set_tool(&start.tool);
+        // Only a saved preset's agent is the user's pick; otherwise the path's project decides.
+        if let Some(tool) = &start.tool {
+            dialog.set_tool(tool);
+        }
         dialog.set_preset(
             start.preset.structured,
             start.preset.worktree,
             start.preset.sandbox,
             start.preset.yolo,
         );
+        dialog.set_extra_repos(start.extra_paths);
         dialog.set_title(start.title);
         dialog.set_suggestion(
             start.initial_prompt,

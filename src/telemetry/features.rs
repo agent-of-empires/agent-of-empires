@@ -17,7 +17,6 @@ pub fn active_features(config: &Config) -> BTreeMap<String, bool> {
             matches!(config.updates.update_check_mode, UpdateCheckMode::Auto),
         ),
         ("sounds", config.sound.enabled),
-        ("favorites_first", s.favorites_first),
         ("unread_indicator", s.unread_indicator),
         ("diagnostics_pane", s.show_diagnostics_pane),
         ("tips", s.show_tips),
@@ -39,22 +38,12 @@ pub fn active_features(config: &Config) -> BTreeMap<String, bool> {
     .collect()
 }
 
-const WEB_SORT_KEY: &str = "aoe-sidebar-sort-mode";
-const WEB_SORTS: &[&str] = &["manual", "lastActivity", "attention"];
-const WEB_AXIS_KEY: &str = "aoe-sidebar-axis";
-const WEB_AXES: &[&str] = &["repo", "org", "group", "repo+group", "status"];
-
 /// Closed-vocabulary values of layout and ordering preferences. `unset` means never chosen.
 pub fn active_prefs(config: &Config) -> BTreeMap<String, String> {
     let app = &config.app_state;
-    let web = |key: &str, allowed: &[&str]| match app.web_ui_state.get(key) {
-        None => "unset".to_string(),
-        Some(v) if allowed.contains(&v.as_str()) => v.clone(),
-        Some(_) => "other".to_string(),
-    };
     [
-        ("tui_sort_order", app.sort_order.map(serde_name)),
-        ("tui_group_by", app.group_by.map(serde_name)),
+        ("sidebar_sort", app.sort_order.map(serde_name)),
+        ("sidebar_group_by", app.group_by.map(serde_name)),
         ("row_tag", Some(serde_name(config.session.row_tag))),
         (
             "sidebar_position",
@@ -64,8 +53,6 @@ pub fn active_prefs(config: &Config) -> BTreeMap<String, String> {
             "narrow_layout",
             Some(serde_name(config.session.narrow_layout)),
         ),
-        ("web_sidebar_sort", Some(web(WEB_SORT_KEY, WEB_SORTS))),
-        ("web_sidebar_axis", Some(web(WEB_AXIS_KEY, WEB_AXES))),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_string(), value.unwrap_or_else(|| "unset".into())))
@@ -90,31 +77,23 @@ mod tests {
         let mut config = Config::default();
         config.worktree.enabled = true;
         config.updates.update_check_mode = UpdateCheckMode::Auto;
-        config.session.favorites_first = true;
         config.session.auto_stop_idle_secs = 0;
 
         let features = active_features(&config);
         assert_eq!(features.get("worktree"), Some(&true));
         assert_eq!(features.get("auto_update"), Some(&true));
         assert_eq!(features.get("sandbox"), Some(&false));
-        assert_eq!(features.get("favorites_first"), Some(&true));
         assert_eq!(features.get("auto_stop_idle"), Some(&false));
     }
 
     #[test]
-    fn prefs_report_closed_values_and_never_raw_strings() {
+    fn prefs_report_closed_values() {
         let mut config = Config::default();
-        assert_eq!(active_prefs(&config)["tui_sort_order"], "unset");
-        assert_eq!(active_prefs(&config)["web_sidebar_sort"], "unset");
+        assert_eq!(active_prefs(&config)["sidebar_sort"], "unset");
 
-        config.app_state.sort_order = Some(SortOrder::Attention);
-        let ui = &mut config.app_state.web_ui_state;
-        ui.insert(WEB_SORT_KEY.into(), "attention".into());
-        ui.insert(WEB_AXIS_KEY.into(), "/home/me/secret".into());
+        config.app_state.sort_order = Some(SortOrder::Name);
         let prefs = active_prefs(&config);
-        assert_eq!(prefs["tui_sort_order"], "attention");
-        assert_eq!(prefs["web_sidebar_sort"], "attention");
-        assert_eq!(prefs["web_sidebar_axis"], "other");
+        assert_eq!(prefs["sidebar_sort"], "name");
         assert_eq!(prefs["row_tag"], serde_name(config.session.row_tag));
     }
 }

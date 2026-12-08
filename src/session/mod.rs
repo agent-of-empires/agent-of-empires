@@ -17,6 +17,7 @@ pub mod conversation_carry;
 // serve daemon. See #2808.
 pub mod conversation_summary;
 pub mod deletion;
+pub mod diff_base;
 pub(crate) mod environment;
 pub mod fork;
 mod groups;
@@ -36,7 +37,6 @@ pub mod rename_transaction;
 pub mod restart;
 pub(crate) mod sandbox_login;
 pub mod sandbox_store_reclaim;
-pub mod scope;
 pub mod scratch;
 pub(crate) mod serde_helpers;
 pub mod skills_model;
@@ -46,8 +46,9 @@ mod storage;
 pub(crate) mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
 pub mod trash;
-pub mod update_restart;
 pub mod worktree_edit;
 pub mod worktree_reconcile;
 
@@ -65,18 +66,17 @@ pub use config::{
 pub(crate) use environment::user_shell;
 pub use environment::{validate_env_entries, validate_env_entry};
 pub use fork::{ForkDenied, ForkParentRef, ForkSeed};
-/// Shared by the sorter and the row renderer so a row is decorated as a
-/// favorite exactly when it is pinned as one.
-pub(crate) use groups::is_live_favorite;
 pub use groups::{
     append_archived_section, append_archived_section_by_project, append_trash_section,
-    archived_project_sub_path, flatten_sessions_by_attention, flatten_tree,
-    flatten_tree_all_profiles, is_archived_section_path, is_synthetic_project_header,
-    is_trash_section_path, is_within_archived_section, is_within_trash_section,
-    project_group_display_name, Group, GroupTree, Item, ARCHIVED_SECTION_NAME,
-    ARCHIVED_SECTION_PATH, SCRATCH_GROUP_NAME, SCRATCH_GROUP_PATH, TRASH_SECTION_NAME,
-    TRASH_SECTION_PATH,
+    archived_project_sub_path, flatten_tree, flatten_tree_all_profiles, is_archived_section_path,
+    is_synthetic_project_header, is_trash_section_path, is_within_archived_section,
+    is_within_trash_section, project_group_display_name, Group, GroupTree, Item,
+    ARCHIVED_SECTION_NAME, ARCHIVED_SECTION_PATH, SCRATCH_GROUP_NAME, SCRATCH_GROUP_PATH,
+    TRASH_SECTION_NAME, TRASH_SECTION_PATH,
 };
+/// Shared by the sorter and the row renderer so a row shows the pin mark exactly
+/// when the list lifts it.
+pub(crate) use groups::{is_live_pin, pinned_workspaces};
 #[cfg(test)]
 pub(crate) use instance::before_start_slot_waiters;
 pub(crate) use instance::generate_id;
@@ -84,11 +84,25 @@ pub(crate) use instance::generate_id;
 pub(crate) use instance::install_aliases;
 pub(crate) use instance::resume_profile_config;
 #[cfg(test)]
-pub(crate) use instance::test_helpers::publish_host_pi_transcript;
+pub(crate) use instance::test_helpers::{
+    install_running_codex_sandbox, publish_host_pi_transcript,
+};
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
+pub(crate) use instance::DestinationContainerDeferred;
 pub use instance::LastError;
-pub(crate) use instance::CAPTURE_FAILED_RULE;
+pub use instance::{
+    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, ConversationBinding,
+    ConversationProvenance, DetectionState, DirectoryIdentity, EnsureReadyError,
+    EnsureReadyOutcome, ExecutionBinding, ExecutionLocation, Instance, LaunchSidOutcome,
+    LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation, LifecycleOperation,
+    LifecycleReservation, LifecycleReservationError, ManagedResumeCause, PaneObservation,
+    PanePresence, PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxInfo,
+    SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked,
+    StartOutcome, Status, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo,
+    WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES, TMUX_SERVER_UNREACHABLE_ERROR,
+    TMUX_SESSION_GONE_ERROR,
+};
 pub(crate) use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,
     HostHookApprovalRequired, PassiveStatusPatch, ResumeIntent, SidWrite, ToolLaunchUnavailable,
@@ -97,26 +111,16 @@ pub(crate) use instance::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,
 };
 pub(crate) use instance::{
-    host_hook_agent, host_hook_disclosure, host_hook_disclosure_config_with_repo,
-    host_hook_post_install_notes,
+    host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
+    host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
 };
 pub(crate) use instance::{reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT};
-pub use instance::{
-    AuxiliaryObservation, AuxiliaryTarget, ConversationBinding, ConversationProvenance,
-    DetectionState, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation,
-    Instance, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation,
-    LifecycleOperation, LifecycleReservation, LifecycleReservationError, ManagedResumeCause,
-    PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency, PollerStart,
-    SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, SessionGone,
-    StartBlocked, StartOutcome, Status, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View,
-    WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
-    TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
-};
 pub(crate) use instance::{
     ConversationState, LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy,
     ResumeLaunchOptions, ResumeProfileConfig, TerminalContextResume,
 };
 pub(crate) use instance::{Handoff, Held, SandboxPin, Unserved};
+pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
 pub(crate) use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,
     TerminalHandoffStage, TerminalHandoffUnbornFence,
@@ -127,10 +131,10 @@ pub(crate) use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
 pub(crate) use move_journal::{
     record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION,
 };
-pub(crate) use storage::acquire_session_identity_lock;
 #[cfg(test)]
 pub(crate) use storage::observe_lock_contention_for_test;
 pub(crate) use storage::SessionsFileCache;
+pub(crate) use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
 pub(crate) use storage::{
     duplicate_reports, reconcile_profile_duplicates, DuplicateIdReport, ProfileMovePlan,
 };
@@ -144,8 +148,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The TUI refreshes it via [`set_unread_enabled`] on startup and whenever
 /// config is re-applied, so a runtime settings change takes effect without a
 /// restart. Defaults to `true` so the feature is on out of the box before the
-/// first config apply. Read on the hot Attention-sort path, hence a plain
-/// atomic load rather than threading the flag through every sort helper.
+/// first config apply. Read on the hot render path, hence a plain atomic load
+/// rather than threading the flag through every caller.
 static UNREAD_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Whether the unread-session indicator feature is enabled.
@@ -156,23 +160,6 @@ pub fn unread_enabled() -> bool {
 /// Update the cached unread-indicator flag from resolved config.
 pub fn set_unread_enabled(on: bool) {
     UNREAD_ENABLED.store(on, Ordering::Relaxed);
-}
-
-/// Process-wide cache of the `session.favorites_first` toggle (default on).
-/// Refreshed alongside [`set_unread_enabled`] whenever config is applied.
-/// Read on every sort pass, so it is an atomic load rather than a parameter
-/// threaded through the sort helpers.
-static FAVORITES_FIRST: AtomicBool = AtomicBool::new(true);
-
-/// Whether favorited rows pin to the top of their sibling scope outside the
-/// Attention sort.
-pub fn favorites_first() -> bool {
-    FAVORITES_FIRST.load(Ordering::Relaxed)
-}
-
-/// Update the cached favorites-first flag from resolved config.
-pub fn set_favorites_first(on: bool) {
-    FAVORITES_FIRST.store(on, Ordering::Relaxed);
 }
 
 pub(crate) use anchored_fs::ResolvedDataFile;
@@ -194,6 +181,7 @@ pub fn set_preview_link_prefixes(prefixes: &[String]) {
         .write()
         .unwrap_or_else(|e| e.into_inner()) = prefixes.to_vec();
 }
+pub use aoe_daemon_client::SessionScope;
 pub use config::profile_config::{
     load_profile_config, merge_configs, resolve_config, resolve_config_or_warn,
     save_profile_config, update_profile_config, validate_capability_format,
@@ -209,7 +197,6 @@ pub use config::repo_config::{
 };
 pub use projects::{Project, ProjectOverrides, ProjectScope};
 pub use recovery::HookTimeoutScope;
-pub use scope::SessionScope;
 #[cfg(test)]
 pub(crate) use storage::migration_backups;
 pub(crate) use storage::{
@@ -219,7 +206,7 @@ pub(crate) use storage::{
     replace_file_no_follow, resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage,
     GroupMovePlan, LaunchConfig, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
     SessionCommitApplied, SessionMutation, SessionStore, StorageFlock, StorageTransition,
-    STORAGE_LOCK_FILENAME,
+    MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,

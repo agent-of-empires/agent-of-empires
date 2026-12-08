@@ -4756,6 +4756,7 @@ mod tests {
             container_workdir: None,
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         drop(admit_fresh_instance(&instance).unwrap());
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
@@ -5713,6 +5714,8 @@ mod tests {
         let original_identity = identity(&legacy).unwrap();
         let mut row = serde_json::to_value(&instance).unwrap();
         row["terminal_handoff"] = serde_json::Value::Null;
+        // Already marked, so the newest migration leaves the registry bytes alone.
+        row["default_instructions_sent"] = serde_json::json!(true);
         row["sandbox_store_generation"] = serde_json::json!(1);
         row["sandbox_info"] = serde_json::json!({"enabled": true, "image": "img", "container_name": "aoe-sandbox-fixture"});
         let registry = serde_json::to_vec(&vec![row]).unwrap();

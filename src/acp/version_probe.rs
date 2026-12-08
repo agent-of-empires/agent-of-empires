@@ -325,6 +325,12 @@ mod tests {
                 Some("unparseable"),
             ),
             (ProbeStatus::TimedOut, Some("timed_out")),
+            (
+                ProbeStatus::Failed {
+                    message: "boom".to_string(),
+                },
+                Some("failed"),
+            ),
         ];
         for (status, want) in cases {
             let got = warning_for_probe(claude_gate(), &status).map(|w| match w.kind {
@@ -336,6 +342,55 @@ mod tests {
             });
             assert_eq!(got, want, "{status:?}");
         }
+    }
+
+    #[cfg(unix)]
+    async fn probe_script(body: &str) -> ProbeStatus {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fake-agent");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        probe_path_version(&path).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_path_version_reads_stderr_version() {
+        let status = probe_script("echo 'fake 1.2.3' >&2").await;
+        assert_eq!(
+            status,
+            ProbeStatus::Version {
+                raw: "fake 1.2.3".to_string(),
+                parsed: Version::new(1, 2, 3),
+                stdout_raw: String::new(),
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_path_version_reports_nonzero_exit_as_failed() {
+        let status = probe_script("echo 'broken install' >&2; exit 1").await;
+        assert_eq!(
+            status,
+            ProbeStatus::Failed {
+                message: "broken install".to_string()
+            }
+        );
+        let silent = probe_script("exit 1").await;
+        assert!(
+            matches!(&silent, ProbeStatus::Failed { message } if message.starts_with("exited with")),
+            "{silent:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_path_version_times_out_on_a_hung_binary() {
+        // `exec` so dropping the child kills the sleep itself.
+        let status = probe_script("while :; do :; done").await;
+        assert_eq!(status, ProbeStatus::TimedOut);
     }
 
     #[test]
@@ -356,6 +411,7 @@ mod tests {
             container_workdir: None,
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         assert!(gates_needed_by_instances(&[sandboxed.clone()]).is_empty());
 

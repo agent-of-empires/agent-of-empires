@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use super::state::{StructuredViewState, ToastKind};
 use super::{
-    apply_ws_message, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
+    apply_ws_burst, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
     PluginPoll, ViewSetup,
 };
 use crate::acp::client::WsMessage;
@@ -427,7 +427,8 @@ impl EmbeddedView {
     #[cfg(test)]
     pub(crate) fn for_test(session_id: &str) -> Self {
         let endpoint = crate::daemon::DaemonEndpoint::new(
-            "http://127.0.0.1:8080".into(),
+            // Port 1 is never served, so a submit refuses offline instead of hitting a real daemon.
+            "http://127.0.0.1:1".into(),
             None,
             crate::daemon::Source::Env,
         );
@@ -502,7 +503,7 @@ impl EmbeddedView {
         let restored = self.state.restored_prompt.take();
         self.state.submit_rejected = false;
         match restored {
-            Some(text) if text == self.state.composer.lines().join("\n").trim() => {
+            Some(text) if text == self.state.composer.lines().join("\n") => {
                 self.state.take_composer_text()
             }
             _ => String::new(),
@@ -606,7 +607,7 @@ impl EmbeddedView {
     pub async fn apply_event(&mut self, event: EmbeddedEvent) {
         match event {
             EmbeddedEvent::Ws(Some(msg)) => {
-                apply_ws_message(&mut self.state, &mut self.toast_deadline, msg).await;
+                apply_ws_burst(&mut self.state, &mut self.toast_deadline, msg).await;
             }
             EmbeddedEvent::Ws(None) => {
                 // Channel closed without an error frame: treat as a disconnect so
@@ -644,21 +645,17 @@ impl EmbeddedView {
         self.active && super::handle_hover(&mut self.state, col, row)
     }
 
-    /// Periodic housekeeping driven by the App's refresh ticker:
+    /// When the view next changes without an event (toast or notice expiry, or
+    /// the next working frame).
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        super::next_wake(&self.state, self.toast_deadline).map(Instant::into_std)
+    }
+
+    /// Housekeeping run when [`Self::next_deadline`] passes:
     /// expire the toast and surface the next queued plugin
     /// notification. Returns `true` when something visible changed.
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(deadline) = self.toast_deadline {
-            if Instant::now() >= deadline {
-                self.state.toast = None;
-                self.toast_deadline = None;
-                changed = true;
-            }
-        }
-        let had_toast = self.state.toast.is_some();
-        drain_plugin_toast(&mut self.state, &mut self.toast_deadline);
-        changed || (self.state.toast.is_some() != had_toast)
+        super::expire_toast(&mut self.state, &mut self.toast_deadline)
     }
 
     /// Render into `area` (the home view's preview body), stashing the computed

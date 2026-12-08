@@ -3,126 +3,17 @@
 
 use super::*;
 
-macro_rules! fresh_recovery_footer {
-    () => {
-        concat!(
-            "Or choose fresh (abandons this AoE association):\n",
-            "aoe session set-session-id <session> \"\"\n",
-            "Then start/restart; old history is not deleted or recovered."
-        )
-    };
-}
+pub use aoe_daemon_client::ManagedResumeCause;
 
-macro_rules! recovery_message {
-    ($reason:literal) => {
-        concat!(
-            $reason,
-            "\nConversation preserved. Restore original context, then retry:\n",
-            "aoe session set-session-id <session> <native-id>\n",
-            "Use --store with the exact store/transcript where required.\n",
-            fresh_recovery_footer!()
-        )
-    };
-}
-
-macro_rules! transcript_recovery_message {
-    ($agent:literal) => {
-        concat!(
-            "Managed resume refused: ",
-            $agent,
-            " transcript file is not bound.\n",
-            "The native session ID alone is not enough to authorize resume.\n",
-            "This refusal does not delete the saved conversation.\n",
-            "Manual transcript rebinding is not supported for sandboxed sessions.\n",
-            "If store routing changed, restore the original store configuration.\n",
-            "For host sessions, bind the exact existing transcript file:\n",
-            "aoe session set-session-id <session> <native-id> --store /absolute/path/to/transcript.jsonl\n",
-            "For ",
-            $agent,
-            ", --store must name the file, not its directory.\n",
-            fresh_recovery_footer!()
-        )
-    };
-}
-
-/// Finite reasons safe to present without exposing native diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum ManagedResumeCause {
-    #[error("wrapper execution contract is missing")]
-    WrapperContractRequired,
-    #[error("managed command or arguments cannot be attested")]
-    UnsupportedManagedArguments,
-    #[error("OpenCode session schema cannot be attested")]
-    OpenCodeSchemaUnattested,
-    #[error("Pi exact transcript binding is missing")]
-    PiTranscriptBindingRequired,
-    #[error("OMP exact transcript binding is missing")]
-    OmpTranscriptBindingRequired,
-    #[error("Codex conversation cannot be verified in this context")]
-    CodexConversationUnverified,
-    #[error("native execution context cannot be attested")]
-    ExecutionContextUnattested,
-}
-
-impl ManagedResumeCause {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WrapperContractRequired => "wrapper_contract_required",
-            Self::UnsupportedManagedArguments => "unsupported_managed_arguments",
-            Self::OpenCodeSchemaUnattested => "opencode_schema_unattested",
-            Self::PiTranscriptBindingRequired => "pi_transcript_binding_required",
-            Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
-            Self::CodexConversationUnverified => "codex_conversation_unverified",
-            Self::ExecutionContextUnattested => "execution_context_unattested",
-        }
-    }
-
-    pub const fn message(self) -> &'static str {
-        match self {
-            Self::WrapperContractRequired => recovery_message!(
-                "Managed resume refused: wrapper contract missing.\n\
-                 Restore truthful session.agent_execution_as and\n\
-                 session.agent_config_dir in trusted global/profile config.\n\
-                 Both must match the original agent and store."
-            ),
-            Self::UnsupportedManagedArguments => recovery_message!(
-                "Managed resume refused: unsupported command or arguments.\n\
-                 Remove native selectors and unsupported context overrides."
-            ),
-            Self::OpenCodeSchemaUnattested => recovery_message!(
-                "Managed resume refused: OpenCode schema cannot be attested.\n\
-                 Restore a verified release/build and its original database."
-            ),
-            Self::PiTranscriptBindingRequired => transcript_recovery_message!("Pi"),
-            Self::OmpTranscriptBindingRequired => transcript_recovery_message!("OMP"),
-            Self::CodexConversationUnverified => concat!(
-                "Managed resume refused: cannot verify this Codex conversation here.\n",
-                "It needs a rollout recording this ID and project, in a sandbox's private store\n",
-                "or on a host session with no session.agent_config_dir, Codex profile, or\n",
-                "alternate store routing. A store over AoE's scan limit cannot be verified.\n",
-                "Conversation preserved. Restore that context, then retry.\n",
-                "Or copy agent_session_id from aoe session show <session> --json and\n",
-                "continue inside Codex (AoE drops this association):\n",
-                "aoe session set-session-id <session> \"\"\n",
-                "Restart, then run /resume <native-id> once Codex is idle."
-            ),
-            Self::ExecutionContextUnattested => recovery_message!(
-                "Managed resume refused: execution context cannot be attested.\n\
-                 Restore the original agent configuration and store."
-            ),
-        }
-    }
-
-    pub(super) fn from_error(error: &anyhow::Error) -> Self {
-        if let Some(cause) = error.downcast_ref::<Self>() {
-            *cause
-        } else if error.is::<super::execution::UnattestedOpenCodeSchema>() {
-            Self::OpenCodeSchemaUnattested
-        } else if error.is::<super::execution::UnattestedCodexPolicy>() {
-            Self::CodexConversationUnverified
-        } else {
-            Self::ExecutionContextUnattested
-        }
+pub(super) fn managed_resume_cause(error: &anyhow::Error) -> ManagedResumeCause {
+    if let Some(cause) = error.downcast_ref::<ManagedResumeCause>() {
+        *cause
+    } else if error.is::<super::execution::UnattestedOpenCodeSchema>() {
+        ManagedResumeCause::OpenCodeSchemaUnattested
+    } else if error.is::<super::execution::UnattestedCodexPolicy>() {
+        ManagedResumeCause::CodexConversationUnverified
+    } else {
+        ManagedResumeCause::ExecutionContextUnattested
     }
 }
 
@@ -171,6 +62,11 @@ const RESUME_PROBE_POLL: std::time::Duration = std::time::Duration::from_millis(
 /// fully attachable for the duration so the cost is purely in the synchronous
 /// restart path's latency, not in agent responsiveness afterward.
 const RESUME_PROBE_POST_SHELL_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// How long a sandboxed resume is watched for its agent dying, when its screen can read idle. Its
+/// pane runs `docker exec`, never a shell, so the post-shell grace would start with the pane,
+/// before the agent in the container has read its session id.
+const RESUME_PROBE_CONTAINER_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Instance {
     pub fn restart_with_size(&mut self, size: Option<(u16, u16)>) -> Result<StartOutcome> {
@@ -286,6 +182,56 @@ impl Instance {
             }
             if now >= deadline {
                 return Ok(ProbeResult::Alive);
+            }
+            std::thread::sleep(poll);
+        }
+    }
+
+    /// [`Self::probe_settle`], except that a sandboxed resume is watched until its agent's
+    /// screen reads idle.
+    fn probe_resume(&self, sandboxed: bool) -> Result<ProbeResult> {
+        if sandboxed {
+            if let Some(probe) =
+                self.probe_until_idle(RESUME_PROBE_CONTAINER_MAX, RESUME_PROBE_POLL)
+            {
+                return probe;
+            }
+        }
+        self.probe_settle(RESUME_PROBE_MAX, RESUME_PROBE_POLL)
+    }
+
+    /// `Dead` when the pane dies before the agent's screen reads idle by its manifest, else
+    /// `Alive` once it does or `max` passes. `None` when the screen cannot read idle, since the
+    /// watch could then end only at `max`.
+    fn probe_until_idle(
+        &self,
+        max: std::time::Duration,
+        poll: std::time::Duration,
+    ) -> Option<Result<ProbeResult>> {
+        let session = match self.tmux_session() {
+            Ok(session) => session,
+            Err(error) => return Some(Err(error)),
+        };
+        let started = std::time::Instant::now();
+        let deadline = started + max;
+        #[cfg(test)]
+        let mut past_host_grace = false;
+        loop {
+            if !session.exists() || session.is_pane_dead() {
+                return Some(Ok(ProbeResult::Dead));
+            }
+            #[cfg(test)]
+            if !past_host_grace && started.elapsed() >= RESUME_PROBE_POST_SHELL_GRACE {
+                past_host_grace = true;
+                tests::container_probe_past_host_grace(&session);
+            }
+            if self.screen_reads_idle(&session)? {
+                #[cfg(test)]
+                tests::container_probe_read_idle();
+                return Some(Ok(ProbeResult::Alive));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Some(Ok(ProbeResult::Alive));
             }
             std::thread::sleep(poll);
         }
@@ -461,8 +407,20 @@ impl Instance {
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {
-        self.stop_and_flush_poller_lifecycle_locked(storage)?;
-        self.capture_omp_before_restart(storage)
+        self.recovered_fork_child = None;
+        let awaited = self.conversation_state().awaits_fork_child();
+        let captured = self.stop_and_flush_poller_lifecycle_locked(storage);
+        self.note_recovered_fork_child(awaited);
+        captured
+    }
+
+    /// Remember the child that settled a pending fork, so the resume policy keeps it.
+    /// `awaited` is whether the fork lacked a child before the capture; the
+    /// in-memory intent may still read Fork after a persisted settle.
+    fn note_recovered_fork_child(&mut self, awaited: bool) {
+        if awaited && self.agent_session_id.is_some() {
+            self.recovered_fork_child.clone_from(&self.agent_session_id);
+        }
     }
 
     pub(crate) fn discard_reserved_restart_container(
@@ -470,7 +428,12 @@ impl Instance {
         storage: &dyn crate::session::SessionStore,
         generation: u64,
     ) -> Result<()> {
-        if let Err(error) = self.discard_stale_sandbox_container() {
+        let planned = if self.is_structured() && self.sandbox_info.is_some() {
+            self.ensure_workspace_mount_is_project(storage, true)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = planned.and_then(|()| self.discard_stale_sandbox_container()) {
             self.fail_reserved_launch(storage, generation, &error, false);
             return Err(error);
         }
@@ -489,10 +452,7 @@ impl Instance {
             lifecycle_lock,
         } = reservation;
         if restart {
-            let capture = self
-                .stop_and_flush_poller_lifecycle_locked(storage)
-                .and_then(|()| self.capture_omp_before_restart(storage));
-            if let Err(error) = capture {
+            if let Err(error) = self.capture_before_restart_in(storage) {
                 self.fail_reserved_launch(storage, generation, &error, false);
                 return Err(error);
             }
@@ -504,9 +464,13 @@ impl Instance {
     }
 
     pub(super) fn capture_resume_launch_target_in(&mut self, stores: CaptureStorage<'_>) {
-        if matches!(self.resume_intent, ResumeIntent::Default) {
-            if let Some(observation) = self.capture_freshest_conversation_in(stores) {
+        if !self.can_recover_launch_child() {
+            return;
+        }
+        if let Some(observation) = self.capture_freshest_conversation_in(stores) {
+            if self.recovers_launch_child(Some(&observation.sid)) {
                 self.apply_conversation_observation(&observation);
+                self.settle_recovered_fork();
             }
         }
     }
@@ -531,6 +495,24 @@ impl Instance {
         Ok(())
     }
 
+    /// A recovered fork child skips the policy, as the pending fork did.
+    fn capture_then_apply_resume_policy(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        resume_policy: ResumeAttemptPolicy,
+    ) -> Option<String> {
+        let awaited = self.conversation_state().awaits_fork_child();
+        self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
+        self.note_recovered_fork_child(awaited);
+        let recovered_fork = self
+            .recovered_fork_child
+            .take()
+            .is_some_and(|sid| self.agent_session_id.as_deref() == Some(sid.as_str()));
+        (!recovered_fork)
+            .then(|| self.apply_resume_policy(resume_policy))
+            .flatten()
+    }
+
     pub(crate) fn finish_reserved_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -548,8 +530,8 @@ impl Instance {
         } = options;
         // Capture may refresh memory, but publication must compare against durable prior state.
         let prior = self.conversation_state();
-        self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
-        let skipped_failed_resume_sid = self.apply_resume_policy(resume_policy);
+        let skipped_failed_resume_sid =
+            self.capture_then_apply_resume_policy(storage, resume_policy);
         if let Err(error) = self.preflight_resume_launch() {
             self.adopt_conversation_state(prior);
             self.fail_reserved_launch(storage, generation, &error, false);
@@ -600,7 +582,7 @@ impl Instance {
             None
         };
         if restart {
-            self.kill_clean_locked()?;
+            self.kill_for_restart()?;
         }
         if let Some(carry) = conversation_carry {
             self.absorb_published_prime_session(publication);
@@ -724,11 +706,10 @@ impl Instance {
     /// through `fail_reserved_launch`, which tears the corpse down and records
     /// the pane's own message on the session. See #3399.
     ///
-    /// Latency: the same window a resume attempt pays (~2s to settle, 3s max),
-    /// on the two launch shapes that can carry a doomed id. A brand-new
-    /// session never reaches here.
+    /// Latency: the same window a resume attempt pays, sandboxed included, on the two launch
+    /// shapes that can carry a doomed id. A brand-new session never reaches here.
     fn probe_pinned_fresh_launch(&mut self, sid: &str) -> Result<()> {
-        let probe = self.probe_settle(RESUME_PROBE_MAX, RESUME_PROBE_POLL);
+        let probe = self.probe_resume(self.is_sandboxed());
         if matches!(probe, Ok(ProbeResult::Alive)) {
             return Ok(());
         }
@@ -798,7 +779,7 @@ impl Instance {
             });
         };
 
-        let probe = match self.probe_settle(RESUME_PROBE_MAX, RESUME_PROBE_POLL) {
+        let probe = match self.probe_resume(self.is_sandboxed()) {
             Ok(probe) => probe,
             Err(error) => {
                 self.capture_poller.clear();
@@ -848,6 +829,7 @@ mod tests {
     fn fresh_publication_keeps_the_durable_cas_baseline() {
         use crate::session::instance::test_helpers::write_sidecar;
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -876,6 +858,7 @@ mod tests {
             binding,
             capture: Some(CaptureContext::Hooks(directory.join(leaf.as_ref()))),
             container: None,
+            container_cwd: None,
         });
         let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
         storage
@@ -943,6 +926,7 @@ mod tests {
             only_pane_id, pane_field, wait_for_pane_command, TmuxTestSession,
         };
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1031,6 +1015,7 @@ mod tests {
             only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1140,11 +1125,7 @@ mod tests {
                 let error = inst
                     .restart_with_resume_policy(None, true, ResumeAttemptPolicy::Allow)
                     .unwrap_err();
-                assert_eq!(
-                    ManagedResumeCause::from_error(&error),
-                    expected,
-                    "{error:#}"
-                );
+                assert_eq!(managed_resume_cause(&error), expected, "{error:#}");
                 if intent == ResumeIntent::Default {
                     assert_eq!(
                         error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
@@ -1334,9 +1315,186 @@ mod tests {
             "account swap must consume target store"
         );
     }
+    /// A sandboxed resume is watched past the host's 2 s grace until its agent's screen reads
+    /// idle. Each fake lives until the test ends it, so rows assert order, not timing: the
+    /// sandboxed agent dies only once the probe has watched past the host's grace.
+    #[test]
+    #[serial]
+    fn a_sandboxed_resume_is_watched_until_its_screen_reads_idle() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        const LIVES: &str = "exec cat";
+        const PROMPT: &str = "printf '%s\\n%s\\n%s\\n' ──────── '❯ ' ────────; exec cat";
+        // (script, sandboxed, end the agent once the probe is past the host grace, want, whether the
+        // probe accepted an idle screen rather than waiting out its deadline, a pinned fresh launch)
+        for (script, sandboxed, end_past_grace, want, read_idle, pinned) in [
+            (LIVES, true, true, ProbeResult::Dead, false, false),
+            (LIVES, false, false, ProbeResult::Alive, false, false),
+            (PROMPT, true, false, ProbeResult::Alive, true, false),
+            (LIVES, true, true, ProbeResult::Dead, false, true),
+        ] {
+            READ_IDLE.with(|seen| seen.set(false));
+            let mut inst = Instance::new("probe-idle", "/tmp");
+            inst.tool = "claude".to_string();
+            if pinned {
+                inst.sandbox_info = Some(crate::session::SandboxInfo {
+                    provider: None,
+                    enabled: true,
+                    container_id: None,
+                    image: "alpine".to_string(),
+                    container_name: "probe-idle".to_string(),
+                    extra_env: None,
+                    custom_instruction: None,
+                    before_start_env: Vec::new(),
+                    before_start_hook_env: Vec::new(),
+                    container_workdir: None,
+                    workspace_root_identity: None,
+                });
+            }
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+            let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"]
+                .map(String::from)
+                .into();
+            args.extend(["sh".to_string(), "-c".to_string(), script.to_string()]);
+            crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+            crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
+            assert!(crate::tmux::tmux_command()
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+            crate::tmux::refresh_session_cache();
+            let ended = std::rc::Rc::new(std::cell::Cell::new(false));
+            if end_past_grace {
+                let ended = ended.clone();
+                let observer: PostShellCallback = Box::new(move |session| {
+                    // EOF on the tty ends `cat`, so the pane dies.
+                    assert!(crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", session.name(), "C-d"])
+                        .status()
+                        .unwrap()
+                        .success());
+                    ended.set(true);
+                });
+                PAST_GRACE_OBSERVER.with(|slot| *slot.borrow_mut() = Some(observer));
+            }
+            let probed = if pinned {
+                match inst.probe_pinned_fresh_launch("11111111-2222-3333-4444-555555555555") {
+                    Ok(()) => ProbeResult::Alive,
+                    Err(_) => ProbeResult::Dead,
+                }
+            } else {
+                inst.probe_resume(sandboxed).unwrap()
+            };
+            assert_eq!(
+                probed, want,
+                "{script} sandboxed={sandboxed} pinned={pinned}"
+            );
+            assert_eq!(
+                ended.get(),
+                end_past_grace,
+                "{script} sandboxed={sandboxed}"
+            );
+            assert_eq!(
+                READ_IDLE.with(std::cell::Cell::get),
+                read_idle,
+                "{script} sandboxed={sandboxed}: idle accepted"
+            );
+            PAST_GRACE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    /// The container watch runs only for an agent whose screen can read idle; for any other it
+    /// could end only at its deadline. Deadline zero, so a watch polls once and nothing is timed.
+    #[test]
+    #[serial]
+    fn a_sandboxed_resume_is_watched_only_where_its_screen_can_read_idle() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        const CONFIGURED: &str = "configured-rules-probe";
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take(CONFIGURED);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Running,
+            contains: Some("never-on-screen".to_string()),
+            regex: None,
+        }];
+        crate::tmux::status_rules::install_from_config(CONFIGURED, &config);
+        // (tool, profile, watched)
+        let rows = [
+            ("antigravity", "", false),
+            ("copilot", "", false),
+            ("droid", "", false),
+            ("gemini", "", false),
+            ("omp", "", false),
+            ("opencode", "", false),
+            ("pi", "", false),
+            ("qwen", "", false),
+            ("vibe", "", false),
+            ("claude", CONFIGURED, false),
+            ("claude", "", true),
+            ("codex", "", true),
+            ("cursor", "", true),
+            ("hermes", "", true),
+        ];
+        let mut wrong = Vec::new();
+        for (tool, profile, watched) in rows {
+            READ_IDLE.with(|seen| seen.set(false));
+            let mut inst = Instance::new("probe-idle", "/tmp");
+            inst.tool = tool.to_string();
+            inst.source_profile = profile.to_string();
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+            let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"]
+                .map(String::from)
+                .into();
+            args.extend(["sh".to_string(), "-c".to_string(), "exec cat".to_string()]);
+            crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+            crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
+            assert!(crate::tmux::tmux_command()
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+            crate::tmux::refresh_session_cache();
+            let probe = inst
+                .probe_until_idle(std::time::Duration::ZERO, RESUME_PROBE_POLL)
+                .map(|probe| probe.unwrap());
+            let read_idle = READ_IDLE.with(std::cell::Cell::get);
+            if probe.is_some() != watched || read_idle {
+                wrong.push(format!(
+                    "{tool} {profile:?}: {probe:?}, read idle {read_idle}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "wrongly watched: {wrong:#?}");
+    }
+
     type PostShellCallback = Box<dyn FnOnce(&crate::tmux::Session)>;
     thread_local! {
         static POST_SHELL_OBSERVER: std::cell::RefCell<Option<PostShellCallback>> = const { std::cell::RefCell::new(None) };
+        static PAST_GRACE_OBSERVER: std::cell::RefCell<Option<PostShellCallback>> = const { std::cell::RefCell::new(None) };
+        static READ_IDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn container_probe_read_idle() {
+        READ_IDLE.with(|seen| seen.set(true));
+    }
+
+    pub(super) fn container_probe_past_host_grace(session: &crate::tmux::Session) {
+        let observer = PAST_GRACE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        if let Some(observer) = observer {
+            observer(session);
+        }
     }
 
     pub(super) fn post_shell_observed(session: &crate::tmux::Session) {
@@ -1789,7 +1947,7 @@ mod tests {
     #[serial]
     fn resume_fallback_marks_failed_and_preserves_sid_instead_of_launching_fresh() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // (sid, fake agent): one dies on any launch; one would live, but only without the stale
@@ -1863,7 +2021,7 @@ mod tests {
     #[serial]
     fn moved_known_default_restart_probes_sid_without_rebinding_history() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1937,7 +2095,7 @@ mod tests {
     #[serial]
     fn restart_policy_honors_opt_out_and_prior_probe_failure() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2001,6 +2159,7 @@ mod tests {
     #[serial]
     fn fresh_after_failed_resume_requires_durable_conversation_publication() {
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2076,7 +2235,7 @@ mod tests {
     #[serial]
     fn stale_probe_failed_sid_is_not_retried_on_next_attempt() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2182,7 +2341,7 @@ mod tests {
     #[serial]
     fn resume_failed_fires_when_pane_dies_inside_post_shell_grace_window() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2272,5 +2431,232 @@ mod tests {
         inst.tool = "work-claude".to_string();
         inst.command = "claude".to_string();
         assert!(inst.should_probe_pinned_fresh_launch(Some("11111111-2222-3333-4444-555555555555")));
+    }
+
+    #[test]
+    #[serial]
+    fn resume_capture_recovers_a_pending_fork_child_but_not_its_parent() {
+        use crate::session::instance::test_helpers::{write_sidecar, SIDECAR_TEST_FRESH_UUID};
+        let parent = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
+        for (published, child) in [(SIDECAR_TEST_FRESH_UUID, true), (parent, false)] {
+            let temp = tempdir().unwrap();
+            let _home_guard = crate::session::test_support::isolate_home(temp.path());
+            let mut inst = Instance::new("fork", "/tmp/x");
+            inst.tool = "claude".to_string();
+            inst.resume_intent = ResumeIntent::Fork {
+                from: parent.to_string(),
+            };
+            let storage = crate::session::storage::Storage::new_unwatched("default").unwrap();
+            let dir = write_sidecar(&inst.id, published);
+
+            inst.capture_resume_launch_target_in(CaptureStorage::Scoped(&storage));
+
+            std::fs::remove_dir_all(&dir).ok();
+            assert_eq!(inst.resume_intent.is_default(), child, "{published}");
+            assert_eq!(
+                inst.agent_session_id.as_deref(),
+                child.then_some(published),
+                "{published}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn recovered_fork_child_skips_the_resume_policy() {
+        use crate::session::instance::test_helpers::{write_sidecar, SIDECAR_TEST_FRESH_UUID};
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let profile = "recovered-fork-policy";
+        let config =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "[session]\nauto_resume_on_restart = false\n").unwrap();
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.tool = "claude".to_string();
+        inst.source_profile = profile.to_string();
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let dir = write_sidecar(&inst.id, SIDECAR_TEST_FRESH_UUID);
+
+        let skipped = inst.capture_then_apply_resume_policy(
+            &storage,
+            ResumeAttemptPolicy::HonorAutoResumeSetting,
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
+    }
+
+    /// Restart through the real prepare step (flush + capture), then the
+    /// finish-side reload and policy, with `auto_resume_on_restart = false`.
+    fn restart_with_auto_resume_off(
+        root: &std::path::Path,
+        profile: &str,
+        mut inst: Instance,
+        published: Option<&str>,
+        daemon_style: bool,
+    ) -> (Instance, Option<String>) {
+        use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, write_sidecar};
+        let (_hooks, _base, _hook_temp) = crate::hooks::test_support::BaseGuard::ready();
+        let _agent = install_fake_claude(root, "#!/bin/sh\nexec sleep 60\n");
+        let config =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "[session]\nauto_resume_on_restart = false\n").unwrap();
+        inst.tool = "claude".to_string();
+        inst.source_profile = profile.to_string();
+        let launch_id = uuid::Uuid::new_v4().to_string();
+        let dir = published.map(|sid| {
+            let dir = write_sidecar(&inst.id, sid);
+            std::fs::remove_file(dir.join("session_id")).unwrap();
+            crate::hooks::write_session_id_via_guard(&inst.id, sid, Some(&launch_id)).unwrap();
+            let leaf = crate::hooks::session_id_leaf(Some(&launch_id)).unwrap();
+            inst.active_execution = Some(ActiveExecution {
+                launch_id: launch_id.clone(),
+                binding: inst.resolve_native_execution(None).unwrap().binding,
+                capture: Some(CaptureContext::Hooks(dir.join(leaf.as_ref()))),
+                container: None,
+                container_cwd: None,
+            });
+            dir
+        });
+        seed_disk_for_sidecar_test(profile, &inst);
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let reservation = LaunchReservation {
+            generation: inst.lifecycle_generation,
+            title_lock: crate::session::acquire_session_title_lock(&inst.id).unwrap(),
+            lifecycle_lock: storage.acquire_instance_lifecycle_lock(&inst.id).unwrap(),
+        };
+        if daemon_style {
+            // Capture on the outgoing row, then launch a reloaded row that inherits it.
+            inst.capture_before_restart_in(&storage).unwrap();
+            let mut started = storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == inst.id)
+                .unwrap();
+            started.inherit_process_runtime(inst);
+            inst = started;
+            inst.prepare_reserved_launch_hooks(&storage, false, reservation)
+                .unwrap();
+        } else {
+            inst.prepare_reserved_launch_hooks(&storage, true, reservation)
+                .unwrap();
+        }
+        inst.reconcile_from_store(&storage).unwrap();
+        let skipped = inst.capture_then_apply_resume_policy(
+            &storage,
+            ResumeAttemptPolicy::HonorAutoResumeSetting,
+        );
+        if let Some(dir) = dir {
+            std::fs::remove_dir_all(dir).ok();
+        }
+        (inst, skipped)
+    }
+
+    #[test]
+    #[serial]
+    fn child_recovered_before_the_final_capture_survives_auto_resume_off() {
+        use crate::session::instance::test_helpers::SIDECAR_TEST_FRESH_UUID;
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+
+        let (inst, skipped) = restart_with_auto_resume_off(
+            temp.path(),
+            "recovered-fork-restart",
+            inst,
+            Some(SIDECAR_TEST_FRESH_UUID),
+            false,
+        );
+
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn default_row_with_an_old_child_still_goes_fresh_when_auto_resume_is_off() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("plain", "/tmp/x");
+        inst.agent_session_id = Some("018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string());
+
+        let (inst, _) =
+            restart_with_auto_resume_off(temp.path(), "old-child-restart", inst, None, false);
+
+        assert!(inst.force_fresh_next_launch);
+    }
+
+    #[test]
+    #[serial]
+    fn daemon_restart_keeps_a_child_recovered_on_the_outgoing_row() {
+        use crate::session::instance::test_helpers::SIDECAR_TEST_FRESH_UUID;
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+
+        let (inst, skipped) = restart_with_auto_resume_off(
+            temp.path(),
+            "daemon-recovered-fork",
+            inst,
+            Some(SIDECAR_TEST_FRESH_UUID),
+            true,
+        );
+
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn failed_launch_drops_the_recovered_fork_marker() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.recovered_fork_child = Some("child".to_string());
+        crate::session::instance::test_helpers::seed_disk_for_sidecar_test("default", &inst);
+        let storage = crate::session::storage::Storage::new_unwatched("default").unwrap();
+        inst.acquire_lifecycle_reservation(
+            &storage,
+            LifecycleOperation::Launch,
+            Some(Status::Starting),
+        )
+        .unwrap();
+
+        inst.fail_reserved_launch(
+            &storage,
+            inst.lifecycle_generation,
+            &anyhow::anyhow!("boom"),
+            false,
+        );
+
+        assert_eq!(inst.recovered_fork_child, None);
     }
 }

@@ -63,55 +63,68 @@ pub(super) fn serve_embedded_file(
     path: &str,
     request_headers: &axum::http::HeaderMap,
 ) -> axum::response::Response {
-    use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
 
     match StaticAssets::get(path) {
-        Some(file) => {
-            // Strong ETag from rust-embed's content hash, so `no-cache`
-            // revalidation costs a 304 instead of a re-download.
-            let etag = {
-                let hash = file.metadata.sha256_hash();
-                let mut s = String::with_capacity(hash.len() * 2 + 2);
-                s.push('"');
-                for b in hash {
-                    use std::fmt::Write;
-                    let _ = write!(s, "{:02x}", b);
-                }
-                s.push('"');
-                s
-            };
-            if request_headers
-                .get(header::IF_NONE_MATCH)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|inm| {
-                    inm.split(',')
-                        .any(|t| t.trim().trim_start_matches("W/") == etag)
-                })
-            {
-                return (
-                    StatusCode::NOT_MODIFIED,
-                    [
-                        (header::ETAG, etag),
-                        (header::CACHE_CONTROL, cache_control_for(path).to_string()),
-                    ],
-                )
-                    .into_response();
-            }
-            let mime = mime_guess::from_path(path).first_or_octet_stream();
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, mime.as_ref().to_string()),
-                    (header::ETAG, etag),
-                    (header::CACHE_CONTROL, cache_control_for(path).to_string()),
-                ],
-                file.data.to_vec(),
-            )
-                .into_response()
-        }
-        None => (StatusCode::NOT_FOUND, "Not found").into_response(),
+        Some(file) => respond(
+            path,
+            file.data,
+            &file.metadata.sha256_hash(),
+            request_headers,
+        ),
+        None => (axum::http::StatusCode::NOT_FOUND, "Not found").into_response(),
     }
+}
+
+/// Weak ETag from the content hash, so `no-cache` revalidation costs a 304
+/// instead of a re-download. Weak because the compression layer serves the
+/// same asset as identity or gzip bytes under one tag, and `Vary` keeps caches
+/// from mixing them.
+fn respond(
+    path: &str,
+    data: std::borrow::Cow<'_, [u8]>,
+    hash: &[u8],
+    request_headers: &axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    use std::fmt::Write;
+
+    let mut etag = String::with_capacity(hash.len() * 2 + 4);
+    etag.push_str("W/\"");
+    for b in hash {
+        let _ = write!(etag, "{:02x}", b);
+    }
+    etag.push('"');
+    let cache_control = cache_control_for(path).to_string();
+    let weak = |t: &str| t.trim().trim_start_matches("W/").to_string();
+    if request_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| inm.split(',').any(|t| weak(t) == weak(&etag)))
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, cache_control),
+                (header::VARY, "Accept-Encoding".to_string()),
+            ],
+        )
+            .into_response();
+    }
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime.as_ref().to_string()),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, cache_control),
+            (header::VARY, "Accept-Encoding".to_string()),
+        ],
+        data.into_owned(),
+    )
+        .into_response()
 }
 
 /// Cache policy for embedded dashboard files.
@@ -143,6 +156,32 @@ pub(super) fn is_content_hashed_asset(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+
+    #[test]
+    fn revalidation_matches_weakly_and_both_statuses_vary_on_encoding() {
+        let hash = [0xab_u8; 4];
+        let tag = "W/\"abababab\"";
+        let get = |inm: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = inm {
+                headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
+            }
+            respond("index.html", b"<html>".as_slice().into(), &hash, &headers)
+        };
+        for (inm, status) in [
+            (None, StatusCode::OK),
+            (Some(tag), StatusCode::NOT_MODIFIED),
+            (Some("\"abababab\""), StatusCode::NOT_MODIFIED),
+            (Some("\"other\", W/\"abababab\""), StatusCode::NOT_MODIFIED),
+            (Some("\"other\""), StatusCode::OK),
+        ] {
+            let res = get(inm);
+            assert_eq!(res.status(), status, "{inm:?}");
+            assert_eq!(res.headers()[header::ETAG], tag, "{inm:?}");
+            assert_eq!(res.headers()[header::VARY], "Accept-Encoding", "{inm:?}");
+        }
+    }
 
     #[test]
     fn cache_control_immutable_only_for_hashed_assets() {

@@ -466,3 +466,50 @@ async fn rewire_invalidates_on_inode_change_with_same_canonical_path() {
     e.view.rewire_disk_subscriptions(&names(&[profile]));
     assert_eq!(identities(&e.view), (replacement, replacement));
 }
+
+/// A peer that deletes and recreates the active profile between two snapshots
+/// leaves the held store bound to the old directory. Either projection path must
+/// read the replacement and watch it.
+#[tokio::test]
+#[serial]
+async fn projection_rebinds_a_profile_recreated_between_snapshots() {
+    for refresh_metadata in [true, false] {
+        let mut e = env("recycled", &[]);
+        let snapshot = super::tests::fixture_snapshot(Vec::new(), "recycled", "test", 0);
+        e.view
+            .apply_canonical_projection(&snapshot, true)
+            .expect("first projection");
+
+        let dir = crate::session::get_profile_dir_path("recycled").unwrap();
+        std::fs::remove_dir_all(&dir).expect("remove profile");
+        std::fs::create_dir_all(&dir).expect("recreate profile");
+        std::fs::write(dir.join("sessions.json"), "not json").expect("corrupt replacement");
+        assert!(
+            e.view
+                .apply_canonical_projection(&snapshot, refresh_metadata)
+                .is_err(),
+            "refresh_metadata={refresh_metadata}: replacement rows must be read"
+        );
+        std::fs::remove_file(dir.join("sessions.json")).expect("repair replacement");
+        e.view
+            .apply_canonical_projection(&snapshot, refresh_metadata)
+            .expect("projection after the profile was recreated");
+
+        e.view.disk_watch.dirty.store(false, Ordering::Release);
+        Storage::new("recycled", e.live.clone())
+            .expect("writer")
+            .update(|i, _g| {
+                *i = vec![Instance::new("peer-write", "/tmp/peer")];
+                Ok(())
+            })
+            .expect("peer write");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !e.view.disk_watch.dirty.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "refresh_metadata={refresh_metadata}: replacement must be watched"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}

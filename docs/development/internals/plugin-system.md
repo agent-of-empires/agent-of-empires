@@ -6,9 +6,9 @@ Host architecture and security boundaries. Plugin authors want [Writing plugins]
 
 | Area | Source |
 | --- | --- |
-| Public manifest types | `aoe-plugin-api/` |
+| Public manifest types and source tree hash | `aoe-plugin-api/`, `aoe-plugin-api/src/integrity.rs` |
 | Registry and contributions | `src/plugin/registry.rs`, `contributions.rs` |
-| Install and update | `install.rs`, `fetch.rs`, `integrity.rs`, `lockfile.rs` |
+| Install and update | `install.rs`, `fetch.rs`, `lockfile.rs` |
 | Discovery | `discover.rs`, `featured.rs`, `update_check.rs` |
 | Worker launch and supervision | `launch.rs`, `host.rs`, `protocol.rs` |
 | Worker RPCs | `host_api.rs`, `session_api.rs` |
@@ -73,9 +73,11 @@ Every worker needs `runtime.worker`; other capabilities gate host RPCs and are c
 
 ## Contributions
 
-Static manifest contributions are collected from active plugins: settings join the single settings schema and keep plugin ownership, themes resolve within the plugin directory, commands and keybindings are namespaced with core names taking precedence, status definitions are validated but not rendered by any surface yet, the `pane`, `home-pane`, and `composer-action` slots render typed worker state, and a `page` slot serves its declared HTML entry. `agent_integrations` connects an agent tool to the generic session status and prompt protocol; optional launch metadata expose plugin-provided agents to the CLI, TUI, and dashboard while the host keeps session lifecycle and secure argument handling.
+Static manifest contributions are collected from active plugins: settings join the single settings schema and keep plugin ownership, themes resolve within the plugin directory, commands and keybindings are namespaced with core names taking precedence (a plugin command is grafted onto the clap tree as a flat top-level verb, or nested under its `[[command_groups]]` verb, in `src/cli/graft.rs`), status definitions are validated but not rendered by any surface yet, the `pane`, `home-pane`, and `composer-action` slots render typed worker state, and a `page` slot serves its declared HTML entry. `agent_integrations` connects an agent tool to the generic session status and prompt protocol; optional launch metadata expose plugin-provided agents to the CLI, TUI, and dashboard while the host keeps session lifecycle and secure argument handling.
 
-API 21 agent declarations are resolved against an owned registry snapshot. Built-in agents and configured custom agents retain precedence. A declared OMP capture backend uses the selected pane-scoped context; unsupported contexts never start capture. A disabled or absent integration leaves built-in OMP launch, pane detection, and capture available.
+An `acp` table on an agent integration (API 37, `acp.agent.provide`) adds the plugin's agent to the ACP registry as a `ResolvedAcpAgent` in `src/acp/resolved_agent.rs`, launched behind its declared proxy; the declaration is in the [Plugin API reference](../../plugin-api.md#acp-agent-contribution-api-37).
+
+API 21 agent declarations are resolved against an owned registry snapshot. Built-in agents and configured custom agents retain precedence. A declared OMP capture backend uses the selected pane-scoped context; unsupported contexts never start capture. OMP session capture belongs to its plugin, which publishes the session id through the hook sidecar; core keeps OMP launch, pane detection and store routing, and captures nothing on the plugin's behalf.
 
 Host-rendered slots run no plugin code in a frontend: workers publish typed state, the host stores the latest generation, and the web or daemon-connected TUI renders it; generation ids stop a stopped worker's late cleanup from deleting a newer worker's state. Pane actions return to the worker as JSON-RPC notifications. A `page` is the exception: its own HTML and inline script run in a sandboxed frame with an opaque origin, never on the dashboard origin.
 
@@ -89,6 +91,10 @@ Workers are tied to the daemon lifetime, with no reattach socket or durable runn
 
 The host exposes capability-checked RPCs for the plugin event bus, private session metadata, plugin settings, session listing, UI state, ACP capability discovery, and plugin-created sessions; the methods and payloads are in the [Plugin API reference](../../plugin-api.md). The event bus uses the protocol-neutral store in `src/events/` with its own schema and replay cursor. Session writes take the storage lock and become visible to other processes on their next reload. Each caller's plugin id comes from its host context, never from request parameters.
 
+## Plugin-served MCP servers
+
+`mcp.serve` plugins add MCP servers without a process per server. At launch and respawn, `src/plugin/mcp_serve.rs` asks each serving worker which servers the session gets, and the launch code in `src/acp/supervisor/launch.rs` injects entries pointing at the daemon's `/mcp/plugins/<plugin id>/<server>` route. `src/server/mcp_plugins.rs` authenticates the caller with a credential derived per session and server (`src/server/session_credential.rs`), takes the plugin and server only from that authenticated identity, and forwards `tools/list` and `tools/call` to the worker through `WorkerCall`. The daemon address comes from `src/server/daemon_endpoint.rs`, recorded at startup. `daemon_endpoint::plugin_route` picks the route for a session: the unix socket for a sandbox, else the opt-in sandbox URL, else no route and a notice. The wire contract and failure mapping are in the [Plugin API reference](../../plugin-api.md#serving-mcp-servers-api_version--26).
+
 ## Unattended plugin sessions
 
 Workers may create structured-view sessions and send turns, but the host keeps the security decisions:
@@ -97,6 +103,7 @@ Workers may create structured-view sessions and send turns, but the host keeps t
 - repository hooks still require repository trust, which a plugin cannot grant;
 - turns may target only sessions the calling plugin created;
 - `session.message` is the one exception: `sessions.message.send` reaches any session, so the capability grant is its only gate. It wakes stopped sessions but never archived or trashed ones, runs the same prompt path as the web composer for structured sessions, and refuses terminal targets in CityHall mode;
+- `session.transcript.read` is a separate read-only grant: `sessions.last_turn.get` returns agent text from any structured session, capped at 32 KiB, so it is never implied by `session.read` or `session.message`;
 - idempotency keys are scoped to the plugin and session lifetime;
 - per-plugin create, active-session, turn, and message limits survive daemon restarts in a private audit ledger;
 - disabling the plugin stops its worker and its automation.

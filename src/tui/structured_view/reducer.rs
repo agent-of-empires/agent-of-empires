@@ -29,12 +29,13 @@
 
 use crate::acp::elicitations::ElicitationQuestion;
 use crate::acp::state::{
-    AcpState, AuthStatus, AvailableCommand, ConfigOptionDescriptor, ConfigOptionSwitchFailure,
-    DiffPreview, ModeInfo, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord,
-    SubagentState,
+    AcpState, ArmedMonitor, AuthStatus, AvailableCommand, ConfigOptionDescriptor,
+    ConfigOptionSwitchFailure, DiffPreview, IntegrationLostReason, LifecycleRunRecord, ModeInfo,
+    PendingWakeup, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord, SubagentState,
 };
 use crate::acp::transcript::{
-    patch_transcript_row, upsert_transcript_row, TranscriptDelta, TranscriptRow, TranscriptRowKind,
+    merge_transcript_rows, patch_transcript_row, upsert_transcript_row, TranscriptDelta,
+    TranscriptRow, TranscriptRowKind,
 };
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,9 @@ pub struct AcpTranscript {
     /// Agent-pushed advisories for the current turn. The daemon retires them;
     /// dismissal is local to this view, so it never clears another client.
     pub session_notices: Vec<SessionNotice>,
+    /// Why the Agent's plugin integration failed mid-session; the daemon
+    /// clears it when the session resets.
+    pub integration_lost: Option<IntegrationLostReason>,
     /// Id of the agent's currently selected mode. `None` until the agent
     /// advertises one.
     pub current_mode: Option<String>,
@@ -96,6 +100,12 @@ pub struct AcpTranscript {
     /// with `turn_active` for the busy spinner, never for send-vs-park or Esc.
     pub background_agent_active: bool,
     background_subagent_active: bool,
+    /// Open background tasks, workflow runs, wakeup and monitor, for the
+    /// status-line badges.
+    pub background_task_count: usize,
+    pub lifecycle_runs: Vec<LifecycleRunRecord>,
+    pub pending_wakeup: Option<PendingWakeup>,
+    pub armed_monitor: Option<ArmedMonitor>,
     /// ACP subagents roster; titles and badges the parent tool cards. Private
     /// for the same reason as the rows: a write that skips the revision leaves
     /// the cached transcript showing a child's old state.
@@ -128,8 +138,8 @@ pub struct AcpTranscript {
     /// Set when the WS layer reports `{"kind":"lagged"}`; the view layer
     /// rebuilds the rows via `?view=rows`. See [`Self::drop_rows`].
     pub lagged: bool,
-    /// Highest seq applied from a `reduced_state` frame. Used as the `since`
-    /// cursor for reconnect and to drop stale frames.
+    /// Highest seq applied from a `reduced_state` or `transcript_delta` frame.
+    /// Used as the `since` cursor for reconnect and to drop stale frames.
     pub last_seq: u64,
 }
 
@@ -236,6 +246,7 @@ impl AcpTranscript {
             pending_elicitations: Vec::new(),
             status_text: None,
             session_notices: Vec::new(),
+            integration_lost: None,
             current_mode: None,
             available_modes: Vec::new(),
             config_options: Vec::new(),
@@ -248,6 +259,10 @@ impl AcpTranscript {
             compacting: false,
             turn_active: false,
             background_agent_active: false,
+            background_task_count: 0,
+            lifecycle_runs: Vec::new(),
+            pending_wakeup: None,
+            armed_monitor: None,
             background_subagent_active: false,
             subagents: Vec::new(),
             usage: None,
@@ -262,9 +277,7 @@ impl AcpTranscript {
     /// by id. Idempotent, so the connect snapshot overlapping the initial
     /// replay is a no-op. See [`upsert_transcript_row`].
     pub fn merge_server_rows(&mut self, rows: Vec<TranscriptRow>) {
-        for row in rows {
-            upsert_transcript_row(&mut self.server_rows, row);
-        }
+        merge_transcript_rows(&mut self.server_rows, rows);
         self.projection_revision += 1;
     }
 
@@ -304,8 +317,10 @@ impl AcpTranscript {
     /// Apply one incremental transcript row change (a WS `transcript_delta`):
     /// `Append`/`Patch` upsert by id, `Remove` drops the row. `Append` uses
     /// the same reconcile as the snapshot so a live append that raced a
-    /// replayed row does not double it.
-    pub fn apply_transcript_delta(&mut self, delta: TranscriptDelta) {
+    /// replayed row does not double it. Advances `last_seq` to `seq`, never
+    /// back.
+    pub fn apply_transcript_delta(&mut self, seq: u64, delta: TranscriptDelta) {
+        self.last_seq = self.last_seq.max(seq);
         match delta {
             TranscriptDelta::Append(row) => upsert_transcript_row(&mut self.server_rows, row),
             TranscriptDelta::Patch { row, .. } => patch_transcript_row(&mut self.server_rows, row),
@@ -322,6 +337,14 @@ impl AcpTranscript {
     pub fn drop_rows(&mut self) {
         self.server_rows.clear();
         self.projection_revision += 1;
+    }
+
+    /// Forget the cursor and rows when the server reports our cursor is
+    /// outside its retained history. The snapshots that follow carry the
+    /// retained head, which may be below the old cursor, and must be applied.
+    pub fn reset_for_resync(&mut self) {
+        self.last_seq = 0;
+        self.drop_rows();
     }
 
     /// Optimistically clear an approval card by nonce after the resolve
@@ -360,7 +383,7 @@ impl AcpTranscript {
     }
 
     /// Adopt the daemon's folded control state, carried by a WS
-    /// `reduced_state` frame on connect and after every event. This is the
+    /// `reduced_state` frame on connect and after events that change it. This is the
     /// whole control reduction now: nothing here folds raw events, so the
     /// native view and the web render the same server-derived truth.
     ///
@@ -390,8 +413,20 @@ impl AcpTranscript {
                 .iter()
                 .any(|agent| agent.ended_at.is_none());
         }
-        self.background_agent_active =
-            self.background_subagent_active || !state.background_tasks.is_empty();
+        self.background_agent_active = self.background_subagent_active
+            || state
+                .background_tasks
+                .iter()
+                .any(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
+            || !state.lifecycle_runs.is_empty();
+        self.background_task_count = state
+            .background_tasks
+            .iter()
+            .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
+            .count();
+        self.lifecycle_runs = state.lifecycle_runs;
+        self.pending_wakeup = state.pending_wakeup;
+        self.armed_monitor = state.armed_monitor;
         self.set_subagents(state.subagents);
         self.agent_name = Some(state.agent.0);
         self.turn_active = state.turn_active;
@@ -410,6 +445,7 @@ impl AcpTranscript {
         }
         self.config_option_switch_failed = state.config_option_switch_failed;
         self.session_notices = state.session_notices;
+        self.integration_lost = state.integration_lost;
         self.current_mode = state.current_mode_id;
         self.auth_status = state.auth_status;
         self.current_plan = state
@@ -592,6 +628,18 @@ mod tests {
         assert!(t.auth_status.is_none());
     }
 
+    #[test]
+    fn reduced_state_carries_integration_lost_and_its_clear() {
+        let mut t = AcpTranscript::new("s-1");
+        let mut lost = reduced(&[]);
+        lost.integration_lost = Some(IntegrationLostReason::ProxyExited);
+        t.apply_reduced_state(1, lost, &[]);
+        assert_eq!(t.integration_lost, Some(IntegrationLostReason::ProxyExited));
+
+        t.apply_reduced_state(2, reduced(&[]), &[]);
+        assert!(t.integration_lost.is_none());
+    }
+
     fn approval(nonce: &str) -> Approval {
         Approval {
             nonce: Nonce(nonce.into()),
@@ -619,6 +667,7 @@ mod tests {
                 attachments: vec![],
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::PromptCapabilities {
@@ -849,18 +898,93 @@ mod tests {
     }
 
     #[test]
+    fn reduced_state_carries_lifecycle_badges_and_their_end() {
+        use crate::acp::state::WorkflowProgress;
+        let at = crate::time::Timestamp::now();
+        let open = reduced(&[
+            Event::BackgroundTaskStarted {
+                task_id: "g".into(),
+                tool_call_id: None,
+                description: None,
+                workflow: None,
+                started_at: None,
+            },
+            Event::WorkflowRunStarted {
+                run_id: "r".into(),
+                started_at: None,
+            },
+            Event::WorkflowRunProgress {
+                run_id: "r".into(),
+                progress: WorkflowProgress {
+                    label: Some("build".into()),
+                    completed: Some(2),
+                    total: Some(5),
+                },
+            },
+            Event::WakeupScheduled {
+                at,
+                reason: Some("check ci".into()),
+            },
+            Event::MonitorArmed {
+                description: Some("tail logs".into()),
+            },
+        ]);
+        let mut t = AcpTranscript::new("s-1");
+        t.apply_reduced_state(1, open, &[]);
+        assert_eq!(t.background_task_count, 1);
+        assert_eq!(t.lifecycle_runs.len(), 1);
+        assert_eq!(
+            t.lifecycle_runs[0].progress.as_ref().unwrap().completed,
+            Some(2)
+        );
+        assert_eq!(
+            t.pending_wakeup.as_ref().unwrap().reason.as_deref(),
+            Some("check ci")
+        );
+        assert_eq!(
+            t.armed_monitor.as_ref().unwrap().description.as_deref(),
+            Some("tail logs")
+        );
+        assert!(t.background_agent_active);
+
+        t.apply_reduced_state(2, reduced(&[]), &[]);
+        assert_eq!(t.background_task_count, 0);
+        assert!(t.lifecycle_runs.is_empty());
+        assert!(t.pending_wakeup.is_none() && t.armed_monitor.is_none());
+        assert!(!t.background_agent_active);
+    }
+
+    #[test]
     fn task_activity_updates_when_the_subagent_list_is_omitted() {
         let mut transcript = AcpTranscript::new("s-1");
         transcript.apply_reduced_state(1, reduced(&[]), &[]);
         let mut busy = reduced(&[]);
-        busy.background_tasks.push("task-1".into());
+        busy.background_tasks
+            .push(crate::acp::state::BackgroundTaskRecord {
+                task_id: "task-1".into(),
+                command: "sleep".into(),
+                status: crate::acp::state::BackgroundTaskStatus::Running,
+                exit_code: None,
+                started_at: None,
+                ended_at: None,
+                workflow: false,
+            });
         transcript.apply_reduced_state(2, busy.clone(), &["background_agents".into()]);
         assert!(transcript.background_agent_active);
         transcript.apply_reduced_state(3, reduced(&[]), &["background_agents".into()]);
         assert!(!transcript.background_agent_active);
-        transcript.apply_reduced_state(4, busy, &[]);
+        transcript.apply_reduced_state(4, busy.clone(), &[]);
         transcript.apply_reduced_state(5, reduced(&[]), &["background_agents".into()]);
         assert!(!transcript.background_agent_active);
+        let mut done = busy.clone();
+        done.background_tasks[0].status = crate::acp::state::BackgroundTaskStatus::Completed;
+        transcript.apply_reduced_state(6, busy, &[]);
+        assert!(transcript.background_agent_active);
+        transcript.apply_reduced_state(7, done, &["background_agents".into()]);
+        assert!(
+            !transcript.background_agent_active,
+            "a retained finished task is not activity"
+        );
     }
 
     #[test]
@@ -971,6 +1095,7 @@ mod tests {
             attachments: vec![],
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let reset = || Event::SessionContextReset {
@@ -1025,6 +1150,30 @@ mod tests {
         assert!(t.turn_active, "a lag does not end the running turn");
         assert_eq!(t.pending_approvals.len(), 1, "the shelf survives a lag");
         assert_eq!(t.last_seq, 4, "the reconnect cursor survives a lag");
+    }
+
+    #[test]
+    fn reset_for_resync_accepts_a_snapshot_below_the_old_cursor() {
+        let mut t = AcpTranscript::new("s-1");
+        t.apply_reduced_state(20, reduced(&[]), &[]);
+        t.merge_server_rows(server_rows(&[Event::AgentMessageChunk {
+            text: "gone".into(),
+            message_id: None,
+        }]));
+
+        t.reset_for_resync();
+        let mut head = reduced(&[]);
+        head.turn_active = true;
+        t.apply_reduced_state(8, head, &[]);
+        assert_eq!(t.last_seq, 8);
+        assert!(t.turn_active, "the head-8 snapshot is applied");
+        assert!(t.server_rows.is_empty(), "stale rows are dropped");
+
+        let mut next = reduced(&[]);
+        next.turn_active = false;
+        t.apply_reduced_state(9, next, &[]);
+        assert_eq!(t.last_seq, 9);
+        assert!(!t.turn_active, "the following frame is applied");
     }
 
     #[test]
@@ -1085,6 +1234,7 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::AgentMessageChunk {
@@ -1094,19 +1244,22 @@ mod tests {
         ]);
         // Append each row via a delta.
         for row in rows.clone() {
-            t.apply_transcript_delta(TranscriptDelta::Append(row));
+            t.apply_transcript_delta(0, TranscriptDelta::Append(row));
         }
         assert_eq!(t.server_rows.len(), 2);
         // An Append with an id already present is idempotent, not a dupe.
-        t.apply_transcript_delta(TranscriptDelta::Append(rows[0].clone()));
+        t.apply_transcript_delta(0, TranscriptDelta::Append(rows[0].clone()));
         assert_eq!(t.server_rows.len(), 2);
         // Patch replaces the matching row's payload.
         let mut patched = rows[1].clone();
         patched.text = "one-edited".into();
-        t.apply_transcript_delta(TranscriptDelta::Patch {
-            id: patched.id.clone(),
-            row: patched.clone(),
-        });
+        t.apply_transcript_delta(
+            0,
+            TranscriptDelta::Patch {
+                id: patched.id.clone(),
+                row: patched.clone(),
+            },
+        );
         assert_eq!(
             t.server_rows
                 .iter()
@@ -1116,8 +1269,17 @@ mod tests {
             "one-edited"
         );
         // Remove drops it.
-        t.apply_transcript_delta(TranscriptDelta::Remove(patched.id.clone()));
+        t.apply_transcript_delta(0, TranscriptDelta::Remove(patched.id.clone()));
         assert!(!t.server_rows.iter().any(|r| r.id == patched.id));
         assert_eq!(t.server_rows.len(), 1);
+    }
+
+    #[test]
+    fn transcript_delta_advances_the_cursor_and_never_rewinds_it() {
+        let mut t = AcpTranscript::new("s-1");
+        t.apply_transcript_delta(9, TranscriptDelta::Remove("a".into()));
+        assert_eq!(t.last_seq, 9);
+        t.apply_transcript_delta(4, TranscriptDelta::Remove("a".into()));
+        assert_eq!(t.last_seq, 9);
     }
 }

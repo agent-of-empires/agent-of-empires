@@ -125,4 +125,45 @@ test.describe("linked toasts from the keyboard (#5344)", () => {
     await expect(list.getByText("Review PR")).toHaveCount(0);
     expect(await opened(page)).toEqual([["link", "https://example.com/pr/1"]]);
   });
+
+  // #5548: activating a toast must not drop focus to the page body. The control focused before the keyboard
+  // reached the toast column is where focus returns once no toast opener is left.
+  test("a session toast the app can't open returns focus to the previous control", async ({ page }) => {
+    await page.goto("/");
+    const list = page.getByTestId("toast-list");
+    await swListening(page);
+    const before = page.getByRole("button").first();
+    await before.focus();
+
+    await pushSessionToast(page);
+    await expect(list.getByRole("button", { name: "Done" })).toBeVisible();
+    await tabTo(page, "Done");
+    await page.keyboard.press("Enter");
+    await expect(list.getByText("Done")).toHaveCount(0);
+    await expect(before).toBeFocused();
+  });
+
+  test("a toast hands focus to the next toast's opener, then back to the previous control", async ({ page }) => {
+    await page.goto("/");
+    const list = page.getByTestId("toast-list");
+    await swListening(page);
+    const before = page.getByRole("button").first();
+    await before.focus();
+
+    await pushSessionToast(page);
+    await page.evaluate(() =>
+      navigator.serviceWorker.dispatchEvent(
+        new MessageEvent("message", { data: { type: "aoe-push", payload: { title: "Next", session_id: "s-2" } } }),
+      ),
+    );
+    await expect(list.getByRole("button", { name: "Next" })).toBeVisible();
+    await tabTo(page, "Done");
+    await page.keyboard.press("Enter");
+    await expect(list.getByText("Done")).toHaveCount(0);
+    await expect(list.getByRole("button", { name: "Next" })).toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await expect(list.getByText("Next")).toHaveCount(0);
+    await expect(before).toBeFocused();
+  });
 });

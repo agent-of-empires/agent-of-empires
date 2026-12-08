@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import type { AgentInfo, ImportableSession, ProjectOverrides } from "../../../lib/types";
 import { DirectoryBrowser } from "../../DirectoryBrowser";
 import { hasFinePointer } from "../../../lib/platform";
+import { useLatestRef } from "../../../hooks/useLatestRef";
 import { ImportSessionPicker } from "./ImportSessionPicker";
 import { CloneRepoForm } from "./CloneRepoForm";
 import { ProjectSearchList } from "./ProjectSearchList";
 import { useProjectPicker } from "./projectPicker";
 import type { WizardData } from "../wizardReducer";
+import { BUTTON_INLINE, BUTTON_SECONDARY } from "../../../lib/surfaces";
 
 type Tab = "recent" | "browse" | "clone" | "import" | "scratch";
 
@@ -22,6 +24,8 @@ interface Props {
   onSelectSavedProject?: (overrides: ProjectOverrides | undefined | null, path: string) => void;
   /** Called after any pick, so the wizard can return to its form. */
   onPicked?: () => void;
+  /** Where the wizard hands focus back to on close; restoring it after a lazy load is not the user moving focus. */
+  wizardOpener?: HTMLElement | null;
 }
 
 /** The wizard's project panel: recent and saved projects, browse, clone, import, or scratch. */
@@ -33,6 +37,7 @@ export function ProjectStep({
   agents = [],
   onSelectSavedProject,
   onPicked,
+  wizardOpener,
 }: Props) {
   // Until a tab is picked, show Recent while loading or when there are picks, else Browse.
   const [manualTab, setManualTab] = useState<Tab | null>(initialTab ?? (data.scratch ? "scratch" : null));
@@ -45,6 +50,7 @@ export function ProjectStep({
   const cloneRef = useRef<HTMLInputElement>(null);
   const importRef = useRef<HTMLSelectElement>(null);
   const opener = useRef(document.activeElement);
+  const wizardOpenerRef = useLatestRef(wizardOpener);
   const tabFocusRequested = useRef(false);
   // The fields mount only once projects load: focus them then, unless the user moved focus since the panel opened.
   // A tab click is explicit intent, so it focuses once regardless.
@@ -53,9 +59,16 @@ export function ProjectStep({
     tabFocusRequested.current = false;
     if (loading || !hasFinePointer()) return;
     const active = document.activeElement;
-    if (!requested && active && active !== document.body && active !== opener.current) return;
+    if (
+      !requested &&
+      active &&
+      active !== document.body &&
+      active !== opener.current &&
+      active !== wizardOpenerRef.current
+    )
+      return;
     (searchRef.current ?? filterRef.current ?? cloneRef.current ?? importRef.current)?.focus();
-  }, [loading, activeTab]);
+  }, [loading, activeTab, wizardOpenerRef]);
 
   const normalizePath = (p: string) => p.replace(/\/+$/, "") || "/";
 
@@ -105,10 +118,10 @@ export function ProjectStep({
       {error && (
         <div
           role="alert"
-          className="mb-4 rounded-md border border-status-warning/40 bg-surface-900 px-3 py-2 text-sm text-text-secondary"
+          className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"
         >
           Projects could not be loaded. Browse and Clone are still available.
-          <button type="button" onClick={retry} className="ml-2 text-brand-400 hover:underline cursor-pointer">
+          <button type="button" onClick={retry} className={`${BUTTON_INLINE} ml-2`}>
             Retry
           </button>
         </div>
@@ -124,7 +137,7 @@ export function ProjectStep({
                 setManualTab(tab.id);
                 tabFocusRequested.current = true;
               }}
-              className={`px-3 py-2 text-sm whitespace-nowrap cursor-pointer transition-colors border-b-2 -mb-px ${
+              className={`min-h-11 md:min-h-0 px-3 py-2 text-[15px] md:text-sm whitespace-nowrap cursor-pointer transition-colors border-b-2 -mb-px ${
                 activeTab === tab.id
                   ? "border-brand-600 text-text-primary"
                   : "border-transparent text-text-dim hover:text-text-secondary"
@@ -139,7 +152,7 @@ export function ProjectStep({
       {loading && (
         <div className="animate-pulse space-y-2">
           {[...Array(3)].map((_, i) => (
-            <div key={i} className="h-[60px] bg-surface-900 border border-surface-700/40 rounded-md" />
+            <div key={i} className="h-[60px] bg-surface-900 border border-surface-700/40 rounded-xl" />
           ))}
         </div>
       )}
@@ -171,14 +184,16 @@ export function ProjectStep({
             selectRef={importRef}
           />
         ) : (
-          <p className="text-sm text-text-muted">Resolve the server profile or select a profile to import a session.</p>
+          <p className="text-[15px] md:text-sm text-text-muted">
+            Resolve the server profile or select a profile to import a session.
+          </p>
         ))}
 
       {!loading && activeTab === "clone" && <CloneRepoForm onCloned={selectPath} inputRef={cloneRef} />}
 
       {!loading && activeTab === "scratch" && (
         <div className="space-y-3">
-          <p className="text-sm text-text-muted">
+          <p className="text-[15px] md:text-sm text-text-muted">
             Run the agent in a fresh scratch directory under your AoE app data folder. The folder is removed when you
             delete the session.
           </p>
@@ -188,7 +203,7 @@ export function ProjectStep({
               onChange("scratch", true);
               onPicked?.();
             }}
-            className="px-3 py-2 text-sm rounded-md border border-brand-600 text-text-primary hover:bg-surface-850 cursor-pointer"
+            className={BUTTON_SECONDARY}
           >
             {data.scratch ? "Keep scratch folder" : "Use a scratch folder"}
           </button>

@@ -19,6 +19,9 @@ async function openFailedSession(page: Page) {
     disables.push(r.request().url());
     return r.fulfill({ json: {} });
   });
+  await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+    r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+  );
   await page.route("**/api/sessions/*/acp/install-info", (r) =>
     r.fulfill({
       json: {
@@ -51,7 +54,7 @@ test("Use Terminal view confirms through the switch-view dialog, in keyboard ord
   await page.keyboard.press("Enter");
   const dialog = page.getByTestId("switch-view-dialog");
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("Switch this session back to a tmux terminal?");
+  await expect(dialog).toContainText("The conversation continues in the terminal");
   // The banner only opens the confirmation; the switch waits for it.
   expect(disables).toEqual([]);
   await dialog.getByRole("button", { name: "Cancel" }).click();
@@ -75,7 +78,8 @@ test.describe("at 375px", () => {
     expect(terminalBox.y).toBeGreaterThan(retryBox.y);
     for (const box of [retryBox, terminalBox]) {
       expect(box.height).toBeGreaterThanOrEqual(32);
-      expect(box.height).toBeLessThanOrEqual(40);
+      // A phone tap target, one line tall.
+      expect(box.height).toBeLessThanOrEqual(44);
     }
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,

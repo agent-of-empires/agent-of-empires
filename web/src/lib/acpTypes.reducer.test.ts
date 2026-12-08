@@ -7,9 +7,12 @@ import {
   webRendersServerRow,
   emptyAcpState,
   isVisiblyBusy,
+  mergePrependedActivity,
   mergeServerRows,
+  mergeSnapshotRows,
   patchServerRow,
-  MAX_FINISHED_BACKGROUND_SHELLS,
+  MAX_FINISHED_BACKGROUND_TASKS,
+  shellTasks,
   summarizeAnswers,
   transcriptRowToActivity,
   type AcpEvent,
@@ -22,6 +25,9 @@ import {
 } from "./acpTypes";
 import { fromInline } from "../components/acp/subagents/model";
 import { workflowRunning } from "../components/acp/backgroundAgentsContext";
+
+const runningIds = (state: AcpState) =>
+  state.backgroundTasks.filter((t) => t.status === "running").map((t) => t.taskId);
 
 const ev = (state: AcpState, seq: number, event: AcpEvent) => applyEvent(state, { session_id: "s-1", seq, event });
 
@@ -134,13 +140,16 @@ describe("applyReducedState (Tier 1.2)", () => {
   it("adopts the daemon's open background tasks, so one older than the replay window still reads busy", () => {
     // The replay window folds only the latest events, so the start of a
     // long-running task may never reach the reducer.
-    const cold = applyReducedState(emptyAcpState(), reducedState({ background_tasks: ["t-1"] }));
-    expect(cold.backgroundTasks).toEqual(["t-1"]);
+    const cold = applyReducedState(
+      emptyAcpState(),
+      reducedState({ background_tasks: [{ task_id: "t-1", command: "sleep", status: "running" }] }),
+    );
+    expect(runningIds(cold)).toEqual(["t-1"]);
     expect(isVisiblyBusy(cold)).toBe(true);
 
     // The daemon omits the field when nothing is open, which must clear it.
     const cleared = applyReducedState(cold, reducedState());
-    expect(cleared.backgroundTasks).toEqual([]);
+    expect(runningIds(cleared)).toEqual([]);
     expect(isVisiblyBusy(cleared)).toBe(false);
   });
 
@@ -563,51 +572,131 @@ describe("applyEvent / subagent roster", () => {
   });
 });
 
-describe("applyEvent / background shells", () => {
-  it("keeps a shell's command after it ends and caps the finished ones", () => {
-    const start = (id: string, workflow?: { run_id: string; name: string }) =>
-      ({
-        BackgroundTaskStarted: { task_id: id, description: `cmd ${id}`, workflow, started_at: "2026-11-06T10:00:00Z" },
-      }) as AcpEvent;
-    const end = (id: string) =>
-      ({ BackgroundTaskFinished: { task_id: id, ended_at: "2026-11-06T10:01:00Z" } }) as AcpEvent;
+describe("applyEvent / background tasks", () => {
+  const start = (id: string, workflow?: { run_id: string; name: string }) =>
+    ({
+      BackgroundTaskStarted: { task_id: id, description: `cmd ${id}`, workflow, started_at: "2026-11-06T10:00:00Z" },
+    }) as AcpEvent;
+  const end = (id: string, extra: object = {}) =>
+    ({ BackgroundTaskFinished: { task_id: id, ended_at: "2026-11-06T10:01:00Z", ...extra } }) as AcpEvent;
+
+  it("records how each task ended, never rewrites a terminal record and prunes only finished ones", () => {
     let seq = 0;
-    let state = [start("a"), start("wf", { run_id: "wf_1", name: "drafts" })].reduce(
+    let state = [start("run"), start("wf", { run_id: "wf_1", name: "drafts" })].reduce(
       (s, e) => ev(s, ++seq, e),
       emptyAcpState(),
     );
-    expect(state.backgroundShells).toEqual([
-      { taskId: "a", command: "cmd a", startedAt: "2026-11-06T10:00:00Z", endedAt: null, finished: false },
+    expect(state.backgroundTasks.map((t) => [t.taskId, t.command, t.status])).toEqual([
+      ["run", "cmd run", "running"],
+      ["wf", "drafts", "running"],
     ]);
-    state = ev(state, ++seq, end("a"));
-    expect(state.backgroundTasks).toEqual(["wf"]);
-    expect(state.backgroundShells[0]).toMatchObject({ finished: true, endedAt: "2026-11-06T10:01:00Z" });
 
-    for (let i = 0; i < MAX_FINISHED_BACKGROUND_SHELLS + 3; i++) {
+    const cases = [
+      ["legacy finish", {}, "completed", null],
+      ["running is not terminal", { status: "running" }, "completed", null],
+      ["failed", { status: "failed", exit_code: 2 }, "failed", 2],
+      ["stopped", { status: "stopped" }, "stopped", null],
+      ["killed", { status: "killed", exit_code: -9 }, "killed", -9],
+    ] as const;
+    for (const [label, extra, status, exitCode] of cases) {
+      let s = ev(state, ++seq, start(label));
+      s = ev(s, ++seq, end(label, extra));
+      s = ev(s, ++seq, end(label, { status: "killed", exit_code: 1 }));
+      expect(
+        s.backgroundTasks.find((t) => t.taskId === label),
+        label,
+      ).toMatchObject({
+        status,
+        exitCode,
+        endedAt: "2026-11-06T10:01:00Z",
+      });
+    }
+    expect(isVisiblyBusy(state)).toBe(true);
+    state = ev(state, ++seq, end("run"));
+    state = ev(state, ++seq, end("wf"));
+    expect(isVisiblyBusy(state)).toBe(false);
+
+    state = ev(state, ++seq, start("open"));
+    for (let i = 0; i < MAX_FINISHED_BACKGROUND_TASKS + 3; i++) {
       state = ev(state, ++seq, start(`t${i}`));
       state = ev(state, ++seq, end(`t${i}`));
     }
-    expect(state.backgroundShells).toHaveLength(MAX_FINISHED_BACKGROUND_SHELLS);
-    expect(state.backgroundShells[0]!.taskId).toBe("t3");
+    const shells = shellTasks(state.backgroundTasks);
+    expect(shells).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS + 1);
+    expect(runningIds(state)).toEqual(["open"]);
+    expect(shells[1]!.taskId).toBe("t3");
+  });
+
+  it("keeps finished workflows from evicting a finished shell", () => {
+    let seq = 0;
+    let state = [start("shell"), end("shell")].reduce((s, e) => ev(s, ++seq, e), emptyAcpState());
+    for (let i = 0; i < MAX_FINISHED_BACKGROUND_TASKS + 3; i++) {
+      state = ev(state, ++seq, start(`wf${i}`, { run_id: `wf_${i}`, name: "drafts" }));
+      state = ev(state, ++seq, end(`wf${i}`));
+    }
+    expect(shellTasks(state.backgroundTasks).map((t) => t.taskId)).toEqual(["shell"]);
+    expect(state.backgroundTasks.filter((t) => t.workflow)).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS);
+  });
+
+  it("hides workflow tasks from the shell list", () => {
+    const workflow = {
+      BackgroundTaskStarted: {
+        task_id: "wf",
+        tool_call_id: "toolu_wf",
+        description: "drafts",
+        workflow: { run_id: "wf_1", name: "drafts" },
+      },
+    } as AcpEvent;
+    const state = [start("a"), workflow].reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
+    expect(shellTasks(state.backgroundTasks).map((t) => t.taskId)).toEqual(["a"]);
+  });
+
+  it("keeps a shell that reuses a finished workflow's id and name", () => {
+    const workflow = {
+      BackgroundTaskStarted: {
+        task_id: "t1",
+        tool_call_id: "toolu_wf",
+        description: "build",
+        workflow: { run_id: "wf_1", name: "build" },
+      },
+    } as AcpEvent;
+    const finish = { BackgroundTaskFinished: { task_id: "t1", status: "completed" } } as AcpEvent;
+    const shell = { BackgroundTaskStarted: { task_id: "t1", description: "build" } } as AcpEvent;
+    const state = [workflow, finish, shell].reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
+    expect(state.workflowRuns.toolu_wf).toMatchObject({ taskId: "t1", name: "build" });
+    expect(shellTasks(state.backgroundTasks).map((t) => t.taskId)).toEqual(["t1"]);
   });
 
   it("keeps a finish a stale snapshot would reopen, but lets a reused task id restart", () => {
-    const run = (startedAt: string, finished: boolean) =>
+    const run = (startedAt: string, status: "running" | "failed" = "running") =>
       reducedState({
-        background_shells: [{ task_id: "a", command: "cmd", started_at: startedAt, finished }],
+        background_tasks: [{ task_id: "a", command: "cmd", started_at: startedAt, status }],
       });
-    let state = ev(emptyAcpState(), 1, {
-      BackgroundTaskStarted: { task_id: "a", description: "cmd", started_at: "2026-11-06T10:00:00Z" },
-    } as AcpEvent);
-    state = ev(state, 2, {
-      BackgroundTaskFinished: { task_id: "a", ended_at: "2026-11-06T10:01:00Z" },
-    } as AcpEvent);
+    let state = ev(emptyAcpState(), 1, start("a"));
+    state = ev(state, 2, end("a"));
 
-    const stale = applyReducedState(state, run("2026-11-06T10:00:00Z", false));
-    expect(stale.backgroundShells[0]).toMatchObject({ finished: true, endedAt: "2026-11-06T10:01:00Z" });
+    const stale = applyReducedState(state, run("2026-11-06T10:00:00Z"));
+    expect(stale.backgroundTasks[0]).toMatchObject({ status: "completed", endedAt: "2026-11-06T10:01:00Z" });
 
-    const reused = applyReducedState(state, run("2026-11-06T11:00:00Z", false));
-    expect(reused.backgroundShells[0]).toMatchObject({ finished: false, startedAt: "2026-11-06T11:00:00Z" });
+    const reused = applyReducedState(state, run("2026-11-06T11:00:00Z"));
+    expect(reused.backgroundTasks[0]).toMatchObject({ status: "running", startedAt: "2026-11-06T11:00:00Z" });
+
+    const finished = applyReducedState(emptyAcpState(), run("2026-11-06T11:00:00Z", "failed"));
+    expect(finished.backgroundTasks[0]).toMatchObject({ status: "failed" });
+  });
+
+  it("treats two absent start times as one run only for a stale snapshot", () => {
+    const local = {
+      ...emptyAcpState(),
+      lastSeq: 5,
+      backgroundTasks: [
+        { taskId: "g", command: "cmd", status: "completed", exitCode: 0, startedAt: null, endedAt: null },
+      ],
+    } as AcpState;
+    const snapshot = reducedState({ background_tasks: [{ task_id: "g", command: "cmd", status: "running" }] });
+    expect(applyReducedState(local, snapshot, [], 5).backgroundTasks[0].status).toBe("running");
+    expect(applyReducedState(local, snapshot, [], 9).backgroundTasks[0].status).toBe("running");
+    expect(applyReducedState(local, snapshot, [], 4).backgroundTasks[0].status).toBe("completed");
   });
 });
 
@@ -637,7 +726,7 @@ describe("applyEvent / workflow runs", () => {
     ];
     const state = events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
     expect(state.workflowRuns).toEqual({ toolu_wf: { taskId: "wfx", name: "drafts", summary: "Draft five issues" } });
-    expect(state.backgroundTasks).toEqual(["wfx", "bash1"]);
+    expect(runningIds(state)).toEqual(["wfx", "bash1"]);
     expect(state.backgroundAgents[0]).toMatchObject({
       toolCallId: "toolu_wf",
       workflow: { run_id: "wf_1", name: "drafts", phase: "Draft" },
@@ -657,7 +746,7 @@ describe("applyEvent / workflow runs", () => {
       { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:01:00Z" } },
     ];
     const state = events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
-    expect(state.backgroundTasks).toEqual([]);
+    expect(runningIds(state)).toEqual([]);
     expect(state.workflowRuns.toolu_wf).toMatchObject({ taskId: "wfx", endedAt: "2026-10-30T10:01:00Z" });
   });
 
@@ -683,7 +772,7 @@ describe("applyEvent / workflow runs", () => {
     expect(state.workflowRuns.toolu_b).toMatchObject({ finished: true, endedAt: "2026-10-30T10:05:00Z" });
     // A command reusing the id replaces the run, which never reported an end.
     expect(state.workflowRuns.toolu_c).toMatchObject({ finished: true, endedAt: null });
-    expect(state.backgroundTasks).toEqual(["wfx"]);
+    expect(runningIds(state)).toEqual(["wfx"]);
   });
 });
 
@@ -710,12 +799,13 @@ describe("applyReducedState / workflow runs", () => {
     let state = applyReducedState(
       { ...emptyAcpState(), backgroundAgents: [agent] },
       reducedState({
-        background_tasks: ["wfx"],
+        background_tasks: [{ task_id: "wfx", command: "drafts", status: "running", workflow: true }],
         workflow_runs: [{ task_id: "wfx", tool_call_id: "toolu_wf", name: "drafts" }],
       }),
     );
     const live = () => workflowRunning(state.workflowRuns.toolu_wf, state.backgroundTasks, state.backgroundAgents);
     expect(state.workflowRuns.toolu_wf).toMatchObject({ taskId: "wfx", name: "drafts" });
+    expect(shellTasks(state.backgroundTasks)).toEqual([]);
     expect(live()).toBe(true);
     state = ev(state, 1, { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:01:00Z" } });
     expect(live()).toBe(false);
@@ -780,6 +870,8 @@ describe("transcriptRowToActivity (Tier 4 wire mapping)", () => {
     const base = { id: "u-1", group_id: "g-1", kind: "user_prompt" as const, at: "2026-01-01T00:00:00Z", text: "hi" };
     expect(transcriptRowToActivity({ ...base, origin_plugin: "cron" }, "s-1").originPlugin).toBe("cron");
     expect("originPlugin" in transcriptRowToActivity(base, "s-1")).toBe(false);
+    expect(transcriptRowToActivity({ ...base, origin_session: "s-2" }, "s-1").originSession).toBe("s-2");
+    expect("originSession" in transcriptRowToActivity(base, "s-1")).toBe(false);
   });
 
   it("builds the replay-GET url for attachments and seeds raw_name from name", () => {
@@ -880,5 +972,34 @@ describe("patchServerRow (Tier 4 delta Patch)", () => {
     expect(patched[0]!.text).toBe("Terminal");
     const appended = patchServerRow(existing, { id: "msg-9", kind: "message", text: "hi", at: "t" });
     expect(appended.map((r) => r.id)).toEqual(["start-a", "msg-9"]);
+  });
+});
+
+describe("mergeSnapshotRows", () => {
+  const msg = (id: string, text = id) => ({ id, kind: "message" as const, text, at: "2026-01-01T00:00:00Z" });
+  const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
+
+  it("places unseen rows relative to the snapshot order, without duplicates", () => {
+    const existing = [msg("c"), msg("d")];
+    expect(mergeSnapshotRows(existing, [])).toBe(existing);
+    const merged = mergeSnapshotRows(existing, [msg("a"), msg("b"), msg("c", "new"), msg("x"), msg("d"), msg("e")]);
+    expect(ids(merged)).toEqual(["c", "x", "d", "e"]);
+    expect(merged[0]!.text).toBe("new");
+  });
+
+  it("drops leading unseen rows when a later one is present, so a prepended page does not duplicate them", () => {
+    const merged = mergeSnapshotRows([msg("t2")], [msg("t0"), msg("t1"), msg("t2")]);
+    expect(ids(merged)).toEqual(["t2"]);
+    expect(ids(mergePrependedActivity([msg("t0"), msg("t1")], merged))).toEqual(["t0", "t1", "t2"]);
+  });
+
+  it("keepExisting leaves matched rows untouched but still inserts unseen later rows", () => {
+    const merged = mergeSnapshotRows([msg("c", "full")], [msg("a"), msg("c", "partial"), msg("d")], true);
+    expect(ids(merged)).toEqual(["c", "d"]);
+    expect(merged[0]!.text).toBe("full");
+  });
+
+  it("appends the snapshot when none of it is present", () => {
+    expect(ids(mergeSnapshotRows([msg("a")], [msg("b"), msg("c")]))).toEqual(["a", "b", "c"]);
   });
 });

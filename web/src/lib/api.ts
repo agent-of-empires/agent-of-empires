@@ -1,9 +1,9 @@
-import type { AgentLifecycleInfo } from "./agentProfiles";
 import { notifySettingsChanged } from "./settingsEvents";
 import { clientFormFactor } from "./formFactor";
 import { reportError } from "./logger";
 import type { SchemaSettings } from "./generated/settingsKeys";
 import type {
+  AgentLifecycleInfo,
   SessionResponse,
   RichDiffFilesResponse,
   RichFileContentsResponse,
@@ -34,7 +34,9 @@ import type {
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
+import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
 
@@ -92,12 +94,19 @@ async function kindRequest<Ok>(
   return { kind: "error", message };
 }
 
-async function okWithMessage(url: string, init: RequestInit): Promise<{ ok: boolean; message?: string }> {
+async function okWithMessage(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
     const res = await fetch(url, init);
     if (res.ok) return { ok: true };
     const payload = (await res.json().catch(() => null)) as Payload | null;
-    return { ok: false, message: stringField(payload, "message") };
+    return {
+      ok: false,
+      message: stringField(payload, "message"),
+      code: res.headers.get("AoE-Error-Code") ?? undefined,
+    };
   } catch {
     return { ok: false };
   }
@@ -193,9 +202,31 @@ export type SessionSettingOutcome =
   | { outcome: "committed"; mutation: SessionMutation }
   | { outcome: Exclude<SaveOutcome, "committed"> };
 
+/** The one grouping and sort every Client shows, owned by the Daemon. */
+export interface SidebarView {
+  group_by: "project" | "group";
+  sort: "custom" | "newest" | "name";
+  /** The Client kind that last changed the grouping or the sort. */
+  changed_by?: "tui" | "web";
+  /** The label of a plugin sort a web dashboard applies in place of `sort`. */
+  web_plugin_sort?: string;
+}
+
+/** A web change of the shared view; `web_plugin_sort: null` clears the marker. */
+export interface SidebarViewPatch {
+  group_by?: SidebarView["group_by"];
+  sort?: SidebarView["sort"];
+  web_plugin_sort?: string | null;
+}
+
 export interface SessionsEnvelope {
   sessions: SessionResponse[];
   workspace_ordering: string[];
+  /** Repository paths in the shared Custom order of the Repository headers. */
+  repository_order?: string[];
+  sidebar_view?: SidebarView;
+  /** Each profile's Group paths in the Custom order of its Group headers. */
+  group_order?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
   cursor: RuntimeCursor;
@@ -296,11 +327,98 @@ export function fetchRecentProjects(): Promise<RecentProjectsEnvelope | null> {
   return fetchJson<RecentProjectsEnvelope>("/api/recent-projects");
 }
 
-export async function updateWorkspaceOrdering(order: string[]): Promise<boolean> {
+/** An omitted list keeps its value on the Daemon; an empty one clears it. */
+export interface WorkspaceOrderingPatch {
+  order?: string[];
+  repositories?: string[];
+  /** The stored orders this write replaces; the Daemon refuses it with 409 once either changed. */
+  base?: { order: string[]; repositories: string[] };
+  /** With `base`, the sort and each named profile's Group order the write assumes; refused alike once changed. */
+  base_sort?: SidebarView["sort"];
+  base_groups?: Record<string, string[]>;
+}
+
+/** How a shared write ended: its receipt once committed, else `conflict` (refused for a stale `base`), `rejected`
+ *  (refused or not sent), or `uncertain` (no answer, a server error or no receipt, so it may have landed). */
+export type WriteResult =
+  | { receipt: RuntimeCursor; failure?: undefined }
+  | { receipt: null; failure: "conflict" | "rejected" | "uncertain" };
+
+export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
+
+// A write that never answers would hold polls off its value forever; past this it counts as failed.
+const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+
+function writeResult(res: Response): WriteResult {
+  if (res.ok) {
+    const receipt = runtimeCursor(res);
+    return receipt ? { receipt } : { receipt: null, failure: "uncertain" };
+  }
+  if (res.status === 409) return { receipt: null, failure: "conflict" };
+  return { receipt: null, failure: res.status >= 500 ? "uncertain" : "rejected" };
+}
+
+async function writeReceipt(url: string, init: RequestInit): Promise<WriteResult> {
   try {
-    return await fetchOk("/api/workspace-ordering", jsonInit("PUT", { order }));
+    return writeResult(await fetch(url, { ...init, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) }));
   } catch {
-    return false;
+    return { receipt: null, failure: "uncertain" };
+  }
+}
+
+export function updateWorkspaceOrdering(patch: WorkspaceOrderingPatch): Promise<WriteResult> {
+  return writeReceipt("/api/workspace-ordering", jsonInit("PUT", patch));
+}
+
+/** Arranges a Group's siblings as `siblings` lists them, then moves it one slot; a Group that did not move, or whose
+ *  profile's Group order no longer has `base`'s sibling order, or whose sort is no longer `baseSort`, is `rejected`. */
+export async function reorderGroup(
+  group: { profile: string; path: string },
+  direction: "up" | "down",
+  siblings: string[],
+  base?: string[],
+  baseSort?: SidebarView["sort"],
+): Promise<WriteResult> {
+  try {
+    const res = await fetch("/api/reorder", {
+      ...jsonInit("POST", { target: "group", group, direction, siblings, base, base_sort: baseSort }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    const result = writeResult(res);
+    if (!res.ok) return result;
+    const outcome = (await res.json().catch(() => null)) as { status?: string } | null;
+    if (!outcome) return { receipt: null, failure: "uncertain" };
+    return outcome.status === "moved" ? result : NOT_SENT;
+  } catch {
+    return { receipt: null, failure: "uncertain" };
+  }
+}
+
+/** `base_sort` is the sort the write replaces; it is refused with `conflict` once that changed. */
+export function updateSidebarView(patch: SidebarViewPatch & { base_sort?: SidebarView["sort"] }): Promise<WriteResult> {
+  return writeReceipt("/api/sidebar-view", jsonInit("PATCH", { ...patch, client: "web" }));
+}
+
+/** Clears this browser's plugin sort marker as its page goes away; `keepalive` lets the request outlive the page. */
+export function clearWebPluginSortOnUnload(): void {
+  void fetch("/api/sidebar-view", {
+    ...jsonInit("PATCH", { web_plugin_sort: null, client: "web" }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+export type CreateGroupResult = { ok: true } | { ok: false; status: number; code: string | null };
+
+/** Creates the Group `path` in `profile` with `sessions` moved into it, in one commit. */
+export async function createGroup(profile: string, path: string, sessions: string[]): Promise<CreateGroupResult> {
+  try {
+    const res = await fetch("/api/groups", {
+      ...jsonInit("POST", { profile, path, sessions }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
   }
 }
 
@@ -441,8 +559,9 @@ export async function killTerminal(id: string, index: number): Promise<boolean> 
   }
 }
 
-export function getSessionDiffFiles(id: string): Promise<RichDiffFilesResponse | null> {
-  return fetchJson<RichDiffFilesResponse>(`/api/sessions/${id}/diff/files`);
+export function getSessionDiffFiles(id: string, scope: DiffScope = "branch"): Promise<RichDiffFilesResponse | null> {
+  const param = scopeParam(scope);
+  return fetchJson<RichDiffFilesResponse>(`/api/sessions/${id}/diff/files${param ? `?scope=${param}` : ""}`);
 }
 
 /**
@@ -454,9 +573,12 @@ export function getSessionFileContents(
   id: string,
   filePath: string,
   repoName?: string,
+  scope: DiffScope = "branch",
 ): Promise<RichFileContentsResponse | null> {
   const params = new URLSearchParams({ path: filePath });
   if (repoName) params.set("repo", repoName);
+  const param = scopeParam(scope);
+  if (param) params.set("scope", param);
   return fetchJson<RichFileContentsResponse>(`/api/sessions/${id}/diff/file?${params.toString()}`);
 }
 
@@ -566,7 +688,7 @@ export type SaveOutcome = "committed" | "rejected" | "uncertain";
 const POST_PERSIST_ERRORS = new Set(["partially_saved", "load_failed"]);
 
 // Stamps each settings PATCH so the server can drop one that commits after a newer edit of the same field.
-const writeTab = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+const writeTab = newRandomId();
 let writeSeq = 0;
 
 function saveOutcome({ ok, status, payload }: Reply): SaveOutcome {
@@ -879,13 +1001,50 @@ export interface PluginAgentLaunch {
   };
 }
 
+/** The declared client profile, mirroring the Rust `AgentProfileDeclaration`. */
+export interface PluginAgentProfile {
+  parent_meta_namespaces?: string[];
+  supports_exit_plan_mode?: boolean;
+  supports_wakeup_tools?: boolean;
+  emits_heartbeat_keepalives?: boolean;
+  supports_subagents?: boolean;
+  todos?: boolean;
+  skills?: boolean;
+  subagent_tool_names?: string[];
+  mcp_prefixes?: string[];
+  card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
+  special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
+  memory_path_regex?: string | null;
+  mobile_monitor_only?: boolean;
+  free_text_options?: { selected: string; labels: string[] } | null;
+}
+
+export interface PluginAcpDeclaration {
+  id: string;
+  aliases?: string[];
+  display_name: string;
+  proxy: { command: string };
+  adapter?: {
+    upstream_package: string;
+    upstream_pin: string;
+    package_dir: string;
+    binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
+  };
+  env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
+  compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
+  profile?: { modes?: { id: string; approval_class: string }[] };
+  failure_policy: "neutral_boot" | "refuse";
+}
+
 export interface PluginAgentIntegration {
   tool: string;
+  acp?: PluginAcpDeclaration;
   command?: string;
   provider_versions?: string[];
   replies?: boolean;
   launch?: PluginAgentLaunch;
   detection?: { mode: "native_only" };
+  profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
 }
 
@@ -902,6 +1061,8 @@ export interface PluginUpdateConsent {
   ui: PluginUpdateUiView[];
   agent_integrations: PluginAgentIntegration[];
   build_steps: string[];
+  /** Container path a sandboxed provider's integration reports are read from. */
+  sandbox_report_dir: string;
   runtime_change: string | null;
   trust_downgrade: boolean;
   fingerprint: string;
@@ -979,6 +1140,8 @@ export interface PluginInstallConsent {
   ui: PluginUpdateUiView[];
   agent_integrations: PluginAgentIntegration[];
   build_steps: string[];
+  /** Container path a sandboxed provider's integration reports are read from. */
+  sandbox_report_dir: string;
   fingerprint: string;
 }
 
@@ -1122,6 +1285,8 @@ export interface PluginUiEntry {
   slot: PluginUiSlot;
   id: string;
   session_id?: string;
+  /** A pane whose `payload` is a stub; its content is fetched on open. */
+  lazy?: boolean;
   payload: Record<string, unknown>;
 }
 
@@ -1173,6 +1338,19 @@ export function fetchPluginSessions(pluginId: string): Promise<{ sessions: Recor
  *  shape on the server when no plugin host is running. */
 export function fetchPluginUiState(init?: RequestInit): Promise<PluginUiState | null> {
   return fetchJson<PluginUiState>("/api/plugins/ui-state", init);
+}
+
+/** The content of a lazy pane, rendered by its worker on request; null when it cannot be rendered. */
+export function fetchPluginPane(
+  pluginId: string,
+  paneId: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  const query = new URLSearchParams({ session_id: sessionId });
+  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/panes/${encodeURIComponent(paneId)}?${query}`, {
+    signal,
+  });
 }
 
 /** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
@@ -1528,8 +1706,14 @@ export async function updateProfileSettings(name: string, updates: Record<string
 
 import type { ResolvedTheme } from "./theme";
 
-export async function fetchThemes(): Promise<string[]> {
-  return (await fetchJson<string[]>("/api/themes")) ?? [];
+/** A theme the pickers offer: its config name, and what to call it ("dark" for zinc). */
+export interface ThemeChoice {
+  name: string;
+  label: string;
+}
+
+export async function fetchThemes(): Promise<ThemeChoice[]> {
+  return (await fetchJson<ThemeChoice[]>("/api/themes")) ?? [];
 }
 
 /** Fetch the resolved theme projection (web CSS vars, terminal CSS
@@ -1713,8 +1897,21 @@ export async function dismissUpdate(version: string): Promise<boolean> {
 
 // --- Sandbox image ---
 
-/** The Daemon's last pull of an image, kept until the next one starts. */
-export type SandboxImagePull = { state: "idle" | "running" | "done" } | { state: "failed"; error: string };
+/** Where a running pull is; each count is left out until the runtime's output shows it. */
+export interface SandboxImagePullProgress {
+  phase?: "downloading" | "unpacking";
+  layers_done?: number;
+  layers_known?: number;
+}
+
+export type SandboxImagePullFailure = "timeout" | "network" | "disk_space" | "auth" | "other";
+
+/** The Daemon's last pull of an image, kept until the next one starts. `cancelled` is an explicit
+ *  Cancel; `message` is the failure's shared wording and `error` the runtime's output. */
+export type SandboxImagePull =
+  | { state: "idle" | "done" | "cancelled" }
+  | ({ state: "running" } & SandboxImagePullProgress)
+  | { state: "failed"; reason: SandboxImagePullFailure; message: string; error: string };
 
 export type SandboxImageState =
   | { state: "available"; remote_digest: string }
@@ -1753,9 +1950,26 @@ export async function fetchSandboxImageStatus(
   return { error: stringField(reply.payload, "error") ?? `http_${reply.status}` };
 }
 
-/** `message` explains a refusal: the gate is off, read-only, or the configuration is unreadable. */
-export function pullSandboxImage(): Promise<{ ok: boolean; message?: string }> {
-  return okWithMessage("/api/sandbox/image-pull", { method: "POST" });
+/** Pulls the default image as of the request's arrival; `image` is the one the Daemon took. `message`
+ *  explains a refusal: the gate is off, read-only, or the configuration is unreadable. */
+export async function pullSandboxImage(): Promise<{ ok: boolean; image?: string; message?: string }> {
+  const reply = await send("/api/sandbox/image-pull", { method: "POST" }).catch(() => null);
+  if (!reply) return { ok: false };
+  if (!reply.ok) return { ok: false, message: stringField(reply.payload, "message") };
+  const image = stringField(reply.payload, "image");
+  return image === undefined ? { ok: true } : { ok: true, image };
+}
+
+/** Cancels `image`'s pull for every client; `pull` is the state it ended in, only when the reply is
+ *  about that image. */
+export async function cancelSandboxImagePull(
+  image: string,
+): Promise<{ ok: boolean; pull?: SandboxImagePull; message?: string }> {
+  const reply = await send("/api/sandbox/image-pull/cancel", jsonInit("POST", { image })).catch(() => null);
+  if (!reply) return { ok: false };
+  if (!reply.ok) return { ok: false, message: stringField(reply.payload, "message") };
+  const payload = reply.payload as { image?: string; pull?: SandboxImagePull } | null;
+  return payload?.pull && payload.image === image ? { ok: true, pull: payload.pull } : { ok: true };
 }
 
 export function dismissSandboxImage(digest: string): Promise<boolean> {
@@ -1939,14 +2153,67 @@ export async function acpEnable(sessionId: string): Promise<ViewSwitchResponse |
   return fetchJson<ViewSwitchResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/enable`, { method: "POST" });
 }
 
-export async function acpDisable(
+/** Mirrors `TerminalSwitchReason` in src/acp/protocol.rs. */
+export type TerminalSwitchReason =
+  | "agent_not_resumable"
+  | "no_conversation_yet"
+  | "earlier_conversation"
+  | "conversation_not_bound"
+  | "sandboxed"
+  | "handoff_pending"
+  | "no_terminal_tool"
+  | "context_unconfirmed"
+  | "session_changed"
+  | "plan_changed"
+  | "not_structured"
+  | "command_selects_conversation"
+  | "command_selector_conflict"
+  | "sandbox_start_failed"
+  | "resume_unverifiable";
+
+/** `GET /acp/terminal-check` response. */
+export interface TerminalCheck {
+  context: "continues" | "starts_fresh" | "blocked" | "command_decides";
+  reason: TerminalSwitchReason | null;
+  agent: string;
+  container: "running" | "stopped" | null;
+}
+
+/** What a switch to Terminal view would do with the conversation. */
+export async function acpTerminalCheck(
   sessionId: string,
-): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string }> {
+  signal?: AbortSignal,
+): Promise<{ ok: true; data: TerminalCheck } | { ok: false; message?: string }> {
   try {
-    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", { method: "POST" });
-    if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
+    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/terminal-check", { signal });
+    if (response.ok) return { ok: true, data: (await response.json()) as TerminalCheck };
     const message = (await response.text()).trim();
     return message ? { ok: false, message } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Switch a session into terminal view. Without `conversation` the server picks. `expected` is the
+ *  plan the user confirmed; the server refuses with `plan_changed` when it no longer holds. A body is
+ *  sent only when `conversation` or `expected` is given. `code` is the `AoE-Error-Code` of a refusal. */
+export async function acpDisable(
+  sessionId: string,
+  conversation?: "continue" | "fresh",
+  expected?: Pick<TerminalCheck, "context" | "reason">,
+): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string }> {
+  try {
+    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
+      method: "POST",
+      ...((conversation || expected) && {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversation, expected }),
+      }),
+    });
+    if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
+    const message = (await response.text()).trim();
+    const code = response.headers.get("AoE-Error-Code") ?? undefined;
+    return { ok: false, ...(message && { message }), ...(code && { code }) };
   } catch {
     return { ok: false };
   }
@@ -2642,14 +2909,7 @@ export async function login(passphrase: string): Promise<{ ok: boolean; error?: 
   });
 }
 
-/** The browser can parse and serialize WebAuthn JSON, which the passkey calls rely on. */
-export function passkeysSupported(): boolean {
-  return (
-    typeof PublicKeyCredential !== "undefined" &&
-    typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function" &&
-    typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function"
-  );
-}
+export { passkeysSupported } from "./passkeySupport";
 
 interface PasskeyCeremony<Options> {
   transaction_id: string;
@@ -2845,10 +3105,17 @@ export async function recreateSessionContainer(id: string): Promise<{ ok: boolea
   return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
 }
 
-/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes. */
-export async function restartSession(id: string): Promise<{ ok: boolean; message?: string }> {
+/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.
+ *  With `tool`, the session restarts on that tool instead. */
+export async function restartSession(
+  id: string,
+  opts?: { tool?: string },
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
-    return await okWithMessage(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: "POST" });
+    return await okWithMessage(
+      `/api/sessions/${encodeURIComponent(id)}/restart`,
+      opts?.tool ? jsonInit("POST", { tool: opts.tool }) : { method: "POST" },
+    );
   } catch {
     return { ok: false };
   }
@@ -2873,15 +3140,6 @@ export async function switchSessionAccount(id: string, tool: string): Promise<{ 
     `/api/sessions/${encodeURIComponent(id)}/restart`,
     jsonInit("POST", { tool, require_account_carry: true }),
   );
-}
-
-/** The server re-checks eligibility; a 409 means the session got busy or is no longer out of date. */
-export async function restartSessionForUpdate(id: string): Promise<{ ok: boolean; message?: string }> {
-  try {
-    return await okWithMessage(`/api/sessions/${encodeURIComponent(id)}/restart-for-update`, { method: "POST" });
-  } catch {
-    return { ok: false };
-  }
 }
 
 /**
@@ -3050,9 +3308,7 @@ export async function setSessionDiffBase(
   }
 }
 
-/** Toggle the web-only "pin" marker on a session. Pinned workspaces sink
- *  to the top of the sidebar in all sort modes (manual and lastActivity).
- *  Distinct from the TUI favorite signal. See #1581. */
+/** Pin or unpin a session; every Client lifts a pinned row to the top of its header. */
 export async function setSessionPin(id: string, pinned: boolean): Promise<SessionResponse | null> {
   try {
     return await sessionUpdate(id, "pin", jsonInit("PATCH", { pinned }));
@@ -3342,7 +3598,13 @@ export interface McpServerView {
   headerNames?: string[];
   provenance: string;
   shadowed?: string[];
+  loginId?: string;
+  loginAction?: McpLoginAction;
+  loginSupport?: "required" | "not_required" | "unknown";
+  loginSupportReason?: string;
 }
+
+export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
 export interface McpConflictView {
   name: string;
@@ -3354,14 +3616,21 @@ export interface McpConflictView {
 
 export interface McpServersResponse {
   agent: string;
+  profile?: string | null;
   effective: McpServerView[];
   keptOnRemoval: McpServerView[];
+  disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
 }
 
-export function fetchMcpServers(agent?: string): Promise<McpServersResponse | null> {
-  const q = agent ? `?agent=${encodeURIComponent(agent)}` : "";
+export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
+  const params = [
+    agent ? `agent=${encodeURIComponent(agent)}` : "",
+    refresh ? "refresh=true" : "",
+    typeof refresh === "string" ? `only=${encodeURIComponent(refresh)}` : "",
+  ].filter(Boolean);
+  const q = params.length ? `?${params.join("&")}` : "";
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
@@ -3421,6 +3690,157 @@ export function updateMcpServer(name: string, input: McpServerInput): Promise<Mc
 
 export function deleteMcpServer(name: string): Promise<McpMutationResult> {
   return mcpMutation(`/api/mcp/servers/${encodeURIComponent(name)}`, "DELETE");
+}
+
+export interface McpLoginSummary {
+  id: string;
+  server: string;
+  provenance: string;
+  project: string | null;
+  resource_origin: string;
+  needs_login: boolean;
+  expires_at: number | null;
+}
+
+export interface McpLoginRefusal {
+  ok: false;
+  status: number;
+  code: string | null;
+}
+
+export type McpLoginStartResult =
+  | { ok: true; attemptId: string; authorizationUrl: string; redirectMode: "daemon" | "paste" }
+  | McpLoginRefusal;
+export type McpLoginAttemptResult =
+  | { ok: true; status: "pending" | "logged_in" | "failed" | "expired" | "cancelled"; verified: boolean }
+  | McpLoginRefusal;
+export type McpLoginCompleteResult = { ok: true; verified: boolean } | McpLoginRefusal;
+export type McpLogoutResult = { ok: true; revocationFailed: boolean } | McpLoginRefusal;
+
+export async function fetchMcpLogins(): Promise<McpLoginSummary[] | null> {
+  const list = await fetchJson<{ logins?: unknown } | null>("/api/mcp/auth");
+  return list && Array.isArray(list.logins) ? (list.logins as McpLoginSummary[]) : null;
+}
+
+async function mcpLoginRequest(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: true; payload: Payload } | McpLoginRefusal> {
+  try {
+    const reply = await fetch(url, init);
+    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, payload };
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    return { ok: false, status: reply.status, code };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
+}
+
+export async function startMcpLogin(server: string, provenance?: string): Promise<McpLoginStartResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/start",
+    jsonInit("POST", { server, ...(provenance ? { provenance } : {}) }),
+  );
+  if (!reply.ok) return reply;
+  const attemptId = stringField(reply.payload, "attempt_id");
+  const authorizationUrl = stringField(reply.payload, "authorization_url");
+  if (!attemptId || !authorizationUrl) return { ok: false, status: 200, code: null };
+  const redirectMode = stringField(reply.payload, "redirect_mode") === "daemon" ? "daemon" : "paste";
+  return { ok: true, attemptId, authorizationUrl, redirectMode };
+}
+
+const ATTEMPT_STATES = new Set(["pending", "logged_in", "failed", "expired", "cancelled"]);
+
+export async function cancelMcpLoginAttempt(attemptId: string): Promise<void> {
+  await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "DELETE" });
+}
+
+export async function fetchMcpLoginAttempt(attemptId: string): Promise<McpLoginAttemptResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "GET" });
+  if (!reply.ok) return reply;
+  const status = stringField(reply.payload, "status");
+  if (!status || !ATTEMPT_STATES.has(status)) return { ok: false, status: 200, code: null };
+  return {
+    ok: true,
+    status: status as "pending" | "logged_in" | "failed" | "expired" | "cancelled",
+    verified: reply.payload.verified === true,
+  };
+}
+
+export async function completeMcpLogin(attemptId: string, redirectUrl: string): Promise<McpLoginCompleteResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/complete",
+    jsonInit("POST", { attempt_id: attemptId, redirect_url: redirectUrl }),
+  );
+  return reply.ok ? { ok: true, verified: reply.payload.verified === true } : reply;
+}
+
+export async function deleteMcpLogin(id: string): Promise<McpLogoutResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return reply.ok ? { ok: true, revocationFailed: reply.payload.revocation_failed === true } : reply;
+}
+
+export type McpToggleLayer = "global" | "profile" | "project" | "session";
+
+export type McpPluginListStatus = "offered" | "no_answer" | "not_running";
+
+export interface McpToggleRow {
+  key: string;
+  plugin_id: string | null;
+  builtin?: boolean;
+  enabled: boolean;
+  decided_by: McpToggleLayer | "default";
+  shadowed_by: string | null;
+  unknown: boolean;
+  plugin_status: McpPluginListStatus | null;
+  loses_collision?: boolean;
+  inherited?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+  stored?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+}
+
+export interface McpToggleList {
+  rows: McpToggleRow[];
+  plugins: { plugin_id: string; status: McpPluginListStatus }[];
+  layers_unreadable: boolean;
+}
+
+export interface McpToggleTarget {
+  profile?: string;
+  project?: string;
+  session?: string;
+}
+
+export type McpToggleWriteResult = { ok: true } | { ok: false; code: string | null; message: string };
+
+export async function fetchMcpToggles(target: McpToggleTarget): Promise<McpToggleList | null> {
+  const query = new URLSearchParams(
+    Object.entries(target).filter((entry): entry is [string, string] => !!entry[1]),
+  ).toString();
+  const list = await fetchJson<Partial<McpToggleList> | null>(`/api/mcp/toggles${query ? `?${query}` : ""}`);
+  return list && Array.isArray(list.rows) && Array.isArray(list.plugins)
+    ? { rows: list.rows, plugins: list.plugins, layers_unreadable: list.layers_unreadable === true }
+    : null;
+}
+
+export async function setMcpToggle(
+  layer: McpToggleLayer,
+  key: string,
+  enabled: boolean | null,
+  target: McpToggleTarget,
+): Promise<McpToggleWriteResult> {
+  try {
+    const reply = await fetch(`/api/mcp/toggles/${layer}`, jsonInit("PUT", { key, enabled, ...target }));
+    if (reply.ok) return { ok: true };
+    const payload = (await reply.json().catch(() => null)) as Payload | null;
+    return {
+      ok: false,
+      code: reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null,
+      message: stringField(payload, "message") ?? `Server error (${reply.status})`,
+    };
+  } catch (e) {
+    return { ok: false, code: null, message: networkError(e) };
+  }
 }
 
 // --- Skills (#3050) ---
@@ -3577,14 +3997,21 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
 
 // --- Setup wizard ---
 
-export type SetupStepKey = "theme_telemetry" | "agents" | "project" | "worktrees" | "sandbox" | "notifications";
+export type SetupStepKey =
+  | "theme_telemetry"
+  | "agents"
+  | "project"
+  | "worktrees"
+  | "sandbox"
+  | "notifications"
+  | "first_session";
 
 export interface SetupStep {
   key: SetupStepKey;
   required: boolean;
   /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
   configured: boolean;
-  /** The user kept this optional step's defaults in the wizard. */
+  /** Configured only because the user kept this optional step's defaults in the wizard. */
   confirmed: boolean;
   skipped: boolean;
 }
@@ -3595,6 +4022,10 @@ export interface SetupStatus {
   deferred: boolean;
   banner_dismissed: boolean;
   steps: SetupStep[];
+  /** Where the first session starts, from this wizard or the TUI welcome. */
+  project_path?: string;
+  /** Agent hooks are approved; only the Daemon host grants that (`aoe hooks approve`). */
+  agent_hooks_acknowledged: boolean;
   tmux: boolean;
   git: boolean;
   access: { serve_mode: string; tunnel_url?: string };
@@ -3607,6 +4038,8 @@ export type SetupPatch = Partial<{
   finished: boolean;
   deferred: boolean;
   banner_dismissed: boolean;
+  /** Where the first session starts. An empty string clears it. */
+  project_path: string;
 }>;
 
 export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";
@@ -3641,13 +4074,25 @@ export function fetchSuggestions(): Promise<SuggestionsSnapshot | null> {
   return fetchJson<SuggestionsSnapshot>("/api/suggestions");
 }
 
-async function suggestionRequest<T>(url: string, method: string, body?: unknown): Promise<SuggestionResult<T>> {
+/** A save the server may take a while on, such as one mapping among many; past this the caller reloads to see what stuck. */
+const SUGGESTION_SAVE_TIMEOUT_MS = 15_000;
+
+async function suggestionRequest<T>(
+  url: string,
+  method: string,
+  body?: unknown,
+  timeoutMs?: number,
+): Promise<SuggestionResult<T>> {
   let res: Response;
   let text: string;
   try {
-    res = await fetch(url, jsonInit(method, body));
+    const init = jsonInit(method, body);
+    res = await fetch(url, timeoutMs ? { ...init, signal: AbortSignal.timeout(timeoutMs) } : init);
     text = await res.text();
   } catch (error) {
+    if (error instanceof DOMException && error.name === "TimeoutError") {
+      return { ok: false, error: "Timed out. It may have saved; reload to check.", stale: false };
+    }
     return {
       ok: false,
       error: `Network error: ${error instanceof Error ? error.message : "connection failed"}`,
@@ -3671,7 +4116,7 @@ async function suggestionMutation(url: string, method: string, body?: unknown): 
   return result;
 }
 
-export const refreshSuggestions = () => suggestionRequest("/api/suggestions/refresh", "POST");
+export const refreshSuggestions = () => suggestionMutation("/api/suggestions/refresh", "POST");
 
 export const runSuggestionFix = (providerId: string) =>
   suggestionRequest("/api/suggestions/fix", "POST", { provider_id: providerId });
@@ -3679,14 +4124,25 @@ export const runSuggestionFix = (providerId: string) =>
 /** Asks every provider to re-run its setup checks; results arrive on the next snapshot. */
 export const runSuggestionChecks = () => suggestionRequest("/api/suggestions/checks/run", "POST");
 
-export const dismissSuggestion = (providerId: string, id: string, dismissed: boolean) =>
-  suggestionMutation(`/api/suggestions/${dismissed ? "dismiss" : "undismiss"}`, "POST", {
+/** `scope` is `trigger` to hide only the published occurrence, `item` to hide it for good.
+ * `item` is left off, which older daemons read as their default. */
+export const dismissSuggestion = (providerId: string, id: string, scope: "item" | "trigger", trigger?: string) =>
+  suggestionMutation("/api/suggestions/dismiss", "POST", {
     provider_id: providerId,
     id,
+    ...(scope === "trigger" ? { scope, trigger } : {}),
   });
+
+/** Restores an item hidden by either scope. */
+export const restoreSuggestion = (providerId: string, id: string) =>
+  suggestionMutation("/api/suggestions/undismiss", "POST", { provider_id: providerId, id });
 
 export const updateSuggestionSource = (providerId: string, criterion: string, enabled: boolean) =>
   suggestionMutation("/api/suggestions/sources", "PATCH", { provider_id: providerId, criterion, enabled });
+
+/** Turns auto start on for a kind (at most `cap` items per refresh) or off. */
+export const putSuggestionAutoStart = (providerId: string, criterion: string, enabled: boolean, cap?: number) =>
+  suggestionMutation("/api/suggestions/auto-start", "PUT", { provider_id: providerId, criterion, enabled, cap });
 
 /** Resolves the wizard prefill. Creates nothing. */
 export const prepareSuggestion = (providerId: string, id: string) =>
@@ -3744,20 +4200,8 @@ export type StartResult =
   | { kind: "no_project" }
   | { kind: "error"; error: string };
 
-/** Starts a Session from a suggestion with its kind's preset; the server answers 201 once it exists. */
-export async function startSuggestion(
-  providerId: string,
-  id: string,
-  options: StartOptions = {},
-): Promise<StartResult> {
-  let res: Response;
-  let text: string;
-  try {
-    res = await fetch("/api/suggestions/start", jsonInit("POST", { provider_id: providerId, id, ...options }));
-    text = await res.text();
-  } catch (error) {
-    return { kind: "error", error: `Network error: ${error instanceof Error ? error.message : "connection failed"}` };
-  }
+/** What `POST /api/suggestions/start` answered (or `start-batch` for one item), as a {@link StartResult}. */
+function startResult(status: number, text: string): StartResult {
   let body: Record<string, unknown> = {};
   try {
     body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
@@ -3765,7 +4209,7 @@ export async function startSuggestion(
     // Handled below by status.
   }
   const str = (v: unknown) => (typeof v === "string" ? v : undefined);
-  if (res.ok) {
+  if (status >= 200 && status < 300) {
     const sessionId = str(body.session_id);
     if (!sessionId)
       return { kind: "error", error: "Unexpected response from the server. Reload to see the current state." };
@@ -3773,16 +4217,16 @@ export async function startSuggestion(
     return { kind: "started", sessionId, title: str(body.title) ?? "" };
   }
   const code = str(body.error);
-  if (res.status === 409 && code === "already_started") {
+  if (status === 409 && code === "already_started") {
     notifySuggestionsChanged();
     return { kind: "already_started", sessionId: str(body.session_id) ?? "" };
   }
-  if (res.status === 409 && code === "hooks_need_trust") {
+  if (status === 409 && code === "hooks_need_trust") {
     return { kind: code, review: body as unknown as StartHooksReview };
   }
-  if (res.status === 409 && code === "trust_changed") return { kind: "trust_changed" };
-  if (res.status === 409 && code === "stale_suggestion") return { kind: "stale" };
-  if (res.status === 422 && code === "start_failed") {
+  if (status === 409 && code === "trust_changed") return { kind: "trust_changed" };
+  if (status === 409 && code === "stale_suggestion") return { kind: "stale" };
+  if (status === 422 && code === "start_failed") {
     return {
       kind: "failed",
       reason: str(body.reason) ?? str(body.message) ?? "The Session could not be started.",
@@ -3790,8 +4234,55 @@ export async function startSuggestion(
       retryable: body.retryable !== false,
     };
   }
-  if (res.status === 400 && code === "no_project") return { kind: "no_project" };
-  return { kind: "error", error: parseApiErrorText(text, res.status) };
+  if (status === 400 && code === "no_project") return { kind: "no_project" };
+  return { kind: "error", error: parseApiErrorText(text, status) };
+}
+
+/** Starts a Session from a suggestion with its kind's preset; the server answers 201 once it exists. */
+export async function startSuggestion(
+  providerId: string,
+  id: string,
+  options: StartOptions = {},
+): Promise<StartResult> {
+  try {
+    const res = await fetch("/api/suggestions/start", jsonInit("POST", { provider_id: providerId, id, ...options }));
+    return startResult(res.status, await res.text());
+  } catch (error) {
+    return { kind: "error", error: `Network error: ${error instanceof Error ? error.message : "connection failed"}` };
+  }
+}
+
+/** Most items the daemon takes in one batch start. */
+export const START_BATCH_MAX = 25;
+
+/**
+ * Starts the items in one request, one after another on the daemon, never approving hooks.
+ * The results come back in the order sent, each as `startSuggestion` would have answered it.
+ */
+export async function startSuggestions(items: { provider_id: string; id: string }[]): Promise<StartResult[]> {
+  const failAll = (error: string): StartResult[] => items.map(() => ({ kind: "error", error }));
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch("/api/suggestions/start-batch", jsonInit("POST", { items }));
+    text = await res.text();
+  } catch (error) {
+    return failAll(`Network error: ${error instanceof Error ? error.message : "connection failed"}`);
+  }
+  let results: { status?: unknown; body?: unknown }[] | undefined;
+  try {
+    results = res.ok ? (JSON.parse(text) as { results: typeof results }).results : undefined;
+  } catch {
+    // Handled below.
+  }
+  if (!results || results.length !== items.length) {
+    return failAll(
+      res.ok
+        ? "Unexpected response from the server. Reload to see the current state."
+        : parseApiErrorText(text, res.status),
+    );
+  }
+  return results.map((r) => startResult(typeof r.status === "number" ? r.status : 0, JSON.stringify(r.body ?? {})));
 }
 
 export async function fetchSuggestionMappings(): Promise<SuggestionMapping[] | null> {
@@ -3800,11 +4291,16 @@ export async function fetchSuggestionMappings(): Promise<SuggestionMapping[] | n
 }
 
 export const putSuggestionMapping = (providerId: string, mappingKey: string, projects: string[]) =>
-  suggestionRequest("/api/suggestions/mappings", "PUT", {
-    provider_id: providerId,
-    mapping_key: mappingKey,
-    projects,
-  });
+  suggestionRequest(
+    "/api/suggestions/mappings",
+    "PUT",
+    {
+      provider_id: providerId,
+      mapping_key: mappingKey,
+      projects,
+    },
+    SUGGESTION_SAVE_TIMEOUT_MS,
+  );
 
 export async function fetchSuggestionProjects(): Promise<SuggestionProject[] | null> {
   const body = await fetchJson<{ projects: SuggestionProject[] }>("/api/suggestions/projects");
@@ -3816,3 +4312,123 @@ export const deleteSuggestionMapping = (providerId: string, mappingKey: string) 
     `/api/suggestions/mappings?${new URLSearchParams({ provider_id: providerId, mapping_key: mappingKey })}`,
     "DELETE",
   );
+
+// --- Sandbox login ---
+
+export type SandboxLoginState = "needed" | "ok" | "not_applicable";
+
+export interface SandboxLoginStatus {
+  state: SandboxLoginState;
+  running: boolean;
+  heldSessions: number;
+}
+
+/**
+ * Null when the status cannot be read. Needs no elevation and never carries the link.
+ * `tool` is the agent whose shared credential file to read; the server picks the profile's default login tool when omitted.
+ * `command` is the one a session's launch runs for `tool` when it overrides the profile's, as the server named it.
+ * `profile` is the session's profile as the server named it in its error; the daemon's profile when omitted.
+ */
+export async function getSandboxLoginStatus(
+  tool?: string,
+  command?: string,
+  profile?: string,
+): Promise<SandboxLoginStatus | null> {
+  const params = new URLSearchParams();
+  if (tool) params.set("tool", tool);
+  // Only with its tool: the server refuses a command for no tool.
+  if (tool && command) params.set("command", command);
+  if (profile) params.set("profile", profile);
+  const query = params.toString() ? `?${params}` : "";
+  const body = await fetchJson<{
+    status?: { state?: SandboxLoginState };
+    running?: { login_id?: string } | null;
+    held_sessions?: number;
+  }>(`/api/sandbox/login${query}`, { headers: ACCEPT_JSON });
+  const state = body?.status?.state;
+  if (!state) return null;
+  return { state, running: Boolean(body?.running), heldSessions: body?.held_sessions ?? 0 };
+}
+
+/** A failed call: the server's `error` code and `message`, or only `message` on a network failure. */
+export interface SandboxLoginFailure {
+  kind: "error";
+  status: number;
+  code?: string;
+  message: string;
+}
+
+function sandboxLoginFailure(reply: Reply | null, fallback: string): SandboxLoginFailure {
+  if (!reply) return { kind: "error", status: 0, message: "Network error." };
+  return {
+    kind: "error",
+    status: reply.status,
+    code: stringField(reply.payload, "error"),
+    message: stringField(reply.payload, "message") ?? `${fallback} (HTTP ${reply.status}).`,
+  };
+}
+
+/**
+ * Start a login, or get the running one. `force` logs in although the credential is usable;
+ * `tool` names the agent whose shared credential file to log in (the server picks the profile's default login tool when omitted);
+ * `command` is the one a session's launch runs for `tool` when it overrides the profile's, as the server named it in its error;
+ * `profile` is the session's profile, as the server named it too (the daemon's profile when omitted);
+ * `lease` is the dialog's own, the same for every start it repeats, so a lost answer still leaves it a lease to leave by.
+ */
+export async function startSandboxLogin(
+  force = false,
+  tool?: string,
+  command?: string,
+  profile?: string,
+  lease?: string,
+): Promise<{ kind: "started"; loginId: string; lease?: string; url: string } | SandboxLoginFailure> {
+  const reply = await send("/api/sandbox/login", jsonInit("POST", { force, tool, command, profile, lease })).catch(
+    () => null,
+  );
+  const loginId = stringField(reply?.payload, "login_id");
+  const url = stringField(reply?.payload, "url");
+  if (reply?.ok && loginId && url) return { kind: "started", loginId, lease: stringField(reply.payload, "lease"), url };
+  return sandboxLoginFailure(reply, "Could not start the login");
+}
+
+/** Hand the code to the login client. `invalid_code` (400) leaves the login running; every other failure ended it. */
+export async function submitSandboxLoginCode(
+  loginId: string,
+  code: string,
+): Promise<{ kind: "ok" } | SandboxLoginFailure> {
+  const reply = await send(`/api/sandbox/login/${encodeURIComponent(loginId)}/code`, jsonInit("POST", { code })).catch(
+    () => null,
+  );
+  if (reply?.ok) return { kind: "ok" };
+  return sandboxLoginFailure(reply, "Could not submit the code");
+}
+
+/**
+ * What the code exchange of a login came to, for a client that lost the answer to its code.
+ * `null` when the server could not be asked.
+ */
+export async function getSandboxLoginOutcome(
+  loginId: string,
+): Promise<"succeeded" | "failed" | "pending" | "unknown" | null> {
+  const body = await fetchJson<{ outcome?: string }>(`/api/sandbox/login/${encodeURIComponent(loginId)}`, {
+    headers: ACCEPT_JSON,
+  });
+  const outcome = body?.outcome;
+  return outcome === "succeeded" || outcome === "failed" || outcome === "pending" || outcome === "unknown"
+    ? outcome
+    : null;
+}
+
+/** Best effort, like `cancelSandboxLogin`, for a dialog that never learned the login id of its start. */
+export async function leaveSandboxLogin(lease: string): Promise<void> {
+  await fetchOk(`/api/sandbox/login?lease=${encodeURIComponent(lease)}`, { method: "DELETE" });
+}
+
+/**
+ * Best effort: the server also answers 204 for a login that already ended. The login is shared by
+ * the dialogs for one credential, so `lease` (from the start) leaves only this dialog's part of it.
+ */
+export async function cancelSandboxLogin(loginId: string, lease?: string): Promise<void> {
+  const query = lease ? `?lease=${encodeURIComponent(lease)}` : "";
+  await fetchOk(`/api/sandbox/login/${encodeURIComponent(loginId)}${query}`, { method: "DELETE" });
+}

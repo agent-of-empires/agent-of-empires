@@ -2,6 +2,7 @@
 //! status line, with pickers floating above the composer.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,6 +14,7 @@ use similar::{ChangeTag, TextDiff};
 use aoe_plugin_api::UiSlot;
 
 use ansi_to_tui::IntoText;
+use rattles::presets::prelude as spinners;
 
 use super::input::{Focus, Intent};
 use super::reducer::{
@@ -25,7 +27,8 @@ use super::state::{
 use crate::acp::approvals::{tool_target, ToolTarget, CMD_KEYS, PATH_KEYS};
 use crate::acp::session_paths::{relative_display_path, SessionPathRoots};
 use crate::acp::state::{
-    AuthStatusKind, SessionUsage, SubagentRecord, SubagentState, ToolOutputBlock,
+    AuthStatusKind, IntegrationLostReason, SessionUsage, SubagentRecord, SubagentState,
+    ToolOutputBlock,
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
@@ -318,8 +321,8 @@ pub(super) fn compute_layout(area: Rect, state: &StructuredViewState) -> ViewLay
         .constraints([
             Constraint::Min(5), // transcript
             Constraint::Length(approval_height),
-            Constraint::Length(notices_strip_height(state)), // 0 when none
-            Constraint::Length(queue_height),                // queued prompts strip (0 when empty)
+            Constraint::Length(notices_strip_height(state, area.width)), // 0 when none
+            Constraint::Length(queue_height), // queued prompts strip (0 when empty)
             Constraint::Length(composer_height(state)),
             Constraint::Length(1), // status line
         ])
@@ -432,10 +435,66 @@ fn queued_strip_height(state: &StructuredViewState) -> u16 {
 const CLOSE_LABEL: &str = " × ";
 const CLOSE_LABEL_WIDTH: u16 = 3;
 
-/// One line per undismissed advisory. Capped daemon-side, so this never
-/// starves the transcript.
-fn notices_strip_height(state: &StructuredViewState) -> u16 {
-    state.visible_notices().count() as u16
+/// What went wrong, per reason; the Daemon holds the session's queue meanwhile.
+fn integration_lost_text(reason: &IntegrationLostReason) -> String {
+    let what = match reason {
+        IntegrationLostReason::ContractViolation { detail } => {
+            format!("The integration broke the protocol: {detail}.")
+        }
+        IntegrationLostReason::HoldOverflow => {
+            "The integration held back too many messages.".to_string()
+        }
+        IntegrationLostReason::LeaseOverflow => {
+            "The integration left too many requests open.".to_string()
+        }
+        IntegrationLostReason::ProxyExited => "The integration process exited.".to_string(),
+    };
+    format!(" {what} Messages you send stay queued.")
+}
+
+/// A long contract-violation detail is cut here rather than crowd the transcript.
+const INTEGRATION_LOST_MAX_ROWS: usize = 3;
+
+/// The lost-integration line wrapped to `width`, ellipsized on its last row.
+fn integration_lost_lines(
+    reason: &IntegrationLostReason,
+    width: u16,
+    title: Style,
+    hint: Style,
+) -> Vec<Line<'static>> {
+    let line = Line::from(vec![
+        Span::styled(" Agent integration lost ", title),
+        Span::styled(integration_lost_text(reason), hint),
+    ]);
+    let mut lines = Vec::new();
+    wrap_line_into(line, width, &mut lines);
+    if lines.len() > INTEGRATION_LOST_MAX_ROWS {
+        let last: String = lines[INTEGRATION_LOST_MAX_ROWS - 1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        lines.truncate(INTEGRATION_LOST_MAX_ROWS);
+        let clipped = crate::tui::components::text::truncate_to_width(
+            &format!("{last}\u{2026}"),
+            width as usize,
+        );
+        lines[INTEGRATION_LOST_MAX_ROWS - 1] = Line::from(Span::styled(clipped, hint));
+    }
+    lines
+}
+
+/// The wrapped lost-integration rows, then one line per undismissed advisory.
+/// Advisories are capped daemon-side, so this never starves the transcript.
+fn notices_strip_height(state: &StructuredViewState, width: u16) -> u16 {
+    let lost = state
+        .transcript
+        .integration_lost
+        .as_ref()
+        .map_or(0, |reason| {
+            integration_lost_lines(reason, width, Style::default(), Style::default()).len()
+        });
+    (state.visible_notices().count() + lost) as u16
 }
 
 /// Agent-pushed advisories, toned by severity, each dismissable with `x` or a
@@ -447,7 +506,19 @@ fn render_notices(
     state: &StructuredViewState,
 ) -> Vec<(Rect, Intent)> {
     let mut buttons = Vec::new();
+    let mut first_notice_row = 0;
+    if let Some(reason) = &state.transcript.integration_lost {
+        let title = Style::default()
+            .fg(theme.error)
+            .add_modifier(Modifier::BOLD);
+        let lines =
+            integration_lost_lines(reason, area.width, title, Style::default().fg(theme.hint));
+        first_notice_row = lines.len();
+        let height = (first_notice_row as u16).min(area.height);
+        frame.render_widget(Paragraph::new(lines), Rect { height, ..area });
+    }
     for (row, notice) in state.visible_notices().enumerate() {
+        let row = row + first_notice_row;
         let Some(y) = area
             .y
             .checked_add(row as u16)
@@ -1707,6 +1778,57 @@ pub(super) fn wrap_line_into(mut line: Line<'static>, width: u16, out: &mut Vec<
     emit(&row, out);
 }
 
+/// One-line, clipped text for a status badge.
+fn badge_text(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(24) {
+        Some((end, _)) => format!("{}...", &flat[..end]),
+        None => flat,
+    }
+}
+
+/// Badges for open background tasks, workflow runs, a pending wakeup and an
+/// armed monitor.
+fn lifecycle_badges(t: &super::reducer::AcpTranscript, now: crate::time::Timestamp) -> Vec<String> {
+    let mut badges = Vec::new();
+    match t.background_task_count {
+        0 => {}
+        1 => badges.push("1 task".to_string()),
+        n => badges.push(format!("{n} tasks")),
+    }
+    match t.lifecycle_runs.as_slice() {
+        [] => {}
+        [run] => {
+            let mut badge = "workflow".to_string();
+            if let Some(p) = &run.progress {
+                if let Some(label) = p.label.as_deref().filter(|l| !l.is_empty()) {
+                    badge = format!("{badge} {}", badge_text(label));
+                }
+                if let (Some(done), Some(total)) = (p.completed, p.total) {
+                    badge = format!("{badge} {done}/{total}");
+                }
+            }
+            badges.push(badge);
+        }
+        runs => badges.push(format!("{} workflows", runs.len())),
+    }
+    if let Some(w) = t.pending_wakeup.as_ref().filter(|w| w.at > now) {
+        let mins = ((w.at - now).whole_seconds() + 59) / 60;
+        let mut badge = format!("wakeup in {mins}m");
+        if let Some(reason) = w.reason.as_deref().filter(|r| !r.is_empty()) {
+            badge = format!("{badge}: {}", badge_text(reason));
+        }
+        badges.push(badge);
+    }
+    if let Some(m) = &t.armed_monitor {
+        badges.push(match m.description.as_deref().filter(|d| !d.is_empty()) {
+            Some(d) => format!("monitor: {}", badge_text(d)),
+            None => "monitor".to_string(),
+        });
+    }
+    badges
+}
+
 fn render_status(
     frame: &mut Frame,
     area: Rect,
@@ -1767,10 +1889,10 @@ fn render_status(
             Style::default().fg(color),
         ));
     }
-    if state.transcript.turn_active || state.transcript.background_agent_active {
+    if state.is_working() {
         let banner = state.transcript.status_text.as_deref().unwrap_or("working");
         spans.push(Span::styled(
-            format!("· ● {banner} "),
+            format!("· {} {banner} ", working_glyph()),
             Style::default().fg(theme.running),
         ));
     } else if state.ws.is_none() {
@@ -1805,6 +1927,12 @@ fn render_status(
     if state.scroll_offset.get() != u16::MAX {
         spans.push(Span::styled(
             " · G latest ",
+            Style::default().fg(theme.hint),
+        ));
+    }
+    for badge in lifecycle_badges(&state.transcript, crate::time::Timestamp::now()) {
+        spans.push(Span::styled(
+            format!("· {badge} "),
             Style::default().fg(theme.hint),
         ));
     }
@@ -1883,6 +2011,20 @@ fn render_status(
     frame.render_widget(para, left_area);
 }
 
+/// The banner's frame cadence, as on the home list's running spinner.
+const WORKING_GLYPH: Duration = Duration::from_millis(220);
+
+/// Columns the prefixed working hint needs. The chrome row neither wraps nor
+/// scrolls, so a narrower composer keeps the half that acts on Enter.
+const HINT_WIDTH: u16 = 32;
+
+/// A ticking frame rather than a static dot, so a turn that streams nothing for
+/// a while still reads as running. The view repaints while working (see
+/// `next_wake`).
+fn working_glyph() -> &'static str {
+    spinners::dots().set_interval(WORKING_GLYPH).current_frame()
+}
+
 const USAGE_WARN_PERCENT: u64 = 90;
 
 /// Rounded context-fill percentage, capped at 100 since agents can report
@@ -1953,6 +2095,18 @@ fn render_composer(
         format!(
             "Editing queued message {pos} of {total} (Enter=save, Esc=restore draft, ↑/↓=browse)"
         )
+    } else if active && state.is_working() && state.transcript.turn_active {
+        // Steering and queueing both stay available mid-turn; say so where the
+        // user is typing instead of leaving the composer looking inert. Only a
+        // main turn steers or queues: with a background sub-agent alone Enter
+        // starts a new turn. The chrome row neither wraps nor scrolls, so a
+        // narrower composer keeps the half that names Enter.
+        if area.width >= HINT_WIDTH {
+            "Working · Enter steers or queues"
+        } else {
+            "Enter steers or queues"
+        }
+        .to_string()
     } else if active {
         String::new()
     } else {
@@ -2157,9 +2311,13 @@ fn transcript_lines(
             }
             TranscriptRowKind::UserPrompt => {
                 // Note attachments so an image-only prompt doesn't look empty.
-                let mut text = match &row.origin_plugin {
-                    Some(plugin) => format!("[plugin {plugin}] {}", row.text),
-                    None => row.text.clone(),
+                let mut text = match (&row.origin_plugin, &row.origin_session) {
+                    (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
+                    (None, Some(session)) => {
+                        let short: String = session.chars().take(8).collect();
+                        format!("[session {short}] {}", row.text)
+                    }
+                    (None, None) => row.text.clone(),
                 };
                 if !row.attachments.is_empty() {
                     text = format!("{text} [{} attachment(s)]", row.attachments.len());
@@ -2909,6 +3067,14 @@ mod tests {
         StructuredViewState::new("s-1".into(), endpoint, http, None)
     }
 
+    /// A state with a live socket, which the working banner and the steering
+    /// hint both require.
+    fn live_state() -> StructuredViewState {
+        let mut state = test_state();
+        state.ws = Some(crate::acp::client::WsHandle::for_test());
+        state
+    }
+
     /// #4242: the strip is the TUI's only dismissible advisory surface, and the
     /// transcript row must outlive a dismissal so the history stays complete.
     #[test]
@@ -2975,6 +3141,97 @@ mod tests {
         state.transcript.session_notices.clear();
         state.prune_dismissed_notices();
         assert!(state.dismissed_notices.is_empty());
+    }
+
+    #[test]
+    fn integration_lost_renders_a_line_per_reason_above_the_notices() {
+        let mut state = test_state();
+        state.transcript.session_notices = vec![SessionNotice {
+            id: "notice-1".into(),
+            severity: "info".into(),
+            title: "Fast mode turned off".into(),
+            description: None,
+        }];
+        let strip = |state: &StructuredViewState| -> Vec<String> {
+            render_rows(state, 100, 24, true)
+                .into_iter()
+                .filter(|row| row.contains("integration") || row.contains('×'))
+                .collect()
+        };
+
+        for (reason, expected) in [
+            (
+                IntegrationLostReason::ProxyExited,
+                "The integration process exited.",
+            ),
+            (
+                IntegrationLostReason::ContractViolation {
+                    detail: "bad seq".into(),
+                },
+                "The integration broke the protocol: bad seq.",
+            ),
+            (
+                IntegrationLostReason::HoldOverflow,
+                "The integration held back too many messages.",
+            ),
+            (
+                IntegrationLostReason::LeaseOverflow,
+                "The integration left too many requests open.",
+            ),
+        ] {
+            state.transcript.integration_lost = Some(reason);
+            let rows = strip(&state);
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows[0].contains("Agent integration lost"), "{rows:?}");
+            assert!(rows[0].contains(expected), "{rows:?}");
+            assert!(
+                rows[0].contains("Messages you send stay queued."),
+                "{rows:?}"
+            );
+            assert!(rows[1].contains("Fast mode turned off"), "{rows:?}");
+        }
+
+        state.transcript.integration_lost = None;
+        assert_eq!(strip(&state).len(), 1);
+    }
+
+    #[test]
+    fn integration_lost_wraps_at_80_columns_and_caps_long_detail() {
+        let mut state = test_state();
+        state.transcript.session_notices = vec![SessionNotice {
+            id: "notice-1".into(),
+            severity: "info".into(),
+            title: "Fast mode turned off".into(),
+            description: None,
+        }];
+        let rows = |state: &StructuredViewState| render_rows(state, 80, 24, true);
+
+        state.transcript.integration_lost = Some(IntegrationLostReason::ProxyExited);
+        let text = rows(&state).join("\n");
+        assert!(text.contains("process exited"), "{text}");
+        assert!(text.contains("queued."), "{text}");
+        let all = rows(&state);
+        let lost = all
+            .iter()
+            .position(|r| r.contains("Agent integration lost"));
+        let notice = all.iter().position(|r| r.contains("Fast mode turned off"));
+        assert!(notice > lost.map(|i| i + 1), "{all:?}");
+        assert!(all[notice.unwrap()].contains('×'), "{all:?}");
+
+        state.transcript.integration_lost = Some(IntegrationLostReason::ContractViolation {
+            detail: "word ".repeat(100),
+        });
+        let all = rows(&state);
+        let lost = all
+            .iter()
+            .position(|r| r.contains("Agent integration lost"))
+            .expect("lost line");
+        let notice = all
+            .iter()
+            .position(|r| r.contains("Fast mode turned off"))
+            .expect("notice row");
+        assert_eq!(notice - lost, 3, "{all:?}");
+        assert!(all[lost + 2].trim_end().ends_with('\u{2026}'), "{all:?}");
     }
 
     #[test]
@@ -4814,13 +5071,116 @@ mod tests {
 
     /// #4001: the banner lights up for a background sub-agent even while the
     /// main turn is idle.
-    #[test]
-    fn status_line_shows_working_banner_for_a_background_agent_alone() {
-        let mut state = test_state();
+    #[tokio::test]
+    async fn status_line_shows_working_banner_for_a_background_agent_alone() {
+        let mut state = live_state();
         state.transcript.turn_active = false;
         state.transcript.background_agent_active = true;
         let dump = render_dump(&state, 80, 24);
         assert!(dump.contains("working"), "{dump}");
+    }
+
+    /// A dropped socket keeps the turn flags, but nothing is live: the status
+    /// line says so and the composer stops promising steering.
+    #[test]
+    fn status_line_says_disconnected_when_the_socket_drops_mid_turn() {
+        let mut state = test_state();
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains("Disconnected"), "{dump}");
+        assert!(!dump.contains("working"), "{dump}");
+        assert!(!dump.contains("steers or queues"), "{dump}");
+    }
+
+    #[test]
+    fn status_line_shows_lifecycle_badges_and_drops_ended_ones() {
+        use crate::acp::state::{
+            ArmedMonitor, LifecycleRunRecord, PendingWakeup, WorkflowProgress,
+        };
+        let mut state = test_state();
+        let t = &mut state.transcript;
+        t.background_task_count = 2;
+        t.lifecycle_runs = vec![LifecycleRunRecord {
+            run_id: "r".into(),
+            progress: Some(WorkflowProgress {
+                label: Some("build".into()),
+                completed: Some(2),
+                total: Some(5),
+            }),
+            started_at: None,
+        }];
+        t.pending_wakeup = Some(PendingWakeup {
+            at: crate::time::Timestamp::now() + crate::time::Duration::minutes(10),
+            reason: Some("check ci".into()),
+        });
+        t.armed_monitor =
+            Some(serde_json::from_str::<ArmedMonitor>(r#"{"description":"tail logs"}"#).unwrap());
+        let dump = render_dump(&state, 160, 24);
+        for want in [
+            "2 tasks",
+            "workflow build 2/5",
+            "wakeup in 10m: check ci",
+            "monitor: tail logs",
+        ] {
+            assert!(dump.contains(want), "missing {want:?}: {dump}");
+        }
+
+        let t = &mut state.transcript;
+        t.background_task_count = 0;
+        t.lifecycle_runs.clear();
+        t.pending_wakeup = Some(PendingWakeup {
+            at: crate::time::Timestamp::now() - crate::time::Duration::minutes(1),
+            reason: Some("check ci".into()),
+        });
+        t.armed_monitor = None;
+        let dump = render_dump(&state, 160, 24);
+        for gone in ["task", "workflow", "wakeup", "monitor"] {
+            assert!(!dump.contains(gone), "{gone:?} should be gone: {dump}");
+        }
+    }
+
+    /// Steering and queueing stay open mid-turn; the composer says so instead of
+    /// looking inert while the agent works.
+    #[tokio::test]
+    async fn composer_hints_that_enter_steers_or_queues_while_working() {
+        let mut state = live_state();
+        assert!(
+            !render_dump(&state, 80, 24).contains("steers or queues"),
+            "an idle composer keeps the row clear"
+        );
+
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains("Working · Enter steers or queues"), "{dump}");
+
+        // A preview has no keyboard, so it makes no promise about Enter.
+        let rows = render_rows(&state, 80, 24, false);
+        assert!(!rows.concat().contains("steers or queues"));
+    }
+
+    /// A background sub-agent leaves the main turn idle, where Enter starts a
+    /// new turn, so only a main turn may promise steering or queueing.
+    #[tokio::test]
+    async fn composer_promises_nothing_while_only_a_sub_agent_runs() {
+        let mut state = live_state();
+        state.transcript.background_agent_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(
+            dump.contains("working"),
+            "the banner still animates: {dump}"
+        );
+        assert!(!dump.contains("steers or queues"), "{dump}");
+    }
+
+    /// The chrome row neither wraps nor scrolls, so a narrow composer keeps the
+    /// part that names Enter.
+    #[tokio::test]
+    async fn narrow_composer_keeps_the_enter_hint() {
+        let mut state = live_state();
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 24, 24);
+        assert!(dump.contains("Enter steers or queues"), "{dump}");
+        assert!(!dump.contains("Working · Enter"), "{dump}");
     }
 
     #[test]
@@ -4856,6 +5216,7 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::AgentMessageChunk {
@@ -4898,6 +5259,7 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: Some("cron".into()),
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             }]));
         let rows = render_rows(&state, 80, 20, true);
@@ -4906,5 +5268,180 @@ mod tests {
                 .any(|row| row.contains("› [plugin cron] PR merged")),
             "{rows:?}"
         );
+
+        state
+            .transcript
+            .set_rows(server_rows(&[Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                prompt_id: None,
+                text: "child done".into(),
+                attachments: Vec::new(),
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: Some("0123456789abcdef".into()),
+                origin: crate::daemon::PromptOrigin::Mcp,
+            }]));
+        let rows = render_rows(&state, 80, 20, true);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("› [session 01234567] child done")),
+            "{rows:?}"
+        );
+    }
+
+    fn bench_row(id: usize, group: usize, kind: TranscriptRowKind, text: String) -> TranscriptRow {
+        TranscriptRow {
+            id: format!("r-{id}"),
+            group_id: format!("g-{group}"),
+            kind,
+            at: crate::time::Timestamp::now(),
+            text,
+            tool_call_id: None,
+            tool: None,
+            output: Vec::new(),
+            attachments: Vec::new(),
+            origin_plugin: None,
+            origin_session: None,
+            merged_prompt_ids: Vec::new(),
+            diff_comments: None,
+            elicitation_answers: Vec::new(),
+            async_subagent: false,
+            message_start: false,
+        }
+    }
+
+    /// 60% message chunks (groups of 50), 20% tool start/complete pairs (half
+    /// Edit calls with 200-line diffs), 10% thinking, 10% user prompts.
+    fn bench_rows(n: usize) -> Vec<TranscriptRow> {
+        let diff_text = |tag: &str| {
+            (0..200)
+                .map(|i| format!("line {i} {tag}\n"))
+                .collect::<String>()
+        };
+        let mut rows = Vec::with_capacity(n);
+        let (mut msg, mut tool) = (0, 0);
+        while rows.len() < n {
+            let id = rows.len();
+            match id % 10 {
+                0..=5 => {
+                    let group = msg / 50;
+                    let mut row = bench_row(
+                        id,
+                        group,
+                        TranscriptRowKind::Message,
+                        format!("chunk {msg} of the agent reply with some words\n"),
+                    );
+                    row.message_start = msg % 50 == 0;
+                    msg += 1;
+                    rows.push(row);
+                }
+                6 | 7 => {
+                    let call_id = format!("tc-{tool}");
+                    let edit = tool % 2 == 0;
+                    let mut start = bench_row(
+                        id,
+                        id,
+                        TranscriptRowKind::ToolStart,
+                        if edit { "Edit" } else { "Bash" }.into(),
+                    );
+                    start.tool_call_id = Some(call_id.clone());
+                    start.tool = Some(crate::acp::state::ToolCall {
+                        id: call_id.clone(),
+                        name: if edit { "Edit" } else { "Bash" }.into(),
+                        kind: if edit { "edit" } else { "execute" }.into(),
+                        args_preview: String::new(),
+                        prompt: None,
+                        started_at: crate::time::Timestamp::now(),
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        diffs: if edit {
+                            vec![crate::acp::state::DiffPreview {
+                                path: format!("src/file_{tool}.rs"),
+                                old_text: Some(diff_text("old")),
+                                new_text: Some(diff_text("new")),
+                                created_at: crate::time::Timestamp::now(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    });
+                    let mut done =
+                        bench_row(id + 1, id, TranscriptRowKind::ToolComplete, "ok".into());
+                    done.tool_call_id = Some(call_id);
+                    tool += 1;
+                    rows.push(start);
+                    rows.push(done);
+                }
+                8 => rows.push(bench_row(
+                    id,
+                    id,
+                    TranscriptRowKind::Thinking,
+                    "weighing the options".into(),
+                )),
+                _ => rows.push(bench_row(
+                    id,
+                    id,
+                    TranscriptRowKind::UserPrompt,
+                    "please continue".into(),
+                )),
+            }
+        }
+        rows.truncate(n);
+        rows
+    }
+
+    /// `cargo test --profile dev-release --lib bench_structured_render -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_structured_render() {
+        use std::time::Instant;
+        const FRAMES: usize = 200;
+        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+        for n in [2_000, 20_000] {
+            let mut state = test_state();
+            state.transcript.set_rows(bench_rows(n));
+            let mut terminal = Terminal::new(TestBackend::new(160, 50)).expect("terminal");
+            let mut draw = || {
+                terminal
+                    .draw(|f| {
+                        render(f, f.area(), &theme, &state, true);
+                    })
+                    .expect("draw");
+            };
+            draw();
+            let mut times: Vec<_> = (0..FRAMES)
+                .map(|_| {
+                    let start = Instant::now();
+                    draw();
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            println!(
+                "render cache-hit rows={n} p50={:?} p99={:?}",
+                times[FRAMES / 2],
+                times[FRAMES * 99 / 100]
+            );
+            let mut miss_times: Vec<_> = (0..FRAMES)
+                .map(|_| {
+                    *state.transcript_cache.borrow_mut() = None;
+                    let start = Instant::now();
+                    draw();
+                    start.elapsed()
+                })
+                .collect();
+            miss_times.sort();
+            println!(
+                "render cache-miss rows={n} p50={:?} p99={:?}",
+                miss_times[FRAMES / 2],
+                miss_times[FRAMES * 99 / 100]
+            );
+        }
+
+        let rows = bench_rows(20_000);
+        let mut transcript = AcpTranscript::new("s-1");
+        let start = Instant::now();
+        transcript.merge_server_rows(rows);
+        println!("merge_server_rows rows=20000 took={:?}", start.elapsed());
     }
 }

@@ -13,6 +13,11 @@ impl Instance {
         self.ever_confirmed_present = prior.ever_confirmed_present;
         self.unknown_since = prior.unknown_since;
         self.detection = prior.detection;
+        self.settle_mode(prior.agent_mode.take(), ModeEvidence::Kept { pane: None });
+        // The evidence describes the prior status; a skipped capture would keep this row's.
+        if self.status != prior.status {
+            self.detection.captured_at = None;
+        }
         self.pane_dead_observed = prior.pane_dead_observed;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
@@ -39,6 +44,7 @@ impl Instance {
         self.capture_poller = prior.capture_poller;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;
@@ -86,9 +92,8 @@ impl Instance {
         }
         self.sandbox_info = src.sandbox_info.clone();
         self.capture_started_at = src.capture_started_at;
-        self.started_at = src.started_at;
         self.launch_executable = src.launch_executable.clone();
-        self.launch_resolved_executable = src.launch_resolved_executable.clone();
+        self.sandbox_launch.clone_from(&src.sandbox_launch);
     }
 
     /// Same fields as `merge_post_start`. Resume-probe failure markers are
@@ -162,6 +167,10 @@ impl Instance {
         self.ever_confirmed_present = previous.ever_confirmed_present;
         self.unknown_since = previous.unknown_since;
         self.detection = previous.detection;
+        self.settle_mode(
+            previous.agent_mode.clone(),
+            ModeEvidence::Kept { pane: None },
+        );
         self.last_error = previous.last_error.clone();
         self.last_error_check = previous.last_error_check;
         self.last_start_time = previous.last_start_time;
@@ -199,7 +208,7 @@ impl Instance {
     /// server's `send_message` respawn briefly writes `status` via
     /// `apply_post_restart_sync`; the resulting transient mis-paint
     /// converges on the next `status_poll` tick.
-    /// User-action fields (archived/favorited/snoozed/title/group_path/...)
+    /// User-action fields (archived/pinned/snoozed/title/group_path/...)
     /// are NOT here; they go through `apply_user_action` per-action so peer
     /// writers (CLI) cannot be clobbered by a stale TUI snapshot.
     pub fn merge_from_tui(&mut self, src: &Self) {
@@ -231,7 +240,32 @@ impl Instance {
         self.resume_intent = ResumeIntent::Default;
         self.resume_binding = None;
         self.active_execution = None;
+        self.sandbox_launch = None;
         self.terminal_rebind_pending = false;
+    }
+
+    /// Rebind a row with a pending agent switch to its destination Terminal tool and launch
+    /// configuration, as retirement does.
+    pub(crate) fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
+        let tool = self
+            .agent_name
+            .as_deref()
+            .and_then(crate::agents::terminal_tool_for_acp_agent)
+            .ok_or(LifecycleReservationError::Superseded)?;
+        self.rebind_terminal_tool_fresh(tool);
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &self.source_profile,
+            self.repo_config_path(),
+        );
+        let yolo = self.yolo_mode;
+        crate::session::builder::apply_agent_launch_config(
+            self,
+            &config.session,
+            "",
+            "",
+            Some(yolo),
+        );
+        Ok(())
     }
 
     /// Switch tools, parking completed conversations per tool.
@@ -275,6 +309,7 @@ impl Instance {
         self.acp_load_session_capable = None;
         self.resume_probe_failed_sid = None;
         self.active_execution = None;
+        self.sandbox_launch = None;
         self.acp_effort = None;
         self.acp_model_config.clear();
         self.agent_model = None;
@@ -425,7 +460,7 @@ impl Instance {
     /// this directly; cross-profile moves use `merge_profile_move_user_action_diff`
     /// and assign `source_profile` separately in the storage transaction.
     /// Post-splice rules enforce the same cross-field invariants the
-    /// per-mutation methods enforce (archive XOR favorite, touch unarchives)
+    /// per-mutation methods enforce (archive XOR pin, touch unarchives)
     /// so concurrent peer writes cannot violate them.
     pub fn merge_user_action_diff(&mut self, pre: &Self, post: &Self) {
         debug_assert_eq!(
@@ -450,9 +485,6 @@ impl Instance {
         if pre.ignored_at != post.ignored_at {
             self.ignored_at = post.ignored_at;
         }
-        if pre.favorited_at != post.favorited_at {
-            self.favorited_at = post.favorited_at;
-        }
         if pre.snoozed_until != post.snoozed_until {
             self.snoozed_until = post.snoozed_until;
         }
@@ -470,11 +502,12 @@ impl Instance {
         if pre.unread != post.unread {
             self.unread = post.unread;
         }
-        if pre.base_branch_override != post.base_branch_override {
+        // The override and its generation move together, from the same row.
+        if pre.base_branch_override != post.base_branch_override
+            || pre.diff_base_generation != post.diff_base_generation
+        {
             self.base_branch_override = post.base_branch_override.clone();
-        }
-        if pre.sort_index != post.sort_index {
-            self.sort_index = post.sort_index;
+            self.diff_base_generation = post.diff_base_generation;
         }
         // Worktree workdir edit (move dir / rename branch) mutates these two;
         // both the TUI and the CLI can write them, so they go through the
@@ -501,25 +534,17 @@ impl Instance {
 
         let archived_changed = pre.archived_at != post.archived_at;
         let ignored_changed = pre.ignored_at != post.ignored_at;
-        let favorited_changed = pre.favorited_at != post.favorited_at;
         let snoozed_changed = pre.snoozed_until != post.snoozed_until;
         let pinned_changed = pre.pinned_at != post.pinned_at;
         // Touch is an event invariant: any advance of last_accessed_at
         // (TUI-side or peer-side) dethrones a concurrent archive.
         let touched = self.last_accessed_at > pre.last_accessed_at;
 
-        // archive(): archived=Some => favorited=None, snoozed=None, pinned=None
+        // archive(): archived=Some => ignored=None, snoozed=None, pinned=None
         if archived_changed && post.archived_at.is_some() {
             self.ignored_at = None;
-            self.favorited_at = None;
             self.snoozed_until = None;
             self.pinned_at = None;
-        }
-        // favorite(): favorited=Some => archived=None, ignored=None, snoozed=None
-        if favorited_changed && post.favorited_at.is_some() {
-            self.archived_at = None;
-            self.ignored_at = None;
-            self.snoozed_until = None;
         }
         // snooze(): snoozed=Some => ignored=None, pinned=None.
         if snoozed_changed && post.snoozed_until.is_some() {
@@ -536,7 +561,7 @@ impl Instance {
             self.ignored_at = None;
             self.snoozed_until = None;
         }
-        // Viewing clears sink states, not explicit favorite/pin signals.
+        // Viewing clears sink states, not an explicit pin.
         if touched {
             self.archived_at = None;
             self.ignored_at = None;
@@ -568,6 +593,31 @@ mod tests {
 
     fn inst() -> Instance {
         Instance::new("s", "/tmp/x")
+    }
+
+    /// A relaunch's sandbox launch record lands with the launch it describes, an older launch's doesn't,
+    /// and switching agents drops it with the execution.
+    #[test]
+    fn the_sandbox_launch_record_follows_its_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = |launch_id: &str| SandboxLaunch {
+            launch_id: launch_id.into(),
+            container: crate::containers::launch_stop::fake_container(dir.path(), "docker", ""),
+        };
+        let mut live = inst();
+        live.tool = "claude".into();
+        live.lifecycle_generation = 2;
+        live.sandbox_launch = Some(record("launch-1"));
+        for (generation, want) in [(1, "launch-1"), (2, "launch-2"), (3, "launch-2")] {
+            let mut relaunched = live.clone();
+            relaunched.lifecycle_generation = generation;
+            relaunched.sandbox_launch = Some(record("launch-2"));
+            let mut merged = live.clone();
+            merged.merge_post_start(&relaunched);
+            assert_eq!(merged.sandbox_launch, Some(record(want)), "{generation}");
+        }
+        live.swap_tool("codex");
+        assert_eq!(live.sandbox_launch, None);
     }
 
     /// An error that never reached disk survives a reload of the same turn of
@@ -725,64 +775,6 @@ mod tests {
             disk.merge_user_action_diff(&pre, &renamed);
             assert!(disk.same_trash_lifecycle(&post));
             assert_eq!(disk.failed_purge_forced(), Some(false));
-        }
-    }
-
-    /// A drag under `SortOrder::Custom` rewrites `sort_index`: the reorder writes a position
-    /// for every row in the new order, so the dragged row and every row it passes shift.
-    /// The `sort_index` arm is what carries that rewrite onto the locked disk row; drop it
-    /// and the persisted order silently reverts on the next load while the TUI keeps
-    /// drawing the dragged one.
-    ///
-    /// Exercised at the splice level, not through the drag: `reorder.rs` writes through
-    /// `Storage::update`, so this covers the merge the storage layer would fall back to.
-    /// The `pre != post` guard is the other half of the arm; a row the action left alone
-    /// keeps disk's own index, so the merge neither places an unplaced row nor erases an
-    /// index a peer placed while the action was renaming it.
-    #[test]
-    fn user_action_diff_splices_sort_index_only_when_the_action_moved_it() {
-        fn placed(id: &str, sort_index: Option<u32>) -> Instance {
-            let mut instance = Instance::new(id, "/tmp/x");
-            instance.sort_index = sort_index;
-            instance
-        }
-        // (label, on disk, pre snapshot, post snapshot, expected on disk)
-        for (label, disk_index, pre_index, post_index, expected) in [
-            (
-                "dragged below its sibling",
-                Some(0),
-                Some(0),
-                Some(1),
-                Some(1),
-            ),
-            (
-                "shifted up past the drag",
-                Some(1),
-                Some(1),
-                Some(0),
-                Some(0),
-            ),
-            ("never moved, never placed", None, None, None, None),
-            (
-                "peer drag lands while the action renames it",
-                Some(4),
-                None,
-                None,
-                Some(4),
-            ),
-        ] {
-            let pre = placed(label, pre_index);
-            let mut post = pre.clone();
-            post.sort_index = post_index;
-            let mut disk = pre.clone();
-            disk.sort_index = disk_index;
-            // The action's own edit is the index alone. A peer renamed the row on disk
-            // between the pre snapshot and the merge; the diff guard must leave that
-            // rename alone rather than treat the whole post snapshot as authoritative.
-            disk.title = "peer rename".to_string();
-            disk.merge_user_action_diff(&pre, &post);
-            assert_eq!(disk.sort_index, expected, "{label}");
-            assert_eq!(disk.title, "peer rename", "{label}: peer title survives");
         }
     }
 
@@ -1090,6 +1082,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let launch_2_poller = running_poller(&before.id, "claude", Some(launch_2.clone()));
         let mut relaunched = restarted.clone();
@@ -1150,6 +1143,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         });
         let mut live = before.clone();
         live.agent_session_id = Some("peer-sid".to_string());
@@ -1246,25 +1240,10 @@ mod tests {
         type Check = fn(&Instance) -> bool;
         let archived: Check = |i| i.archived_at.is_some();
         let ignored: Check = |i| i.ignored_at.is_some();
-        let favorited: Check = |i| i.favorited_at.is_some();
         let pinned: Check = |i| i.pinned_at.is_some();
         let snoozed: Check = |i| i.snoozed_until.is_some();
         // (label, pre setup, tui action, peer action, [(check, expected)])
         let cases: &[(&str, Action, Action, Action, &[(Check, bool)])] = &[
-            (
-                "tui favorite beats peer archive",
-                |_| {},
-                |i| i.favorite(),
-                |i| i.archive(),
-                &[(favorited, true), (archived, false)],
-            ),
-            (
-                "tui archive beats peer favorite",
-                |_| {},
-                |i| i.archive(),
-                |i| i.favorite(),
-                &[(archived, true), (favorited, false)],
-            ),
             (
                 "tui touch beats peer archive",
                 |_| {},
@@ -1289,11 +1268,11 @@ mod tests {
                 &[(archived, true), (snoozed, false)],
             ),
             (
-                "tui unfavorite keeps peer archive",
-                |i| i.favorite(),
-                |i| i.unfavorite(),
+                "tui unpin keeps peer archive",
+                |i| i.pin(),
+                |i| i.unpin(),
                 |i| i.archive(),
-                &[(favorited, false), (archived, true)],
+                &[(pinned, false), (archived, true)],
             ),
             (
                 "tui pin beats peer archive",
@@ -1390,7 +1369,7 @@ mod tests {
             ),
             (
                 "idle_dormant_since",
-                |i| i.favorite(),
+                |i| i.pin(),
                 |i| i.idle_dormant_since.is_some(),
             ),
         ];
@@ -1496,6 +1475,7 @@ mod tests {
         stored.agent_session_id = Some("daemon-sid".to_string());
         stored.notify_on_waiting = Some(true);
         stored.base_branch_override = Some("upstream/main".to_string());
+        stored.diff_base_generation = 3;
         stored.tool = "claude".to_string();
 
         let mut src = Instance::new("tui-stale", "/tmp/different");
@@ -1535,6 +1515,7 @@ mod tests {
             stored.base_branch_override.as_deref(),
             Some("upstream/main")
         );
+        assert_eq!(stored.diff_base_generation, 3);
 
         let mut stale = inst();
         stale.last_accessed_at = Some(earlier);
@@ -1542,6 +1523,29 @@ mod tests {
         src.last_accessed_at = Some(later);
         stale.merge_from_tui(&src);
         assert_eq!(stale.last_accessed_at, Some(later));
+    }
+
+    #[test]
+    fn merge_from_tui_takes_the_diff_base_pair_together() {
+        let mut stored = inst();
+        stored.base_branch_override = Some("old".to_string());
+        stored.diff_base_generation = 2;
+
+        let pre = stored.clone();
+        let mut post = pre.clone();
+        post.diff_base_generation = 3;
+        post.base_branch_override = Some("new".to_string());
+        stored.merge_user_action_diff(&pre, &post);
+        assert_eq!(stored.base_branch_override.as_deref(), Some("new"));
+        assert_eq!(stored.diff_base_generation, 3);
+
+        // A clear changes only the override; a same-value write only the generation.
+        let pre = stored.clone();
+        let mut post = pre.clone();
+        post.diff_base_generation = 4;
+        stored.merge_user_action_diff(&pre, &post);
+        assert_eq!(stored.base_branch_override.as_deref(), Some("new"));
+        assert_eq!(stored.diff_base_generation, 4);
     }
 
     #[test]
@@ -1766,6 +1770,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut poller = SessionPoller::new(
             format!("test-tmux-{}", inst.id),
@@ -1840,6 +1845,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut before = Instance::new("swapped-tool", "/tmp/swapped-tool");
         before.tool = "claude".to_string();
@@ -1871,5 +1877,19 @@ mod tests {
             !live.runs(&relaunched.tool, relaunched.active_execution.as_ref()),
             "and the row does not end up on the runtime the relaunch described"
         );
+    }
+
+    /// A reload that moves the status away from what the capture described must not skip the next one.
+    #[test]
+    fn reload_keeps_capture_evidence_only_for_the_same_status() {
+        for (fresh, want) in [(Status::Idle, Some(7)), (Status::Running, None)] {
+            let mut prior = inst();
+            prior.status = Status::Idle;
+            prior.detection.captured_at = Some(7);
+            let mut reloaded = inst();
+            reloaded.status = fresh;
+            reloaded.inherit_runtime(prior, false);
+            assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
+        }
     }
 }

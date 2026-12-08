@@ -1,6 +1,22 @@
 import type { RateLimitInfo } from "./acpTypes";
-import type { AgentLifecycleInfo } from "./agentProfiles";
+import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
+
+export interface AuxiliaryObservation {
+  target: { kind: "host"; index: number } | { kind: "container"; index: number } | { kind: "tool"; tool_name: string };
+  state: "absent" | "alive" | "dead" | "unknown";
+  tmux_session?: string | null;
+}
+
+/** Mirrors `AgentLifecycle` in src/agents.rs. */
+export type AgentLifecycleInfo =
+  | { state: "active" }
+  | {
+      state: "deprecated";
+      since: string;
+      note: string;
+      replacement: string | null;
+    };
 
 export interface SessionResponse {
   id: string;
@@ -13,6 +29,8 @@ export interface SessionResponse {
   group_path: string;
   sort_index?: number | null;
   tool: string;
+  /** The agent's mode as its mode line shows it, such as "auto mode on"; absent when no mode line is read. */
+  agent_mode?: string;
   status: SessionStatus;
   /** Worker auto-stopped for inactivity (resumable), unlike a deliberate Stop. */
   dormant: boolean;
@@ -38,6 +56,8 @@ export interface SessionResponse {
   base_branch?: string | null;
   /** Per-session diff base override. */
   base_branch_override?: string | null;
+  /** Token for a conditional diff-base write when `workspace_repos` is empty. */
+  diff_base_generation?: number;
   is_sandboxed: boolean;
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
@@ -50,9 +70,8 @@ export interface SessionResponse {
    *  keeping the directory). The wizard's Recent-projects list filters
    *  scratch sessions out. */
   scratch: boolean;
-  favorited: boolean;
   urgent?: boolean;
-  /** Web pin time; `pinned_at != null` is the pinned state. */
+  /** Pin time; `pinned_at != null` is the pinned state, which every Client honors. */
   pinned_at?: string | null;
   archived_at?: string | null;
   /** Ignored because another session manages it; distinct from archive and trash. */
@@ -66,9 +85,13 @@ export interface SessionResponse {
   has_managed_worktree: boolean;
   /** Delete has managed worktree state to clean up (single-repo or workspace). */
   has_cleanable_worktree?: boolean;
+  /** Any worktree or workspace, managed or not; host-only agents cannot run there. */
+  has_worktree?: boolean;
   /** Renaming also moves the worktree directory. */
   tie_workdir_to_name?: boolean;
   has_terminal: boolean;
+  /** The Daemon's latest look at the Session's paired shells and tool panes. */
+  auxiliary?: AuxiliaryObservation[];
   profile: string;
   cleanup_defaults: CleanupDefaults;
   remote_owner: string | null;
@@ -105,17 +128,13 @@ export interface SessionResponse {
   acp_provider?: string;
   /** Switching views preserves the conversation (server-computed). */
   keeps_context?: boolean;
-  /** Slash commands that reset the conversation for this agent. */
-  clear_aliases?: string[];
-  /** Slash commands that compact the conversation for this agent. */
-  compact_aliases?: string[];
+  /** The agent's capabilities and classifier data; absent from an older daemon. */
+  agent_profile?: AgentProfile;
   /** The agent implements ACP `session/fork` (resume-only agents do not). */
   acp_can_fork?: boolean;
-  /** The agent binary was replaced after launch and a restart is safe to offer now. */
-  update_restart?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;
-  /** Claude's fullscreen renderer is on, so mobile skips copy-mode scrollback workarounds. */
+  /** @deprecated Read `agent_profile.fullscreen`. */
   claude_fullscreen: boolean;
   workspace_repos: WorkspaceRepoSummary[];
   /** Non-fatal notes: on create, rename, trash and restore responses. */
@@ -144,6 +163,8 @@ export interface WorkspaceRepoSummary {
   name: string;
   source_path: string;
   branch: string;
+  base_branch_override?: string | null;
+  diff_base_generation?: number;
 }
 
 export interface CleanupDefaults {
@@ -233,6 +254,10 @@ export interface RichDiffFile {
   deletions: number;
   /** Omitted for single-repo sessions. */
   repo_name?: string;
+  /** Size and mtime of the working file; omitted when it is missing. */
+  content_token?: string;
+  /** Blob id of the comparison base; omitted for added files. */
+  base_token?: string;
 }
 
 export interface RepoBase {
@@ -383,8 +408,11 @@ export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
   sandbox_enabled?: boolean;
+  /** The agent new sessions in this project start on, over `session.default_tool`. */
+  default_tool?: string;
   /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
   plugin_settings?: Record<string, Record<string, unknown>>;
+  mcp_toggles?: Record<string, boolean>;
 }
 
 export interface ProjectInfo {
@@ -439,6 +467,8 @@ export interface CreateSessionRequest {
   custom_instruction?: string;
   /** Typed into the agent as its first turn once it is ready. */
   initial_prompt?: string;
+  /** Untrusted source text; the server composes it into the prompt. Omitted when empty. */
+  issue_text?: string;
   /** Links the new Session to the suggestion it starts from; omitted by "Start another". */
   suggestion?: { provider_id: string; id: string };
   profile?: string;
@@ -604,7 +634,9 @@ export interface SettingsFieldDescriptor {
   web_only?: boolean;
   /** Read once when an AoE process starts; sent only when set. */
   restart?: boolean;
-  /** Present only on plugin fields, which have no stored value until saved. */
+  /** Dashboard tab id overriding the section's tab; sent only when set. */
+  web_tab?: string;
+  /** The value when unset: the manifest default for plugin fields, the `Default` value for core fields. */
   default?: unknown;
   /** Plugin field that can also be set per registered project. */
   per_project?: boolean;
@@ -617,6 +649,8 @@ export interface SuggestionSource {
   enabled: boolean;
   /** Placeholder names every item of this criterion carries. */
   variables: string[];
+  /** Set when open items of this kind start on their own, at most `cap` per refresh. */
+  auto_start?: { cap: number } | null;
 }
 
 /** How a kind starts a Session. `prompt` is a template with `{variables}` filled from each item; null uses the plugin's own prompt. */
@@ -704,7 +738,7 @@ export interface SuggestionProject {
   origin: string | null;
 }
 
-/** `preview` and `reason` are provider text and untrusted; only `draft` seeds a prompt. */
+/** `preview`, `reason` and `author` are provider text and untrusted; only `draft` seeds a prompt. */
 export interface SuggestionItem {
   id: string;
   provider_id: string;
@@ -713,12 +747,18 @@ export interface SuggestionItem {
   source_url: string;
   source_ref: string;
   preview: string;
+  /** The provider's login for the item's author, such as a GitHub login. */
+  author?: string | null;
   project?: string | null;
   criterion: string;
   mapping_key?: string | null;
   variables?: Record<string, string>;
   draft: { title: string; prompt: string };
   dismissed: boolean;
+  /** How the item was hidden: `trigger` until its content changes, `item` for good. */
+  dismissal?: "item" | "trigger";
+  /** Identifies the published occurrence, echoed on a trigger dismissal. */
+  trigger?: string;
   started_session?: StartedSession;
   /** What Start would run for this item, resolved for its Project. */
   start?: {
@@ -732,6 +772,8 @@ export interface SuggestionItem {
   stale?: boolean;
   /** The registered Project the item resolves to; the provider's `project` is only a hint. */
   resolved_project?: { name: string; path: string } | null;
+  /** Why auto start left this item alone, or that its start failed. */
+  auto_note?: string;
 }
 
 export interface SuggestionsSnapshot {
@@ -746,6 +788,8 @@ export interface SuggestionPrepared {
   source_ref: string;
   project: { name: string; path: string } | null;
   tool: string;
+  /** True when a saved preset supplied these values; otherwise `tool` is only the fallback. */
+  customized: boolean;
   /** The view a new session opens in, resolved like the wizard's default. */
   view: "structured" | "terminal";
   yolo: boolean;

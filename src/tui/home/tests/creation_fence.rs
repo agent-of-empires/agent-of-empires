@@ -199,7 +199,7 @@ fn a_cancellation_before_the_daemon_names_the_creation_is_delivered_later() {
 
     let mut other = Instance::new("Delayed", project_dir.to_str().unwrap());
     other.source_profile = "default".into();
-    let collision = crate::server::api::sessions::session_response_from_instance(&other, false);
+    let collision = crate::server::api::sessions::session_response_from_instance(&other);
     assert!(!view.reconcile_in_flight_creation(&[collision]));
     assert!(view.pending_creation.as_ref().unwrap().daemon_id.is_none());
     let progress = CreationProgress {
@@ -300,7 +300,7 @@ fn unknown_create_outcome_waits_for_matching_canonical_row_across_profiles() {
         })
         .unwrap();
     view.session_feed.publish_for_test(creation_snapshot(
-        vec![crate::server::api::sessions::session_response_from_instance(&committed, false)],
+        vec![crate::server::api::sessions::session_response_from_instance(&committed)],
         "test",
         2,
     ));
@@ -385,7 +385,7 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
         committed.source_profile = profile.into();
         committed.idempotency_key = Some(key.clone());
         committed.status = Status::Idle;
-        let row = crate::server::api::sessions::session_response_from_instance(&committed, false);
+        let row = crate::server::api::sessions::session_response_from_instance(&committed);
         let storage = Storage::new_unwatched(profile).unwrap();
         storage
             .update(|rows, _| {
@@ -482,7 +482,7 @@ fn retrying_a_snapshot_preserves_one_creation_stub_and_never_resubmits_or_cancel
     seed_profile("default", std::slice::from_ref(&existing));
     view.reload();
     view.session_feed.publish_for_test(creation_snapshot(
-        vec![crate::server::api::sessions::session_response_from_instance(&existing, false)],
+        vec![crate::server::api::sessions::session_response_from_instance(&existing)],
         "test",
         1,
     ));
@@ -513,8 +513,8 @@ fn retrying_a_snapshot_preserves_one_creation_stub_and_never_resubmits_or_cancel
     let unreadable_bytes = std::fs::read(&path).unwrap();
     view.session_feed.publish_for_test(creation_snapshot(
         vec![
-            crate::server::api::sessions::session_response_from_instance(&existing, false),
-            crate::server::api::sessions::session_response_from_instance(&reservation, false),
+            crate::server::api::sessions::session_response_from_instance(&existing),
+            crate::server::api::sessions::session_response_from_instance(&reservation),
         ],
         "test",
         2,
@@ -577,7 +577,7 @@ async fn unknown_creation_uses_current_canonical_authority_after_reconnection_no
         .unwrap();
     let path = storage.sessions_path().to_path_buf();
     let valid = std::fs::read(&path).unwrap();
-    let row = crate::server::api::sessions::session_response_from_instance(&committed, false);
+    let row = crate::server::api::sessions::session_response_from_instance(&committed);
     std::fs::write(&path, b"{ invalid json ]").unwrap();
     let unreadable_bytes = std::fs::read(&path).unwrap();
     view.session_feed
@@ -698,6 +698,36 @@ fn a_hook_failure_offers_retry_create_without_setup_or_cancel() {
         };
         assert_eq!(same(&second), same(&first), "{case}: the same request");
         assert_eq!(second.trust_hooks, Some(true), "{case}: trust is kept");
+    }
+}
+
+/// The dialog's tool decides which ACP agent a Structured session runs.
+#[test]
+#[serial]
+fn the_dialog_tool_decides_the_structured_agent() {
+    use crate::tui::session_feed::CommandFailure;
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    for (tool, agent_name) in [("claude", None), (bundle, Some(bundle))] {
+        let CreationTestEnv {
+            mut view,
+            project_dir,
+            _guard,
+            _temp,
+        } = setup_creation_test_env();
+        let mut fail = view.session_feed.creation_failure_driver_for_test();
+        view.session_feed
+            .publish_for_test(creation_snapshot(vec![], "test", 1));
+        view.apply_session_feed();
+        let mut data = creation_data(&project_dir, "First", "test");
+        data.tool = tool.to_string();
+        data.structured = true;
+        view.request_creation(data, None, None, false);
+        let body = fail(CommandFailure::Rejected("done".into()));
+        assert_eq!(
+            body.agent_name.as_deref(),
+            agent_name,
+            "the dialog's tool decides which agent {tool} runs"
+        );
     }
 }
 
@@ -965,4 +995,40 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
             "{case}: only the settings search shows the paste"
         );
     }
+}
+
+/// The bundled adapter is offered wherever it can run, beside native tools as
+/// well as instead of them, and the gate sees it: a host with only the bundle
+/// gets the dialog, not the setup pointer.
+#[test]
+#[serial]
+fn the_new_session_dialog_offers_a_runnable_bundle_beside_native_tools() {
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    for (native, expected) in [
+        (&[][..], vec![bundle]),
+        (&["claude"][..], vec!["claude", bundle]),
+    ] {
+        let CreationTestEnv { mut view, .. } = setup_creation_test_env();
+        view.available_tools = AvailableTools::with_tools(native);
+        let tools = view.dialog_tools_with_bundle(true);
+        assert_eq!(
+            tools.available_list(),
+            expected,
+            "a runnable bundle is offered {native:?}"
+        );
+        view.open_new_session_dialog_with(tools);
+        assert!(
+            view.no_agents_dialog.is_none(),
+            "the dialog opens with a runnable bundle {native:?}"
+        );
+        assert!(view.new_dialog.is_some(), "the dialog opens {native:?}");
+    }
+
+    // Without a runnable bundle nothing changes: native tools alone, and the
+    // setup pointer when there are none.
+    let CreationTestEnv { mut view, .. } = setup_creation_test_env();
+    view.available_tools = AvailableTools::with_tools(&[]);
+    view.open_new_session_dialog_with(view.dialog_tools_with_bundle(false));
+    assert!(view.new_dialog.is_none(), "no tool, no dialog");
+    assert!(view.no_agents_dialog.is_some(), "the setup pointer instead");
 }

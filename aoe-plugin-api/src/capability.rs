@@ -60,6 +60,9 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "session.message",
     "session.integration",
     "mcp.rewrite",
+    "mcp.serve",
+    "session.transcript.read",
+    "acp.agent.provide",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

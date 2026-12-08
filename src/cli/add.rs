@@ -60,7 +60,7 @@ pub struct AddArgs {
     /// Fork an existing session: resume its conversation context in a new,
     /// independent session that then diverges. Give the source session's id or
     /// title. Terminal fork; available for agents that support forking
-    /// (claude, codex, opencode, pi).
+    /// (claude, codex, opencode, pi, prime-agent, omp).
     #[arg(long = "fork-from")]
     fork_from: Option<String>,
 
@@ -171,18 +171,26 @@ pub struct AddArgs {
     cmd_override: Option<String>,
 
     /// Render this session in the structured view (ACP-based native
-    /// rendering) instead of the default terminal view. `aoe add` defaults
-    /// to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this
-    /// (or `--agent`) to opt into the structured rendering. Ignored for
-    /// tools with no ACP adapter.
+    /// rendering) instead of the Agent's default view. Without this (or
+    /// `--agent`) the session opens in the view configured for its Agent:
+    /// `acp.structured_view_agents` first, then `acp.structured_view`, and
+    /// terminal view for an Agent that cannot run structured view. Ignored
+    /// for tools with no ACP adapter.
     #[arg(long = "structured-view")]
     structured_view: bool,
 
-    /// First turn sent to the agent once it is ready. Needs --structured-view
-    /// or --agent; delivered when `aoe serve` starts the worker. If the
-    /// session falls back to the terminal view, the prompt is typed only into an
-    /// agent with a ready marker; otherwise nothing is typed and the session
-    /// row carries `initial_prompt_error`.
+    /// Render this session in the terminal view even when its Agent's
+    /// configured default view is structured.
+    #[arg(long = "terminal-view", conflicts_with_all = ["structured_view", "agent"])]
+    terminal_view: bool,
+
+    /// First turn sent to the agent once it is ready. A structured session gets
+    /// it when `aoe serve` starts the worker. A terminal session keeps it until
+    /// the agent starts (`--launch`, or later from the dashboard or TUI) and
+    /// types it into a known agent: one with a ready marker, or one without,
+    /// which gets 5 seconds to start. A shell and a `--cmd-override` command are
+    /// refused here, with nothing created. A terminal session whose agent times
+    /// out or shows a dialog carries `initial_prompt_error`.
     #[arg(long, conflicts_with = "prompt_file")]
     prompt: Option<String>,
 
@@ -226,11 +234,6 @@ pub struct AddArgs {
     scratch: bool,
 }
 
-const PROMPT_NEEDS_STRUCTURED: &str =
-    "--prompt needs the structured view; a terminal-view request is refused here.\n\
-     Pass --structured-view (or --agent). Without an installed ACP adapter the session falls back to \
-     the terminal view and the prompt is typed there once the agent is ready.";
-
 /// The `--prompt` / `--prompt-file` text, validated before anything is created.
 /// Kept as typed: only blankness is judged on the trimmed text.
 fn resolve_initial_prompt(args: &AddArgs) -> Result<Option<String>> {
@@ -259,6 +262,75 @@ fn resolve_initial_prompt(args: &AddArgs) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// The refusal for a terminal first turn the daemon could never type: it needs a
+/// known agent's input box, so a shell and a command override are turned away
+/// here instead of failing at launch.
+const PROMPT_UNDELIVERABLE: &str =
+    "--prompt needs an agent whose input box AoE can see, so this terminal session would never \
+     type it: a shell and a command override (flag or config) are refused here rather than after \
+     launch.\n\
+     Pass --structured-view (or --agent) to send the prompt as the session's first turn.";
+
+/// Whether a terminal session for these arguments runs a known agent's own
+/// program. Mirrors `wait_for_terminal_agent`, which refuses a shell and a
+/// wrapper; an agent without a ready marker is typed into after a default wait.
+///
+/// The plugin registry and config are the local ones: a daemon that serves
+/// another profile, or the only install of a plugin, can still refuse the
+/// delivery it owns.
+fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
+    let Some(tool) = args
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        // No --tool: the row runs a shell.
+        return false;
+    };
+    let config = crate::session::config::repo_config::resolve_config_with_repo(
+        profile,
+        args.path.as_deref().unwrap_or(std::path::Path::new(".")),
+    )
+    .ok();
+    let custom_names: Vec<&str> = config
+        .iter()
+        .flat_map(|config| config.session.custom_agents.iter())
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    // An override replaces that program, so the markers describe a different
+    // one; the drain refuses it for the same reason.
+    let launched = args
+        .cmd_override
+        .clone()
+        .filter(|command| !command.trim().is_empty())
+        .or_else(|| {
+            config.as_ref().and_then(|config| {
+                let resolved = config.session.resolve_tool_command(tool);
+                (!resolved.is_empty()).then_some(resolved)
+            })
+        });
+    // A retained native session keeps its binary as a valid override while a
+    // plugin takes the agent over, with the markers of that binary.
+    let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
+    if let (Some(launched), Some(native)) = (&launched, native) {
+        if launched == native.binary {
+            return true;
+        }
+    }
+    // The program the agent is built to run. A plugin agent stands in for the
+    // built-in table, so its declaration is the only place its command can come from.
+    let own: String = match crate::agents::get_agent(tool) {
+        Some(agent) => agent.binary.to_string(),
+        None => match crate::plugin::agent_integration::declared_launch(tool, custom_names) {
+            Some((own, _markers)) => own,
+            None => return false,
+        },
+    };
+    launched.is_none_or(|launched| launched == own)
+}
+
 fn prompt_too_large() -> String {
     format!(
         "The initial prompt is larger than {} KiB",
@@ -273,15 +345,18 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         bail!("--interactive requires a terminal; pass --title for non-interactive naming");
     }
     let initial_prompt = resolve_initial_prompt(&args)?;
-    if initial_prompt.is_some() && !(args.structured_view || args.agent.is_some()) {
-        bail!(PROMPT_NEEDS_STRUCTURED);
-    }
     if args
         .tool
         .as_deref()
         .is_some_and(|tool| tool.trim().is_empty())
     {
         bail!("--tool requires a non-empty agent name");
+    }
+    if initial_prompt.is_some()
+        && !(args.structured_view || args.agent.is_some())
+        && !terminal_prompt_is_deliverable(profile, &args)
+    {
+        bail!(PROMPT_UNDELIVERABLE);
     }
     if args.scratch && args.path.is_some() {
         bail!("Cannot specify a project path with --scratch");
@@ -415,6 +490,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         extra_env: Vec::new(),
         hook_env: explicit_hook_env(&args.hook_env),
         initial_prompt,
+        issue_text: None,
         extra_repo_paths: args
             .extra_repos
             .iter()
@@ -439,10 +515,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         custom_instruction: None,
         suggestion: None,
         profile: Some(profile.clone()),
+        // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
+        // configured default view. A terminal fork keeps its required terminal view.
         view: if args.structured_view || args.agent.is_some() {
-            crate::session::View::Structured
+            Some(crate::session::View::Structured)
+        } else if args.terminal_view || args.fork_from.is_some() {
+            Some(crate::session::View::Terminal)
         } else {
-            crate::session::View::Terminal
+            None
         },
         agent_name: args.agent,
         agent_model: args.model,
@@ -934,7 +1014,7 @@ mod tests {
                 }));
             let socket = home.path().join("daemon.sock");
             let server = support::serve_owner_router_for_test(&socket, router).await;
-            let client = DaemonClient::new_unix(&socket).unwrap();
+            let client = crate::daemon::local_unix_client(&socket).unwrap();
             let epoch = client.runtime_info().await.unwrap().epoch;
             let key = "cli-post-commit-write-failure";
             let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
@@ -1091,6 +1171,162 @@ mod tests {
         }
     }
 
+    /// A terminal first turn needs a known agent's input box, so the cases the
+    /// delivery step could never type are refused before anything is created.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_prompt_a_terminal_session_cannot_deliver_is_refused_up_front() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().to_str().unwrap();
+        for argv in [
+            // No --tool: a plain shell row.
+            vec!["aoe", "add", path, "--prompt", "go"],
+            // A shell named as the tool.
+            vec!["aoe", "add", path, "--tool", "bash", "--prompt", "go"],
+            // A command override under an agent that does have one.
+            vec![
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                "claude",
+                "--cmd-override",
+                "my-agent",
+                "--prompt",
+                "go",
+            ],
+        ] {
+            let err = super::run("default", parse_add(&argv).unwrap())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--prompt needs an agent"), "{argv:?}: {err}");
+        }
+        let (rows, _) = crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .load_with_groups()
+            .unwrap();
+        assert!(rows.is_empty(), "a refused prompt stored a row");
+    }
+
+    /// The refusal is only for what cannot be delivered: a marker-carrying agent
+    /// with its own binary, and the structured view, both pass.
+    #[test]
+    #[serial_test::serial]
+    fn only_the_undeliverable_terminal_cases_are_refused() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let path = tempfile::tempdir().unwrap();
+        let path = path.path().to_str().unwrap();
+        for (argv, deliverable) in [
+            (
+                vec!["aoe", "add", path, "--tool", "claude", "--prompt", "go"],
+                true,
+            ),
+            (
+                vec!["aoe", "add", path, "--prompt", "go", "--structured-view"],
+                true,
+            ),
+            (
+                vec![
+                    "aoe",
+                    "add",
+                    path,
+                    "--prompt",
+                    "go",
+                    "--agent",
+                    "claude-code",
+                ],
+                true,
+            ),
+            // An agent with no ready marker is typed into after a default wait.
+            (
+                vec!["aoe", "add", path, "--tool", "gemini", "--prompt", "go"],
+                true,
+            ),
+            (vec!["aoe", "add", path, "--prompt", "go"], false),
+        ] {
+            let args = parse_add(&argv).unwrap();
+            let structured = args.structured_view || args.agent.is_some();
+            let accepted = structured || super::terminal_prompt_is_deliverable("default", &args);
+            assert_eq!(accepted, deliverable, "{argv:?}");
+        }
+    }
+
+    /// A configured override or custom agent replaces the program the markers
+    /// came from, so the preflight refuses what the drain would refuse.
+    #[test]
+    #[serial_test::serial]
+    fn a_configured_program_replacing_the_agent_is_refused() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().to_str().unwrap();
+        let args =
+            || parse_add(&["aoe", "add", path, "--tool", "claude", "--prompt", "go"]).unwrap();
+        assert!(super::terminal_prompt_is_deliverable("default", &args()));
+
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("claude".to_string(), "my-agent --flag".to_string());
+        })
+        .unwrap();
+        assert!(!super::terminal_prompt_is_deliverable("default", &args()));
+
+        // The override naming the agent's own binary is not a replacement.
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("claude".to_string(), "claude".to_string());
+        })
+        .unwrap();
+        assert!(super::terminal_prompt_is_deliverable("default", &args()));
+    }
+
+    /// A retained native session keeps its binary as a valid override while a plugin
+    /// takes the agent over; any other override stays refused.
+    #[test]
+    #[serial_test::serial]
+    fn native_binary_override_stays_deliverable_after_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+
+        let path = tempfile::tempdir().unwrap();
+        let path = path.path().to_str().unwrap();
+        // Both are the agent's own program; the takeover declaration carries no ready
+        // marker, so that launch relies on the default wait.
+        for (command, deliverable) in [("claude", true), ("claude-next", true)] {
+            let args = parse_add(&[
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                "claude",
+                "--cmd-override",
+                command,
+                "--prompt",
+                "go",
+            ])
+            .unwrap();
+            assert_eq!(
+                super::terminal_prompt_is_deliverable("default", &args),
+                deliverable,
+                "{command}"
+            );
+        }
+    }
+
     #[test]
     fn an_oversized_prompt_is_refused_the_same_way_inline_and_from_a_file() {
         let big = "x".repeat(super::MAX_PROMPT_BYTES + 1);
@@ -1107,34 +1343,6 @@ mod tests {
                 "{argv:?}: {err}"
             );
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_prompt_is_refused_for_a_terminal_session_and_nothing_is_stored() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        let err = super::run(
-            "default",
-            parse_add(&[
-                "aoe",
-                "add",
-                project.path().to_str().unwrap(),
-                "--prompt",
-                "go",
-            ])
-            .unwrap(),
-        )
-        .await
-        .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("--prompt needs the structured view"));
-        let (rows, _) = crate::session::Storage::new_unwatched("default")
-            .unwrap()
-            .load_with_groups()
-            .unwrap();
-        assert!(rows.is_empty());
     }
 
     #[test]
@@ -1167,6 +1375,30 @@ mod tests {
         assert!(
             crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
         );
+    }
+
+    /// `--terminal-view` states a view, so it conflicts with the flags that ask for the
+    /// structured one.
+    #[test]
+    fn terminal_view_conflicts_with_the_structured_flags() {
+        assert!(
+            parse_add(&["aoe", "add", ".", "--terminal-view"])
+                .unwrap()
+                .terminal_view
+        );
+        for argv in [
+            &["aoe", "add", ".", "--terminal-view", "--structured-view"][..],
+            &[
+                "aoe",
+                "add",
+                ".",
+                "--terminal-view",
+                "--agent",
+                "claude-code",
+            ][..],
+        ] {
+            assert!(parse_add(argv).is_err(), "{argv:?}");
+        }
     }
 
     #[test]

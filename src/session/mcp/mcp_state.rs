@@ -271,11 +271,40 @@ pub fn resolve_conflict(
         Some(promote) => {
             // Publish globally only after the locked snapshot write commits.
             if let Some(def) = promote {
-                super::mcp_overrides::upsert_global_server(&def)?;
+                if let Err(e) = super::mcp_overrides::upsert_global_server(&def) {
+                    // Keep the conflict open when the global write is refused.
+                    rollback_provisional(
+                        &conflict.agent,
+                        &name,
+                        &conflict.current,
+                        &conflict.previous,
+                    )?;
+                    return Err(e.into());
+                }
             }
             Ok(ResolveStatus::Applied)
         }
     }
+}
+
+/// Restore `previous` only while this attempt's `current` still owns the entry;
+/// a newer baseline from a competing resolver is left alone.
+fn rollback_provisional(
+    agent: &str,
+    name: &str,
+    current: &ProjectMcpServer,
+    previous: &ProjectMcpServer,
+) -> Result<()> {
+    with_locked_state(|state| {
+        if let Some(entry) = state
+            .native_snapshots
+            .get_mut(agent)
+            .and_then(|snapshot| snapshot.get_mut(name))
+            .filter(|entry| *entry == current)
+        {
+            *entry = previous.clone();
+        }
+    })
 }
 
 /// Commit under the sidecar lock, preserving peer edits and owner-only secrets.
@@ -293,7 +322,7 @@ fn with_locked_state<R>(f: impl FnOnce(&mut McpState) -> R) -> Result<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::mcp::project_mcp::parse_standard_mcp_servers;
+    use crate::session::mcp::project_mcp::{parse_standard_mcp_servers, ProjectMcpTransport};
 
     /// Keep the HOME-derived drift store isolated until the test finishes.
     fn set_tmp_home() -> crate::session::test_support::AppDirGuard {
@@ -426,6 +455,89 @@ mod tests {
         )
         .unwrap();
         assert!(r.conflicts.is_empty());
+    }
+
+    fn write_managed_fs() -> (std::path::PathBuf, String) {
+        let path = crate::session::get_app_dir().unwrap().join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let managed = r#"{ "mcpServers": { "fs": { "command": "bundle",
+            "_aoe": {"managed_by": "cityhall"} } } }"#
+            .to_string();
+        std::fs::write(&path, &managed).unwrap();
+        (path, managed)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn keep_and_resolve_refuse_a_bundle_owned_name() {
+        let _home = set_tmp_home();
+        let conflict = make_conflict("claude");
+        let fp = conflict.fingerprint();
+        let (path, managed) = write_managed_fs();
+
+        let err = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
+            Some(crate::session::mcp::mcp_overrides::McpWriteError::ReadOnly(
+                _
+            ))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), managed);
+
+        // The refused resolve leaves the conflict open with the same sides.
+        let r = reconcile_agent(
+            "claude",
+            &read(r#"{ "mcpServers": { "fs": { "command": "new" } } }"#),
+        )
+        .unwrap();
+        assert_eq!(r.conflicts.len(), 1);
+        assert_eq!(r.conflicts[0].fingerprint(), fp);
+
+        reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
+        let err = keep_removed("claude", "fs").unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
+            Some(crate::session::mcp::mcp_overrides::McpWriteError::ReadOnly(
+                _
+            ))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), managed);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rollback_keeps_a_newer_baseline() {
+        let _home = set_tmp_home();
+        let conflict = make_conflict("claude");
+        let name = conflict.current.name.clone();
+        let mut newer = conflict.current.clone();
+        newer.transport = ProjectMcpTransport::Stdio {
+            command: "newer".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+
+        let snapshot_entry =
+            || with_locked_state(|state| state.native_snapshots["claude"][&name].clone()).unwrap();
+        let rollback = || {
+            rollback_provisional("claude", &name, &conflict.current, &conflict.previous).unwrap()
+        };
+
+        for (committed, expected) in [
+            (newer.clone(), newer.clone()),
+            (conflict.current.clone(), conflict.previous.clone()),
+        ] {
+            with_locked_state(|state| {
+                state
+                    .native_snapshots
+                    .entry("claude".into())
+                    .or_default()
+                    .insert(name.clone(), committed);
+            })
+            .unwrap();
+            rollback();
+            assert_eq!(snapshot_entry(), expected);
+        }
     }
 
     #[test]

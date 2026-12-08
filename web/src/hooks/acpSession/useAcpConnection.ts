@@ -8,13 +8,15 @@ import {
   type ReducedState,
   type TranscriptDelta,
   type TranscriptRow,
+  type ActivityRow,
 } from "../../lib/acpTypes";
 import { getOrCreateDeviceBindingSecret } from "../../lib/deviceBinding";
 import { getToken } from "../../lib/token";
 import { listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
-import { fetchOlderPage, fetchReplay } from "./replay";
+import { fetchOlderPage, fetchReplay, recoverFromLostCursor } from "./replay";
+import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
 import { cacheGet } from "./stateCache";
 
 export type ConnectionStatus = "connecting" | "open" | "closed" | "error";
@@ -39,15 +41,17 @@ export const ACP_DIAL_TIMEOUT_MS = 10000;
 type ServerMessage =
   | AcpFrame
   | { kind: "lagged"; skipped?: number }
+  | { kind: "cursor_outside_retained_history" }
   | { kind: "heartbeat" }
+  | { kind: "protocol"; version?: number }
   | {
       kind: "reduced_state";
       state?: ReducedState;
       unchanged?: string[];
       seq?: number;
     }
-  | { kind: "transcript_snapshot"; rows?: TranscriptRow[] }
-  | { kind: "transcript_delta"; delta?: TranscriptDelta };
+  | { kind: "transcript_snapshot"; rows?: TranscriptRow[]; seq?: number }
+  | { kind: "transcript_delta"; seq?: number; delta?: TranscriptDelta };
 
 function closeQuietly(ws: WebSocket): void {
   try {
@@ -83,7 +87,6 @@ export function useAcpConnection(
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [reconnecting, setReconnecting] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
-  const [retryCountdown, setRetryCountdown] = useState(0);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasEverOpened, setHasEverOpened] = useState(false);
@@ -94,10 +97,10 @@ export function useAcpConnection(
   const oldestSeqRef = useLatestRef(state.oldestSeq);
   const hasMoreOlderRef = useLatestRef(hasMoreOlder);
   const loadingOlderRef = useRef(false);
+  const olderAbortRef = useRef<AbortController | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const connectRef = useRef<(() => void) | null>(null);
   // Bumped per dial; handlers of a superseded dial must not touch the current socket.
   const dialGenRef = useRef(0);
@@ -111,9 +114,9 @@ export function useAcpConnection(
     setStatus,
     setReconnecting,
     setRetryCount,
-    setRetryCountdown,
     setHasEverOpened,
     setReplayedWhileDown,
+    setLoadingOlder,
   });
 
   const clearRetryTimers = useCallback(() => {
@@ -121,17 +124,12 @@ export function useAcpConnection(
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
-    if (countdownTimerRef.current) {
-      clearInterval(countdownTimerRef.current);
-      countdownTimerRef.current = null;
-    }
   }, []);
 
   const redial = useCallback(() => {
     retryCountRef.current = 0;
     setReconnecting(false);
     setRetryCount(0);
-    setRetryCountdown(0);
     clearRetryTimers();
     connectRef.current?.();
   }, [clearRetryTimers]);
@@ -192,14 +190,19 @@ export function useAcpConnection(
     if (!sid || before <= 0 || loadingOlderRef.current || !hasMoreOlderRef.current) return;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
+    const controller = new AbortController();
+    olderAbortRef.current = controller;
     try {
-      const more = await fetchOlderPage(sid, before, dispatch);
-      if (more !== null) setHasMoreOlder(more);
+      const more = await fetchOlderPage(sid, before, dispatch, controller.signal);
+      if (more !== null && !controller.signal.aborted) setHasMoreOlder(more);
     } catch {
       // Keep hasMoreOlder; the next scroll-up retries.
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
+      // A reset aborts this load and already cleared the loading state for the new history.
+      if (!controller.signal.aborted) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
     }
   }, [dispatch, sessionIdRef, oldestSeqRef, hasMoreOlderRef]);
 
@@ -209,7 +212,6 @@ export function useAcpConnection(
     setStatus(sessionId ? "connecting" : "closed");
     setReconnecting(false);
     setRetryCount(0);
-    setRetryCountdown(0);
     setHasMoreOlder(false);
     setLoadingOlder(false);
     setHasEverOpened(false);
@@ -219,13 +221,14 @@ export function useAcpConnection(
   useEffect(() => {
     const cached = sessionId ? cacheGet(sessionId) : undefined;
     loadingOlderRef.current = false;
+    olderAbortRef.current?.abort();
     lastSeqRef.current = cached?.lastSeq ?? 0;
     oldestSeqRef.current = cached?.oldestSeq ?? 0;
     if (!sessionId) return;
     dispatch({ kind: "hydrate", state: cached ?? emptyAcpState() });
     retryCountRef.current = 0;
     let cancelled = false;
-    const { setStatus, setReconnecting, setRetryCount, setRetryCountdown, setHasEverOpened, setReplayedWhileDown } =
+    const { setStatus, setReconnecting, setLoadingOlder, setRetryCount, setHasEverOpened, setReplayedWhileDown } =
       settersRef.current;
 
     const scheduleReconnect = () => {
@@ -233,27 +236,23 @@ export function useAcpConnection(
       if (retryCountRef.current >= ACP_MAX_RETRIES) {
         setReconnecting(false);
         setRetryCount(retryCountRef.current);
-        setRetryCountdown(0);
         return;
       }
       const attempt = ++retryCountRef.current;
-      const delayMs = acpRetryDelayMs(attempt);
-      let countdown = Math.ceil(delayMs / 1000);
       setReconnecting(true);
       setRetryCount(attempt);
-      setRetryCountdown(countdown);
       clearRetryTimers();
-      countdownTimerRef.current = setInterval(() => {
-        countdown -= 1;
-        if (countdown > 0) setRetryCountdown(countdown);
-      }, 1000);
-      retryTimerRef.current = setTimeout(() => {
-        if (countdownTimerRef.current) {
-          clearInterval(countdownTimerRef.current);
-          countdownTimerRef.current = null;
-        }
-        connectRef.current?.();
-      }, delayMs);
+      retryTimerRef.current = setTimeout(() => connectRef.current?.(), acpRetryDelayMs(attempt));
+    };
+
+    // A reset starts a new history: an older page read from the old one must not land on it.
+    const resetAware: Dispatch<Action> = (action) => {
+      if (action.kind === "reset") {
+        olderAbortRef.current?.abort();
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+      dispatch(action);
     };
 
     const startReplay = (): {
@@ -270,13 +269,44 @@ export function useAcpConnection(
       let delivered = false;
       const track: Dispatch<Action> = (action) => {
         if (action.kind === "frames" && action.frames.some((frame) => frame.seq > startSeq)) delivered = true;
-        dispatch(action);
+        resetAware(action);
       };
       return {
         done: fetchReplay(sessionId, lastSeqRef, oldestSeqRef.current, track, setHasMoreOlder, controller.signal),
         abort: () => controller.abort(),
         delivered: () => delivered,
       };
+    };
+
+    // While a lost-cursor tail reload is in flight it is the ordered baseline: the socket snapshot is held as a
+    // fallback and live actions wait, so neither lands before the tail.
+    let recovering = false;
+    let awaitingSnapshot = false;
+    let fallback: { rows: ActivityRow[]; seq?: number } | null = null;
+    let held: { action: Action; seq?: number }[] = [];
+    // Head of the committed tail's rows. Deltas at or below it are already rendered, including socket catch-up replays.
+    let rowsWatermark = -1;
+    let recoveryGen = 0;
+    let tailTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearRecovery = () => {
+      clearTimeout(tailTimer);
+      recoveryGen += 1;
+      recovering = false;
+      awaitingSnapshot = false;
+      fallback = null;
+      held = [];
+      rowsWatermark = -1;
+    };
+    // A snapshot read at or before the tail's head can hold older copies of rows the tail already has.
+    const snapshotAction = (rows: ActivityRow[], seq?: number): Action => ({
+      kind: "transcript_snapshot",
+      rows,
+      keepExisting: seq !== undefined && seq <= rowsWatermark,
+    });
+    const gated = (action: Action, seq?: number) => {
+      if (seq !== undefined && seq <= rowsWatermark) return;
+      if (recovering) held.push({ action, seq });
+      else dispatch(action);
     };
 
     const handleMessage = (data: ServerMessage) => {
@@ -291,6 +321,46 @@ export function useAcpConnection(
           });
           void startReplay();
           return;
+        case "cursor_outside_retained_history": {
+          replayAbortRef.current?.abort();
+          const controller = new AbortController();
+          replayAbortRef.current = controller;
+          clearRecovery();
+          const gen = recoveryGen;
+          recovering = true;
+          awaitingSnapshot = true;
+          // Held live actions replay in order once recovery ends, with the held snapshot merged around the tail first.
+          const finish = () => {
+            if (cancelled || gen !== recoveryGen) return;
+            clearTimeout(tailTimer);
+            recovering = false;
+            if (fallback) dispatch(snapshotAction(fallback.rows, fallback.seq));
+            fallback = null;
+            const queued = held;
+            held = [];
+            // The committed tail already holds every row up to its head, so replaying an older delta would reorder it.
+            queued.forEach(({ action, seq }) => {
+              if (seq !== undefined && seq <= rowsWatermark) return;
+              dispatch(action);
+            });
+          };
+          // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
+          tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
+          const onCommitted = (rowsHead: number) => {
+            if (cancelled || gen !== recoveryGen) return;
+            rowsWatermark = rowsHead;
+            finish();
+          };
+          void recoverFromLostCursor(
+            sessionId,
+            lastSeqRef,
+            resetAware,
+            setHasMoreOlder,
+            controller.signal,
+            onCommitted,
+          ).then(finish);
+          return;
+        }
         case "reduced_state": {
           const {
             state: reduced,
@@ -312,23 +382,31 @@ export function useAcpConnection(
           return;
         }
         case "transcript_snapshot": {
-          const rows = toActivityRows((data as { rows?: TranscriptRow[] }).rows ?? [], sessionId);
+          const { rows: raw, seq } = data as { rows?: TranscriptRow[]; seq?: number };
+          const rows = toActivityRows(raw ?? [], sessionId);
           lastActivityRef.current = Date.now();
-          dispatch({ kind: "transcript_snapshot", rows });
+          if (awaitingSnapshot) {
+            awaitingSnapshot = false;
+            if (recovering) {
+              fallback = { rows, seq };
+              return;
+            }
+          }
+          dispatch(snapshotAction(rows, seq));
           return;
         }
         case "transcript_delta": {
-          const delta = (data as { delta?: TranscriptDelta }).delta;
+          const { delta, seq } = data as { delta?: TranscriptDelta; seq?: number };
           const act = delta ? transcriptDeltaAction(delta, sessionId) : null;
           if (!act) return;
           lastActivityRef.current = Date.now();
-          dispatch(act);
+          gated(act, seq);
           return;
         }
       }
       if (typeof data === "object" && data !== null && "session_id" in data && "event" in data) {
         lastActivityRef.current = Date.now();
-        dispatch({ kind: "frame", frame: data as AcpFrame });
+        gated({ kind: "frame", frame: data as AcpFrame });
       }
     };
 
@@ -336,6 +414,7 @@ export function useAcpConnection(
       if (cancelled) return;
       clearRetryTimers();
       dialGenRef.current += 1;
+      clearRecovery();
       if (wsRef.current) {
         closeQuietly(wsRef.current);
         wsRef.current = null;
@@ -361,23 +440,22 @@ export function useAcpConnection(
         if (!isCurrentDial()) return;
         if (replay.delivered()) setReplayedWhileDown(true);
         const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&projection=web`;
+        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&projection=web&protocol=${RUNTIME_PROTOCOL_VERSION}`;
         const ws = new WebSocket(url, acpSocketProtocols());
         wsRef.current = ws;
+        let opened = false;
         const handshakeTimer = setTimeout(() => {
-          if (!isCurrentDial() || ws.readyState !== WebSocket.CONNECTING) return;
+          if (!isCurrentDial() || opened) return;
           ws.onclose = null;
           closeQuietly(ws);
           wsRef.current = null;
           setStatus("closed");
           scheduleReconnect();
         }, ACP_DIAL_TIMEOUT_MS);
-        ws.onopen = () => {
+        // The socket counts as open only once the daemon's hello names this bundle's protocol.
+        const markOpen = () => {
           clearTimeout(handshakeTimer);
-          if (!isCurrentDial()) {
-            closeQuietly(ws);
-            return;
-          }
+          opened = true;
           setStatus("open");
           setHasEverOpened(true);
           setReplayedWhileDown(false);
@@ -385,7 +463,9 @@ export function useAcpConnection(
           retryCountRef.current = 0;
           setReconnecting(false);
           setRetryCount(0);
-          setRetryCountdown(0);
+        };
+        ws.onopen = () => {
+          if (!isCurrentDial()) closeQuietly(ws);
         };
         ws.onerror = () => {
           if (isCurrentDial()) setStatus("error");
@@ -397,11 +477,37 @@ export function useAcpConnection(
           wsRef.current = null;
           scheduleReconnect();
         };
+        let refused = false;
+        const refuse = () => {
+          refused = true;
+          closeQuietly(ws);
+        };
         ws.onmessage = (ev) => {
-          if (!isCurrentDial()) return;
+          if (!isCurrentDial() || refused) return;
+          let data: ServerMessage;
+          try {
+            data = JSON.parse(ev.data) as ServerMessage;
+          } catch {
+            // An unparseable first frame is not a hello; later malformed frames are ignored.
+            if (!opened) refuse();
+            return;
+          }
+          if (!opened) {
+            // A peer that sends anything but a matching hello is a different protocol; the close probes it.
+            if (
+              typeof data === "object" &&
+              data !== null &&
+              "kind" in data &&
+              data.kind === "protocol" &&
+              data.version === RUNTIME_PROTOCOL_VERSION
+            )
+              markOpen();
+            else refuse();
+            return;
+          }
           lastServerMsgRef.current = Date.now();
           try {
-            handleMessage(JSON.parse(ev.data) as ServerMessage);
+            handleMessage(data);
           } catch {
             // Ignore malformed frames.
           }
@@ -413,6 +519,7 @@ export function useAcpConnection(
 
     return () => {
       cancelled = true;
+      clearTimeout(tailTimer);
       dialGenRef.current += 1;
       replayAbortRef.current?.abort();
       replayAbortRef.current = null;
@@ -432,7 +539,6 @@ export function useAcpConnection(
     status,
     reconnecting,
     retryCount,
-    retryCountdown,
     manualReconnect,
     hasEverOpened,
     replayedWhileDown,

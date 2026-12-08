@@ -3,7 +3,7 @@
 //! mid-turn steering.
 
 use crate::acp::control_protocol::PromptOutcome;
-use crate::acp::state::{Event, RateLimitInfo};
+use crate::acp::state::{Event, RateLimitInfo, TurnIdentity};
 use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, PromptResponse, StopReason};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, info, trace, warn};
 
+use super::command_loop::control_write_failed;
 use super::command_loop::Session;
 use super::notifications::now_ms;
 use super::CANCEL_ESCALATION_GRACE;
@@ -29,7 +30,8 @@ use crate::acp::acp_client::rate_limit::{
     take_rate_limit_from_captured_rejection,
 };
 use crate::acp::acp_client::reset::ResetSessionOutcome;
-use crate::acp::acp_client::steer::{first_text_block, SteerOutcome, SteerRequest};
+use crate::acp::acp_client::steer::{SteerOutcome, SteerRequest};
+use crate::acp::acp_client::turns::CancelOutcome;
 use crate::acp::acp_client::watchdog::{
     silent_orphan_check_interval, silent_orphan_fast_grace, silent_orphan_grace,
     terminal_stop_reason, SilentOrphanWatchdog, SilentOrphanWatchdogConfig,
@@ -101,6 +103,7 @@ struct TurnFlags {
 
 struct Turn {
     epoch: u64,
+    identity: TurnIdentity,
     /// Handed back on a rejection so the user can retry it.
     prompt_text: String,
     prompt_attachments: Vec<PromptAttachmentRef>,
@@ -163,9 +166,11 @@ impl Session {
     /// Runs one turn and always emits its terminal `Stopped`. Returns whether
     /// the connection should shut down.
     pub(super) async fn run_prompt(&mut self, prompt: PromptInput) -> AcpResult<bool> {
+        let prompt_text = prompt.text();
         let PromptInput {
             blocks,
             attachments,
+            ..
         } = prompt;
         let shared = self.shared.clone();
         if let Some(control) = self.control.as_ref() {
@@ -209,7 +214,13 @@ impl Session {
         shared.terminal_claim.begin_turn();
         shared.between_prompt.reset_for_prompt();
         clear_captured_rejections(&shared.rate_limit_rejections);
+        shared
+            .agent_turn_text
+            .lock()
+            .expect("agent turn text mutex poisoned")
+            .disqualify();
         *shared.cancel_deadline.lock().unwrap() = None;
+        let identity = shared.start_turn().await;
         info!(target: "acp.protocol", "sending prompt ({} content blocks)", blocks.len());
         // Bump the epoch before sending so envelopes from a handler parked on
         // the previous prompt are discarded.
@@ -220,7 +231,8 @@ impl Session {
         let orphan_check_period = silent_orphan_check_interval();
         let mut turn = Turn {
             epoch,
-            prompt_text: first_text_block(&blocks),
+            identity,
+            prompt_text,
             prompt_attachments: attachments,
             flags: TurnFlags::default(),
             watchdog: SilentOrphanWatchdog::default(),
@@ -502,14 +514,30 @@ impl Session {
             }) => {
                 let _ = respond_to.send(self.cancel_child(session_id).await);
             }
-            Some(ClientCmd::Cancel) => {
+            Some(ClientCmd::Cancel { expect, respond_to }) => {
+                if let Some(outcome) = self.shared.turns.begin_cancel(expect).refusal() {
+                    let _ = respond_to.send(Ok(outcome));
+                    return Ok(Flow::Continue);
+                }
+                let claimed = self.shared.turns.current();
                 info!(target: "acp.protocol", "sending session/cancel during in-flight prompt");
-                // Only the first cancel arms escalation and tells the UI. Arm it
-                // before the send, so a control loss during it keeps the deadline.
-                if !turn.flags.cancelling {
+                // Only the first cancel arms escalation and tells the UI. An
+                // unconditional cancel arms before the send, so a control loss
+                // during it keeps the deadline; a named one arms after, so a
+                // failed write leaves the turn running and unescalated.
+                let arm_first = expect.is_none();
+                if arm_first && !turn.flags.cancelling {
                     turn.start_cancel_grace(self.request_cancel().await);
                 }
-                self.send_cancel().await?;
+                if let Err(e) = self.send_cancel_for(expect).await {
+                    self.shared.turns.release_cancel(claimed);
+                    let _ = respond_to.send(Err(control_write_failed(&e)));
+                    return Ok(Flow::Continue);
+                }
+                if !arm_first && !turn.flags.cancelling {
+                    turn.start_cancel_grace(self.request_cancel().await);
+                }
+                let _ = respond_to.send(Ok(CancelOutcome::Requested));
             }
             Some(ClientCmd::ForceStop) => {
                 warn!(
@@ -792,7 +820,9 @@ impl Session {
         let terminal_at = now_ms();
         // A completion the runner reports after this is dropped.
         shared.terminal_claim.claim();
-        shared.publish_terminal(reason.into(), preceding).await;
+        shared
+            .publish_terminal(Some(turn.identity), reason.into(), preceding)
+            .await;
         shared.reset_message_dedup();
         shared
             .last_prompt
@@ -806,7 +836,7 @@ impl Session {
         if shared.subagent_activity_at.load(Ordering::Relaxed) >= terminal_at
             || shared.subagent_working(now_ms())
         {
-            shared.arm_for_subagent_activity();
+            shared.arm_for_subagent_activity().await;
         }
         // Missing after a Stopped, this line signals a stranded prompt (#3190).
         info!(

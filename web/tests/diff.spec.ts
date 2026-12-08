@@ -57,7 +57,8 @@ test.describe("Diff rendering (@pierre/diffs)", () => {
   // while still reporting healthy, leaving the pane blank until a full reload.
   test("still renders the diff when the highlighter worker fails to load", async ({ page }) => {
     await setupDiffSession(page, { files: EXAMPLE_FILES, contents: EXAMPLE_CONTENTS });
-    await page.route("**/assets/worker-*.js", (r) => r.abort());
+    // The service worker fetches hashed assets itself, so only the context sees that request.
+    await page.context().route("**/assets/worker-*.js", (r) => r.abort());
     await openDiffSession(page);
     await openDiffFile(page, "example.ts");
 
@@ -245,12 +246,13 @@ test.describe("Diff base override (#970)", () => {
     await setupBaseOverride(page);
     const patched = await capturePatch(page);
     // After the PATCH the client refetches diff/files. `useDiffFiles` skips
-    // state updates when the files fingerprint is unchanged, so the second
-    // response mutates the files too to trigger the per-repo-bases swap.
-    await mockDiffFiles(page, (call) =>
-      call === 1
-        ? EXAMPLE_FILES
-        : diffFilesResponse([{ path: "src/example.ts", additions: 4 }], [{ base_branch: "develop" }]),
+    // state updates when the files fingerprint is unchanged, so the response
+    // after the PATCH mutates the files too to trigger the per-repo-bases swap.
+    // Keyed on the PATCH, not the call count: opening the panel also fetches.
+    await mockDiffFiles(page, () =>
+      patched.body
+        ? diffFilesResponse([{ path: "src/example.ts", additions: 4 }], [{ base_branch: "develop" }])
+        : EXAMPLE_FILES,
     );
 
     await openDiffSession(page);

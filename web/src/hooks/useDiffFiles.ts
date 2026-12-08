@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getSessionDiffFiles, reportTelemetrySeen } from "../lib/api";
+import type { DiffScope } from "../lib/diffScope";
 import type { RepoBase, RichDiffFile } from "../lib/types";
 import { useLatestRef } from "./useLatestRef";
 
@@ -11,18 +12,28 @@ interface UseDiffFilesResult {
   perRepoBases: RepoBase[];
   warning: string | null;
   loading: boolean;
+  /** Bumps on bases, warning or scope changes only. */
   revision: number;
   refresh: () => void;
+  /** The scope the shown files were computed for. */
+  scope: DiffScope;
 }
 
-export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDiffFilesResult {
+export function useDiffFiles(
+  sessionId: string | null,
+  enabled: boolean,
+  requestedScope: DiffScope = "branch",
+): UseDiffFilesResult {
   const [files, setFiles] = useState<RichDiffFile[]>([]);
+  const [scope, setScope] = useState<DiffScope>(requestedScope);
   const [perRepoBases, setPerRepoBases] = useState<RepoBase[]>(DEFAULT_BASES);
   const [warning, setWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
-  const lastFingerprintRef = useRef("");
+  const lastFilesFingerprintRef = useRef("");
+  const lastMetaFingerprintRef = useRef("");
   const requestIdRef = useRef(0);
+  const pendingRef = useRef(0);
   const currentSessionIdRef = useRef(sessionId);
   const diffPanelSeenForRef = useRef<string | null>(null);
   const enabledRef = useLatestRef(enabled);
@@ -32,21 +43,33 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
     const capturedSessionId = sessionId;
     if (capturedSessionId !== currentSessionIdRef.current) return;
     const reqId = ++requestIdRef.current;
-    const resp = await getSessionDiffFiles(capturedSessionId);
+    const shown = requestedScope;
+    pendingRef.current += 1;
+    let resp: Awaited<ReturnType<typeof getSessionDiffFiles>>;
+    try {
+      resp = await getSessionDiffFiles(capturedSessionId, shown);
+    } finally {
+      pendingRef.current -= 1;
+    }
     if (reqId !== requestIdRef.current || capturedSessionId !== currentSessionIdRef.current) return;
     if (resp) {
-      // Include bases and warning: a base change can leave the file list identical (#3329).
-      const fingerprint = JSON.stringify({
-        files: resp.files,
+      // Bases and warning can change with an identical file list (#3329). Only they bump
+      // `revision`: a list-only change is tracked per file by the consumer.
+      const filesFingerprint = JSON.stringify(resp.files);
+      const metaFingerprint = JSON.stringify({
         per_repo_bases: resp.per_repo_bases,
         warning: resp.warning ?? null,
+        scope: shown,
       });
-      if (fingerprint !== lastFingerprintRef.current) {
-        lastFingerprintRef.current = fingerprint;
+      if (filesFingerprint !== lastFilesFingerprintRef.current || metaFingerprint !== lastMetaFingerprintRef.current) {
+        const metaChanged = metaFingerprint !== lastMetaFingerprintRef.current;
+        lastFilesFingerprintRef.current = filesFingerprint;
+        lastMetaFingerprintRef.current = metaFingerprint;
+        setScope(shown);
         setFiles(resp.files);
         setPerRepoBases(resp.per_repo_bases);
         setWarning(resp.warning ?? null);
-        setRevision((r) => r + 1);
+        if (metaChanged) setRevision((r) => r + 1);
       }
       if (enabledRef.current && diffPanelSeenForRef.current !== capturedSessionId) {
         diffPanelSeenForRef.current = capturedSessionId;
@@ -54,7 +77,7 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
       }
     }
     setLoading(false);
-  }, [sessionId, enabledRef]);
+  }, [sessionId, enabledRef, requestedScope]);
 
   const [trackedSessionId, setTrackedSessionId] = useState(sessionId);
   if (sessionId !== trackedSessionId) {
@@ -74,7 +97,8 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
   useLayoutEffect(() => {
     currentSessionIdRef.current = sessionId;
     requestIdRef.current += 1;
-    lastFingerprintRef.current = "";
+    lastFilesFingerprintRef.current = "";
+    lastMetaFingerprintRef.current = "";
   }, [sessionId]);
 
   useEffect(() => {
@@ -84,6 +108,17 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
     }, 0);
     return () => clearTimeout(timer);
   }, [sessionId, fetchFiles]);
+
+  // Opening the panel fetches at once, so diff_panel reports now rather than on the next poll tick.
+  // A request already in flight reads `enabled` when it lands, so a second one would only supersede it.
+  const wasEnabledRef = useRef(enabled);
+  useEffect(() => {
+    const opened = enabled && !wasEnabledRef.current;
+    wasEnabledRef.current = enabled;
+    // Reacts to the panel opening, which no handler in this hook observes.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (opened && sessionId && pendingRef.current === 0) void fetchFiles();
+  }, [enabled, sessionId, fetchFiles]);
 
   useEffect(() => {
     if (!enabled || !sessionId) return;
@@ -98,5 +133,6 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
     loading,
     revision,
     refresh: fetchFiles,
+    scope,
   };
 }

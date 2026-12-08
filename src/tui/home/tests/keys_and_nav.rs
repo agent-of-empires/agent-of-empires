@@ -500,19 +500,12 @@ fn unread_dot_suppressed_on_archived_snoozed_and_ignored() {
         "an idle unread row should paint the unread dot"
     );
 
-    env.view.sort_order = SortOrder::Newest;
+    env.view.sort_order = SortOrder::Custom;
     env.view.mutate_instance(&id, |inst| inst.snooze(30));
     env.view.flat_items = env.view.build_flat_items();
     assert!(
         !render(&mut env).contains('●'),
-        "a snoozed unread row must not paint the unread dot outside Attention sort"
-    );
-
-    env.view.sort_order = SortOrder::Attention;
-    env.view.flat_items = env.view.build_flat_items();
-    assert!(
-        !render(&mut env).contains('●'),
-        "a snoozed unread row must not paint the unread dot in Attention sort"
+        "a snoozed unread row must not paint the unread dot"
     );
 
     env.view.mutate_instance(&id, |inst| {
@@ -741,7 +734,6 @@ fn native_unread_respects_visits_and_canonical_feedback() {
             .map(|(id, unread)| {
                 let mut row = crate::server::api::sessions::session_response_from_instance(
                     env.view.get_instance(id).unwrap(),
-                    false,
                 );
                 row.status = "Idle".into();
                 row.view = crate::session::View::Terminal;
@@ -771,9 +763,10 @@ fn native_unread_respects_visits_and_canonical_feedback() {
     );
     expect_request(respond(Ok(cursor(2))), &a, true);
     publish(&mut env, 2, true, false);
-    env.view.toggle_favorite_at_cursor().unwrap();
+    env.view.handle_key(key(KeyCode::Char('f')), None);
     assert!(
-        matches!(respond(Err("favorite rejected".into())), Some((id, SessionMutation::Favorite(_))) if id == a)
+        matches!(respond(Err("pin rejected".into())), Some((id, SessionMutation::Pin(body))) if id == a && matches!(body, crate::daemon::UpdatePinBody::Unscoped { pinned: true })),
+        "f asks the Daemon to pin the row"
     );
     env.view.apply_session_feed();
     env.view.info_dialog = None;
@@ -1102,6 +1095,7 @@ fn test_n_opens_new_dialog() {
 #[serial]
 async fn test_b_opens_project_add_flow_when_no_projects() {
     if which::which("tmux").is_err() {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let mut env = create_test_env_empty();
@@ -1135,7 +1129,7 @@ async fn test_b_opens_project_add_flow_when_no_projects() {
         test_support::build_router_for_test(state.clone()),
     )
     .await;
-    let endpoint = crate::daemon::DaemonEndpoint::local_unix(socket.clone(), None);
+    let endpoint = crate::daemon::local_unix_endpoint(socket.clone(), None);
     let connection = crate::daemon::RuntimeConnection::connect(&endpoint, Some("test"))
         .await
         .unwrap();
@@ -1147,7 +1141,7 @@ async fn test_b_opens_project_add_flow_when_no_projects() {
         connection.snapshot().contents.health,
         crate::daemon::RuntimeHealth::Healthy
     ));
-    let client = crate::daemon::DaemonClient::new_unix(socket).unwrap();
+    let client = crate::daemon::local_unix_client(socket).unwrap();
     env.view
         .session_feed
         .connect_prepared(profile.clone(), Some((connection, client)));
@@ -1275,15 +1269,15 @@ fn test_g_key_opens_group_picker() {
     use crate::session::config::GroupByMode;
 
     let mut env = create_test_env_with_sessions(3);
-    env.view.group_by = GroupByMode::Manual;
+    env.view.group_by = GroupByMode::Group;
 
     // 'g' opens the picker without changing the current mode.
     env.view.handle_key(key(KeyCode::Char('g')), None);
     assert!(env.view.group_picker_dialog.is_some());
-    assert_eq!(env.view.group_by, GroupByMode::Manual);
+    assert_eq!(env.view.group_by, GroupByMode::Group);
 
-    // Down + Enter selects the next option (Project).
-    env.view.handle_key(key(KeyCode::Down), None);
+    // Up + Enter selects the other option (Repository).
+    env.view.handle_key(key(KeyCode::Up), None);
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.group_picker_dialog.is_none());
     assert_eq!(env.view.group_by, GroupByMode::Project);
@@ -1295,19 +1289,12 @@ fn test_g_key_opens_group_picker() {
     assert!(env.view.group_picker_dialog.is_none());
     assert_eq!(env.view.group_by, GroupByMode::Project);
 
-    // 'g' again, Down + Enter advances Project -> Org.
+    // 'g' again, Down + Enter goes back to Groups.
     env.view.handle_key(key(KeyCode::Char('g')), None);
     env.view.handle_key(key(KeyCode::Down), None);
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.group_picker_dialog.is_none());
-    assert_eq!(env.view.group_by, GroupByMode::Org);
-
-    // 'g' again, Down + Enter advances Org -> Status (#4867).
-    env.view.handle_key(key(KeyCode::Char('g')), None);
-    env.view.handle_key(key(KeyCode::Down), None);
-    env.view.handle_key(key(KeyCode::Enter), None);
-    assert!(env.view.group_picker_dialog.is_none());
-    assert_eq!(env.view.group_by, GroupByMode::Status);
+    assert_eq!(env.view.group_by, GroupByMode::Group);
 }
 
 #[test]
@@ -1570,9 +1557,10 @@ fn start_for_test(path: &str) -> crate::tui::suggestions::Start {
         reason: "review requested".to_string(),
         source_text: None,
         path: Some(path.to_string()),
+        extra_paths: Vec::new(),
         title: "Review PR 7".to_string(),
         initial_prompt: "Inspect the diff".to_string(),
-        tool: "claude".to_string(),
+        tool: Some("claude".to_string()),
         preset: Default::default(),
         suggestion: None,
     }
@@ -1621,4 +1609,239 @@ fn a_blocked_suggestion_start_keeps_the_view_open_with_the_reason() {
         .as_deref()
         .unwrap()
         .contains("already being created"));
+}
+
+/// A pinned workspace sits above every unpinned one in its header, so a move across that
+/// boundary would change nothing on screen; it is refused instead of writing the order. A
+/// row sharing a pinned row's worktree is lifted with it, unless a filter hides the pin.
+#[test]
+#[serial]
+fn a_row_does_not_move_across_the_pinned_boundary() {
+    let pinned_env = |shared_worktree: bool| {
+        let mut env = create_test_env_with_sessions(3);
+        let ids: Vec<String> = (0..3).map(|i| env.view.instance_at(i).id.clone()).collect();
+        env.view.mutate_instance(&ids[1], |inst| inst.pin());
+        if shared_worktree {
+            for id in [&ids[1], &ids[2]] {
+                env.view.mutate_instance(id, |inst| {
+                    inst.worktree_info = Some(crate::session::WorktreeInfo {
+                        branch: "feat".into(),
+                        main_repo_path: "/tmp/repo".into(),
+                        managed_by_aoe: true,
+                        created_at: crate::time::Timestamp::now(),
+                        base_branch: None,
+                    });
+                });
+            }
+        }
+        (env, ids)
+    };
+    let shown_rows = |view: &HomeView| -> Vec<String> {
+        view.flat_items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Session { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    for shared_worktree in [false, true] {
+        let (mut env, ids) = pinned_env(shared_worktree);
+        let lifted = if shared_worktree { 2 } else { 1 };
+        env.view.flat_items = env.view.build_flat_items();
+        let rows = shown_rows(&env.view);
+        assert!(rows[..lifted].contains(&ids[1]), "{shared_worktree}");
+        assert!(!rows[..lifted].contains(&ids[0]), "{shared_worktree}");
+        for (id, delta) in [(&rows[lifted], -1), (&rows[lifted - 1], 1)] {
+            env.view.select_session_by_id(id);
+            env.view.move_row_at_cursor(delta).unwrap();
+            assert!(!env.view.session_feed.ordering_pending(), "{delta}");
+            assert_eq!(
+                env.view.status_flash_text(),
+                Some("Pinned rows stay at the top of their header")
+            );
+        }
+    }
+
+    // A pin the needs-you filter hides lifts nothing, so its worktree's other row may move.
+    let (mut env, ids) = pinned_env(true);
+    for id in [&ids[0], &ids[2]] {
+        env.view
+            .mutate_instance(id, |inst| inst.status = crate::session::Status::Waiting);
+    }
+    env.view.toggle_needs_you_only();
+    env.view.flat_items = env.view.build_flat_items();
+    let rows = shown_rows(&env.view);
+    assert!(!rows.contains(&ids[1]));
+    let at = rows.iter().position(|id| id == &ids[2]).unwrap();
+    env.view.select_session_by_id(&ids[2]);
+    env.view
+        .move_row_at_cursor(if at == 0 { 1 } else { -1 })
+        .unwrap();
+    assert_ne!(
+        env.view.status_flash_text(),
+        Some("Pinned rows stay at the top of their header")
+    );
+}
+
+/// The usage-count question is a line on Home: Home keys keep acting and only a bare
+/// `+` or `-`, or a click on `+ share` or `- no`, answers it.
+#[test]
+#[serial]
+fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
+    let mut env = create_test_env_with_sessions(3);
+    for (answer, click) in [('+', false), ('-', false), ('+', true), ('-', true)] {
+        env.view.ask_telemetry();
+        assert!(!env.view.has_dialog(), "the question is not a dialog");
+        let shown = render_home_to_string(&mut env.view, 120, 24);
+        assert!(shown.contains("Share anonymous usage counts?"));
+        let labels: Vec<(bool, String)> = env
+            .view
+            .telemetry_ask_targets
+            .iter()
+            .map(|&(opt_in, rect)| {
+                let row = shown.lines().nth(rect.y as usize).unwrap();
+                let label = row.chars().skip(rect.x as usize).take(rect.width as usize);
+                (opt_in, label.collect())
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [(true, "+ share".to_string()), (false, "- no".to_string())]
+        );
+
+        env.view.cursor = 0;
+        assert_eq!(env.view.handle_key(key(KeyCode::Char('j')), None), None);
+        assert_eq!(env.view.cursor, 1, "Home navigation still works");
+        let ctrl = KeyEvent::new(KeyCode::Char(answer), KeyModifiers::CONTROL);
+        env.view.handle_key(ctrl, None);
+        assert!(env.view.telemetry_ask, "a chord with Ctrl is not an answer");
+
+        if click {
+            let (_, rect) = env.view.telemetry_ask_targets[usize::from(answer == '-')];
+            assert!(!env.view.handle_telemetry_ask_click(rect.x, rect.y + 1));
+            assert!(env
+                .view
+                .handle_telemetry_ask_click(rect.right() - 1, rect.y));
+        } else {
+            env.view.handle_key(key(KeyCode::Char(answer)), None);
+        }
+        assert!(!env.view.telemetry_ask, "{answer} answers the question");
+        let hidden = render_home_to_string(&mut env.view, 120, 24);
+        assert!(!hidden.contains("Share anonymous usage counts?"));
+        assert!(env.view.telemetry_ask_targets.is_empty());
+    }
+}
+
+/// A `[keybinds]` entry on `-` keeps the key, so the line drops its `-` hint and the
+/// `no` label still answers on a click.
+#[test]
+#[serial]
+fn telemetry_ask_omits_a_key_hint_home_binds_elsewhere() {
+    use crate::tui::home::keybinds;
+    let mut env = create_test_env_with_sessions(1);
+    let config = crate::session::Config {
+        keybinds: [("delete".to_string(), vec!["-".to_string()])].into(),
+        ..Default::default()
+    };
+    let (keymap, warnings) = keybinds::from_config(&config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    keybinds::install(keymap);
+    env.view.ask_telemetry();
+    let shown = render_home_to_string(&mut env.view, 120, 24);
+    let row = shown
+        .lines()
+        .find(|line| line.contains("Share anonymous usage counts?"))
+        .unwrap();
+    assert!(row.contains("+ share · no"), "{row}");
+    let (opt_in, no) = env.view.telemetry_ask_targets[1];
+    assert!(!opt_in);
+    assert!(env.view.handle_telemetry_ask_click(no.x, no.y));
+    assert!(!env.view.telemetry_ask);
+    keybinds::install(keybinds::Keymap::default());
+}
+
+/// The line is answered only while it is on screen: live send relays `+` and `-` to the
+/// agent, so it hides the line, and keys ignore a line that was not drawn.
+#[test]
+#[serial]
+fn telemetry_ask_hides_while_live_send_captures_and_off_screen_keys_do_not_answer() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.ask_telemetry();
+    env.view.live_send = Some(live_send_state("s1", "one", "aoe_one"));
+    let live = render_home_to_string(&mut env.view, 120, 24);
+    assert!(!live.contains("Share anonymous usage counts?"));
+    assert!(env.view.telemetry_ask_targets.is_empty());
+
+    env.view.live_send = None;
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(
+        env.view.telemetry_ask,
+        "a key cannot answer a line not drawn"
+    );
+
+    let shown = render_home_to_string(&mut env.view, 120, 24);
+    assert!(shown.contains("Share anonymous usage counts?"));
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(!env.view.telemetry_ask);
+}
+
+/// An answer given elsewhere, such as in the dashboard, hides the line on the next
+/// heartbeat, and a key or click that would override it only hides the line.
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
+    for via in ["heartbeat", "key", "click"] {
+        let mut env = create_test_env_with_sessions(1);
+        env.view.ask_telemetry();
+        render_home_to_string(&mut env.view, 120, 24);
+        let (_, share) = env.view.telemetry_ask_targets[0];
+        crate::session::update_app_state(|state| state.has_responded_to_telemetry = true).unwrap();
+
+        match via {
+            "heartbeat" => env.view.reload(),
+            "key" => {
+                env.view.handle_key(key(KeyCode::Char('+')), None);
+            }
+            _ => assert!(env.view.handle_telemetry_ask_click(share.x, share.y)),
+        }
+        assert!(!env.view.telemetry_ask, "{via}");
+        assert!(
+            !crate::tui::telemetry::consent_in_flight(),
+            "{via}: the earlier answer stands"
+        );
+    }
+}
+
+/// A machine whose only agent is the bundled adapter opens the form in Structured,
+/// since `aoe-agent` has no terminal command.
+#[test]
+#[serial]
+fn a_bundle_only_form_opens_structured() {
+    let mut env = create_test_env_with_sessions(1);
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    env.view
+        .open_new_session_dialog_with(crate::tmux::AvailableTools::with_tools(&[bundle]));
+    let dialog = env.view.new_dialog.as_ref().expect("the form opens");
+    assert!(dialog.structured_value());
+}
+
+/// A narrow Home shortens the question so both answers stay visible and clickable.
+#[test]
+#[serial]
+fn telemetry_ask_keeps_both_answers_on_a_narrow_row() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.ask_telemetry();
+    let shown = render_home_to_string(&mut env.view, 40, 24);
+    assert!(shown.contains("Usage counts?"));
+    let answers: Vec<bool> = env
+        .view
+        .telemetry_ask_targets
+        .iter()
+        .map(|&(opt_in, rect)| {
+            assert!(rect.right() <= 40);
+            opt_in
+        })
+        .collect();
+    assert_eq!(answers, [true, false]);
 }

@@ -6,33 +6,52 @@ use crate::session::config::StructuredView;
 use crate::session::projection::SessionProjection;
 use crate::time::Timestamp;
 
-/// Convert session facts with the user fullscreen setting read once per request.
-/// [`SessionResponse::claude_fullscreen`] exposes that setting only for Claude.
-pub(crate) fn session_response_from_instance(
-    inst: &Instance,
-    claude_fullscreen: bool,
-) -> SessionResponse {
+/// Convert session facts without runtime snapshots.
+pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse {
+    let profile_config = std::cell::OnceCell::new();
+    let load = || {
+        profile_config.get_or_init(|| crate::session::resume_profile_config(&inst.source_profile))
+    };
     let mut response = session_response_from_instance_with_plan(
+        &crate::acp::AgentRegistry::with_defaults(),
         inst,
-        claude_fullscreen,
+        &crate::json_probe::Memo::default(),
         None,
         crate::daemon::AcpWorkerState::Absent,
-        None,
-        None,
+        (None, None),
         None,
     );
-    response.context_resume = Some(context_resume_for(inst));
+    response.context_resume = Some(context_resume_with(inst, load));
+    // Only a plugin profile can be shadowed by a custom agent, so only then read the config.
+    let key = agent_key(inst);
+    if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
+        response.agent_profile = crate::acp::agent_profiles::wire_for(
+            crate::plugin::registry(),
+            key,
+            crate::acp::agent_profiles::custom_agent_names(load().session()),
+            &crate::json_probe::Memo::default(),
+        );
+        response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
+    }
     response
+}
+
+/// The agent a row resolves its profile for: `agent_name`, else `tool`.
+fn agent_key(inst: &Instance) -> &str {
+    inst.agent_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(inst.tool.as_str())
 }
 
 /// Convert backend session facts with the request's plan and runtime snapshots.
 pub(super) fn session_response_from_instance_with_plan(
+    registry: &crate::acp::AgentRegistry,
     inst: &Instance,
-    claude_fullscreen: bool,
+    probes: &crate::json_probe::Memo,
     plan_summary: Option<PlanSummary>,
     acp_worker_state: crate::daemon::AcpWorkerState,
-    next_wakeup_at: Option<String>,
-    next_wakeup_reason: Option<String>,
+    (next_wakeup_at, next_wakeup_reason): (Option<String>, Option<String>),
     // `Some(description)` when the session has an armed `Monitor`, `None`
     // otherwise, mirroring `EventStore::latest_active_monitor`.
     active_monitor: Option<Option<String>>,
@@ -42,12 +61,13 @@ pub(super) fn session_response_from_instance_with_plan(
         None => (false, None),
     };
     let row = SessionProjection::new(inst, &inst.source_profile);
-    // Same agent resolution as `acp_agent`.
-    let agent_profile = crate::acp::agent_profiles::resolve(
-        inst.agent_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(inst.tool.as_str()),
+    // Same agent resolution as `acp_agent`; callers that hold the session config apply its
+    // custom agents afterwards.
+    let agent_profile_wire = crate::acp::agent_profiles::wire_for(
+        crate::plugin::registry(),
+        agent_key(inst),
+        std::iter::empty(),
+        probes,
     );
     let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());
     let status = if inst
@@ -74,6 +94,8 @@ pub(super) fn session_response_from_instance_with_plan(
         group_path: row.group_path.to_string(),
         sort_index: inst.sort_index,
         tool: row.tool.to_string(),
+        detect_as: inst.detect_as.clone(),
+        agent_mode: inst.agent_mode.clone(),
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
@@ -99,6 +121,7 @@ pub(super) fn session_response_from_instance_with_plan(
         main_repo_path: row.worktree.map(|w| w.main_repo_path.clone()),
         base_branch: row.worktree.and_then(|w| w.base_branch.clone()),
         base_branch_override: inst.base_branch_override.clone(),
+        diff_base_generation: inst.diff_base_generation,
         worktree_created_at: inst
             .worktree_info
             .as_ref()
@@ -111,8 +134,6 @@ pub(super) fn session_response_from_instance_with_plan(
             && outside_repository_cached(&inst.project_path),
         scratch: inst.scratch,
         created_without_setup: inst.created_without_setup,
-        favorited: inst.is_favorited(),
-        favorited_at: inst.favorited_at.map(|t| t.to_rfc3339()),
         urgent: inst.is_urgent(),
         pinned_at: timestamp(row.pinned_at),
         archived_at: timestamp(row.archived_at),
@@ -126,6 +147,7 @@ pub(super) fn session_response_from_instance_with_plan(
         unread: inst.unread,
         has_managed_worktree: row.has_managed_worktree(),
         has_cleanable_worktree: inst.has_managed_worktree_or_workspace(),
+        has_worktree: inst.worktree_info.is_some() || inst.workspace_info.is_some(),
         // Overlaid per-profile in list_sessions; see the field doc.
         tie_workdir_to_name: false,
         // Overlaid in list_sessions; single-session responses stay inactive.
@@ -150,7 +172,6 @@ pub(super) fn session_response_from_instance_with_plan(
         context_resume: None,
         acp_worker_state,
         acp_worker_start: None,
-        update_restart: false,
         pending_approvals: Vec::new(),
         rate_limit: None,
         rate_limit_auto_resume: None,
@@ -158,16 +179,15 @@ pub(super) fn session_response_from_instance_with_plan(
         queued_count: inst.queued_prompts.len(),
         // Overlaid in list_sessions; single-session responses omit it.
         queue_reason: None,
-        // Built-in ACP capability resolves here from a process-wide
-        // registry (no IO). Custom agents depend on profile config, which
-        // the list and create handlers overlay without a per-row read.
+        // Registry ACP capability (built-in or plugin) resolves here. Custom agents depend
+        // on profile config, which the list and create handlers overlay without a per-row read.
         acp_capable: {
             let resolved = inst
                 .agent_name
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(inst.tool.as_str());
-            builtin_acp_registry().get(resolved).is_some()
+            registry.get(resolved).is_some()
         },
         acp_session_id: inst.acp_session_id.clone(),
         import_pending: inst.import_pending == Some(true),
@@ -186,34 +206,21 @@ pub(super) fn session_response_from_instance_with_plan(
         // The create-time guard calls the same classifiers, so the web
         // "Fork" affordance and server-side acceptance cannot drift. Custom
         // agents are overlaid in list_sessions, like `acp_capable`.
-        acp_can_fork: crate::session::fork::structured_fork_capable(
-            &inst.tool,
-            inst.agent_name.as_deref(),
-        ),
+        acp_can_fork: inst.is_structured()
+            && crate::session::fork::structured_fork_capable(
+                &inst.tool,
+                inst.agent_name.as_deref(),
+            ),
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.
+        // Config-free; the list overlay refines it from its cached config.
         keeps_context: crate::agents::acp_transcript_cli_resumable(
             &inst.tool,
-            inst.agent_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(inst.tool.as_str()),
+            &inst.effective_acp_agent_with(crate::session::config::SessionConfig::default),
         ),
-        // The composer palette, the queued-prompt clear-boundary hint and
-        // the queued strip's reason read these instead of a client-side
-        // per-agent mirror.
-        clear_aliases: agent_profile
-            .clear_aliases
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-        compact_aliases: agent_profile
-            .compact_aliases
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-        claude_fullscreen: claude_fullscreen && inst.tool == "claude",
+        claude_fullscreen: inst.tool == "claude" && agent_profile_wire.fullscreen,
+        agent_profile: agent_profile_wire,
         // A session converted by `attach_project` (#3103) has a real
         // `workspace_info`, so both repos list here with no special case.
         workspace_repos: row
@@ -229,6 +236,7 @@ pub(super) fn session_response_from_instance_with_plan(
                 branch_preexisting: r.branch_preexisting,
                 base_branch: r.base_branch.clone(),
                 base_branch_override: r.base_branch_override.clone(),
+                diff_base_generation: r.diff_base_generation,
             })
             .collect(),
         workspace_dir: inst
@@ -305,21 +313,7 @@ pub(super) fn truncate_title(s: &str, max: usize) -> String {
     out
 }
 
-/// A plain session keeps `RuntimeCheckRequired` until a resume probe runs, so a captured
-/// agent session id is the evidence that a restart keeps the conversation.
-pub(super) fn update_restart_resumable(
-    inst: &Instance,
-    resume: &ContextResumeAvailability,
-) -> bool {
-    match resume {
-        ContextResumeAvailability::Available => true,
-        ContextResumeAvailability::Indeterminate {
-            reason: ContextResumeIndeterminateReason::RuntimeCheckRequired,
-        } => inst.agent_session_id.is_some(),
-        _ => false,
-    }
-}
-
+#[cfg(test)]
 pub(super) fn context_resume_for(inst: &Instance) -> ContextResumeAvailability {
     let mut resolved = None;
     context_resume_with(inst, || {
@@ -387,19 +381,12 @@ pub(super) fn context_resume_with<'a>(
     }
 }
 
-/// Process-wide built-in ACP registry, built once. Used to compute
-/// `SessionResponse.acp_capable` for built-in agents without allocating
-/// a registry per response row.
-fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
-    static REG: std::sync::OnceLock<crate::acp::AgentRegistry> = std::sync::OnceLock::new();
-    REG.get_or_init(crate::acp::AgentRegistry::with_defaults)
-}
-
 /// True iff this custom agent can run in structured view: it declares a valid
 /// `agent_acp_cmd`, or it inherits a registry-backed base via
 /// `agent_detect_as`. Built-in capability is handled separately in the
 /// constructor, so this only covers the custom case.
 pub(super) fn custom_agent_acp_capable(
+    registry: &crate::acp::AgentRegistry,
     session: &crate::session::config::SessionConfig,
     tool: &str,
 ) -> bool {
@@ -407,7 +394,9 @@ pub(super) fn custom_agent_acp_capable(
         .agent_acp_cmd
         .get(tool)
         .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(tool, cmd).is_ok())
-        || crate::acp::inherited_acp_base(tool, &session.agent_detect_as).is_some()
+        || registry
+            .inherited_base(tool, &session.agent_detect_as)
+            .is_some()
 }
 
 /// Read `path` once per request, so an input many entries share costs one read.
@@ -417,6 +406,15 @@ fn fingerprint<'a>(
 ) -> &'a Fingerprint {
     seen.entry(path.to_path_buf())
         .or_insert_with(|| crate::session::config::read_file(path))
+}
+
+/// [`fingerprint`] for the `.git` entry, which is compared by its bytes alone.
+fn git_fingerprint<'a>(
+    seen: &'a mut HashMap<std::path::PathBuf, Fingerprint>,
+    path: &std::path::Path,
+) -> &'a Fingerprint {
+    seen.entry(path.to_path_buf())
+        .or_insert_with(|| crate::session::config::read_file_bytes(path))
 }
 
 /// `(profile, repo config source)` config resolutions kept across requests. Each
@@ -484,7 +482,7 @@ impl<'a> SessionCfgCache<'a> {
             return std::path::PathBuf::new();
         }
         let project = std::path::Path::new(project_path);
-        let git = fingerprint(&mut self.seen, &project.join(".git")).clone();
+        let git = git_fingerprint(&mut self.seen, &project.join(".git")).clone();
         // Resolve from the `.git` bytes just read, with its gitdir looked up afresh, so a
         // rewrite or a retargeted link is never missed. A linked worktree needs nothing more.
         let gitdir = git
@@ -611,11 +609,20 @@ impl<'a> SessionCfgCache<'a> {
     }
 }
 
-/// Per-request cache of each profile's merged project registry, keyed by canonical path, so a
-/// per-project override lookup (e.g. `smart_rename`) reads and canonicalizes the registry once per
-/// profile per request rather than once per session row.
+/// A profile's merged project registry. Canonical keys are built only when a session path
+/// matches no entry verbatim; `load_merged` keeps entries unique by canonical key, so a
+/// verbatim match is the entry the canonical match would pick.
+struct ProfileRegistry {
+    projects: Vec<crate::session::Project>,
+    keys: Option<Vec<String>>,
+    targets: HashMap<String, String>,
+}
+
+/// Per-request cache of each profile's merged project registry, so a per-project override
+/// lookup (e.g. `smart_rename`) reads the registry once per profile per request rather than
+/// once per session row.
 pub(super) struct ProjectRegistryCache {
-    by_profile: HashMap<String, Vec<(String, crate::session::Project)>>,
+    by_profile: HashMap<String, ProfileRegistry>,
 }
 
 impl ProjectRegistryCache {
@@ -627,21 +634,31 @@ impl ProjectRegistryCache {
 
     fn find(&mut self, profile: &str, project_path: &str) -> Option<&crate::session::Project> {
         use crate::session::projects::{canonical_key, load_merged};
-        let projects = self
+        let registry = self
             .by_profile
             .entry(profile.to_string())
-            .or_insert_with(|| {
-                load_merged(profile)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| (canonical_key(&p.path), p))
-                    .collect()
+            .or_insert_with(|| ProfileRegistry {
+                projects: load_merged(profile).unwrap_or_default(),
+                keys: None,
+                targets: HashMap::new(),
             });
-        let target = canonical_key(project_path);
-        projects
+        if let Some(at) = registry
+            .projects
             .iter()
-            .find(|(key, _)| *key == target)
-            .map(|(_, p)| p)
+            .position(|p| p.path == project_path)
+        {
+            return registry.projects.get(at);
+        }
+        let projects = &registry.projects;
+        let keys = registry
+            .keys
+            .get_or_insert_with(|| projects.iter().map(|p| canonical_key(&p.path)).collect());
+        let target = registry
+            .targets
+            .entry(project_path.to_string())
+            .or_insert_with(|| canonical_key(project_path));
+        let at = keys.iter().position(|key| key == target)?;
+        projects.get(at)
     }
 
     /// Scratch sessions have no stable path to key a registry entry on, so their override lives

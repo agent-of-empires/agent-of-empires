@@ -1,6 +1,11 @@
 //! Native runtime identity, immutable snapshots, and stream delivery.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{
@@ -39,8 +44,44 @@ pub(crate) struct NativeRuntime {
     publish_lane: Mutex<()>,
     wake: Notify,
     terminal_wake: Notify,
+    /// Completed `project_sessions` runs, for tests and benches.
+    projection_runs: std::sync::atomic::AtomicU64,
+    /// Bumped by writers of projection inputs that do not wake the publisher.
+    projection_generation: std::sync::atomic::AtomicU64,
+    /// Inputs the last projection started from, and when.
+    projected: std::sync::Mutex<Option<(ProjectionInputs, Instant)>>,
     hooks: crate::status_hooks::StatusHooks,
     pub(crate) work: Arc<RuntimeWork>,
+}
+
+/// A timer tick re-projects at least this often even when no input changed.
+const PROJECTION_SAFETY_NET: Duration = Duration::from_secs(30);
+
+/// What `project_sessions` reads that changes without waking the publisher.
+/// The rest (disk config, wall-clock expiry) is covered by [`PROJECTION_SAFETY_NET`].
+#[derive(Clone, PartialEq)]
+struct ProjectionInputs {
+    generation: u64,
+    mutation_epoch: u64,
+    events: u64,
+    workers: HashMap<
+        String,
+        (
+            crate::daemon::AcpWorkerState,
+            Option<crate::daemon::AcpWorkerStart>,
+        ),
+    >,
+}
+
+/// Whether a timer tick must project. Wake-driven ticks always do.
+fn should_project_on_tick(
+    last: Option<&(ProjectionInputs, Instant)>,
+    current: &ProjectionInputs,
+    now: Instant,
+) -> bool {
+    last.is_none_or(|(inputs, at)| {
+        inputs != current || now.saturating_duration_since(*at) >= PROJECTION_SAFETY_NET
+    })
 }
 
 pub(crate) struct PublishedSnapshot {
@@ -216,6 +257,9 @@ impl NativeRuntime {
             publish_lane: Mutex::new(()),
             wake: Notify::new(),
             terminal_wake: Notify::new(),
+            projection_runs: std::sync::atomic::AtomicU64::new(0),
+            projection_generation: std::sync::atomic::AtomicU64::new(0),
+            projected: std::sync::Mutex::new(None),
             hooks: Default::default(),
             work,
         }
@@ -281,16 +325,17 @@ impl NativeRuntime {
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
         let _lane = self.publish_lane.lock().await;
         let _publication = state.publication.read().await;
-        let mutation_epoch = state
-            .mutation_epoch
-            .load(std::sync::atomic::Ordering::SeqCst);
+        let inputs = self.projection_inputs(state).await;
+        let mutation_epoch = inputs.mutation_epoch;
         let health = state.canonical_health.read().await.clone();
         let project_started = std::time::Instant::now();
-        let sessions = super::api::sessions::project_sessions(state).await;
+        let mut sessions = super::api::sessions::project_sessions(state, &inputs.workers).await;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
+        self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
         let workspace_ordering =
             super::api::sessions::compute_merged_ordering(&sessions, &metadata.workspace_ordering);
+        super::api::sessions::rank_by_workspace(&mut sessions, &workspace_ordering);
         let contents = RuntimeContents {
             capabilities: self.capabilities(state, &health),
             health,
@@ -298,7 +343,17 @@ impl NativeRuntime {
             sessions,
             profiles: metadata.profiles.clone(),
             workspace_ordering,
+            placed_workspaces: metadata.workspace_ordering.clone(),
+            repository_order: metadata.repository_order.clone(),
             global_projects: metadata.global_projects.clone(),
+            sidebar_view: crate::session::config::SidebarView {
+                web_plugin_sort: state
+                    .web_plugin_sort
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                ..metadata.sidebar_view.clone()
+            },
         };
         if contents.health == RuntimeHealth::Healthy {
             self.owner_diagnostics.send_if_modified(|current| {
@@ -327,6 +382,7 @@ impl NativeRuntime {
                 tracing::debug!(target: "server.runtime", project_ms, changed = false, "projected");
                 self.hooks
                     .reconcile(&contents.sessions, &metadata.status_hooks);
+                self.record_projected(inputs);
                 return Ok(previous.clone());
             }
         }
@@ -351,6 +407,7 @@ impl NativeRuntime {
             mutation_epoch,
         });
         self.snapshots.send_replace(Some(published.clone()));
+        self.record_projected(inputs);
         self.hooks
             .reconcile(&published.value.contents.sessions, &metadata.status_hooks);
         let mut hooks = Vec::new();
@@ -412,6 +469,41 @@ impl NativeRuntime {
         Ok(published)
     }
 
+    /// Read before projecting, so a change during the projection is seen by the next tick.
+    /// `publish` projects from `workers` itself, so the recorded snapshot is what was published.
+    async fn projection_inputs(&self, state: &AppState) -> ProjectionInputs {
+        ProjectionInputs {
+            generation: self.projection_generation.load(Ordering::SeqCst),
+            mutation_epoch: state.mutation_epoch.load(Ordering::SeqCst),
+            events: state.acp_event_store.revision(),
+            workers: state.acp_supervisor.worker_states_snapshot().await,
+        }
+    }
+
+    fn record_projected(&self, inputs: ProjectionInputs) {
+        *self
+            .projected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((inputs, Instant::now()));
+    }
+
+    /// Mark a projection input changed by a writer that does not request a publish.
+    /// Current writers: `set_dormant_in_memory`, the identity poller drain, the smart-rename
+    /// sets (`InflightGuard`, `try_smart_rename`, manual rename). A new writer of state
+    /// `project_sessions` reads must call this, or the change waits for the safety net.
+    pub(crate) fn bump_projection(&self) {
+        self.projection_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn timer_tick_projects(&self, state: &AppState, now: Instant) -> bool {
+        let current = self.projection_inputs(state).await;
+        let last = self
+            .projected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        should_project_on_tick(last.as_ref(), &current, now)
+    }
+
     pub(crate) async fn snapshot(
         &self,
         state: &Arc<AppState>,
@@ -435,6 +527,15 @@ impl NativeRuntime {
 
     pub(crate) fn request_publish(&self) {
         self.wake.notify_one();
+    }
+
+    /// Test-only: whether a publish was requested since the last call. Nothing else may be
+    /// waiting on the wake, as `publish_loop` would be.
+    #[cfg(test)]
+    pub(crate) async fn take_publish_request(&self) -> bool {
+        tokio::time::timeout(Duration::ZERO, self.wake.notified())
+            .await
+            .is_ok()
     }
 
     pub(super) async fn wait_for_terminal_subscriber(&self) {
@@ -462,6 +563,8 @@ impl NativeRuntime {
             protocol_version: RUNTIME_PROTOCOL_VERSION,
             app_version: Some(env!("CARGO_PKG_VERSION").into()),
             cli_creation: true,
+            cli_set_base_selection: true,
+            cli_set_worktree_name: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),
@@ -505,9 +608,11 @@ pub(super) async fn mutation_scope(
         .await
     {
         Ok(response) => response,
-        Err(RuntimeWorkError::ShuttingDown) => {
-            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Err(RuntimeWorkError::ShuttingDown) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "runtime_shutting_down",
+        )
+            .into_response(),
         Err(RuntimeWorkError::Interrupted) => {
             axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -634,12 +739,14 @@ pub(crate) async fn get_runtime_info(
     local: Option<Extension<Principal>>,
 ) -> Response {
     match state.runtime.publish(&state).await {
-        Ok(snapshot) => Json(
-            state
-                .runtime
-                .info(&state, local.as_deref(), &snapshot.value),
-        )
-        .into_response(),
+        Ok(snapshot) => mutation_response(
+            &snapshot.value.cursor,
+            Json(
+                state
+                    .runtime
+                    .info(&state, local.as_deref(), &snapshot.value),
+            ),
+        ),
         Err(_) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
@@ -811,10 +918,18 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
         } else {
             Duration::from_secs(2)
         };
-        tokio::select! {
+        let woken = tokio::select! {
             _ = state.shutdown.cancelled() => break,
-            _ = tokio::time::sleep(period) => {},
-            _ = state.runtime.wake.notified() => {},
+            _ = tokio::time::sleep(period) => false,
+            _ = state.runtime.wake.notified() => true,
+        };
+        if !woken
+            && !state
+                .runtime
+                .timer_tick_projects(&state, Instant::now())
+                .await
+        {
+            continue;
         }
         if let Err(error) = state.runtime.publish(&state).await {
             tracing::error!(target: "server.runtime", %error, "runtime publication failed");
@@ -1210,7 +1325,8 @@ mod tests {
                 crate::server::api::update_session_pin(
                     State(state),
                     axum::extract::Path(id),
-                    Ok(Json(crate::daemon::UpdatePinBody { pinned })),
+                    axum::http::HeaderMap::new(),
+                    Ok(Json(crate::daemon::UpdatePinBody::Unscoped { pinned })),
                 )
                 .await
                 .into_response()
@@ -1422,7 +1538,7 @@ mod tests {
         let router = crate::server::test_support::build_router_for_test(state.clone());
         let server =
             crate::server::test_support::serve_owner_router_for_test(&socket, router.clone()).await;
-        let endpoint = crate::daemon::DaemonEndpoint::local_unix(socket.clone(), None);
+        let endpoint = crate::daemon::local_unix_endpoint(socket.clone(), None);
         let mut connection = RuntimeConnection::connect(&endpoint, Some("test")).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -1607,7 +1723,7 @@ mod tests {
         let router = crate::server::test_support::build_router_for_test(state.clone());
         let server =
             crate::server::test_support::serve_owner_router_for_test(&socket, router).await;
-        let endpoint = crate::daemon::DaemonEndpoint::local_unix(socket, None);
+        let endpoint = crate::daemon::local_unix_endpoint(socket, None);
         let mut connection = RuntimeConnection::connect(&endpoint, Some("test"))
             .await
             .unwrap();
@@ -1680,5 +1796,274 @@ mod tests {
         state.shutdown.cancel();
         server.abort();
         let _ = server.await;
+    }
+
+    #[test]
+    fn timer_ticks_project_only_on_changed_inputs_or_after_the_safety_net() {
+        let base = Instant::now();
+        let inputs = ProjectionInputs {
+            generation: 1,
+            mutation_epoch: 1,
+            events: 1,
+            workers: HashMap::new(),
+        };
+        let last = Some((inputs.clone(), base));
+        let at = |secs| base + Duration::from_secs(secs);
+        let changed = |change: fn(&mut ProjectionInputs)| {
+            let mut changed = inputs.clone();
+            change(&mut changed);
+            changed
+        };
+        let cases = [
+            ("never projected", None, &inputs, at(0), true),
+            ("nothing changed", last.as_ref(), &inputs, at(29), false),
+            ("safety net", last.as_ref(), &inputs, at(30), true),
+            (
+                "generation bumped",
+                last.as_ref(),
+                &changed(|i| i.generation += 1),
+                at(1),
+                true,
+            ),
+            (
+                "mutation epoch moved",
+                last.as_ref(),
+                &changed(|i| i.mutation_epoch += 1),
+                at(1),
+                true,
+            ),
+            (
+                "event appended",
+                last.as_ref(),
+                &changed(|i| i.events += 1),
+                at(1),
+                true,
+            ),
+            (
+                "worker state changed",
+                last.as_ref(),
+                &changed(|i| {
+                    i.workers
+                        .insert("s".into(), (crate::daemon::AcpWorkerState::Running, None));
+                }),
+                at(1),
+                true,
+            ),
+        ];
+        for (name, last, current, now, want) in cases {
+            assert_eq!(should_project_on_tick(last, current, now), want, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn event_log_and_bump_changes_make_the_next_timer_tick_project() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        let mut row = crate::session::Instance::new("planned", "/repo");
+        row.source_profile = "test".into();
+        row.view = crate::session::View::Structured;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let runtime = &state.runtime;
+        let runs = || runtime.projection_runs.load(Ordering::Relaxed);
+        let first = runtime.publish(&state).await.unwrap();
+        assert!(first.value.contents.sessions[0].plan_summary.is_none());
+        assert!(!runtime.timer_tick_projects(&state, Instant::now()).await);
+
+        let plan = crate::acp::state::Plan {
+            plan_id: "p".into(),
+            version: 1,
+            steps: Vec::new(),
+        };
+        state
+            .acp_event_store
+            .record(&id, 1, &crate::acp::state::Event::PlanUpdated { plan })
+            .unwrap();
+        assert!(runtime.timer_tick_projects(&state, Instant::now()).await);
+        let before = runs();
+        let second = runtime.publish(&state).await.unwrap();
+        assert_eq!(runs(), before + 1);
+        assert!(second.value.contents.sessions[0].plan_summary.is_some());
+        assert!(!runtime.timer_tick_projects(&state, Instant::now()).await);
+
+        runtime.bump_projection();
+        assert!(runtime.timer_tick_projects(&state, Instant::now()).await);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reload_requests_a_publish_only_when_it_changed_something() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("before", "/repo");
+        row.source_profile = "test".into();
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let wake_pending = || async {
+            tokio::time::timeout(Duration::ZERO, state.runtime.wake.notified())
+                .await
+                .is_ok()
+        };
+        let reload = |rows: Vec<crate::session::Instance>| {
+            let state = state.clone();
+            async move {
+                let read_epoch = state.mutation_epoch.load(Ordering::SeqCst);
+                let metadata = state.canonical_metadata.read().await.clone();
+                crate::server::reload::reload_state_instances_from_disk(
+                    &state,
+                    rows.into(),
+                    Vec::new(),
+                    crate::server::state::StatusSource::DiskOnly,
+                    read_epoch,
+                    Ok(metadata),
+                    Default::default(),
+                )
+                .await;
+            }
+        };
+        reload(vec![row.clone()]).await;
+        wake_pending().await;
+        reload(vec![row.clone()]).await;
+        assert!(
+            !wake_pending().await,
+            "an unchanged reload requested a publish"
+        );
+
+        let mut renamed = row;
+        renamed.title = "after".into();
+        reload(vec![renamed]).await;
+        assert!(wake_pending().await, "a changed row requested no publish");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_poll_that_only_restamps_detection_requests_no_publish() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("hooked", "/repo");
+        row.source_profile = "test".into();
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let wake_pending = || async {
+            tokio::time::timeout(Duration::ZERO, state.runtime.wake.notified())
+                .await
+                .is_ok()
+        };
+        // A poll of an idle terminal restamps the capture time and nothing else.
+        let poll = |row: crate::session::Instance, captured_at: i64| {
+            let state = state.clone();
+            async move {
+                let mut polled = row;
+                polled.detection.captured_at = Some(captured_at);
+                polled.detection.activity = Some(captured_at);
+                let read_epoch = state.mutation_epoch.load(Ordering::SeqCst);
+                let metadata = state.canonical_metadata.read().await.clone();
+                crate::server::reload::reload_state_instances_from_disk(
+                    &state,
+                    vec![polled].into(),
+                    Vec::new(),
+                    crate::server::state::StatusSource::TmuxApplied,
+                    read_epoch,
+                    Ok(metadata),
+                    Default::default(),
+                )
+                .await;
+            }
+        };
+        poll(row.clone(), 100).await;
+        wake_pending().await;
+        poll(row.clone(), 101).await;
+        poll(row.clone(), 102).await;
+        assert!(
+            !wake_pending().await,
+            "a poll that only restamped detection requested a publish"
+        );
+
+        let mut renamed = row;
+        renamed.title = "after".into();
+        poll(renamed, 103).await;
+        assert!(wake_pending().await, "a changed row requested no publish");
+    }
+
+    /// Idle-daemon cost of the publish loop with a subscriber: 3 simulated minutes of 500ms ticks over 300
+    /// sessions (200 terminal, 100 of them archived, and 100 structured). The status poll restamps
+    /// `detection.captured_at` on every live terminal each tick, as a hooked idle terminal does.
+    /// `cargo test --profile dev-release --lib bench_runtime_idle_publish -- --ignored --nocapture`
+    #[tokio::test]
+    #[serial_test::serial]
+    #[ignore = "bench"]
+    async fn bench_runtime_idle_publish() {
+        const TICKS: u32 = 360;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        let rows: Vec<_> = (0..300)
+            .map(|i| {
+                let mut row = crate::session::Instance::new(&format!("s{i}"), "/repo");
+                row.source_profile = "test".into();
+                match i {
+                    0..100 => row.archive(),
+                    100..200 => {}
+                    _ => row.view = crate::session::View::Structured,
+                }
+                row
+            })
+            .collect();
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
+        for row in rows.iter().filter(|row| row.is_structured()) {
+            let plan = crate::acp::state::Plan {
+                plan_id: "p".into(),
+                version: 1,
+                steps: Vec::new(),
+            };
+            state
+                .acp_event_store
+                .record(&row.id, 1, &crate::acp::state::Event::PlanUpdated { plan })
+                .unwrap();
+        }
+        state.runtime.publish(&state).await.unwrap();
+        // The status poll reloads every tick. Before the gate each reload woke the publisher;
+        // gated, an unchanged reload leaves the timer gate to decide.
+        for (name, gated) in [("reload wakes every tick", false), ("gated reload", true)] {
+            let runs_before = state.runtime.projection_runs.load(Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            let mut now = started;
+            let mut reload_time = Duration::ZERO;
+            state.runtime.projected.lock().unwrap().as_mut().unwrap().1 = now;
+            for tick in 1..=TICKS {
+                now += Duration::from_millis(500);
+                {
+                    let reload_started = std::time::Instant::now();
+                    let mut fresh = state.instances.read().await.clone();
+                    for row in fresh.iter_mut().filter(|row| !row.is_structured()) {
+                        row.detection.captured_at = Some(i64::from(tick));
+                    }
+                    let metadata = state.canonical_metadata.read().await.clone();
+                    let read_epoch = state.mutation_epoch.load(Ordering::SeqCst);
+                    crate::server::reload::reload_state_instances_from_disk(
+                        &state,
+                        fresh.into(),
+                        Vec::new(),
+                        crate::server::state::StatusSource::TmuxApplied,
+                        read_epoch,
+                        Ok(metadata),
+                        Default::default(),
+                    )
+                    .await;
+                    reload_time += reload_started.elapsed();
+                }
+                let pending = tokio::time::timeout(Duration::ZERO, state.runtime.wake.notified())
+                    .await
+                    .is_ok();
+                if !gated || pending || state.runtime.timer_tick_projects(&state, now).await {
+                    state.runtime.publish(&state).await.unwrap();
+                    // Simulated time: the projection happened at `now`, not at wall time.
+                    state.runtime.projected.lock().unwrap().as_mut().unwrap().1 = now;
+                }
+            }
+            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let runs = state.runtime.projection_runs.load(Ordering::Relaxed) - runs_before;
+            println!(
+                "BENCH {name}: ticks={TICKS} projections={runs} mean_ms={:.3} total_ms={total_ms:.1} reload_ms={:.1}",
+                total_ms / f64::from(runs.max(1) as u32),
+                reload_time.as_secs_f64() * 1000.0
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use super::region::{Marker, Region, Screen};
+use super::region::{InputBox, Marker, Region, Screen};
 use crate::session::Status;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,13 +119,47 @@ struct RawManifest {
     /// Lines starting the agent's live area (`from_prompt_marker`).
     #[serde(default)]
     prompt_marker: Vec<String>,
+    /// The agent's input box, for [`super::input_line`].
+    #[serde(default)]
+    input_line: Option<RawInputLine>,
+    /// The agent's input box geometry, for `Region::AboveInputBox` and `Region::PromptBoxBody`.
+    #[serde(default)]
+    input_box: Option<RawInputBox>,
+    /// The agent's mode line under its input box, for [`Manifest::mode_label`].
+    #[serde(default)]
+    mode: Option<RawMode>,
     rules: Vec<RawRule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMode {
+    /// Matched against each trimmed row below the input box; its `label` group is the mode.
+    line: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInputLine {
+    /// Matches the plain text of the row the person types on, from column 0 to where typing starts.
+    prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInputBox {
+    /// Matches the prompt glyph at the start of a line (anchored implicitly); the rest of the line is the typed text.
+    prompt: String,
+    /// Matched against the trimmed line; matching lines are skipped above the box.
+    #[serde(default)]
+    chrome: Vec<String>,
 }
 
 /// A compiled matcher: regexes compiled once, substrings pre-lowered.
 pub(super) struct MatchContext<'a> {
     pub(super) screen: &'a Screen<'a>,
     pub(super) prompt_marker: &'a [regex::Regex],
+    pub(super) input_box: Option<&'a InputBox>,
     pub(super) markers: &'a std::collections::HashMap<String, Marker>,
 }
 
@@ -164,6 +198,9 @@ pub(super) struct Manifest {
     markers: std::collections::HashMap<String, Marker>,
     /// Sorted by descending priority, so evaluation stops at the first match.
     pub(super) rules: Vec<Rule>,
+    pub(super) input_line: Option<regex::Regex>,
+    pub(super) input_box: Option<InputBox>,
+    mode: Option<regex::Regex>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,12 +274,22 @@ impl Matcher {
         })
     }
 
+    fn uses_input_box(&self) -> bool {
+        self.region.is_some_and(Region::needs_input_box)
+            || self
+                .any
+                .iter()
+                .chain(&self.all)
+                .chain(&self.not)
+                .any(Matcher::uses_input_box)
+    }
+
     fn matches(&self, text: &str, lower: &str, ctx: &MatchContext) -> bool {
         match self.region {
             Some(region) => {
-                let sliced = ctx
-                    .screen
-                    .region_text(region, ctx.prompt_marker, ctx.markers);
+                let sliced =
+                    ctx.screen
+                        .region_text(region, ctx.prompt_marker, ctx.input_box, ctx.markers);
                 let lowered = sliced.to_lowercase();
                 self.matches_in(&sliced, &lowered, ctx)
             }
@@ -311,16 +358,22 @@ impl Rule {
         })
     }
 
+    fn uses_input_box(&self) -> bool {
+        self.region.needs_input_box() || self.matcher.uses_input_box()
+    }
+
     fn matches(
         &self,
         screen: &Screen,
         hook: Option<HookObservation>,
         prompt_marker: &[regex::Regex],
+        input_box: Option<&InputBox>,
         markers: &std::collections::HashMap<String, Marker>,
     ) -> bool {
         let ctx = MatchContext {
             screen,
             prompt_marker,
+            input_box,
             markers,
         };
         if self.is_hook {
@@ -339,7 +392,7 @@ impl Rule {
             };
             return fresh && self.matcher.matches("", "", &ctx);
         }
-        let text = screen.region_text(self.region, prompt_marker, markers);
+        let text = screen.region_text(self.region, prompt_marker, input_box, markers);
         if text.is_empty() {
             return false;
         }
@@ -455,13 +508,15 @@ impl Rule {
         &self,
         screen: &Screen,
         prompt_marker: &[regex::Regex],
+        input_box: Option<&InputBox>,
         markers: &std::collections::HashMap<String, Marker>,
     ) -> Option<usize> {
-        let text = screen.region_text(self.region, prompt_marker, markers);
+        let text = screen.region_text(self.region, prompt_marker, input_box, markers);
         let lines: Vec<&str> = text.lines().collect();
         let ctx = MatchContext {
             screen,
             prompt_marker,
+            input_box,
             markers,
         };
         (0..lines.len()).rev().find_map(|idx| {
@@ -478,6 +533,44 @@ impl Rule {
 }
 
 impl Manifest {
+    /// Whether a rule other than a hook or the title can report idle from the screen.
+    pub(super) fn screen_can_read_idle(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.state == Some(Status::Idle)
+                && !rule.skip_state_update
+                && !rule.is_hook
+                && !matches!(rule.region, Region::OscTitle)
+        })
+    }
+
+    /// Ages at which a hook rule stops matching (`age < max`).
+    pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
+        self.rules
+            .iter()
+            .filter(|rule| rule.is_hook)
+            .filter_map(|rule| rule.max_age)
+    }
+
+    /// The agent's mode, read below the live input box's closing rule. The box is the last line
+    /// matching its prompt, so a mode line in the scrollback is not read, and the rule bounds a
+    /// multiline draft, so a draft line is not read either. The rule starts at column 0, where
+    /// typed rows are indented.
+    pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
+        let mode = self.mode.as_ref()?;
+        let prompt = &self.input_box.as_ref()?.prompt;
+        let lines: Vec<&str> = screen.lines().collect();
+        let box_row = lines.iter().rposition(|line| prompt.is_match(line))?;
+        let rule_row = box_row
+            + 1
+            + lines[box_row + 1..]
+                .iter()
+                .position(|line| super::region::line_is_horizontal_rule(line.trim_end()))?;
+        lines[rule_row + 1..].iter().find_map(|line| {
+            let label = mode.captures(line.trim())?.name("label")?.as_str().trim();
+            (!label.is_empty()).then_some(label)
+        })
+    }
+
     pub(super) fn parse(source: &str, evidence_names: &[&str]) -> anyhow::Result<Self> {
         let mut raw: RawManifest = toml::from_str(source)?;
         let templates: RawTemplates = toml::from_str(SHARED_TEMPLATES)?;
@@ -539,11 +632,81 @@ impl Manifest {
                 ))
             })
             .collect::<anyhow::Result<std::collections::HashMap<_, _>>>()?;
+        let input_line = raw
+            .input_line
+            .map(|line| {
+                regex::Regex::new(&line.prompt).map_err(|e| {
+                    anyhow::anyhow!(
+                        "input_line prompt {:?} is not a valid regex: {e}",
+                        line.prompt
+                    )
+                })
+            })
+            .transpose()?;
+        let input_box = raw
+            .input_box
+            .map(|geometry| {
+                let compile = |what: &str, p: &str| {
+                    regex::Regex::new(p).map_err(|e| {
+                        anyhow::anyhow!("input_box {what} {p:?} is not a valid regex: {e}")
+                    })
+                };
+                let prompt =
+                    regex::Regex::new(&format!("^(?:{})", geometry.prompt)).map_err(|e| {
+                        anyhow::anyhow!(
+                            "input_box prompt {:?} is not a valid regex: {e}",
+                            geometry.prompt
+                        )
+                    })?;
+                if prompt.is_match("") {
+                    anyhow::bail!(
+                        "input_box prompt {:?} must not match an empty line",
+                        geometry.prompt
+                    );
+                }
+                Ok::<_, anyhow::Error>(InputBox {
+                    prompt,
+                    chrome: geometry
+                        .chrome
+                        .iter()
+                        .map(|p| compile("chrome", p))
+                        .collect::<anyhow::Result<_>>()?,
+                })
+            })
+            .transpose()?;
+        let mode = raw
+            .mode
+            .map(|mode| {
+                let re = regex::Regex::new(&mode.line).map_err(|e| {
+                    anyhow::anyhow!("mode line {:?} is not a valid regex: {e}", mode.line)
+                })?;
+                if !re.capture_names().any(|name| name == Some("label")) {
+                    anyhow::bail!("mode line {:?} has no `label` group", mode.line);
+                }
+                if input_box.is_none() {
+                    anyhow::bail!(
+                        "[mode] reads below the input box, but the manifest has no [input_box]"
+                    );
+                }
+                Ok(re)
+            })
+            .transpose()?;
+        if input_box.is_none() {
+            if let Some(rule) = rules.iter().find(|rule| rule.uses_input_box()) {
+                anyhow::bail!(
+                    "rule {}: uses an input box region, but the manifest has no [input_box]",
+                    rule.id
+                );
+            }
+        }
         Ok(Self {
             id: raw.id,
             prompt_marker,
             markers,
             rules,
+            input_line,
+            input_box,
+            mode,
         })
     }
 
@@ -559,8 +722,15 @@ impl Manifest {
         screen: &Screen,
         hook: Option<HookObservation>,
     ) -> bool {
-        self.rule(id)
-            .is_some_and(|r| r.matches(screen, hook, &self.prompt_marker, &self.markers))
+        self.rule(id).is_some_and(|r| {
+            r.matches(
+                screen,
+                hook,
+                &self.prompt_marker,
+                self.input_box.as_ref(),
+                &self.markers,
+            )
+        })
     }
 
     /// The deciding rule: descending priority; positional peers of equal priority
@@ -570,7 +740,13 @@ impl Manifest {
         while i < self.rules.len() {
             let rule = &self.rules[i];
             if !rule.positional {
-                if rule.matches(screen, hook, &self.prompt_marker, &self.markers) {
+                if rule.matches(
+                    screen,
+                    hook,
+                    &self.prompt_marker,
+                    self.input_box.as_ref(),
+                    &self.markers,
+                ) {
                     return Some(rule);
                 }
                 i += 1;
@@ -583,8 +759,13 @@ impl Manifest {
             let winner = self.rules[i..group_end]
                 .iter()
                 .filter_map(|r| {
-                    r.match_position(screen, &self.prompt_marker, &self.markers)
-                        .map(|pos| (pos, r))
+                    r.match_position(
+                        screen,
+                        &self.prompt_marker,
+                        self.input_box.as_ref(),
+                        &self.markers,
+                    )
+                    .map(|pos| (pos, r))
                 })
                 .min_by_key(|(pos, _)| *pos)
                 .map(|(_, r)| r);
@@ -644,6 +825,200 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
 
         for names in [&[][..], &["primary"][..], &["secondary"][..]] {
             assert!(Manifest::parse(source, names).is_err(), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn input_box_regions_require_an_input_box_table() {
+        for region in ["last_non_empty_above_prompt_box", "prompt_box_body"] {
+            let direct = format!(
+                "id = \"t\"\n[[rules]]\nid = \"r\"\nstate = \"idle\"\npriority = 1\nregion = \"{region}\"\ncontains = [\"x\"]\n"
+            );
+            let nested = format!(
+                "id = \"t\"\n[[rules]]\nid = \"r\"\nstate = \"idle\"\npriority = 1\nregion = \"whole_recent\"\nall = [{{ region = \"{region}\", contains = [\"x\"] }}]\n"
+            );
+            for source in [direct, nested] {
+                let err = Manifest::parse(&source, &[])
+                    .err()
+                    .expect("must not compile");
+                assert!(err.to_string().contains("[input_box]"), "{region}: {err}");
+                let boxed = source.replacen(
+                    "id = \"t\"\n",
+                    "id = \"t\"\n[input_box]\nprompt = '^>'\n",
+                    1,
+                );
+                Manifest::parse(&boxed, &[]).expect("compiles with [input_box]");
+            }
+        }
+    }
+
+    #[test]
+    fn input_box_prompt_is_anchored_by_construction_and_non_empty() {
+        let parse = |prompt: &str| {
+            Manifest::parse(
+                &format!("id = \"t\"\nrules = []\n[input_box]\nprompt = '{prompt}'\n"),
+                &[],
+            )
+        };
+        for prompt in ["^", r"^\s*", r"\s*", ""] {
+            let err = parse(prompt).err().expect("must not compile");
+            assert!(err.to_string().contains("empty line"), "{prompt}: {err}");
+        }
+        let is_row = |prompt: &str, line: &str| {
+            let manifest = parse(prompt).expect("compiles");
+            manifest.input_box.expect("input_box").prompt.is_match(line)
+        };
+        for (prompt, line, expected) in [
+            (">", "> hi", true),
+            (">", "a > b", false),
+            ("^>|x", "foo x", false),
+            ("^>|x", "x foo", true),
+            (r"(?i)^\s*>\s", "  > hi", true),
+            (r"\A\s*>", "> hi", true),
+            (r"\A\s*>", "a > b", false),
+        ] {
+            assert_eq!(is_row(prompt, line), expected, "{prompt} on {line:?}");
+        }
+        Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
+    }
+
+    #[test]
+    fn claude_chrome_regexes_classify_lines() {
+        let manifest =
+            Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
+        let input_box = manifest.input_box.as_ref().expect("claude input_box");
+        for (line, expected) in [
+            ("⎿ Tip: use /compact", true),
+            ("⎿ no hint here", false),
+            ("Tip: not under a result", false),
+            ("new task? /clear to save 40k tokens", true),
+            ("not a new task? line", false),
+            ("⏵⏵ bypass permissions on (shift+tab to cycle)", true),
+            ("⏸ plan mode on", true),
+            ("⏵⏵ accept edits", false),
+            ("⏵ SHIFT+TAB to cycle", true),
+            ("⏸ shift+tab to cycle", true),
+            ("⏵ auto mode ON", true),
+            ("⏵ done", false),
+            ("✓ Update installed · Restart to apply", true),
+            ("✔ Restart to finish the UPDATE", true),
+            ("✓ installed update", true),
+            ("✔ Update available", false),
+            ("✓ Restart now", false),
+            ("✓ updated", false),
+            ("update installed, restart", false),
+            ("● Done", false),
+            ("", false),
+        ] {
+            let got = input_box.chrome.iter().any(|re| re.is_match(line));
+            assert_eq!(got, expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn claude_mode_is_read_from_the_footer_under_the_live_box() {
+        let manifest =
+            Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
+        let rule = "─".repeat(40);
+        let live = |footer: &str| format!("● done\n{rule}\n❯ \n{rule}\n  {footer}");
+        for (footer, expected) in [
+            (
+                "⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+                Some("auto mode on"),
+            ),
+            (
+                "⏵⏵ bypass permissions on · PR #444 · 1 monitor",
+                Some("bypass permissions on"),
+            ),
+            (
+                "⏵⏵ accept edits on (shift+tab to cycle)",
+                Some("accept edits on"),
+            ),
+            ("⏸ plan mode on", Some("plan mode on")),
+            (
+                "⏸ manual mode on · ? for shortcuts · ← for agents",
+                Some("manual mode on"),
+            ),
+            ("⏸ shift+tab to cycle", None),
+            ("? for shortcuts", None),
+        ] {
+            assert_eq!(manifest.mode_label(&live(footer)), expected, "{footer:?}");
+        }
+        // An earlier box's footer, scrolled up above the live box, is not the live mode.
+        let scrollback_only =
+            format!("❯ old\n{rule}\n  ⏵⏵ auto mode on\n● later output\n{rule}\n❯ \n{rule}");
+        assert_eq!(manifest.mode_label(&scrollback_only), None);
+        // Draft rows shaped like a rule and a footer sit inside the box, above its closing rule,
+        // which starts at column 0 where typed rows are indented.
+        let draft = format!(
+            "{rule}\n❯ Explain this footer:\n  ───────\n  ⏵⏵ bypass permissions on\n{rule}\n  ⏸ manual mode on"
+        );
+        assert_eq!(manifest.mode_label(&draft), Some("manual mode on"));
+        assert_eq!(
+            manifest.mode_label(&format!("{rule}\n❯ \n  ⏵⏵ auto mode on")),
+            None,
+            "no closing rule under the box"
+        );
+        assert_eq!(
+            manifest.mode_label("  ⏵⏵ auto mode on"),
+            None,
+            "no input box on screen"
+        );
+    }
+
+    #[test]
+    fn claude_mode_is_read_from_captured_panes() {
+        let manifest =
+            Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/input-line");
+        let manual = Some("manual mode on");
+        let bypass = Some("bypass permissions on");
+        for (fixture, want) in [
+            ("empty-0s", manual),
+            ("empty-repo-6", manual),
+            ("empty-after-clear", manual),
+            ("light-empty", manual),
+            ("draft-single", manual),
+            ("light-draft-single", manual),
+            ("draft-cursor-mid", manual),
+            ("draft-multi", manual),
+            ("draft-blank-first", manual),
+            ("draft-ends-bare-prompt", manual),
+            ("draft-rule-line", manual),
+            ("draft-wrapped", manual),
+            ("draft-cursor-start", bypass),
+            ("draft-cursor-start-2131", bypass),
+            ("ghost-postturn", bypass),
+            ("ghost-placeholder", bypass),
+            ("ghost-postturn-one-char", bypass),
+            ("ghost-placeholder-one-char", bypass),
+            // The exit hint takes the footer's row.
+            ("ghost-after-ctrl-c", None),
+        ] {
+            let capture = std::fs::read_to_string(format!("{fixtures}/claude-{fixture}.ans"))
+                .unwrap_or_else(|e| panic!("{fixture}: {e}"));
+            let screen = crate::tmux::utils::strip_ansi(&capture);
+            assert_eq!(manifest.mode_label(&screen), want, "{fixture}");
+        }
+    }
+
+    #[test]
+    fn a_mode_line_needs_a_valid_regex_a_label_group_and_an_input_box() {
+        let with = |mode: &str, input_box: bool| {
+            let input_box = if input_box {
+                "[input_box]\nprompt = '>'\n"
+            } else {
+                ""
+            };
+            format!("id = \"t\"\nrules = []\n{input_box}[mode]\nline = '{mode}'\n")
+        };
+        assert!(Manifest::parse(&with("(?P<label>on)", true), &[]).is_ok());
+        for (source, why) in [
+            (with("(?P<label>on", true), "invalid regex"),
+            (with("(on)", true), "no label group"),
+            (with("(?P<label>on)", false), "no input box"),
+        ] {
+            assert!(Manifest::parse(&source, &[]).is_err(), "{why}");
         }
     }
 }

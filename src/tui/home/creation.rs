@@ -135,10 +135,18 @@ impl HomeView {
         }
         self.new_dialog = None;
 
+        // The dialog owns the tool, so the ACP agent is the one it submitted.
+        // The wizard's agent only seeded that dialog's initial default.
+        let agent_name = request
+            .data
+            .structured
+            .then(|| request.data.tool.clone())
+            .filter(|tool| tool == crate::acp::quickstart::BUNDLED_AGENT);
         let mut body = wizard_create_body(
             &request.data,
             request.trust_hooks,
             request.trust_review.clone(),
+            agent_name,
         );
         body.idempotency_key = Some(stub_id.clone());
         body.skip_on_create = request.skip_on_create;
@@ -490,10 +498,13 @@ impl HomeView {
             return false;
         }
         let (id, mut message) = self.prompt_failure_queue.remove(0);
+        // A Session started from a suggestion holds no turn locally, so the
+        // prompt comes from the item's link, the same one the web dashboard copies.
         let prompt = self
             .get_instance(&id)
             .and_then(|i| i.pending_initial_turn.as_ref())
-            .map(|turn| turn.text.clone());
+            .map(|turn| turn.text.clone())
+            .or_else(|| self.suggestions_feed.started_prompt(&id));
         match prompt {
             Some(text) => {
                 message.push_str("\n\nCopy the prompt, then attach the session and paste it.");
@@ -692,6 +703,7 @@ fn wizard_create_body(
     data: &NewSessionData,
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
+    agent_name: Option<String>,
 ) -> crate::daemon::CreateSessionBody {
     crate::daemon::CreateSessionBody {
         title: Some(data.title.clone()),
@@ -719,14 +731,17 @@ fn wizard_create_body(
         command_override: data.command_override.clone(),
         custom_instruction: None,
         initial_prompt: data.initial_prompt.clone(),
+        issue_text: data.issue_text.clone(),
         suggestion: data.suggestion.clone(),
         profile: Some(data.profile.clone()),
-        view: if data.structured {
+        // The dialog resolved this against the selected Agent's default view, so it is
+        // the view the user saw in the toggle.
+        view: Some(if data.structured {
             crate::session::View::Structured
         } else {
             crate::session::View::Terminal
-        },
-        agent_name: None,
+        }),
+        agent_name,
         agent_model: None,
         agent_effort: None,
         scratch: data.scratch,
@@ -791,15 +806,6 @@ impl HomeView {
                 // snapshot so the preview follows the row back.
                 self.pending_archive_cursor = Some(pending);
                 return false;
-            }
-            return true;
-        }
-        if self.sort_order == crate::session::config::SortOrder::Attention {
-            // Attention sort is a triage flow: the cursor advances to the next
-            // item that needs attention.
-            self.select_top_attention(None);
-            if self.selected_session.as_deref() == Some(pending.id.as_str()) {
-                self.clear_selection_off_archived_row();
             }
             return true;
         }

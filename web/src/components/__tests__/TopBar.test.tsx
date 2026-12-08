@@ -7,15 +7,9 @@ import { MemoryRouter } from "react-router-dom";
 import { useSessions } from "../../hooks/useSessions";
 import { setServerDown } from "../../lib/connectionState";
 import { TopBar } from "../TopBar";
+import { DisconnectBanner } from "../DisconnectBanner";
+import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 import type { SessionResponse, Workspace } from "../../lib/types";
-import type { AttentionBadgeColors } from "../../lib/attentionBadgeColors";
-
-const DEFAULT_ATTENTION_BADGE_COLORS: AttentionBadgeColors = {
-  unreadBg: "#38bdf8",
-  unreadFg: "#000000",
-  waitingBg: "#fbbf24",
-  waitingFg: "#000000",
-};
 
 afterEach(() => {
   cleanup();
@@ -27,14 +21,11 @@ afterEach(() => {
 
 type TopBarOverrides = {
   isDevBuild?: boolean;
-  isOffline?: boolean;
   activeWorkspace?: Workspace;
   activeSession?: SessionResponse | null;
-  onOpenTips?: () => void;
   onToggleSidebar?: () => void;
-  unreadCount?: number;
-  waitingCount?: number;
-  attentionBadgeColors?: AttentionBadgeColors;
+  needsYouCount?: number;
+  sidebarColumnVisible?: boolean;
 };
 
 function topBarProps(overrides: TopBarOverrides = {}) {
@@ -43,24 +34,15 @@ function topBarProps(overrides: TopBarOverrides = {}) {
     activeSession: overrides.activeSession ?? null,
     onToggleSidebar: overrides.onToggleSidebar ?? vi.fn(),
     onOpenPalette: vi.fn(),
-    onToggleDiff: vi.fn(),
     paneIds: ["diff", "terminal"],
     paneDescriptor: (id: string) => ({ title: id, icon: (() => null) as never }),
     isPaneOpen: () => true,
     onTogglePane: vi.fn(),
-    onOpenHelp: vi.fn(),
-    onOpenAbout: vi.fn(),
-    onStartTutorial: vi.fn(),
-    unreadCount: overrides.unreadCount ?? 0,
-    waitingCount: overrides.waitingCount ?? 0,
-    attentionBadgeColors: overrides.attentionBadgeColors ?? DEFAULT_ATTENTION_BADGE_COLORS,
-    onLogout: vi.fn(),
-    loginRequired: false,
-    isOffline: overrides.isOffline ?? false,
+    needsYouCount: overrides.needsYouCount ?? 0,
     isDevBuild: overrides.isDevBuild ?? false,
-    onOpenTips: overrides.onOpenTips ?? vi.fn(),
+    appMenu: [],
     onGoDashboard: vi.fn(),
-    sidebarColumnVisible: false,
+    sidebarColumnVisible: overrides.sidebarColumnVisible ?? false,
     rightColumnVisible: false,
   };
 }
@@ -70,15 +52,14 @@ function renderTopBar(overrides: TopBarOverrides = {}) {
 }
 
 describe("TopBar", () => {
-  it("renders the DEV and offline badges independently", () => {
+  it("renders the DEV badge only on a debug build", () => {
     const off = renderTopBar({ isDevBuild: false });
     expect(off.queryByLabelText("Debug build")).toBeNull();
     expect(off.queryByText("DEV")).toBeNull();
     off.unmount();
-    const { getByText, getByLabelText } = renderTopBar({ isDevBuild: true, isOffline: true });
+    const { getByText, getByLabelText } = renderTopBar({ isDevBuild: true });
     expect(getByText("DEV")).toBeTruthy();
     expect(getByLabelText("Debug build")).toBeTruthy();
-    expect(getByText("offline")).toBeTruthy();
   });
 
   it("bounds the header-start group: hidden below md, capped above, and hidden on the compact rail", () => {
@@ -98,7 +79,32 @@ describe("TopBar", () => {
     }
   });
 
-  it("does not render the workspace/repo breadcrumb even with an active workspace and session", () => {
+  it("shows the delayed live updates status in the right zone, before the pane buttons, with or without a Session", () => {
+    const delayed = { onReconnect: vi.fn(), onDismiss: vi.fn() };
+    const empty = render(<TopBar {...topBarProps()} />, { wrapper: MemoryRouter });
+    expect(empty.queryByTestId("live-updates-status")).toBeNull();
+    empty.rerender(<TopBar {...topBarProps()} liveUpdatesDelayed={delayed} />);
+    expect(empty.getByTestId("live-updates-status")).toBeTruthy();
+    empty.unmount();
+
+    const workspace = { id: "ws-1", projectPath: "/p", sessions: [] } as unknown as Workspace;
+    const open = render(
+      <TopBar
+        {...topBarProps({
+          activeWorkspace: workspace,
+          activeSession: { title: "t", project_path: "/p" } as SessionResponse,
+        })}
+        terminal={{ open: false, onToggle: vi.fn() }}
+        liveUpdatesDelayed={delayed}
+      />,
+      { wrapper: MemoryRouter },
+    );
+    const status = open.getByTestId("live-updates-status");
+    const terminal = open.getByRole("button", { name: "Toggle terminal pane" });
+    expect(status.compareDocumentPosition(terminal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("heads an open session with its project and title, as Claude Code desktop does", () => {
     const workspace = {
       id: "ws-1",
       branch: null,
@@ -109,27 +115,26 @@ describe("TopBar", () => {
       status: "idle",
       sessions: [],
     } as unknown as Workspace;
-    const { queryByText } = renderTopBar({
+    const { getByTestId, rerender } = renderTopBar({
       activeWorkspace: workspace,
-      activeSession: {} as SessionResponse,
+      activeSession: { title: "Fix the cart", project_path: "/home/user/breadcrumb-repo/" } as SessionResponse,
     });
-    // The old breadcrumb rendered the repo name (last path segment) and the
-    // workspace display name; both must be gone now that #1456 removed it.
-    expect(queryByText("breadcrumb-repo")).toBeNull();
-    expect(queryByText("breadcrumb-feature")).toBeNull();
+    expect(getByTestId("session-breadcrumb").textContent).toBe("breadcrumb-repo/Fix the cart");
+    rerender(<TopBar {...topBarProps({ activeWorkspace: undefined, activeSession: null })} />);
+    expect(() => getByTestId("session-breadcrumb")).toThrow();
   });
 
   it("replaces the sidebar toggle and dashboard link with an All Sessions button in focus mode", () => {
     const onToggleSidebar = vi.fn();
     const onExitFocusMode = vi.fn();
     const { getByRole, queryByRole } = render(
-      <TopBar {...topBarProps({ onToggleSidebar, waitingCount: 1 })} onExitFocusMode={onExitFocusMode} />,
+      <TopBar {...topBarProps({ onToggleSidebar, needsYouCount: 1 })} onExitFocusMode={onExitFocusMode} />,
       { wrapper: MemoryRouter },
     );
     expect(queryByRole("button", { name: /Toggle sidebar/ })).toBeNull();
     expect(queryByRole("button", { name: "Go to dashboard" })).toBeNull();
     // The button is the only left control, and its visible label names what it brings back.
-    const exit = getByRole("button", { name: "All Sessions, 0 unread, 1 waiting for your input" });
+    const exit = getByRole("button", { name: "All Sessions, 1 needs you" });
     expect(exit.textContent).toContain("All Sessions");
     expect(exit.closest("header")!.querySelector('img[src="/icon-192.png"]')).toBeNull();
     fireEvent.click(exit);
@@ -137,63 +142,43 @@ describe("TopBar", () => {
     expect(onToggleSidebar).not.toHaveBeenCalled();
   });
 
-  it("exposes a Tips entry in the overflow menu that fires onOpenTips", () => {
-    const onOpenTips = vi.fn();
-    const { getByRole } = renderTopBar({ onOpenTips });
-    fireEvent.click(getByRole("button", { name: "More options" }));
-    fireEvent.click(getByRole("menuitem", { name: "Tips" }));
-    expect(onOpenTips).toHaveBeenCalledTimes(1);
-  });
-
-  it("shows counts on the sidebar toggle's badges and accessible name, and nothing extra at zero", () => {
-    const zero = renderTopBar({ unreadCount: 0, waitingCount: 0 });
-    expect(zero.queryByTestId("topbar-unread-badge")).toBeNull();
-    expect(zero.queryByTestId("topbar-waiting-badge")).toBeNull();
+  it("shows the needs-you count on the sidebar toggle only while the sidebar is hidden", () => {
+    const zero = renderTopBar({ needsYouCount: 0 });
+    expect(zero.queryByTestId("topbar-needs-you-badge")).toBeNull();
     expect(zero.getByRole("button", { name: "Toggle sidebar" })).toBeTruthy();
     zero.unmount();
 
+    const shown = renderTopBar({ needsYouCount: 3, sidebarColumnVisible: true });
+    expect(shown.queryByTestId("topbar-needs-you-badge")).toBeNull();
+    expect(shown.getByRole("button", { name: "Toggle sidebar" })).toBeTruthy();
+    shown.unmount();
+
     const onToggleSidebar = vi.fn();
-    const { getByTestId, getByRole } = renderTopBar({ unreadCount: 3, waitingCount: 1, onToggleSidebar });
-    expect(getByTestId("topbar-unread-badge").textContent).toBe("3");
-    expect(getByTestId("topbar-waiting-badge").textContent).toBe("1");
-    expect(getByRole("button", { name: "Toggle sidebar, 3 unread, 1 waiting for your input" })).toBeTruthy();
-    // Badges nest inside the toggle, so tapping one toggles the sidebar.
-    fireEvent.click(getByTestId("topbar-unread-badge"));
+    const { getByTestId, getByRole } = renderTopBar({ needsYouCount: 3, onToggleSidebar });
+    expect(getByTestId("topbar-needs-you-badge").textContent).toBe("3");
+    expect(getByRole("button", { name: "Toggle sidebar, 3 need you" })).toBeTruthy();
+    // The badge nests inside the toggle, so tapping it toggles the sidebar.
+    fireEvent.click(getByTestId("topbar-needs-you-badge"));
     expect(onToggleSidebar).toHaveBeenCalledTimes(1);
   });
 
-  it("colors each badge from the attentionBadgeColors prop", () => {
-    const { getByTestId } = renderTopBar({
-      unreadCount: 3,
-      waitingCount: 1,
-      attentionBadgeColors: { unreadBg: "#0f0f11", unreadFg: "#ffffff", waitingBg: "#fe640b", waitingFg: "#000000" },
-    });
-    const unreadBadge = getByTestId("topbar-unread-badge");
-    const waitingBadge = getByTestId("topbar-waiting-badge");
-    expect(unreadBadge.style.backgroundColor).toBe("rgb(15, 15, 17)");
-    expect(unreadBadge.style.color).toBe("rgb(255, 255, 255)");
-    expect(waitingBadge.style.backgroundColor).toBe("rgb(254, 100, 11)");
-    expect(waitingBadge.style.color).toBe("rgb(0, 0, 0)");
-  });
-
   it("announces count changes through a persistent live region, including the return to zero", () => {
-    const { getByTestId, rerender } = renderTopBar({ unreadCount: 0, waitingCount: 0 });
+    const { getByTestId, rerender } = renderTopBar({ needsYouCount: 0 });
     const live = getByTestId("topbar-attention-live-region");
     expect(live.getAttribute("aria-live")).toBe("polite");
-    expect(live.textContent).toBe("0 unread, 0 waiting for your input");
+    expect(live.textContent).toBe("0 need you");
 
-    rerender(<TopBar {...topBarProps({ unreadCount: 2, waitingCount: 0 })} />);
-    expect(getByTestId("topbar-attention-live-region").textContent).toBe("2 unread, 0 waiting for your input");
+    rerender(<TopBar {...topBarProps({ needsYouCount: 2 })} />);
+    expect(getByTestId("topbar-attention-live-region").textContent).toBe("2 need you");
 
-    // Clearing the last attention item is a real text mutation (not an empty string), so screen readers get a
-    // reliable announcement here too.
-    rerender(<TopBar {...topBarProps({ unreadCount: 0, waitingCount: 0 })} />);
-    expect(getByTestId("topbar-attention-live-region").textContent).toBe("0 unread, 0 waiting for your input");
+    // Clearing the last one is a real text mutation (not an empty string), so screen readers announce it too.
+    rerender(<TopBar {...topBarProps({ needsYouCount: 0 })} />);
+    expect(getByTestId("topbar-attention-live-region").textContent).toBe("0 need you");
   });
 });
 
 describe("polling connectivity consumer", () => {
-  it("shows offline on an unanswered first poll, then clears it when the replacement succeeds", async () => {
+  it("says the Daemon is unreachable on an unanswered first poll, then clears it when the replacement succeeds", async () => {
     vi.useFakeTimers();
     const signals: AbortSignal[] = [];
     vi.stubGlobal(
@@ -224,24 +209,27 @@ describe("polling connectivity consumer", () => {
             }),
         ),
     );
+    // The app's one statement of it: the Daemon banner, which the header no longer repeats.
     function Header() {
-      const sessions = useSessions();
-      return <TopBar {...topBarProps({ isOffline: sessions.error })} />;
+      useSessions();
+      const connection = useConnectionBanner();
+      return connection === "down" ? <DisconnectBanner state="down" /> : null;
     }
     const view = render(
       <MemoryRouter>
         <Header />
       </MemoryRouter>,
     );
-    expect(view.queryByText("offline")).toBeNull();
+    const down = () => view.queryByText("Daemon unreachable. Reconnecting…");
+    expect(down()).toBeNull();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15000);
     });
     expect(signals[0]!.aborted).toBe(true);
-    expect(view.getByText("offline")).toBeTruthy();
+    expect(down()).toBeTruthy();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
-    expect(view.queryByText("offline")).toBeNull();
+    expect(down()).toBeNull();
   });
 });

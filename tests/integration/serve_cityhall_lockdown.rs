@@ -133,6 +133,11 @@ async fn sensitive_routes_are_blocked() {
             r#"{"transport":"stdio","command":"c"}"#,
         ),
         (Method::DELETE, "/api/mcp/servers/x", ""),
+        (
+            Method::PUT,
+            "/api/mcp/toggles/global",
+            r#"{"key":"x","enabled":false}"#,
+        ),
         (Method::POST, "/api/skills", r#"{"directory":"review"}"#),
         (
             Method::PUT,
@@ -193,6 +198,11 @@ async fn sensitive_routes_are_blocked() {
             Method::POST,
             "/api/suggestions/start",
             r#"{"provider_id":"x","id":"y"}"#,
+        ),
+        (
+            Method::POST,
+            "/api/suggestions/start-batch",
+            r#"{"items":[{"provider_id":"x","id":"y"}]}"#,
         ),
         (
             Method::PUT,
@@ -283,6 +293,7 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/skills", ""),
         (Method::GET, "/api/skills/claude-user/review", ""),
         (Method::GET, "/api/mcp/servers?agent=claude", ""),
+        (Method::GET, "/api/mcp/toggles", ""),
         (Method::GET, "/api/plugins", ""),
         (Method::GET, "/plugin-icons/x", ""),
         (Method::GET, "/api/plugins/commands", ""),
@@ -515,7 +526,10 @@ async fn acp_ws_still_upgrades_for_an_owned_structured_session() {
     let state = build_test_app_state_cityhall(vec![structured_session("own")]);
     let app = build_router_for_test(state);
     let resp = app
-        .oneshot(ws_upgrade_request("/sessions/own/acp/ws"))
+        .oneshot(ws_upgrade_request(&format!(
+            "/sessions/own/acp/ws?projection=web&protocol={}",
+            agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION
+        )))
         .await
         .unwrap();
     assert_eq!(
@@ -523,4 +537,43 @@ async fn acp_ws_still_upgrades_for_an_owned_structured_session() {
         StatusCode::SWITCHING_PROTOCOLS,
         "an owned structured session must still reach the WS handler"
     );
+}
+
+// The live terminal and runtime streams carry pane output and runtime state, so
+// the upgrade must be refused in CityHall mode before any handler code runs.
+#[tokio::test]
+#[serial_test::parallel]
+async fn live_and_runtime_ws_are_blocked() {
+    for uri in [
+        "/sessions/x/live-ws",
+        "/sessions/x/terminal/live-ws",
+        "/sessions/x/container-terminal/live-ws",
+        "/api/runtime/read/ws",
+    ] {
+        let state = build_test_app_state_cityhall(vec![plain_session("x")]);
+        let app = build_router_for_test(state);
+        let resp = app.oneshot(ws_upgrade_request(uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("cityhall_mode"),
+            "{uri} must be refused with the canonical CityHall body"
+        );
+    }
+}
+
+// The status stream is scoped server-side (native rows never reach it), so
+// the route itself stays open in CityHall mode.
+#[tokio::test]
+#[serial_test::parallel]
+async fn session_status_ws_is_not_refused_by_the_cityhall_gate() {
+    let state = build_test_app_state_cityhall(vec![plain_session("foreign")]);
+    let app = build_router_for_test(state);
+    let resp = app
+        .oneshot(ws_upgrade_request("/api/sessions/status/ws"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 }

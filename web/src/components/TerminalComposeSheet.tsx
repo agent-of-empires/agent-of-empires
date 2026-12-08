@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { BACKDROP, BUTTON_GHOST, BUTTON_PRIMARY, BUTTON_SECONDARY, INPUT, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 
 // Per terminal, in memory: closing keeps the draft and a delivered send clears it.
 const drafts = new Map<string, string>();
@@ -12,6 +13,10 @@ interface Props {
   bottomInset: number;
   /** Whether the pane will receive the text. */
   onSubmit: (text: string, submit: boolean) => boolean;
+  /** Shown in the sheet after a refused send, since the sheet covers the terminal's own notice. */
+  notSentReason: string;
+  /** Whether a Send would reach the pane now; once it would, a refusal shown earlier no longer holds. */
+  canSend: boolean;
   onClose: (refocusTerminal: boolean) => void;
 }
 
@@ -19,10 +24,27 @@ interface Props {
  * A native textarea for writing a prompt with autocorrect, dictation, and long-press paste, delivered as one paste.
  * It is uncontrolled so a React re-render never rewrites text iOS dictation is still inserting.
  */
-export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit, onClose }: Props) {
+export function TerminalComposeSheet({
+  draftKey,
+  bottomInset,
+  readOnly,
+  onSubmit,
+  notSentReason,
+  canSend,
+  onClose,
+}: Props) {
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const [empty, setEmpty] = useState(() => !drafts.get(draftKey)?.trim());
+  // The reason as it was at the refusal, kept until the text changes or Send becomes possible again.
+  const [refused, setRefused] = useState<string | null>(null);
+  // Only the change to sendable clears it: canSend is a snapshot, and a Send refused while it still reads true
+  // (a socket already closing) must keep its reason.
+  const [wasSendable, setWasSendable] = useState(canSend);
+  if (canSend !== wasSendable) {
+    setWasSendable(canSend);
+    if (canSend) setRefused(null);
+  }
 
   const grow = useCallback(() => {
     const ta = textRef.current;
@@ -45,7 +67,11 @@ export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit
 
   const deliver = (submit: boolean, keepTyping = !submit) => {
     const text = textRef.current?.value ?? "";
-    if (readOnly || !text.trim() || !onSubmit(text, submit)) return;
+    if (readOnly || !text.trim()) return;
+    if (!onSubmit(text, submit)) {
+      setRefused(notSentReason);
+      return;
+    }
     drafts.delete(draftKey);
     // A tapped Send drops the keyboard; Insert and the hardware chord keep typing in the terminal.
     if (!keepTyping) textRef.current?.blur();
@@ -62,22 +88,21 @@ export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit
     }
   };
 
-  const action = "h-10 px-3 rounded-md text-sm transition-colors disabled:opacity-40";
-
   return (
     <div
       className="absolute inset-x-0 top-0 z-30 flex flex-col justify-end"
       style={{ bottom: `calc(${bottomInset}px + env(safe-area-inset-bottom))` }}
     >
-      <div className="absolute inset-0 bg-black/40" onClick={() => onClose(false)} data-compose-backdrop />
+      <div className={`absolute inset-0 ${BACKDROP}`} onClick={() => onClose(false)} data-compose-backdrop />
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Compose"
         onKeyDown={onKeyDown}
-        className="relative flex flex-col gap-2 p-2 bg-surface-900 border-t border-surface-700/40 rounded-t-lg"
+        className={`relative flex flex-col gap-2 px-3 pb-3 ${SHEET}`}
       >
+        <div className={SHEET_HANDLE} aria-hidden />
         <textarea
           ref={textRef}
           aria-label="Message"
@@ -88,32 +113,33 @@ export function TerminalComposeSheet({ draftKey, bottomInset, readOnly, onSubmit
             const value = e.currentTarget.value;
             drafts.set(draftKey, value);
             setEmpty(!value.trim());
+            setRefused(null);
             grow();
           }}
           // 16px stops iOS from zooming the page on focus.
           style={{ fontSize: "16px" }}
-          className="w-full max-h-[40vh] resize-none overflow-y-auto bg-surface-950 border border-surface-700 rounded-md px-2 py-1.5 text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
+          className={`${INPUT} max-h-[40vh] resize-none overflow-y-auto`}
         />
+        {refused !== null && (
+          <p role="alert" className="text-sm text-status-error">
+            {refused}
+          </p>
+        )}
         {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}
         <div className="flex items-center gap-2" onMouseDown={(e) => e.preventDefault()}>
-          <button type="button" className={`${action} text-text-secondary`} onClick={() => onClose(false)}>
+          <button type="button" className={BUTTON_GHOST} onClick={() => onClose(false)}>
             Close
           </button>
           <span className="flex-1" />
           <button
             type="button"
             disabled={readOnly || empty}
-            className={`${action} border border-surface-700 text-text-primary active:bg-surface-800`}
+            className={BUTTON_SECONDARY}
             onClick={() => deliver(false)}
           >
             Insert
           </button>
-          <button
-            type="button"
-            disabled={readOnly || empty}
-            className={`${action} px-4 font-semibold bg-brand-600 text-white active:bg-brand-700`}
-            onClick={() => deliver(true)}
-          >
+          <button type="button" disabled={readOnly || empty} className={BUTTON_PRIMARY} onClick={() => deliver(true)}>
             Send
           </button>
         </div>

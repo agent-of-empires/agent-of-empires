@@ -26,13 +26,11 @@ use crate::session::poller::SessionPoller;
 use crate::tmux;
 
 use crate::session::capture::{
-    capture_omp_session_id, codex_poll_fn_sandboxed_store, gemini_poll_fn_sandboxed_store,
-    generate_session_uuid, hermes_poll_fn_sandboxed_store, is_valid_session_id,
-    kimi_poll_fn_sandboxed_store, omp_host_routing_environment, omp_poll_fn, omp_poll_fn_sandboxed,
-    omp_sandbox_launch_marker, prime_agent_poll_fn_sandboxed, reject_omp_secret_args,
-    resolve_omp_store_layout, try_capture_omp_session_id_in_container,
-    validate_omp_capture_metadata, validated_session_id, OmpCaptureMetadata, OmpCapturePlan,
-    OmpCliCaptureOptions, OmpStoreKind, PrimeRootPublication,
+    codex_poll_fn_sandboxed_store, gemini_poll_fn_sandboxed_store, generate_session_uuid,
+    hermes_poll_fn_sandboxed_store, is_valid_session_id, kimi_poll_fn_sandboxed_store,
+    omp_host_routing_environment, omp_sandbox_launch_marker, prime_agent_poll_fn_sandboxed,
+    reject_omp_secret_args, validated_session_id, OmpCaptureMetadata, OmpCapturePlan,
+    OmpCliCaptureOptions, PrimeRootPublication,
 };
 mod accessors;
 pub(crate) use accessors::generate_id;
@@ -41,22 +39,27 @@ mod container;
 #[cfg(test)]
 pub(crate) use container::before_start_slot_waiters;
 pub(crate) use container::{
-    forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,
+    forget_before_start_resolution, BeforeStartHook, BeforeStartHookError,
+    DestinationContainerDeferred, Releasing,
 };
 mod execution;
 pub(crate) use capture_slot::{Handoff, Held, Unserved};
-pub(crate) use execution::{ActiveExecution, CaptureContext, ConversationKey, ConversationState};
+pub(crate) use execution::{
+    ActiveExecution, CaptureContext, ConversationKey, ConversationState, SandboxLaunch,
+};
 pub use execution::{
     ConversationBinding, ConversationProvenance, ExecutionBinding, ExecutionLocation,
 };
 mod flags;
 mod hooks;
 pub(crate) use hooks::HostHookApprovalRequired;
-pub(crate) use status_update::CAPTURE_FAILED_RULE;
+pub(crate) use status_update::{ModeEvidence, CAPTURE_FAILED_RULE};
 mod identity_sidecar;
 mod kill;
 mod last_error;
 mod launch_command;
+#[cfg(test)]
+pub(crate) mod persisted_sample;
 mod prime_capture;
 
 /// Identity extension shared by supported agents. AoE writes it to the app
@@ -75,6 +78,7 @@ mod resume;
 mod retroactive_capture;
 mod session_id;
 mod sid_persist;
+pub(crate) use sid_persist::fork_capture_gate;
 mod start;
 mod status;
 mod status_update;
@@ -86,6 +90,7 @@ mod types;
 
 pub(crate) use accessors::{resolved_agent_for, UNBOUND_STORE_HINT};
 pub use flags::{SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, StartBlocked};
+pub(crate) use lifecycle::lifecycle_in_progress_reason;
 pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
 
 #[cfg(test)]
@@ -132,6 +137,12 @@ pub(crate) struct ResumeProfileConfig {
     resolved: bool,
 }
 
+impl ResumeProfileConfig {
+    pub(crate) fn session(&self) -> &crate::session::config::SessionConfig {
+        &self.config.session
+    }
+}
+
 /// Resolve `source_profile` for [`Instance::terminal_context_resume_cached_with`].
 pub(crate) fn resume_profile_config(source_profile: &str) -> ResumeProfileConfig {
     let profile = crate::session::config::effective_profile(source_profile);
@@ -161,10 +172,10 @@ pub(crate) enum TerminalContextResume {
     PreviousFailure,
 }
 pub use types::{
-    AuxiliaryObservation, AuxiliaryTarget, LegacyToolAdoption, LegacyToolIdentity,
-    LegacyToolObservation, PaneObservation, PanePresence, PluginCreateIdempotency, SandboxInfo,
-    SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo,
-    WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
+    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, DirectoryIdentity,
+    LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation, PaneObservation, PanePresence,
+    PluginCreateIdempotency, SandboxInfo, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View,
+    WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
 };
 pub(crate) use types::{
     PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin, SandboxStoreTransitionPath,
@@ -174,8 +185,8 @@ pub(crate) use types::{
 // Sibling items the submodules reach through `use super::*`.
 use hooks::host_launch_env_prefix;
 pub(crate) use hooks::{
-    host_hook_agent, host_hook_disclosure, host_hook_disclosure_config_with_repo,
-    host_hook_post_install_notes,
+    host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
+    host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
 };
 use launch_command::{
     append_resume_flags, build_fork_flags, parse_launch_command, shell_stdin_command,
@@ -189,6 +200,17 @@ use status::{
 };
 use tmux_session::tmux_env_session_name_for_instance_id;
 use types::{deserialize_session_id, is_zero_u64, is_zero_u8};
+
+/// The hook file as the last capture saw it. A later poll that finds the same
+/// status and mtime, with no age bound crossed since `read_at`, and the same
+/// detector, has no new hook evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookStamp {
+    pub status: Status,
+    pub modified: std::time::SystemTime,
+    pub read_at: std::time::SystemTime,
+    pub detector: Option<usize>,
+}
 
 /// Runtime bookkeeping that one pane detection leaves for the next.
 ///
@@ -224,6 +246,10 @@ pub struct DetectionState {
     /// flipped parked sessions between Idle and Running every few seconds.
     pub pending: Option<Status>,
     pub observation_key: Option<tmux::ObservationKey>,
+    /// `status_rules::generation` at the last capture.
+    pub rules_generation: u64,
+    /// The hook file at the last capture; `None` when there was none or its mtime was unreadable.
+    pub hook: Option<HookStamp>,
     /// Whether the last verdict was an Error for a pane that ended, so a poll that reuses it can
     /// still reconcile the remedy a refused restart needs.
     pub ended: bool,
@@ -252,7 +278,8 @@ pub struct PendingInitialTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Stable machine-readable form of `error`, for the causes a client can act
-    /// on (`agent_folder_not_trusted`, `agent_bypass_not_accepted`).
+    /// on (`agent_folder_not_trusted`, `agent_bypass_not_accepted`,
+    /// `agent_waiting`, `input_line_busy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     /// Identifies this turn across reloads, so state kept for one turn never
@@ -527,6 +554,11 @@ pub struct Instance {
     /// as its own session name and clears this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_launch_names_agent: bool,
+    /// The session's first prompt of any kind has decided whether it gets
+    /// `session.default_instructions`; never reset, so event retention cannot
+    /// make a later prompt look first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_instructions_sent: bool,
     /// Set once a terminal (non-ACP) smart-rename one-shot has produced output
     /// for this session, so the poller-driven trigger never respawns a title
     /// generator on every later turn. Set only after the one-shot returns
@@ -573,23 +605,16 @@ pub struct Instance {
     /// different concept with a different type and lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_entered_at: Option<Timestamp>,
-    /// Wall-clock launch of the current agent process; `None` until the first launch after upgrade.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<Timestamp>,
     /// The absolute agent program the last host launch ran, when native launch resolved it. It is
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_executable: Option<std::path::PathBuf>,
-    /// `launch_executable` with symlinks resolved at launch, to tell a switched link from a
-    /// re-created one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_resolved_executable: Option<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 
     /// Managed-session ignore marker. A session driven by another session may
     /// be ignored without being archived or trashed. Ignore is a sink state:
-    /// pin, favorite, archive and snooze clear it, and direct user engagement
+    /// pin, archive and snooze clear it, and direct user engagement
     /// (`touch_last_accessed`) wakes it. MCP routine access and sends refuse
     /// an ignored managed session instead of quietly clearing the marker.
     /// Additive: absent in older `sessions.json` rows, so no migration is
@@ -597,23 +622,13 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<Timestamp>,
 
-    /// Favorite marker; sibling of archive. When set AND the session is in
-    /// a "needs help" status (Waiting, Error, Idle, Unknown), the session
-    /// pre-empts all non-favorited peers in the same status tier, pinning it
-    /// to the top of the Attention sort. In Running / Stopped / transient
-    /// statuses the flag is visible (⭐ glyph + bold) but does NOT re-rank
-    /// since live work isn't interrupted by a decoration. Opposite of archive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub favorited_at: Option<Timestamp>,
-
     /// Snooze marker, a "temporary archive." When `snoozed_until` is in the
     /// future, the session sorts to tier 99 alongside archived rows and
     /// renders italic+dim with a `z ` prefix plus a remaining-time readout
     /// in the age column. When the timestamp falls into the past, the
     /// `is_snoozed()` predicate returns false and the row naturally rejoins
-    /// the active attention sort (the stale timestamp stays on disk until
-    /// the next mutation rewrites it, which is harmless). Mutually compatible with
-    /// `favorited_at`: a snoozed favorite keeps its star when it wakes up.
+    /// the active rows (the stale timestamp stays on disk until
+    /// the next mutation rewrites it, which is harmless).
     /// Archive wins over snooze (archiving a snoozed session clears nothing
     /// but renders as archive since is_archived() is checked first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -643,16 +658,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_dormant_since: Option<Timestamp>,
 
-    /// Web-only pin marker. Distinct from `favorited_at`: favorite is the
-    /// TUI attention-sort within-tier pin, while pin is a hard top-of-sort
-    /// surfacing primitive surfaced through the web sidebar (where the TUI's
-    /// Attention sort does not exist). Mutually exclusive with the sink
-    /// states (`archived_at`, `snoozed_until`) via the `pin()` mutator and
-    /// the inverse clear in `archive()` / `snooze()`. Orthogonal to
-    /// `favorited_at` (both can be set; they drive different surfaces).
-    /// Unlike archive/snooze, `pin` is NOT cleared by `touch_last_accessed`
-    /// because it is an explicit persistent surfacing signal, not a sink
-    /// state that "user is engaging" implicitly contradicts. See #1581.
+    /// Pin marker: every Client lifts a pinned row to the top of its header under
+    /// every sort. Mutually exclusive with the sink states (`archived_at`,
+    /// `ignored_at`, `snoozed_until`) via `pin()` and the inverse clear in
+    /// `archive()`, `ignore()` and `snooze()`. Not cleared by
+    /// `touch_last_accessed`: it is an explicit surfacing signal, not a sink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<Timestamp>,
 
@@ -666,9 +676,9 @@ pub struct Instance {
     /// (`session.trash_retention_days`) elapses from `trashed_at`.
     ///
     /// Unlike `archive()`, `trash()` does NOT clear the sibling triage
-    /// timestamps (`archived_at`, `favorited_at`, `snoozed_until`,
-    /// `pinned_at`): trash takes precedence in bucketing while those are
-    /// preserved, so a restored favorite comes back a favorite. Additive:
+    /// timestamps (`archived_at`, `snoozed_until`, `pinned_at`): trash takes
+    /// precedence in bucketing while those are preserved, so a restored pin
+    /// comes back pinned. Additive:
     /// absent in older `sessions.json` rows, so no migration is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_at: Option<Timestamp>,
@@ -836,6 +846,10 @@ pub struct Instance {
     pub(crate) resume_binding: Option<ConversationBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_execution: Option<ActiveExecution>,
+    /// Set in place of `active_execution` by a sandboxed launch that resolved no execution. A row
+    /// without it is unmarked: a restart stops nothing in its container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sandbox_launch: Option<SandboxLaunch>,
     /// Poller observations must carry this through the storage CAS to update the sid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) omp_capture_generation: Option<String>,
@@ -883,6 +897,11 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
 
+    /// Runtime-only: the child sid that settled a pending fork before the
+    /// launch capture ran, so the resume policy does not drop it.
+    #[serde(skip)]
+    pub(crate) recovered_fork_child: Option<String>,
+
     /// Runtime-only: which profile this instance was loaded from. Not persisted to disk.
     #[serde(default, skip_serializing)]
     pub source_profile: String,
@@ -899,6 +918,9 @@ pub struct Instance {
     pub notify_on_idle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_on_error: Option<bool>,
+
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
 
     /// External work-queue dispatcher completion callback: an HTTP POST
     /// fires here when this session transitions to Idle, Waiting, or Error.
@@ -924,9 +946,15 @@ pub struct Instance {
     /// `get_commit_from_ref` resolves both forms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    /// Bumped on every accepted write to `base_branch_override`, so a client can
+    /// make the write conditional. Used when the session has no workspace repos.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub diff_base_generation: u64,
 
-    /// Position within its group under `SortOrder::Custom`. `None` sorts last.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Place in the shared Custom order, derived by the Daemon from its workspace's
+    /// position in `workspace-ordering.json` and carried by the runtime snapshot. Never
+    /// stored on the row. `None` sorts first, newest first.
+    #[serde(skip)]
     pub sort_index: Option<u32>,
     /// How this session is rendered: `Structured` (ACP native rendering) or
     /// `Terminal` (raw tmux pane). When `Structured`, aoe spawns an ACP agent
@@ -941,8 +969,9 @@ pub struct Instance {
     pub agent_name: Option<String>,
     /// Optional model id, injected at spawn as `AOE_AGENT_MODEL` (e.g.,
     /// "claude-opus-4-7", "gpt-5", "gemini-2.5-pro"). Only `aoe-agent` reads
-    /// it, and it routes Anthropic, OpenAI and Google ids only, by bare
-    /// prefix or an explicit `anthropic:`/`openai:`/`google:` prefix.
+    /// it: it routes Anthropic, OpenAI and Google ids by bare prefix or an
+    /// explicit `anthropic:`/`openai:`/`google:` prefix, and
+    /// `openai-compatible:<vendor>/<model>` to an OpenAI-compatible gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model: Option<String>,
     /// LLM backend this session is pinned to, one of
@@ -1053,6 +1082,10 @@ pub struct Instance {
     /// arrives (#3642).
     #[serde(skip)]
     pub detection: DetectionState,
+    /// The agent's mode as the last capture read it from the mode line under its input box. Carried
+    /// with `detection`, but outside it, so a change reaches the projection fingerprint.
+    #[serde(skip)]
+    pub agent_mode: Option<String>,
 
     /// Runtime-only `KEY=VALUE` pairs minted by
     /// `host_hooks.before_session` for the host launch currently being
@@ -1075,6 +1108,12 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
+    /// The row is the Terminal destination a switch is preparing ahead of retirement: a reload
+    /// from the store re-applies the pending agent rebind, so the container is the
+    /// destination tool's. A running container built for another tool is the live runner's:
+    /// it is left for retirement ([`container::DestinationContainerDeferred`]).
+    #[serde(skip)]
+    pub(crate) terminal_destination_preflight: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) capture_started_at: Option<std::time::SystemTime>,
@@ -1118,6 +1157,20 @@ pub struct Instance {
     /// constructions remain functional without an explicit injection.
     #[serde(skip, default)]
     pub(crate) file_watch: Option<std::sync::Arc<crate::file_watch::FileWatchService>>,
+}
+
+impl aoe_daemon_client::SessionRef for Instance {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn project_path(&self) -> &str {
+        &self.project_path
+    }
 }
 
 impl Instance {

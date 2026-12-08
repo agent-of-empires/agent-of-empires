@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { reportFeatureUse } from "../../lib/featureUse";
 import { SuggestionsView } from "../SuggestionsView";
 import { setServerDown } from "../../lib/connectionState";
 import { toastBus } from "../../lib/toastBus";
@@ -11,7 +12,9 @@ const {
   prepareSuggestion,
   refreshSuggestions,
   dismissSuggestion,
+  restoreSuggestion,
   startSuggestion,
+  startSuggestions,
   fetchProjects,
   fetchPresets,
   trashSession,
@@ -22,7 +25,9 @@ const {
   prepareSuggestion: vi.fn(),
   refreshSuggestions: vi.fn(),
   dismissSuggestion: vi.fn(),
+  restoreSuggestion: vi.fn(),
   startSuggestion: vi.fn(),
+  startSuggestions: vi.fn(),
   fetchProjects: vi.fn(),
   fetchPresets: vi.fn(),
   trashSession: vi.fn(),
@@ -32,11 +37,14 @@ const {
 
 vi.mock("../../lib/api", () => ({
   fetchAgents: () => Promise.resolve(null),
+  START_BATCH_MAX: 25,
   startSuggestion,
+  startSuggestions,
   fetchSuggestions,
   prepareSuggestion,
   refreshSuggestions,
   dismissSuggestion,
+  restoreSuggestion,
   fetchSuggestionProjects: fetchProjects,
   fetchSuggestionPresets: fetchPresets,
   trashSession,
@@ -150,6 +158,58 @@ describe("SuggestionsView", () => {
     expect(onPrepare.onOpenSession).toHaveBeenCalledWith("s1");
     expect(onPrepare).not.toHaveBeenCalled();
     expect(prepareSuggestion).not.toHaveBeenCalled();
+  });
+
+  it("selected rows start in one batch request, a failure does not stop the rest, and the toast sums up", async () => {
+    startSuggestions.mockResolvedValueOnce([
+      { kind: "started", sessionId: "s1", title: "Fix lifecycle" },
+      { kind: "failed", reason: "No sandbox", retryable: true },
+      { kind: "started", sessionId: "s3", title: "Third" },
+    ]);
+    const [info, infoAction] = [vi.fn(), vi.fn()];
+    toastBus.handler = { push: vi.fn(), error: vi.fn(), info, openLink: vi.fn(), action: vi.fn(), infoAction };
+    await open(
+      snapshot({
+        items: [
+          item,
+          { ...item, id: "issue-2", title: "Second" },
+          { ...item, id: "issue-3", title: "Third" },
+          { ...item, id: "issue-4", title: "Dismissed", dismissed: true },
+        ],
+      }),
+    );
+    await screen.findByRole("checkbox", { name: "Select Third" });
+    expect(screen.queryByRole("button", { name: "Start 1" })).toBeNull();
+    for (const title of ["Fix lifecycle", "Second", "Third"])
+      fireEvent.click(screen.getByRole("checkbox", { name: `Select ${title}` }));
+    fireEvent.click(screen.getByRole("button", { name: "Start 3" }));
+    await waitFor(() => expect(info).toHaveBeenCalledWith("Started 2, 1 could not start (see the rows)."));
+    expect(startSuggestions).toHaveBeenCalledTimes(1);
+    expect(startSuggestions.mock.calls[0]![0].map((i: { id: string }) => i.id)).toEqual([
+      "issue-1",
+      "issue-2",
+      "issue-3",
+    ]);
+    expect(startSuggestion).not.toHaveBeenCalled();
+    expect(screen.getByText(/No sandbox/)).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Selected suggestions" })).toBeNull();
+  });
+
+  it("offers no checkboxes when read-only or for a row that cannot start", async () => {
+    await open(snapshot({ items: [item, { ...item, id: "issue-2", title: "Second", stale: true }] }), {
+      readOnly: true,
+    });
+    await screen.findByText("Fix lifecycle");
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+    cleanup();
+    await open(snapshot({ items: [item, { ...item, id: "issue-2", title: "Second", stale: true }] }));
+    await screen.findByText("Fix lifecycle");
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+  });
+
+  it("an auto start note shows under the row it explains", async () => {
+    await open(snapshot({ items: [{ ...item, auto_note: "Not auto started: its repo is not linked to a project" }] }));
+    expect(await screen.findByText("Not auto started: its repo is not linked to a project")).toBeTruthy();
   });
 
   it("a started row turns into Open at once, before the reload answers", async () => {
@@ -342,6 +402,7 @@ describe("SuggestionsView", () => {
         source_ref: "example/1",
         project: { name: "aoe", path: "/work/aoe" },
         tool: "opencode",
+        customized: true,
         view: "terminal",
         yolo: true,
         sandbox: false,
@@ -357,6 +418,7 @@ describe("SuggestionsView", () => {
           title: "Fix lifecycle",
           url: "https://example.test/issues/1",
           kindLabel: "Assigned issues",
+          text: "UNTRUSTED BODY",
         },
         template: { providerId: "github", criterion: "assigned" },
         title: "Fix lifecycle",
@@ -366,12 +428,13 @@ describe("SuggestionsView", () => {
         useStructuredView: false,
         useWorktree: true,
         yoloMode: true,
-        sandboxEnabled: false,
+        useSandbox: false,
         initialPrompt: "Review the issue.",
         suggestion: { provider_id: "github", id: "issue-1" },
       }),
     );
     expect(startSuggestion).not.toHaveBeenCalled();
+    expect(onPrepare.mock.calls[0][0].initialPrompt).not.toContain("UNTRUSTED BODY");
   });
 
   it("a Start that loses the link to another start turns the row into Open", async () => {
@@ -593,6 +656,8 @@ describe("SuggestionsView", () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "Start another Session…" }));
       await waitFor(() => expect(onPrepare).toHaveBeenCalled());
       expect(onPrepare.mock.calls[0]![0].suggestion).toBeUndefined();
+      expect(reportFeatureUse).toHaveBeenCalledWith("suggest_start_another");
+      expect(reportFeatureUse).toHaveBeenCalledWith("suggest_from_page");
     });
 
     it("an archived Session says so and read-only keeps Open but offers no Dismiss", async () => {
@@ -619,6 +684,12 @@ describe("SuggestionsView", () => {
     expect(meta.firstElementChild?.className).toContain("font-mono");
   });
 
+  it("names the author after the reason when the item carries one", async () => {
+    await open(snapshot({ items: [{ ...item, author: "athal7" }] }));
+    const row = (await screen.findByText("Fix lifecycle")).closest("li") as HTMLElement;
+    expect(row.querySelector("p:nth-of-type(2)")?.textContent).toBe("example/1 · Assigned to you · by athal7");
+  });
+
   it("shows #N in a repo group instead of owner/repo#N", async () => {
     await open(snapshot({ items: [{ ...item, source_ref: "acme/web#12", mapping_key: "acme/web" }] }));
     const row = (await screen.findByText("Fix lifecycle")).closest("li") as HTMLElement;
@@ -637,10 +708,49 @@ describe("SuggestionsView", () => {
     const button = await screen.findByRole("button", { name: "Dismiss" });
     fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true }] }));
     fireEvent.click(button);
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", true));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "trigger", undefined));
+    restoreSuggestion.mockResolvedValue(ok);
     fireEvent.click(await screen.findByRole("button", { name: "Dismissed 1" }));
     fireEvent.click(await screen.findByRole("button", { name: "Restore" }));
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", false));
+    await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "issue-1"));
+  });
+
+  it("makes a dismissed row permanent from the dismissed list", async () => {
+    dismissSuggestion.mockResolvedValue(ok);
+    await open(snapshot({ items: [{ ...item, dismissed: true }] }), { initialDismissed: true });
+    const forever = await screen.findByRole("button", { name: "Dismiss forever" });
+    forever.focus();
+    fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true, dismissal: "item" }] }));
+    fireEvent.click(forever);
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "item", undefined));
+    // The button that had focus unmounts; Restore takes it rather than the body.
+    const restore = await screen.findByRole("button", { name: "Restore" });
+    await waitFor(() => expect(document.activeElement).toBe(restore));
+  });
+
+  it("hides Forever on a dismissal that is already permanent", async () => {
+    await open(snapshot({ items: [{ ...item, dismissed: true, dismissal: "item" }] }), { initialDismissed: true });
+    expect(await screen.findByRole("button", { name: "Restore" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Dismiss forever" })).toBeNull();
+  });
+
+  it("makes the undo bar's dismissal permanent and leaves Undo in reach", async () => {
+    dismissSuggestion.mockResolvedValue(ok);
+    restoreSuggestion.mockResolvedValue(ok);
+    await open(snapshot());
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "trigger", undefined));
+    const forever = screen.getByRole("button", { name: "Dismiss forever, even when its trigger changes" });
+    forever.focus();
+    fireEvent.click(forever);
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "item", undefined));
+    // A permanent dismissal drops the offer, not the bar: Undo still restores the
+    // item, and it takes the focus the unmounted button held.
+    const undo = screen.getByRole("button", { name: "Undo" });
+    expect(screen.queryByRole("button", { name: "Dismiss forever, even when its trigger changes" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(undo));
+    fireEvent.click(undo);
+    await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "issue-1"));
   });
 
   describe("edge states", () => {
@@ -949,8 +1059,9 @@ describe("SuggestionsView", () => {
       fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
       expect(await screen.findByText(/Dismissed/)).toBeTruthy();
       expect(screen.getByRole("button", { name: "Stop suggesting assigned issues" })).toBeTruthy();
+      restoreSuggestion.mockResolvedValue(ok);
       fireEvent.click(screen.getByRole("button", { name: "Undo" }));
-      await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", false));
+      await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "issue-1"));
     });
   });
 

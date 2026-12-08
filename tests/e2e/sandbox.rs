@@ -133,6 +133,10 @@ fn migrate_running_sandbox_from_schema(schema: u32) {
         r#"#!/bin/sh
 case "$1" in
   --version|info) exit 0 ;;
+  volume)
+    [ "$2" = inspect ] || exit 1
+    printf 'Error: No such volume: %s\n' "$3" >&2
+    exit 1 ;;
   ps)
     if [ -f "$AOE_TEST_RUNNING_CONTAINER" ]; then
       printf '%s\trunning\n' "$(cat "$AOE_TEST_RUNNING_CONTAINER")"
@@ -439,7 +443,7 @@ fn two_sandboxed_codex_sessions_capture_their_own_ids() {
 #[tokio::test]
 #[parallel]
 async fn native_purge_never_starts_the_managed_container() {
-    use agent_of_empires::{daemon::DaemonClient, session::Instance};
+    use agent_of_empires::session::Instance;
     use std::{fs, path::PathBuf, process::Command, time::Duration};
     crate::harness::require_tmux!();
     const IMAGE: &str = "ghcr.io/agent-of-empires/aoe-sandbox:latest";
@@ -586,13 +590,13 @@ async fn native_purge_never_starts_the_managed_container() {
     sandbox.container_workdir = Some("/work".into());
     let session_id = row.id.clone();
     fs::write(&rows_path, serde_json::to_vec(&rows).unwrap()).unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
         String::from_utf8_lossy(&started.stderr)
     );
-    let sdk = DaemonClient::new_unix(app.join("daemon/api.sock")).unwrap();
+    let sdk = agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
     let epoch = sdk.runtime_info().await.unwrap().epoch;
     let http = reqwest::Client::builder()
         .unix_socket(app.join("daemon/api.sock"))

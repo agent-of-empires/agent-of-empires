@@ -1,7 +1,7 @@
 //! The handshake: `initialize`, then resume, fork, load, or create the
 //! session and apply configured defaults.
 
-use crate::acp::agent_compat::{self, ExpectedAgent};
+use crate::acp::agent_compat::{self, DeclaredCompat, ExpectedAgent};
 use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
 use crate::acp::state::{Event, StartupErrorDetail};
@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use super::super::spawn::ProxySpec;
 use super::command_loop::Session;
 use super::notifications::{now_ms, Shared};
 use super::ReadyTx;
@@ -94,6 +95,8 @@ pub(super) struct EstablishCtx {
     pub(super) ready_tx: Arc<ReadyTx>,
     pub(super) mode: ConnectMode,
     pub(super) expected_agent: ExpectedAgent,
+    pub(super) proxy: Option<ProxySpec>,
+    pub(super) adapter_compat: Option<DeclaredCompat>,
     pub(super) mcp_servers: Vec<McpServer>,
     pub(super) default_effort: Option<String>,
     pub(super) default_model_config: BTreeMap<String, String>,
@@ -103,6 +106,73 @@ pub(super) struct EstablishCtx {
     pub(super) agent_cwd: PathBuf,
     pub(super) cmd_rx: mpsc::Receiver<ClientCmd>,
     pub(super) lifecycle_rx: mpsc::Receiver<LifecycleEnvelope>,
+}
+
+/// Whether the agent is proxied, or why its hello is unacceptable. A launched
+/// proxy must send a hello naming its own plugin and fronting a compatible
+/// adapter; with none launched, a hello is accepted as announced.
+fn proxy_verdict(expected: Option<&ProxySpec>, init: &InitializeResponse) -> Result<bool, String> {
+    let hello = init
+        .meta
+        .as_ref()
+        .map(aoe_meta::ProxyHello::from_meta)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    let Some(spec) = expected else {
+        return Ok(hello.is_some());
+    };
+    let hello = hello.ok_or("the launched proxy sent no hello")?;
+    if hello.plugin_id != spec.plugin_id {
+        return Err(format!(
+            "hello names plugin `{}` but `{}` was launched",
+            hello.plugin_id, spec.plugin_id
+        ));
+    }
+    spec.compat.check(init.agent_info.as_ref())?;
+    Ok(true)
+}
+
+/// Whether the agent is proxied, or the typed refusal. The proxy verdict comes
+/// first so its failure policy sees every hello failure, even when the adapter
+/// would also fail the generic compatibility check.
+fn vet_initialize(
+    expected_agent: ExpectedAgent,
+    proxy: Option<&ProxySpec>,
+    adapter_compat: Option<&DeclaredCompat>,
+    init: &InitializeResponse,
+    label: &str,
+) -> Result<bool, IncompatibleAgentError> {
+    let proxied = proxy_verdict(proxy, init).map_err(|reason| {
+        warn!(
+            target: "acp.protocol",
+            session = %label,
+            error = %reason,
+            "proxy hello rejected; refusing to enter session"
+        );
+        let detail = StartupErrorDetail::InvalidProxyHello { reason };
+        let message = detail.user_message();
+        IncompatibleAgentError { detail, message }
+    })?;
+    match adapter_compat {
+        Some(declared) => agent_compat::validate_declared(declared, init),
+        None => agent_compat::validate(expected_agent, init),
+    }
+    .map_err(|err| {
+        let message = err.user_message();
+        warn!(
+            target: "acp.protocol",
+            session = %label,
+            kind = err.kind(),
+            message = %message,
+            "agent compatibility check failed; refusing to enter session"
+        );
+        IncompatibleAgentError {
+            detail: StartupErrorDetail::from(&err),
+            message,
+        }
+    })?;
+    Ok(proxied)
 }
 
 /// `Ok(None)` when the agent failed the compatibility check; the typed error
@@ -137,58 +207,35 @@ pub(super) async fn establish(
 
     // The supervisor mirrors the typed error into events; a clean return
     // keeps the outer cleanup from adding a generic startup error.
-    if let Err(err) = agent_compat::validate(ctx.expected_agent, &init) {
-        let message = err.user_message();
-        warn!(
-            target: "acp.protocol",
-            session = %label,
-            kind = err.kind(),
-            message = %message,
-            "agent compatibility check failed; refusing to enter session"
-        );
-        let detail = StartupErrorDetail::from(&err);
-        if let Some(tx) = ctx.ready_tx.lock().await.take() {
-            let _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(
-                IncompatibleAgentError { detail, message },
-            ))));
-        }
-        return Ok(None);
-    }
-
-    // A proxy announces itself on the initialize response; any other agent
-    // has no hello and is not held to the `_meta.aoe` contract.
-    let proxied = match init
-        .meta
-        .as_ref()
-        .map(aoe_meta::ProxyHello::from_meta)
-        .transpose()
-    {
-        Ok(hello) => hello.flatten().is_some(),
-        Err(err) => {
-            warn!(
-                target: "acp.protocol",
-                session = %label,
-                error = %err,
-                "proxy hello rejected; refusing to enter session"
-            );
-            let detail = StartupErrorDetail::InvalidProxyHello {
-                reason: err.to_string(),
-            };
-            let message = detail.user_message();
+    let proxied = match vet_initialize(
+        ctx.expected_agent,
+        ctx.proxy.as_ref(),
+        ctx.adapter_compat.as_ref(),
+        &init,
+        &label,
+    ) {
+        Ok(proxied) => proxied,
+        Err(error) => {
             if let Some(tx) = ctx.ready_tx.lock().await.take() {
-                let _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(
-                    IncompatibleAgentError { detail, message },
-                ))));
+                let _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(error))));
             }
             return Ok(None);
         }
     };
-    shared.aoe.begin_connection(proxied);
+    for event in shared.aoe.begin_connection(proxied) {
+        shared.emit(event).await;
+    }
+    if let Some(control) = ctx.control.as_ref().filter(|_| proxied) {
+        control.mark_proxied();
+    }
 
     let load_session_capable = init.agent_capabilities.load_session;
     // Re-derived on every connect (a respawn may land on another adapter
     // build) and emitted even when false so replay cannot keep a stale true.
-    let steering_capable = agent_compat::supports_steering(ctx.expected_agent, &init);
+    let steering_capable = match ctx.adapter_compat.as_ref() {
+        Some(declared) => agent_compat::supports_steering_declared(declared, &init),
+        None => agent_compat::supports_steering(ctx.expected_agent, &init),
+    };
     let prompt_caps = &init.agent_capabilities.prompt_capabilities;
     shared
         .emit(Event::PromptCapabilities {
@@ -217,6 +264,10 @@ pub(super) async fn establish(
     shared
         .adopted_turn_active
         .store(adopted_turn, Ordering::Relaxed);
+    // The adopted turn's real start is gone, so it gets a fresh identity now.
+    if adopted_turn {
+        shared.start_turn().await;
+    }
     info!(
         target: "acp.protocol",
         session = %label,
@@ -793,6 +844,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::acp_client::ProxyFailurePolicy;
 
     #[test]
     fn a_silent_lease_holds_the_resume_idle_stop_until_it_expires() {
@@ -804,7 +856,9 @@ mod tests {
             op: LeaseVerb::Acquire,
             ttl_ms: Some(60_000),
         };
-        leases.apply(&acquire, 0).unwrap();
+        leases
+            .apply_all(&[(aoe_meta::lease::LeaseNamespace::Explicit, acquire)], 0)
+            .unwrap();
         // (now, idle since the lease frame, stop expected); grace is 30s.
         for (now, idle, stop) in [
             (31_000, 31_000, false),
@@ -842,5 +896,130 @@ mod tests {
         }
         assert!(load_failed_reason(false, &"boom").starts_with(LOAD_FAILED_PREFIX));
         assert!(!load_failed_reason(true, &"boom").starts_with(LOAD_FAILED_PREFIX));
+    }
+
+    #[test]
+    fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {
+        let init: InitializeResponse = serde_json::from_str(
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}}"#,
+        )
+        .unwrap();
+        let spec = |min: Option<&str>| ProxySpec {
+            plugin_id: "p".into(),
+            command: "proxy".into(),
+            args: vec![],
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "P".into(),
+            compat: Default::default(),
+            adapter: Some(crate::acp::agent_compat::DeclaredCompat {
+                min_version: min.map(|v| v.parse().unwrap()),
+                ..Default::default()
+            }),
+        };
+        // The Claude command policy would refuse this name and version; the declaration rules.
+        let vet = |min| {
+            let spec = spec(min);
+            vet_initialize(
+                ExpectedAgent::ClaudeAgentAcp,
+                Some(&spec),
+                spec.adapter.as_ref(),
+                &init,
+                "s",
+            )
+        };
+        assert!(vet(None).is_ok());
+        assert!(matches!(
+            vet(Some("1.0.0")).unwrap_err().detail,
+            StartupErrorDetail::IncompatibleAgentVersion { .. }
+        ));
+    }
+
+    #[test]
+    fn a_proxied_adapter_without_declared_compat_keeps_the_command_policy() {
+        let init: InitializeResponse = serde_json::from_str(
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.1.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}}"#,
+        )
+        .unwrap();
+        let spec = ProxySpec {
+            plugin_id: "p".into(),
+            command: "proxy".into(),
+            args: vec![],
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "P".into(),
+            compat: Default::default(),
+            adapter: None,
+        };
+        let err = vet_initialize(
+            ExpectedAgent::ClaudeAgentAcp,
+            Some(&spec),
+            spec.adapter.as_ref(),
+            &init,
+            "s",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.detail,
+            StartupErrorDetail::IncompatibleAgentVersion { .. }
+        ));
+    }
+
+    #[test]
+    fn a_neutral_boot_relaunch_keeps_the_declared_floor_without_its_proxy() {
+        let init: InitializeResponse = serde_json::from_str(
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"}}"#,
+        )
+        .unwrap();
+        let declared = |min: Option<&str>| DeclaredCompat {
+            min_version: min.map(|v| v.parse().unwrap()),
+            ..Default::default()
+        };
+        let vet = |compat: Option<DeclaredCompat>| {
+            vet_initialize(ExpectedAgent::Other, None, compat.as_ref(), &init, "s")
+        };
+        assert!(vet(None).is_ok());
+        assert!(vet(Some(declared(None))).is_ok());
+        assert!(matches!(
+            vet(Some(declared(Some("1.0.0")))).unwrap_err().detail,
+            StartupErrorDetail::IncompatibleAgentVersion { .. }
+        ));
+    }
+
+    #[test]
+    fn a_response_failing_both_checks_reports_the_proxy_hello() {
+        let init = |meta: &str, protocol: u32| -> InitializeResponse {
+            serde_json::from_str(&format!(
+                r#"{{"protocolVersion":{protocol},"agentCapabilities":{{}}{meta}}}"#
+            ))
+            .unwrap()
+        };
+        let wrong_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":3}}}"#;
+        let spec = ProxySpec {
+            plugin_id: "p".into(),
+            command: "proxy".into(),
+            args: vec![],
+            failure_policy: ProxyFailurePolicy::NeutralBoot,
+            display_name: "P".into(),
+            compat: Default::default(),
+            adapter: Default::default(),
+        };
+        // Protocol 0 fails the adapter check; the wrong plugin fails the hello.
+        let both = vet_initialize(
+            ExpectedAgent::Gemini,
+            Some(&spec),
+            spec.adapter.as_ref(),
+            &init(wrong_plugin, 0),
+            "s",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            both.detail,
+            StartupErrorDetail::InvalidProxyHello { .. }
+        ));
+        let adapter_only =
+            vet_initialize(ExpectedAgent::Gemini, None, None, &init("", 0), "s").unwrap_err();
+        assert!(!matches!(
+            adapter_only.detail,
+            StartupErrorDetail::InvalidProxyHello { .. }
+        ));
     }
 }

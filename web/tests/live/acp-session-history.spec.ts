@@ -331,14 +331,10 @@ test("switch to terminal is refused when the command's session flag conflicts wi
   await expect(row).toBeVisible({ timeout: 10_000 });
   await row.click({ button: "right" });
   await page.getByTestId("sidebar-context-menu-switch-view").click();
-  const disable = page.waitForResponse(
-    (r) => new URL(r.url()).pathname === `/api/sessions/${sessionId}/acp/disable` && r.request().method() === "POST",
+  await expect(page.getByTestId("switch-view-dialog")).toContainText(
+    /remove the session flag from its command or arguments to switch/i,
   );
-  await page.getByTestId("switch-view-confirm").click();
-  const refused = await disable;
-  expect(refused.status()).toBe(409);
-  expect(refused.headers()["aoe-error-code"]).toBe("command_selector_conflict");
-  await expect(page.getByText(/remove the session flag from its command or arguments to switch/)).toBeVisible();
+  await expect(page.getByTestId("switch-view-confirm")).toBeDisabled();
 
   const session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId);
   expect(session?.view).toBe("structured");

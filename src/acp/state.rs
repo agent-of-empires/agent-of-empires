@@ -132,23 +132,46 @@ pub struct ThinkingSignal {
     pub started_at: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct RateLimitInfo {
-    pub status: String,
-    /// When the quota window clears, if the agent reported it.
-    pub resets_at: Option<Timestamp>,
-    pub kind: String,
-}
+pub use aoe_daemon_client::RateLimitInfo;
+/// Maximum length of a standalone quota notice.
+pub(super) const AGENT_TEXT_MAX_CHARS: usize = 200;
 
-impl RateLimitInfo {
-    /// A park whose reporting `RateLimit` event was pruned: a limit with no reset time.
-    pub fn undated() -> Self {
-        Self {
-            status: "limited".into(),
-            resets_at: None,
-            kind: "rate_limit".into(),
-        }
+/// Recognize a provider quota notice without interpreting its reset time.
+pub(crate) fn rate_limit_from_agent_text(text: &str) -> Option<RateLimitInfo> {
+    let text = text.trim();
+    if text.is_empty() || text.contains('\n') || text.chars().count() > AGENT_TEXT_MAX_CHARS {
+        return None;
     }
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    let clause = lower
+        .split(['·', '∙', '|'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    const WINDOWS: [&str; 8] = [
+        "5-hour",
+        "five-hour",
+        "session",
+        "daily",
+        "weekly",
+        "monthly",
+        "usage",
+        "opus",
+    ];
+    let named_window = clause
+        .strip_prefix("you've hit your")
+        .and_then(|rest| rest.strip_suffix("limit"))
+        .is_some_and(|name| name.split_whitespace().all(|word| WINDOWS.contains(&word)));
+    let matched = named_window
+        || matches!(
+            clause,
+            "usage limit reached" | "claude usage limit reached" | "claude ai usage limit reached"
+        );
+    matched.then(|| RateLimitInfo {
+        status: text.to_string(),
+        resets_at: None,
+        kind: "rate_limit".into(),
+    })
 }
 
 /// A live advisory the agent pushed outside the turn flow (approaching a rate
@@ -163,6 +186,9 @@ pub struct SessionNotice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
+
+/// Key of the notice a `neutral_boot` fallback posts; it lasts as long as the degraded session.
+pub const PROXY_DEGRADED_NOTICE_KEY: &str = "proxy-degraded";
 
 /// A keyed notice keeps one id across updates; others are minted from the seq.
 pub fn notice_id(key: Option<&str>, seq: u64) -> String {
@@ -325,11 +351,25 @@ pub struct ConfigOptionSwitchFailure {
 }
 
 /// A startup failure aoe has diagnosed; clients branch on it instead of the message.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartupCause {
     /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
     ContainerMissing,
+    /// The launch waits for the sandbox login. `command` and `profile` are what its
+    /// `aoe sandbox login` needs, as the 409 body carries them: the session's profile and, only
+    /// when it matters, its command.
+    SandboxLoginRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+    },
+    /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
+    SandboxLoginUnsupported,
+    /// A cause a newer daemon wrote that this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Event {
@@ -379,11 +419,12 @@ pub enum StartupErrorDetail {
     UnsupportedProtocolVersion {
         expected: String,
         received: String,
+        /// Set only for an adapter older than aoe's protocol, the one side updating the adapter fixes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        install_command: Option<String>,
     },
     /// The adapter's proxy sent a `_meta.aoe.proxy` hello core cannot accept.
-    InvalidProxyHello {
-        reason: String,
-    },
+    InvalidProxyHello { reason: String },
 }
 
 /// Why a proxied session's integration was lost mid-session.
@@ -396,6 +437,8 @@ pub enum IntegrationLostReason {
     HoldOverflow,
     /// The proxy held more leases than any real agent does.
     LeaseOverflow,
+    /// The proxy, or the agent behind it, exited after its hello.
+    ProxyExited,
 }
 
 /// Lifecycle status of an async background sub-agent.
@@ -474,20 +517,76 @@ pub struct WorkflowRunRecord {
     pub ended_at: Option<Timestamp>,
 }
 
-/// Finished shells kept for the Background panel's Recent group.
-pub const MAX_FINISHED_BACKGROUND_SHELLS: usize = 20;
-
-/// A Bash `run_in_background` task.
+/// Progress a `_meta.aoe` workflow run reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackgroundShellRecord {
+pub struct WorkflowProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+/// An open workflow run a `_meta.aoe` primitive reported, with its latest
+/// progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleRunRecord {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<WorkflowProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+}
+
+/// The latest `ScheduleWakeup`; a client hides it once `at` has passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWakeup {
+    pub at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// An armed `Monitor`, until the user takes over or the work it fired ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmedMonitor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A tool call ran since arming, so the next `Stopped` ends the monitor.
+    #[serde(skip)]
+    worked: bool,
+}
+
+/// Finished background tasks kept for the Background panel's Recent group.
+pub const MAX_FINISHED_BACKGROUND_TASKS: usize = 20;
+
+/// How a background task stands. Everything but `Running` is terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+    Killed,
+}
+
+/// A Bash `run_in_background` task or a workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTaskRecord {
     pub task_id: String,
+    /// The Bash command, or the workflow's name.
     pub command: String,
+    pub status: BackgroundTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<Timestamp>,
-    #[serde(default)]
-    pub finished: bool,
+    /// A workflow run's task, not a shell command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow: bool,
 }
 
 /// The workflow run and phase a background sub-agent belongs to.
@@ -622,6 +721,13 @@ pub enum SidebarPhase {
     Error,
 }
 
+/// One turn of one worker: the worker's lifecycle epoch and a per-turn ordinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnIdentity {
+    pub generation: u64,
+    pub ordinal: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcpState {
     pub session_id: AcpSessionId,
@@ -671,14 +777,19 @@ pub struct AcpState {
     pub background_agents: Vec<BackgroundAgentRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<SubagentRecord>,
-    /// Ids of running background tasks that are not sub-agents.
+    /// Background tasks that are not sub-agents, running and recently
+    /// finished, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub background_tasks: Vec<String>,
-    /// Background shells, running and recently finished, oldest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub background_shells: Vec<BackgroundShellRecord>,
+    pub background_tasks: Vec<BackgroundTaskRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRunRecord>,
+    /// Open workflow runs reported through `_meta.aoe`, not a Claude `Workflow`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_runs: Vec<LifecycleRunRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_wakeup: Option<PendingWakeup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed_monitor: Option<ArmedMonitor>,
 
     /// Whether the main turn is in flight. Dispatch (`acp::dispatch::decide`)
     /// and the queue drain gate on this directly, so it tracks only the main
@@ -695,6 +806,13 @@ pub struct AcpState {
     /// A cancel was requested and its terminal `Stopped` has not arrived.
     #[serde(default)]
     pub cancelling: bool,
+    /// Seq of the running turn's `TurnStarted`: the token a conditional cancel
+    /// names. A steered prompt does not change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seq: Option<u64>,
+    /// What `turn_seq` resolves to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_identity: Option<TurnIdentity>,
     /// A `/compact` is running; the adapter goes silent for minutes.
     #[serde(default)]
     pub compacting: bool,
@@ -928,8 +1046,10 @@ pub enum Event {
         task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
-        /// The Bash command, or the workflow's name.
-        description: String,
+        /// The Bash command, or the workflow's name. A `_meta.aoe` task has
+        /// none and is listed as a commandless shell row labelled with its id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow: Option<WorkflowLaunch>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -938,6 +1058,11 @@ pub enum Event {
     /// A background task reached a terminal state.
     BackgroundTaskFinished {
         task_id: String,
+        /// Absent in older logs, read as `Completed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<BackgroundTaskStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<Timestamp>,
     },
@@ -1003,6 +1128,9 @@ pub enum Event {
         /// text was not typed by the user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_plugin: Option<String>,
+        /// Id of the session that sent this over MCP.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_session: Option<String>,
         /// Where the prompt entered AoE. `Unknown` on events recorded before it existed.
         #[serde(
             default,
@@ -1083,6 +1211,26 @@ pub enum Event {
         text: String,
         summarized_until_seq: u64,
     },
+    /// A `_meta.aoe` workflow run started; a repeat for an open run is a
+    /// lease renewal.
+    WorkflowRunStarted {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<Timestamp>,
+    },
+    WorkflowRunProgress {
+        run_id: String,
+        progress: WorkflowProgress,
+    },
+    WorkflowRunFinished {
+        run_id: String,
+    },
+    /// A turn began, whoever started it. Its seq is the token for cancelling
+    /// exactly that turn.
+    TurnStarted {
+        generation: u64,
+        ordinal: u64,
+    },
 }
 
 impl AcpState {
@@ -1106,7 +1254,10 @@ impl AcpState {
     /// abort timeout gives up without a clean `end_turn`), and that record is
     /// done like any other (#4001).
     pub fn has_active_background_agent(&self) -> bool {
-        !self.background_tasks.is_empty()
+        self.background_tasks
+            .iter()
+            .any(|t| t.status == BackgroundTaskStatus::Running)
+            || !self.lifecycle_runs.is_empty()
             || self.background_agents.iter().any(|a| a.ended_at.is_none())
             || self.subagents.iter().any(|s| s.state.is_active())
     }
@@ -1274,11 +1425,15 @@ impl AcpState {
                     Some(existing) => *existing = notice,
                     None => self.session_notices.push(notice),
                 }
-                let excess = self
-                    .session_notices
-                    .len()
-                    .saturating_sub(Self::MAX_SESSION_NOTICES);
-                self.session_notices.drain(..excess);
+                // The degraded-proxy banner outlives the cap: it stays true
+                // until the proxy is back.
+                let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
+                while self.session_notices.len() > Self::MAX_SESSION_NOTICES {
+                    match self.session_notices.iter().position(|n| n.id != degraded) {
+                        Some(oldest) => self.session_notices.remove(oldest),
+                        None => break,
+                    };
+                }
             }
             Event::UsageUpdated { usage } => self.usage = Some(usage),
             Event::ModeChanged { mode } => self.mode = mode,
@@ -1324,6 +1479,7 @@ impl AcpState {
             }
             Event::AgentStartupError { .. } => {
                 self.turn_active = false;
+                self.clear_turn_token();
                 self.cancelling = false;
                 self.sidebar_phase = SidebarPhase::Error;
             }
@@ -1336,6 +1492,7 @@ impl AcpState {
             Event::IntegrationLost { reason } => {
                 self.integration_lost = Some(reason);
                 self.turn_active = false;
+                self.clear_turn_token();
                 self.cancelling = false;
                 self.sidebar_phase = SidebarPhase::Error;
             }
@@ -1345,13 +1502,24 @@ impl AcpState {
                 self.startup_error = None;
                 self.integration_lost = None;
                 self.rate_limit = None;
+                // A degraded worker re-asserts the notice after assignment.
+                let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
+                self.session_notices.retain(|n| n.id != degraded);
                 self.heal_sidebar_phase();
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
-            Event::SessionContextReset { .. } => self.usage = None,
+            Event::SessionContextReset { .. } => {
+                self.lifecycle_runs.clear();
+                self.pending_wakeup = None;
+                self.armed_monitor = None;
+                self.usage = None;
+            }
             // Clears the conversation; adapter-scoped commands, modes and
             // selectors are never re-announced, so they stay.
             Event::SessionCleared => {
+                self.lifecycle_runs.clear();
+                self.pending_wakeup = None;
+                self.armed_monitor = None;
                 self.usage = None;
                 self.current_plan = None;
                 self.mode = SessionMode::Default;
@@ -1457,19 +1625,23 @@ impl AcpState {
             } => {
                 // A reused task id replaces whatever run held it.
                 self.close_workflow_run(&task_id, None);
-                self.background_shells.retain(|s| s.task_id != task_id);
-                if workflow.is_none() {
-                    self.background_shells.push(BackgroundShellRecord {
-                        task_id: task_id.clone(),
-                        command: description,
-                        started_at,
-                        ended_at: None,
-                        finished: false,
-                    });
-                }
+                self.background_tasks.retain(|t| t.task_id != task_id);
+                self.background_tasks.push(BackgroundTaskRecord {
+                    task_id: task_id.clone(),
+                    command: workflow
+                        .as_ref()
+                        .map_or(description.unwrap_or_default(), |workflow| {
+                            workflow.name.clone()
+                        }),
+                    status: BackgroundTaskStatus::Running,
+                    exit_code: None,
+                    started_at,
+                    ended_at: None,
+                    workflow: workflow.is_some(),
+                });
                 if let (Some(workflow), Some(tool_call_id)) = (workflow, tool_call_id) {
                     self.workflow_runs.push(WorkflowRunRecord {
-                        task_id: task_id.clone(),
+                        task_id,
                         tool_call_id,
                         name: workflow.name,
                         summary: workflow.summary,
@@ -1477,38 +1649,94 @@ impl AcpState {
                         ended_at: None,
                     });
                 }
-                if !self.background_tasks.contains(&task_id) {
-                    self.background_tasks.push(task_id);
-                }
             }
-            Event::BackgroundTaskFinished { task_id, ended_at } => {
+            Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                exit_code,
+                ended_at,
+            } => {
                 self.close_workflow_run(&task_id, ended_at);
-                self.background_tasks.retain(|id| *id != task_id);
-                if let Some(shell) = self
-                    .background_shells
+                if let Some(task) = self
+                    .background_tasks
                     .iter_mut()
-                    .find(|s| s.task_id == task_id)
+                    .find(|t| t.task_id == task_id && t.status == BackgroundTaskStatus::Running)
                 {
-                    shell.finished = true;
-                    shell.ended_at = ended_at;
+                    task.status = status
+                        .filter(|s| *s != BackgroundTaskStatus::Running)
+                        .unwrap_or(BackgroundTaskStatus::Completed);
+                    task.exit_code = exit_code;
+                    task.ended_at = ended_at;
                 }
-                let finished = self.background_shells.iter().filter(|s| s.finished).count();
-                for _ in MAX_FINISHED_BACKGROUND_SHELLS..finished {
-                    if let Some(i) = self.background_shells.iter().position(|s| s.finished) {
-                        self.background_shells.remove(i);
-                    }
+                // Workflows are capped apart from shells so they cannot evict one.
+                for workflow in [false, true] {
+                    let finished = |t: &BackgroundTaskRecord| {
+                        t.workflow == workflow && t.status != BackgroundTaskStatus::Running
+                    };
+                    let excess = self
+                        .background_tasks
+                        .iter()
+                        .filter(|t| finished(t))
+                        .count()
+                        .saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
+                    let mut drop = excess;
+                    self.background_tasks.retain(|t| {
+                        !(finished(t) && drop > 0 && {
+                            drop -= 1;
+                            true
+                        })
+                    });
                 }
             }
-            // Titles live on `Instance`; wakeups and monitors are read from the log.
+            Event::WorkflowRunStarted { run_id, started_at } => {
+                if !self.lifecycle_runs.iter().any(|r| r.run_id == run_id) {
+                    self.lifecycle_runs.push(LifecycleRunRecord {
+                        run_id,
+                        progress: None,
+                        started_at,
+                    });
+                }
+            }
+            Event::WorkflowRunProgress { run_id, progress } => {
+                match self.lifecycle_runs.iter_mut().find(|r| r.run_id == run_id) {
+                    Some(run) => run.progress = Some(progress),
+                    None => self.lifecycle_runs.push(LifecycleRunRecord {
+                        run_id,
+                        progress: Some(progress),
+                        started_at: None,
+                    }),
+                }
+            }
+            Event::WorkflowRunFinished { run_id } => {
+                self.lifecycle_runs.retain(|r| r.run_id != run_id);
+            }
+            Event::WakeupScheduled { at, reason } => {
+                self.pending_wakeup = Some(PendingWakeup { at, reason });
+            }
+            Event::MonitorArmed { description } => {
+                self.armed_monitor = Some(ArmedMonitor {
+                    description,
+                    worked: false,
+                });
+            }
+            // Titles live on `Instance`.
             Event::AgentMessageChunk { .. } => self.sidebar_phase = SidebarPhase::Active,
             Event::SessionTitleSuggested { .. }
             | Event::ToolCallContent { .. }
             | Event::ModeSwitchFailed { .. }
             | Event::RawAgentUpdate { .. }
             | Event::ConversationSummary { .. }
-            | Event::ConversationCompactionSummary { .. }
-            | Event::WakeupScheduled { .. }
-            | Event::MonitorArmed { .. } => {}
+            | Event::ConversationCompactionSummary { .. } => {}
+            Event::TurnStarted {
+                generation,
+                ordinal,
+            } => {
+                self.turn_seq = Some(seq);
+                self.turn_identity = Some(TurnIdentity {
+                    generation,
+                    ordinal,
+                });
+            }
         }
         self.last_seq = seq;
         self.updated_at = Timestamp::now();
@@ -1516,6 +1744,9 @@ impl AcpState {
     }
 
     fn start_tool_call(&mut self, tool_call: ToolCall) {
+        if let Some(monitor) = self.armed_monitor.as_mut() {
+            monitor.worked = true;
+        }
         if tool_call.name == COMPACT_TOOL_NAME {
             self.compacting = true;
             self.compaction_tool_id = Some(tool_call.id.clone());
@@ -1538,14 +1769,21 @@ impl AcpState {
     fn open_turn(&mut self) {
         let steered = self.turn_active && self.steering;
         self.turn_active = true;
+        self.armed_monitor = None;
         self.sidebar_phase = SidebarPhase::Active;
         if !steered {
             self.cancelling = false;
         }
         self.rate_limit = None;
         // Advisories describe the turn they arrived in, so a new prompt retires
-        // them. Their transcript rows keep the history.
-        self.session_notices.clear();
+        // them, except the degraded-proxy banner. Their transcript rows keep the history.
+        let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
+        self.session_notices.retain(|n| n.id == degraded);
+    }
+
+    fn clear_turn_token(&mut self) {
+        self.turn_seq = None;
+        self.turn_identity = None;
     }
 
     /// A fresh worker attached: a startup error no longer holds the row.
@@ -1558,6 +1796,10 @@ impl AcpState {
     /// The turn is over however it ended, so every in-turn phase clears.
     fn end_turn(&mut self, reason: &str) {
         self.turn_active = false;
+        if self.armed_monitor.as_ref().is_some_and(|m| m.worked) {
+            self.armed_monitor = None;
+        }
+        self.clear_turn_token();
         // A lost integration is an error until a new connection restores it.
         if self.integration_lost.is_none() {
             self.sidebar_phase = SidebarPhase::Idle;
@@ -1591,6 +1833,8 @@ impl AcpState {
         self.config_options = Vec::new();
         self.config_option_switch_failed = None;
         self.subagents = Vec::new();
+        self.pending_wakeup = None;
+        self.armed_monitor = None;
         self.last_agent_switch = Some(AgentSwitchInfo {
             from,
             to,
@@ -1644,6 +1888,73 @@ impl AcpState {
     }
 }
 
+/// Whether `apply_event` can change a field a client reads from the control snapshot.
+pub fn projects_control_state(event: &Event) -> bool {
+    match event {
+        Event::AgentMessageChunk { .. }
+        | Event::SessionTitleSuggested { .. }
+        | Event::ToolCallContent { .. }
+        | Event::ModeSwitchFailed { .. }
+        | Event::RawAgentUpdate { .. }
+        | Event::ConversationSummary { .. }
+        | Event::ConversationCompactionSummary { .. } => false,
+        Event::PlanUpdated { .. }
+        | Event::PlanRemoved { .. }
+        | Event::TodoListUpdated { .. }
+        | Event::ToolCallStarted { .. }
+        | Event::ToolCallCompleted { .. }
+        | Event::ToolCallUpdated { .. }
+        | Event::ApprovalRequested { .. }
+        | Event::ApprovalResolved { .. }
+        | Event::ElicitationRequested { .. }
+        | Event::ElicitationResolved { .. }
+        | Event::DiffEmitted { .. }
+        | Event::ThinkingStarted
+        | Event::ThinkingEnded
+        | Event::RateLimit { .. }
+        | Event::SessionNotice { .. }
+        | Event::RateLimitAutoResumed { .. }
+        | Event::UsageUpdated { .. }
+        | Event::ModeChanged { .. }
+        | Event::ModesAvailable { .. }
+        | Event::CurrentModeChanged { .. }
+        | Event::AvailableCommandsUpdated { .. }
+        | Event::ConfigOptionsUpdated { .. }
+        | Event::ConfigOptionSwitchFailed { .. }
+        | Event::AuthStatusUpdated { .. }
+        | Event::BackgroundAgentLaunched { .. }
+        | Event::BackgroundAgentProgress { .. }
+        | Event::BackgroundAgentCompleted { .. }
+        | Event::SubagentUpdated { .. }
+        | Event::BackgroundTaskStarted { .. }
+        | Event::BackgroundTaskFinished { .. }
+        | Event::WorkflowRunStarted { .. }
+        | Event::WorkflowRunProgress { .. }
+        | Event::WorkflowRunFinished { .. }
+        | Event::WakeupScheduled { .. }
+        | Event::MonitorArmed { .. }
+        | Event::PromptRuntimeError { .. }
+        | Event::AgentThoughtChunk { .. }
+        | Event::CancelRequested { .. }
+        | Event::Stopped { .. }
+        | Event::AgentStartupError { .. }
+        | Event::IncompatibleAgent { .. }
+        | Event::IntegrationLost { .. }
+        | Event::UserPromptSent { .. }
+        | Event::PromptCapabilities { .. }
+        | Event::UserDiffCommentsPrompt { .. }
+        | Event::PromptRejected { .. }
+        | Event::AcpSessionAssigned { .. }
+        | Event::SessionContextReset { .. }
+        | Event::SessionCleared
+        | Event::ConversationCompactionStarted
+        | Event::ConversationCompacted
+        | Event::ConversationCompactionFailed
+        | Event::AgentSwitched { .. }
+        | Event::TurnStarted { .. } => true,
+    }
+}
+
 impl BackgroundAgentRecord {
     /// Folds a child's RFD snapshot in; `at` stamps a newly ended agent.
     fn reconcile(&mut self, child: &SubagentRecord, at: Timestamp) {
@@ -1681,6 +1992,7 @@ pub(crate) mod test_support {
             attachments: Vec::new(),
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }
@@ -1701,7 +2013,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{prompt, stopped};
+    use super::test_support::{chunk, prompt, stopped};
     use super::*;
 
     fn fresh_state() -> AcpState {
@@ -1718,6 +2030,167 @@ mod tests {
             s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
         }
         s
+    }
+
+    fn turn_started(ordinal: u64) -> Event {
+        Event::TurnStarted {
+            generation: 3,
+            ordinal,
+        }
+    }
+
+    #[test]
+    fn turn_token_follows_the_turn_it_names() {
+        let identity = |ordinal| TurnIdentity {
+            generation: 3,
+            ordinal,
+        };
+
+        let s = applied([prompt("hi"), turn_started(1)]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
+
+        // A steered prompt joins the running turn, so the token stays.
+        let s = applied([caps(true), turn_started(1), prompt("steered")]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
+
+        let s = applied([turn_started(1), prompt("hi"), turn_started(2)]);
+        assert_eq!((s.turn_seq, s.turn_identity), (Some(3), Some(identity(2))));
+
+        for end in [
+            stopped("end_turn"),
+            Event::startup_error("boom"),
+            Event::IntegrationLost {
+                reason: IntegrationLostReason::HoldOverflow,
+            },
+        ] {
+            let s = applied([turn_started(1), end.clone()]);
+            assert_eq!((s.turn_seq, s.turn_identity), (None, None), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn projects_control_state_matches_what_apply_event_changes() {
+        let snapshot = |s: &AcpState| {
+            let mut v = serde_json::to_value(s).unwrap();
+            let obj = v.as_object_mut().unwrap();
+            obj.remove("last_seq");
+            obj.remove("updated_at");
+            v
+        };
+        let cases = [
+            (chunk("hi"), false),
+            (Event::SessionTitleSuggested { title: "t".into() }, false),
+            (
+                Event::ToolCallContent {
+                    tool_call_id: "t-1".into(),
+                    content: "c".into(),
+                },
+                false,
+            ),
+            (
+                Event::ModeSwitchFailed {
+                    mode_id: "plan".into(),
+                    reason: "no".into(),
+                },
+                false,
+            ),
+            (
+                Event::RawAgentUpdate {
+                    payload: serde_json::json!({"a": 1}),
+                },
+                false,
+            ),
+            (
+                Event::ConversationSummary {
+                    text: "s".into(),
+                    summarized_until_seq: 1,
+                },
+                false,
+            ),
+            (
+                Event::ConversationCompactionSummary {
+                    compaction_id: "c-1".into(),
+                    text: "s".into(),
+                },
+                false,
+            ),
+            (
+                Event::WakeupScheduled {
+                    at: Timestamp::now(),
+                    reason: None,
+                },
+                true,
+            ),
+            (Event::MonitorArmed { description: None }, true),
+            (Event::ThinkingStarted, true),
+            (
+                Event::WorkflowRunProgress {
+                    run_id: "r-1".into(),
+                    progress: WorkflowProgress {
+                        label: None,
+                        completed: Some(1),
+                        total: Some(3),
+                    },
+                },
+                true,
+            ),
+            (
+                Event::AgentThoughtChunk {
+                    text: "hm".into(),
+                    message_id: None,
+                },
+                true,
+            ),
+            (prompt("go"), true),
+            (stopped("done"), true),
+            (
+                Event::TurnStarted {
+                    generation: 1,
+                    ordinal: 1,
+                },
+                true,
+            ),
+        ];
+        for (event, projects) in cases {
+            assert_eq!(projects_control_state(&event), projects, "{event:?}");
+            let mut s = fresh_state();
+            let before = snapshot(&s);
+            s.apply_event(1, event.clone()).unwrap();
+            if !projects {
+                assert_eq!(snapshot(&s), before, "{event:?} changed the snapshot");
+            }
+        }
+    }
+
+    #[test]
+    fn usage_limit_is_read_only_from_a_lone_limit_sentence() {
+        let cases = [
+            (
+                "You've hit your 5-hour limit · resets 10pm (America/New_York) · out of usage credits",
+                true,
+            ),
+            ("You\u{2019}ve hit your weekly limit ∙ resets Nov 18, 12am", true),
+            ("  You've hit your limit · resets 3pm\n", true),
+            ("You've hit your weekly Opus limit · resets Mon", true),
+            ("Context limit reached", false),
+            ("You've hit your context limit", false),
+            ("You've hit your token limit · try a shorter prompt", false),
+            ("No usage limit reached", false),
+            ("Claude AI usage limit not reached", false),
+            ("Claude AI usage limit reached|1700000000", true),
+            ("You've hit your limit on retries; trying another approach.", false),
+            ("I fixed the rate limit handling.", false),
+            ("You've hit your limit · resets 3pm\n\nThen the build passed.", false),
+            ("", false),
+        ];
+        for (text, limited) in cases {
+            let info = rate_limit_from_agent_text(text);
+            assert_eq!(info.is_some(), limited, "{text:?}");
+            if let Some(info) = info {
+                assert_eq!(info.status, text.trim());
+                assert_eq!(info.resets_at, None);
+            }
+        }
     }
 
     /// The sidebar projection over event sequences, including the ones the old
@@ -1919,7 +2392,7 @@ mod tests {
                     Event::BackgroundTaskStarted {
                         task_id: "task-1".into(),
                         tool_call_id: None,
-                        description: "sleep".into(),
+                        description: Some("sleep".into()),
                         workflow: None,
                         started_at: None,
                     },
@@ -2019,6 +2492,46 @@ mod tests {
         assert!(
             titles(&applied([notice("stale"), prompt("next")])).is_empty(),
             "a new turn retires the previous turn's advisories"
+        );
+        let degraded = Event::SessionNotice {
+            severity: "warning".into(),
+            title: "Fake features unavailable".into(),
+            description: None,
+            key: Some(PROXY_DEGRADED_NOTICE_KEY.into()),
+        };
+        assert_eq!(
+            titles(&applied([degraded, notice("stale"), prompt("next")])),
+            ["Fake features unavailable"],
+            "a degraded proxy's banner outlives the turn"
+        );
+        let degraded = || Event::SessionNotice {
+            severity: "warning".into(),
+            title: "Fake features unavailable".into(),
+            description: None,
+            key: Some(PROXY_DEGRADED_NOTICE_KEY.into()),
+        };
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "acp-2".into(),
+        };
+        assert_eq!(
+            titles(&applied([degraded(), assigned.clone(), degraded()])),
+            ["Fake features unavailable"],
+            "a degraded worker re-asserts the notice after assignment"
+        );
+        let flood = (0..AcpState::MAX_SESSION_NOTICES + 2).map(|i| notice(&format!("n{i}")));
+        let flooded = applied(
+            std::iter::once(degraded())
+                .chain(flood)
+                .chain([prompt("next")]),
+        );
+        assert_eq!(
+            titles(&flooded),
+            ["Fake features unavailable"],
+            "later notices do not evict the banner, and a turn keeps it"
+        );
+        assert!(
+            titles(&applied([degraded(), assigned])).is_empty(),
+            "a healthy worker's assignment retires the degraded notice"
         );
         assert!(
             titles(&applied([
@@ -2186,6 +2699,17 @@ mod tests {
             legacy,
             Event::AgentStartupError { cause: None, .. }
         ));
+        let future: Event = serde_json::from_value(serde_json::json!({
+            "AgentStartupError": { "message": "x", "cause": { "kind": "future_cause", "extra": 1 } }
+        }))
+        .unwrap();
+        assert!(matches!(
+            future,
+            Event::AgentStartupError {
+                cause: Some(StartupCause::Unknown),
+                ..
+            }
+        ));
         for (event, wire) in [
             (
                 Event::startup_error("x"),
@@ -2198,6 +2722,40 @@ mod tests {
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "container_missing" }
+                } }),
+            ),
+            (
+                Event::AgentStartupError {
+                    message: "x".into(),
+                    cause: Some(StartupCause::SandboxLoginRequired {
+                        command: Some("my claude".into()),
+                        profile: Some("work".into()),
+                    }),
+                },
+                serde_json::json!({ "AgentStartupError": {
+                    "message": "x",
+                    "cause": { "kind": "sandbox_login_required", "command": "my claude", "profile": "work" }
+                } }),
+            ),
+            (
+                Event::AgentStartupError {
+                    message: "x".into(),
+                    cause: Some(StartupCause::SandboxLoginRequired {
+                        command: None,
+                        profile: None,
+                    }),
+                },
+                serde_json::json!({ "AgentStartupError": {
+                    "message": "x", "cause": { "kind": "sandbox_login_required" }
+                } }),
+            ),
+            (
+                Event::AgentStartupError {
+                    message: "x".into(),
+                    cause: Some(StartupCause::SandboxLoginUnsupported),
+                },
+                serde_json::json!({ "AgentStartupError": {
+                    "message": "x", "cause": { "kind": "sandbox_login_unsupported" }
                 } }),
             ),
         ] {
@@ -2823,12 +3381,14 @@ mod tests {
         let started = |id: &str| Event::BackgroundTaskStarted {
             task_id: id.into(),
             tool_call_id: None,
-            description: "sleep".into(),
+            description: Some("sleep".into()),
             workflow: None,
             started_at: None,
         };
         let finished = |id: &str| Event::BackgroundTaskFinished {
             task_id: id.into(),
+            status: None,
+            exit_code: None,
             ended_at: None,
         };
         let mut s = applied([prompt("go"), started("t-1"), started("t-2"), stopped("end")]);
@@ -2844,16 +3404,188 @@ mod tests {
     }
 
     #[test]
-    fn background_shells_keep_command_and_outlive_their_task() {
+    fn a_generic_background_task_is_idempotent_and_lists_a_commandless_shell() {
+        let started = Event::BackgroundTaskStarted {
+            task_id: "g".into(),
+            tool_call_id: None,
+            description: None,
+            workflow: None,
+            started_at: None,
+        };
+        let mut s = applied([prompt("go"), started.clone(), started, stopped("end")]);
+        assert_eq!(
+            s.background_tasks.len(),
+            1,
+            "a renewal adds no second entry"
+        );
+        assert_eq!(s.background_tasks[0].task_id, "g");
+        assert_eq!(s.background_tasks[0].command, "");
+        assert_eq!(s.background_tasks[0].status, BackgroundTaskStatus::Running);
+        assert!(s.workflow_runs.is_empty());
+        assert!(s.has_active_background_agent());
+        s.apply_event(
+            s.last_seq + 1,
+            Event::BackgroundTaskFinished {
+                task_id: "g".into(),
+                status: None,
+                exit_code: None,
+                ended_at: None,
+            },
+        )
+        .unwrap();
+        assert!(!s.has_active_background_agent());
+        assert_eq!(
+            s.background_tasks[0].status,
+            BackgroundTaskStatus::Completed
+        );
+    }
+
+    #[test]
+    fn wakeup_and_monitor_are_reduced_and_monitor_ends_with_its_work() {
+        let at = Timestamp::now();
+        let armed = || Event::MonitorArmed {
+            description: Some("watch ci".into()),
+        };
+        let s = applied([
+            Event::WakeupScheduled {
+                at,
+                reason: Some("check".into()),
+            },
+            armed(),
+            stopped("end"),
+        ]);
+        let wakeup = s.pending_wakeup.expect("wakeup");
+        assert_eq!((wakeup.at, wakeup.reason.as_deref()), (at, Some("check")));
+        assert!(
+            s.armed_monitor.is_some(),
+            "a Stopped with no work since arming keeps it"
+        );
+
+        let worked = |tail| {
+            applied([
+                armed(),
+                Event::ToolCallStarted {
+                    tool_call: tool_call("t"),
+                },
+                tail,
+            ])
+        };
+        assert!(worked(stopped("end")).armed_monitor.is_none());
+        assert!(worked(prompt("hi")).armed_monitor.is_none());
+        assert!(applied([armed(), prompt("hi")]).armed_monitor.is_none());
+    }
+
+    #[test]
+    fn a_reset_or_clear_drops_the_pending_wakeup_and_monitor() {
+        let scheduled = || {
+            [
+                Event::WakeupScheduled {
+                    at: Timestamp::now(),
+                    reason: None,
+                },
+                Event::MonitorArmed { description: None },
+            ]
+        };
+        for end in [
+            Event::SessionContextReset {
+                reason: "reset".into(),
+            },
+            Event::SessionCleared,
+            Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
+            },
+        ] {
+            let mut s = applied(scheduled());
+            assert!(s.pending_wakeup.is_some() && s.armed_monitor.is_some());
+            s.apply_event(s.last_seq + 1, end).unwrap();
+            assert!(s.pending_wakeup.is_none() && s.armed_monitor.is_none());
+        }
+        let mut bare = applied([]);
+        bare.apply_event(
+            bare.last_seq + 1,
+            Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
+            },
+        )
+        .unwrap();
+        assert!(bare.pending_wakeup.is_none() && bare.armed_monitor.is_none());
+    }
+
+    #[test]
+    fn lifecycle_runs_track_progress_and_clear_on_end_and_reset() {
+        let started = |id: &str| Event::WorkflowRunStarted {
+            run_id: id.into(),
+            started_at: None,
+        };
+        let progress = |id: &str, completed| Event::WorkflowRunProgress {
+            run_id: id.into(),
+            progress: WorkflowProgress {
+                label: Some("step".into()),
+                completed: Some(completed),
+                total: Some(3),
+            },
+        };
+        let finished = |id: &str| Event::WorkflowRunFinished { run_id: id.into() };
+        let mut s = applied([prompt("go"), started("a"), progress("a", 1), stopped("end")]);
+        assert!(s.has_active_background_agent(), "an open run keeps it busy");
+
+        s.apply_event(s.last_seq + 1, started("a")).unwrap();
+        s.apply_event(s.last_seq + 1, started("b")).unwrap();
+        assert_eq!(s.lifecycle_runs.len(), 2, "a repeated start adds no run");
+        assert_eq!(
+            s.lifecycle_runs[0]
+                .progress
+                .as_ref()
+                .and_then(|p| p.completed),
+            Some(1),
+            "a renewal keeps the latest progress"
+        );
+        s.apply_event(s.last_seq + 1, progress("a", 2)).unwrap();
+        assert_eq!(
+            s.lifecycle_runs[0]
+                .progress
+                .as_ref()
+                .and_then(|p| p.completed),
+            Some(2)
+        );
+
+        s.apply_event(s.last_seq + 1, finished("a")).unwrap();
+        assert_eq!(s.lifecycle_runs.len(), 1);
+        assert!(s.has_active_background_agent());
+        s.apply_event(
+            s.last_seq + 1,
+            Event::SessionContextReset {
+                reason: "reset".into(),
+            },
+        )
+        .unwrap();
+        assert!(s.lifecycle_runs.is_empty());
+        assert!(!s.has_active_background_agent());
+
+        s.apply_event(s.last_seq + 1, started("c")).unwrap();
+        s.apply_event(s.last_seq + 1, Event::SessionCleared)
+            .unwrap();
+        assert!(s.lifecycle_runs.is_empty());
+    }
+
+    #[test]
+    fn background_task_records_keep_how_each_task_ended() {
+        use BackgroundTaskStatus::*;
         let started = |id: &str, workflow: Option<WorkflowLaunch>| Event::BackgroundTaskStarted {
             task_id: id.into(),
-            tool_call_id: None,
-            description: format!("cmd {id}"),
+            tool_call_id: workflow.as_ref().map(|_| format!("call-{id}")),
+            description: Some(format!("cmd {id}")),
             workflow,
             started_at: None,
         };
-        let finished = |id: &str| Event::BackgroundTaskFinished {
+        let finished = |id: &str, status, exit_code| Event::BackgroundTaskFinished {
             task_id: id.into(),
+            status,
+            exit_code,
             ended_at: None,
         };
         let wf = WorkflowLaunch {
@@ -2862,26 +3594,94 @@ mod tests {
             summary: None,
             transcript_dir: String::new(),
         };
-        let mut s = applied([started("a", None), started("wf", Some(wf))]);
-        assert_eq!(s.background_shells.len(), 1, "workflows are not shells");
-        assert_eq!(s.background_shells[0].command, "cmd a");
-        assert!(!s.background_shells[0].finished);
+        let view = |s: &AcpState| {
+            s.background_tasks
+                .iter()
+                .map(|t| (t.task_id.clone(), t.command.clone(), t.status, t.exit_code))
+                .collect::<Vec<_>>()
+        };
+        let cases = [
+            ("legacy finish", None, None, Completed, None),
+            (
+                "running is not terminal",
+                Some(Running),
+                None,
+                Completed,
+                None,
+            ),
+            ("failed", Some(Failed), Some(2), Failed, Some(2)),
+            ("stopped", Some(Stopped), None, Stopped, None),
+            ("killed", Some(Killed), Some(-9), Killed, Some(-9)),
+        ];
+        for (label, status, code, want, want_code) in cases {
+            let mut s = applied([started("a", None), started("wf", Some(wf.clone()))]);
+            assert_eq!(
+                view(&s),
+                [
+                    ("a".into(), "cmd a".into(), Running, None),
+                    ("wf".into(), "drafts".into(), Running, None)
+                ],
+                "{label}"
+            );
+            assert_eq!(s.workflow_runs.len(), 1, "{label}");
+            let flags = |s: &AcpState| {
+                s.background_tasks
+                    .iter()
+                    .map(|t| t.workflow)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(flags(&s), [false, true], "{label}");
+            s.apply_event(s.last_seq + 1, started("wf", None)).unwrap();
+            assert_eq!(
+                flags(&s),
+                [false, false],
+                "{label}: a reused id sheds the flag"
+            );
+            s.apply_event(s.last_seq + 1, started("wf", Some(wf.clone())))
+                .unwrap();
+            s.apply_event(s.last_seq + 1, finished("a", status, code))
+                .unwrap();
+            assert_eq!(
+                view(&s)[0],
+                ("a".into(), "cmd a".into(), want, want_code),
+                "{label}"
+            );
+            assert!(
+                s.has_active_background_agent(),
+                "{label}: the workflow runs"
+            );
 
-        s.apply_event(s.last_seq + 1, finished("a")).unwrap();
-        assert!(s.background_tasks.iter().all(|id| id != "a"));
-        assert!(
-            s.background_shells[0].finished,
-            "finished shell stays listed"
+            // A duplicate finish does not rewrite a terminal record.
+            s.apply_event(s.last_seq + 1, finished("a", Some(Killed), Some(1)))
+                .unwrap();
+            assert_eq!(view(&s)[0].2, want, "{label}");
+        }
+
+        let mut s = applied([
+            started("a", None),
+            finished("a", Some(Failed), Some(1)),
+            started("a", None),
+        ]);
+        assert_eq!(
+            view(&s),
+            [("a".into(), "cmd a".into(), Running, None)],
+            "a reused id replaces its finished record"
         );
 
-        for i in 0..MAX_FINISHED_BACKGROUND_SHELLS + 3 {
+        s = applied([started("run", None)]);
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 3 {
             let id = format!("t{i}");
             s.apply_event(s.last_seq + 1, started(&id, None)).unwrap();
-            s.apply_event(s.last_seq + 1, finished(&id)).unwrap();
+            s.apply_event(s.last_seq + 1, finished(&id, None, None))
+                .unwrap();
         }
-        assert_eq!(s.background_shells.len(), MAX_FINISHED_BACKGROUND_SHELLS);
+        assert_eq!(s.background_tasks.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
         assert_eq!(
-            s.background_shells[0].task_id, "t3",
+            s.background_tasks[0].task_id, "run",
+            "running is never pruned"
+        );
+        assert_eq!(
+            s.background_tasks[1].task_id, "t3",
             "oldest finished dropped first"
         );
     }
@@ -2891,7 +3691,7 @@ mod tests {
         let workflow = |id: &str, call: &str| Event::BackgroundTaskStarted {
             task_id: id.into(),
             tool_call_id: Some(call.into()),
-            description: "drafts".into(),
+            description: Some("drafts".into()),
             workflow: Some(WorkflowLaunch {
                 run_id: "wf_1".into(),
                 name: "drafts".into(),
@@ -2925,17 +3725,21 @@ mod tests {
             Event::BackgroundTaskStarted {
                 task_id: "wfx".into(),
                 tool_call_id: Some("toolu_bash".into()),
-                description: "sleep".into(),
+                description: Some("sleep".into()),
                 workflow: None,
                 started_at: None,
             },
             Event::BackgroundTaskFinished {
                 task_id: "wfy".into(),
+                status: None,
+                exit_code: None,
                 ended_at,
             },
             // The command reusing `wfx` ends; the replaced run keeps no time.
             Event::BackgroundTaskFinished {
                 task_id: "wfx".into(),
+                status: None,
+                exit_code: None,
                 ended_at,
             },
         ] {

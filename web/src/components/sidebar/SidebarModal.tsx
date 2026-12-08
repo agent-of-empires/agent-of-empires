@@ -1,4 +1,6 @@
-import { useLayoutEffect, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useFocusTrap } from "../../hooks/useFocusTrap";
+import { ModalFrame } from "../Dialog";
 
 /** Portal-free modal shell for the sidebar row pickers. Escape and backdrop clicks cancel unless `locked`. */
 export function SidebarModal({
@@ -8,6 +10,7 @@ export function SidebarModal({
   title,
   subtitle,
   locked = false,
+  returnFocusTo,
   onCancel,
   children,
 }: {
@@ -17,6 +20,8 @@ export function SidebarModal({
   title: string;
   subtitle?: ReactNode;
   locked?: boolean;
+  /** Takes focus on close when the control that opened the modal is gone, like a removed menu item. */
+  returnFocusTo?: RefObject<HTMLElement | null>;
   onCancel: () => void;
   children: ReactNode;
 }) {
@@ -30,30 +35,36 @@ export function SidebarModal({
     return () => document.removeEventListener("keydown", onKey);
   }, [onCancel, locked]);
 
+  const panelRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(() => panelRef.current, { restoreFocus: true });
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (panel && !panel.contains(document.activeElement)) panel.focus();
+  }, []);
+  useEffect(
+    () => () => {
+      const active = document.activeElement;
+      if (!active || active === document.body) returnFocusTo?.current?.focus({ preventScroll: true });
+    },
+    [returnFocusTo],
+  );
+
   return (
-    <div
-      data-testid={`${testId}-backdrop`}
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !locked) onCancel();
-      }}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 px-4 py-8 overflow-y-auto"
-      role="dialog"
-      aria-modal="true"
-      aria-label={label}
+    <ModalFrame
+      layer="z-[60]"
+      rootProps={{ "data-testid": `${testId}-backdrop`, role: "dialog", "aria-modal": true, "aria-label": label }}
+      panelProps={{ "data-testid": testId, ref: panelRef, tabIndex: -1 }}
+      panelClassName="md:max-w-sm md:max-h-[90vh]"
+      onBackdrop={locked ? undefined : onCancel}
     >
-      <div
-        data-testid={testId}
-        className="w-full max-w-sm rounded-lg border border-surface-700 bg-surface-800 shadow-xl"
-      >
-        <div className="px-4 py-3 border-b border-surface-700/40">
-          <div className="text-sm font-mono text-text-primary truncate" title={title}>
-            {heading}
-            <span className="text-text-muted"> · {title}</span>
-          </div>
-          {subtitle}
+      <div className="px-4 pt-3 pb-2 max-md:pt-1">
+        <div className="text-[15px] md:text-sm font-mono text-text-primary truncate" title={title}>
+          {heading}
+          <span className="text-text-muted"> · {title}</span>
         </div>
-        {children}
+        {subtitle}
       </div>
-    </div>
+      <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+    </ModalFrame>
   );
 }

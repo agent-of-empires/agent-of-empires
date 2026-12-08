@@ -193,18 +193,18 @@ static CATALOG: &[Tip] = &[
     Tip {
         id: "group-sessions",
         title: "Organize sessions into groups",
-        body: "The grouping picker offers Repository, Organization, User group, Repository \
-               then group, and Session status. Right-click a session and choose Edit group to \
-               file it under any name you like.",
+        body: "The view menu above the list groups by Repository, with your Groups nested \
+               inside, or by Groups. Right-click a session and choose More, then Move to \
+               another group, to file it under any name you like.",
         trigger: TipTrigger::Rotation,
         surfaces: &[TipSurface::Web],
     },
     Tip {
         id: "sort-sidebar",
         title: "Sort the sidebar your way",
-        body: "The sort picker offers Manual, where you drag the rows into any order \
-               yourself, Recent activity, and Attention, which floats the sessions that need \
-               you to the top.",
+        body: "The view menu sorts by Custom, where you drag rows and repositories into any \
+               order yourself, by Newest first, or by Name. The TUI and every browser share \
+               the choice.",
         trigger: TipTrigger::Rotation,
         surfaces: &[TipSurface::Web],
     },
@@ -237,9 +237,9 @@ static CATALOG: &[Tip] = &[
     Tip {
         id: "tui-triage",
         title: "Triage from the keyboard",
-        body: "Cycle the sort with {sort} and grouping with {group}, and archive a session \
-               with {archive}. Favorite with {favorite} to keep a session within reach; in \
-               Attention sort, snooze with {snooze}.",
+        body: "Pick the sort with {sort} and grouping with {group}, and archive a session \
+               with {archive}. Pin with {pin} to keep a session at the top of its header, and \
+               snooze with {snooze}.",
         trigger: TipTrigger::Rotation,
         surfaces: &[TipSurface::Tui],
     },

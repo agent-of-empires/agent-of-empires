@@ -1,5 +1,6 @@
 import { isServerDown } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
+import { newRandomId } from "./randomId";
 import { reportError } from "./toastBus";
 import { clearToken, getToken, saveToken } from "./token";
 
@@ -40,7 +41,8 @@ export function isLoginAttemptPath(path: string): boolean {
 }
 
 /** GETs whose failure Home, /suggestions and the plugin views show inline; the sidebar group just hides. */
-const SELF_REPORTED = new Set(["/api/suggestions", "/api/plugins/discover"]);
+// `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
+const SELF_REPORTED = new Set(["/api/sessions", "/api/suggestions", "/api/plugins/discover"]);
 
 const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
 
@@ -73,14 +75,20 @@ export function installFetchErrorToasts(): void {
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const toastFailures = isApi && !(method === "GET" && SELF_REPORTED.has(path.split("?")[0]!));
 
+    // `init.headers` replaces a Request's own headers, as in fetch.
+    const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    // Snapshot now: the caller may mutate a pending Request's headers.
+    const sent = new Headers(baseHeaders);
     // A 401 or a rotation answers the token the request carried, not one saved while it was in flight.
-    const sentToken = sameOrigin ? getToken() : null;
+    // A caller's own Authorization is not the stored token, so it neither clears nor rotates it.
+    const ownAuth = sent.has("Authorization");
+    const sentToken = sameOrigin && !ownAuth ? getToken() : null;
     // X-Request-Id correlates a devtools entry with the backend `http.request` span.
-    let patchedInit = attachAuthHeader(sameOrigin, sentToken, init);
+    let patchedInit = attachAuthHeader(sameOrigin, sentToken, init, baseHeaders);
     if (sameOrigin && isApi) {
       try {
-        const requestId = crypto.randomUUID();
-        const h = new Headers(patchedInit?.headers ?? init?.headers);
+        const requestId = newRandomId();
+        const h = new Headers(patchedInit?.headers ?? baseHeaders);
         if (!h.has("X-Request-Id")) {
           h.set("X-Request-Id", requestId);
         }
@@ -96,19 +104,17 @@ export function installFetchErrorToasts(): void {
         // The header names the token current when the response was built, so a slow
         // response must not overwrite one saved since.
         const rotated = res.headers.get("x-aoe-token");
-        if (rotated && getToken() === sentToken) saveToken(rotated);
+        if (rotated && !ownAuth && getToken() === sentToken) saveToken(rotated);
       }
       if (res.status === 401 && isApi) {
         const authError = await classifyAuthError(res);
         if (authError === "login_required") {
           handleLoginRequired();
-        } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && getToken() === sentToken) {
+        } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {
           // A generic 401 outside login attempts means the token is dead.
           handleTokenAuthFailure();
         }
       }
-      // `init.headers` replaces a Request's own headers, as in fetch.
-      const sent = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
       if (res.status === 403 && isApi && !sent.has(INLINE_ELEVATION_HEADER)) {
         try {
           const data = (await res.clone().json()) as { error?: unknown };
@@ -131,8 +137,8 @@ export function installFetchErrorToasts(): void {
       if (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError")) {
         throw err;
       }
-      // The DisconnectBanner covers a known-down server.
-      if (toastFailures && !isServerDown() && !isPageLifecycleNetworkGlitch()) {
+      // The DisconnectBanner covers a known-down server and a device with no network.
+      if (toastFailures && !isServerDown() && navigator.onLine !== false && !isPageLifecycleNetworkGlitch()) {
         reportError(`Network error contacting ${path}. Check your connection.`);
       }
       throw err;
@@ -189,6 +195,7 @@ function attachAuthHeader(
   sameOrigin: boolean,
   token: string | null,
   init: RequestInit | undefined,
+  baseHeaders: HeadersInit | undefined,
 ): RequestInit | undefined {
   if (!sameOrigin) return init;
   let bindingSecret: string | null = null;
@@ -199,7 +206,7 @@ function attachAuthHeader(
   }
   if (!token && !bindingSecret) return init;
 
-  const headers = new Headers(init?.headers);
+  const headers = new Headers(baseHeaders);
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }

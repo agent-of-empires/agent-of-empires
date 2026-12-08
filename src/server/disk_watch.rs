@@ -264,6 +264,7 @@ pub(super) async fn init_disk_watch_subscriptions_inner<F>(
 pub(super) async fn disk_watcher_consumer(state: Arc<AppState>) {
     let mut retry = ReadRetry::default();
     let mut retry_in = None;
+    let mut sessions_cache = super::reload::ProfileSessionsCache::default();
     loop {
         let fresh_wake = tokio::select! {
             _ = state.shutdown.cancelled() => break,
@@ -285,9 +286,9 @@ pub(super) async fn disk_watcher_consumer(state: Arc<AppState>) {
         let lifecycle_since = state.lifecycle.commit_generation();
         let file_watch_for_load = state.file_watch.clone();
         let loaded = match tokio::task::spawn_blocking(move || {
-            let fresh = super::reload::load_profiles_for_reload(&file_watch_for_load);
+            let fresh = sessions_cache.load(&file_watch_for_load);
             drop(snapshot_guard);
-            (fresh, live_structured_worker_records())
+            (fresh, live_structured_worker_records(), sessions_cache)
         })
         .await
         {
@@ -304,10 +305,12 @@ pub(super) async fn disk_watcher_consumer(state: Arc<AppState>) {
                         profiles: Vec::new(),
                     })
                     .await;
+                sessions_cache = super::reload::ProfileSessionsCache::default();
                 continue;
             }
         };
-        let ((fresh, metadata), live_worker_records) = loaded;
+        let ((fresh, metadata), live_worker_records, returned_cache) = loaded;
+        sessions_cache = returned_cache;
         // Diff before the reload consumes the rows. A session missing once is only a suspect,
         // a snapshot a commit overtook is dropped, and a failed read says nothing, so look
         // again shortly rather than waiting for the next file event.

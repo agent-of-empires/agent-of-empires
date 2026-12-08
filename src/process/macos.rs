@@ -9,6 +9,13 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+    super::SupervisorSignals {
+        xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),
+        ..Default::default()
+    }
+}
+
 /// A fixed-size disk image. The caller owns the recovery marker and must settle
 /// every Git writer before calling `close`. Deliberately no Drop cleanup: an
 /// interrupted attach or detach must leave its image available for recovery.
@@ -1695,6 +1702,28 @@ mod legacy_scope_recovery_tests {
     }
 }
 
+/// Standard system folders directly under $HOME. Several (Downloads, Desktop,
+/// Pictures, Music) are TCC-protected, so opening them prompts. None is ever a
+/// git repo, so the directory browser skips its `.git` probe for them.
+const HOME_SYSTEM_DIRS: &[&str] = &[
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+    "Library",
+];
+
+pub(super) fn is_tcc_protected_home_dir(
+    parent: &std::path::Path,
+    name: &str,
+    home: Option<&std::path::Path>,
+) -> bool {
+    home.is_some_and(|home| parent == home && HOME_SYSTEM_DIRS.contains(&name))
+}
+
 pub(super) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1772,6 +1801,12 @@ pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<
     Ok(stream.peer_cred()?.uid())
 }
 
+pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
+        .ok()
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
 #[cfg(test)]
 mod peer_uid_tests {
     #[tokio::test]
@@ -1803,18 +1838,27 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+fn try_children_map(
+    timeout: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
 
-    let Ok(output) = Command::new("ps").args(["-o", "pid=,ppid=", "-A"]).output() else {
-        return children_map;
+    let Ok(Some(output)) = crate::process::run_with_timeout(
+        Command::new("ps").args(["-o", "pid=,ppid=", "-A"]),
+        timeout,
+    ) else {
+        return None;
     };
 
     if !output.status.success() {
-        return children_map;
+        return None;
     }
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Some((children_map, false));
+        }
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
             if let (Ok(child_pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
@@ -1823,7 +1867,33 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
         }
     }
 
-    children_map
+    Some((children_map, true))
+}
+
+/// Capture holds audit tokens, not descriptors.
+pub(super) fn descriptor_budget() -> usize {
+    usize::MAX
+}
+
+pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+    try_children_map(std::time::Duration::from_secs(5), None)
+        .map(|(map, _)| map)
+        .unwrap_or_default()
+}
+
+/// `pid`'s descendants, or `None` when the process table could not be read.
+pub(super) fn collect_descendant_pids(
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Option<(Vec<u32>, bool)> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let (children_map, parsed) = try_children_map(
+        remaining.min(std::time::Duration::from_secs(5)),
+        Some(deadline),
+    )?;
+    let mut pids = vec![pid];
+    let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
+    Some((pids, parsed && walked))
 }
 
 /// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,
@@ -2006,6 +2076,33 @@ fn audit_start_id(token: &AuditToken) -> String {
         write!(value, "{word:08x}").unwrap();
     }
     value
+}
+
+pub(super) fn launched_process_matches(
+    pid: u32,
+    entry: &str,
+    birth: Option<&super::ProcessBirthIdentity>,
+) -> bool {
+    let ps = |environment: bool| {
+        let pid = pid.to_string();
+        let mut ps = std::process::Command::new("ps");
+        ps.arg("-ww")
+            .args(environment.then_some("-E"))
+            .args(["-o", "command=", "-p", &pid])
+            .stdin(std::process::Stdio::null());
+        super::run_with_timeout_process_group(&mut ps, std::time::Duration::from_secs(3))
+            .ok()
+            .flatten()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+    };
+    super::identity_from_ps(
+        ps(true),
+        || ps(false),
+        entry,
+        birth,
+        |birth| super::process_birth_is_live(pid, birth).unwrap_or(false),
+    )
 }
 
 pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
@@ -2197,6 +2294,24 @@ impl ProcessHandle {
         }))
     }
 
+    /// A handle on `pid`'s physical birth. Unlike [`Self::capture`], it survives an exec, which
+    /// changes the audit token's version but not the birth.
+    pub(super) fn capture_descendant(
+        pid: u32,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(birth) = unique_identity(pid, false)?.map(|info| info.unique_id) else {
+            return Ok(None);
+        };
+        let Some(token) = owned_audit_token(pid, birth, deadline)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            initial_token: token,
+            owned_birth: Some(birth),
+        }))
+    }
+
     pub(super) fn capture_owned(
         identity: &super::PrimeProcessIdentity,
         root: &super::OwnedProcessGroup,
@@ -2293,13 +2408,18 @@ impl ProcessHandle {
     }
 
     pub(super) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+        self.signal_delivered(signal).map(|_| ())
+    }
+
+    /// Whether the signal reached the live incarnation; false for a stale token or a gone process.
+    pub(super) fn signal_delivered(&self, signal: i32) -> anyhow::Result<bool> {
         match signal_audit_token(self.initial_token, signal) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(error)
                 if error.raw_os_error() == Some(libc::ESRCH)
                     || (error.raw_os_error() == Some(libc::EPERM) && self.exited()?) =>
             {
-                Ok(())
+                Ok(false)
             }
             Err(error) => Err(error).context("signalling owned audit token"),
         }
@@ -2352,6 +2472,10 @@ pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
     } else {
         Err(error.into())
     }
+}
+
+pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
+    Ok(process_membership(pid)?.map(|info| info.pbi_ppid))
 }
 
 fn process_membership(pid: u32) -> anyhow::Result<Option<libc::proc_bsdinfo>> {
@@ -2952,6 +3076,60 @@ pub(super) fn boot_id() -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// The structured argv of `pid`, with each argument kept whole.
+pub(super) fn process_argv(pid: u32) -> Option<Vec<Vec<u8>>> {
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        i32::try_from(pid).ok()?,
+    ];
+    let mut length = 0usize;
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || length > 256 * 1024
+    {
+        return None;
+    }
+    let mut bytes = vec![0u8; length];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    bytes.truncate(length);
+    let count = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    if !(1..=4096).contains(&count) {
+        return None;
+    }
+    let tail = bytes.get(4..)?;
+    let executable_end = tail.iter().position(|byte| *byte == 0)?;
+    let padding = tail.get(executable_end + 1..)?;
+    let start = padding.iter().position(|byte| *byte != 0)?;
+    Some(
+        padding[start..]
+            .split(|byte| *byte == 0)
+            .take(count as usize)
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
+}
+
 pub(super) fn foreground_arguments(shell_pid: u32) -> Vec<super::ProcessArguments> {
     let Some(foreground) = get_foreground_pid(shell_pid) else {
         return Vec::new();
@@ -2966,51 +3144,10 @@ pub(super) fn foreground_arguments(shell_pid: u32) -> Vec<super::ProcessArgument
             if unsafe { libc::getpgid(pid as i32) } != group {
                 return None;
             }
-            let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
-            let mut length = 0usize;
-            if unsafe {
-                libc::sysctl(
-                    mib.as_mut_ptr(),
-                    3,
-                    std::ptr::null_mut(),
-                    &mut length,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            } != 0
-                || length > 256 * 1024
-            {
-                return None;
-            }
-            let mut bytes = vec![0u8; length];
-            if unsafe {
-                libc::sysctl(
-                    mib.as_mut_ptr(),
-                    3,
-                    bytes.as_mut_ptr().cast(),
-                    &mut length,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            } != 0
-            {
-                return None;
-            }
-            bytes.truncate(length);
-            let count = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
-            if !(1..=4096).contains(&count) {
-                return None;
-            }
-            let tail = bytes.get(4..)?;
-            let executable_end = tail.iter().position(|byte| *byte == 0)?;
-            let padding = tail.get(executable_end + 1..)?;
-            let start = padding.iter().position(|byte| *byte != 0)?;
-            let mut arguments = padding[start..].split(|byte| *byte == 0);
-            let argv: Vec<String> = arguments
-                .by_ref()
-                .take(count as usize)
-                .map(|word| std::str::from_utf8(word).map(str::to_owned))
-                .collect::<Result<_, _>>()
+            let argv = process_argv(pid)?
+                .into_iter()
+                .map(String::from_utf8)
+                .collect::<Result<Vec<_>, _>>()
                 .ok()?;
 
             Some(super::ProcessArguments {
@@ -3586,8 +3723,11 @@ mod tests {
             "enumeration must include the live leader"
         );
 
-        let guard =
-            super::super::RunnerProcessGuard::capture(pid, Some(birth.fingerprint())).unwrap();
+        let guard = super::super::RunnerProcessGuard::capture(
+            pid,
+            Some(crate::process::process_birth_fingerprint(&birth)),
+        )
+        .unwrap();
         let roots = |guard: &super::super::RunnerProcessGuard| {
             guard
                 .members

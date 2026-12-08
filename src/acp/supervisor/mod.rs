@@ -25,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::acp_client::{AcpClient, AcpError, SpawnConfig};
-use super::agent_registry::AgentRegistry;
 pub use super::runner_lifecycle::ResumeKind;
 use super::runner_lifecycle::{
     Lease, LifecycleTable, ProcessControl, RunnerIdentity, SystemProcessControl, WorkerPhase,
@@ -64,7 +63,31 @@ pub(crate) type Launcher = Arc<
 type Workers = Arc<Mutex<HashMap<String, WorkerHandle>>>;
 /// Per-session seq counter; outlives workers so every publisher shares one sequence.
 /// Each session's last allocated seq, under its own lock so sessions publish independently.
-type SeqMap = std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<u64>>>>;
+type SeqMap = std::sync::Mutex<HashMap<String, Arc<SeqCounter>>>;
+
+/// A session's seq counter. Allocation and publication are serialised by `next`, held through
+/// store I/O; `last` mirrors the last allocated seq so a reader never waits on that I/O.
+#[derive(Default, Debug)]
+struct SeqCounter {
+    next: std::sync::Mutex<u64>,
+    last: std::sync::atomic::AtomicU64,
+}
+
+impl SeqCounter {
+    fn starting_at(seq: u64) -> Self {
+        Self {
+            next: std::sync::Mutex::new(seq),
+            last: std::sync::atomic::AtomicU64::new(seq),
+        }
+    }
+
+    /// Allocates the next seq; the caller holds `next` (`last` is that guard).
+    fn allocate(&self, last: &mut u64) -> u64 {
+        *last = last.saturating_add(1);
+        self.last.store(*last, std::sync::atomic::Ordering::Release);
+        *last
+    }
+}
 type SharedSet = Arc<std::sync::Mutex<HashSet<String>>>;
 
 type RestartRequests = Arc<std::sync::Mutex<HashMap<String, (u64, CancellationToken)>>>;
@@ -78,6 +101,9 @@ struct SpawnRequestState {
     /// Admission fences distinguish a temporary purge from an explicit stop.
     stop_fences: HashMap<String, SpawnFence>,
     switches: HashMap<String, usize>,
+    /// Stops that may cancel a launch, per session. Unlike the disk intent it is set
+    /// before the stop cancels or waits on anything.
+    launch_cancelling_stops: HashMap<String, u64>,
 }
 
 struct SpawnFence {
@@ -87,6 +113,7 @@ struct SpawnFence {
 }
 
 impl SpawnRequestState {
+    #[track_caller]
     fn admission_error(&self, session_id: &str, restarting: bool) -> Option<SupervisorError> {
         let fence = self.stop_fences.get(session_id)?;
         if restarting && fence.owners == fence.stop_owners {
@@ -95,7 +122,10 @@ impl SpawnRequestState {
         Some(if restarting || fence.stop_owners == 0 {
             SupervisorError::PurgeInProgress(session_id.to_string())
         } else {
-            SupervisorError::SpawnCancelled(session_id.to_string())
+            warn!(target: "acp.supervisor", session = %session_id,
+                owners = fence.owners, stop_owners = fence.stop_owners,
+                "spawn refused by stop fence");
+            SupervisorError::spawn_cancelled(session_id)
         })
     }
 }
@@ -228,9 +258,11 @@ pub(crate) enum ResumeReservationOutcome {
 
 pub struct Supervisor<S: BroadcastSink> {
     sink: Arc<S>,
-    registry: Arc<Mutex<AgentRegistry>>,
     workers: Workers,
     next_seqs: Arc<SeqMap>,
+    /// Per session, the epoch last installed and the seq its install published through for the
+    /// worker it replaced, before the new worker's own events.
+    retired_through: std::sync::Mutex<HashMap<String, (u64, u64)>>,
     /// Owner of every runner epoch. Lock order: `workers` before `lifecycle`.
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
     /// Explicit restart requests currently operating on each session.
@@ -497,6 +529,19 @@ pub struct SpawnRequest {
     pub prior_conversation: bool,
     /// Claude store selected by the conversation binding for a host Claude worker.
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
+    /// Plugin proxy to launch ahead of the adapter.
+    pub proxy: Option<crate::acp::acp_client::ProxySpec>,
+}
+
+impl SpawnRequest {
+    /// `Spawn` resumes a stored conversation; `SpawnFirst` starts one.
+    pub(crate) fn resume_kind(&self) -> ResumeKind {
+        if self.stored_acp_session_id.is_some() {
+            ResumeKind::Spawn
+        } else {
+            ResumeKind::SpawnFirst
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -523,9 +568,9 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn with_capacity(sink: Arc<S>, max_concurrent_workers: u32) -> Self {
         Self {
             sink,
-            registry: Arc::new(Mutex::new(AgentRegistry::with_defaults())),
             workers: Arc::default(),
             next_seqs: Arc::default(),
+            retired_through: std::sync::Mutex::default(),
             lifecycle: Arc::new(std::sync::Mutex::new(LifecycleTable::new(
                 crate::time::Timestamp::now().as_millis().max(1) as u64,
             ))),
@@ -663,6 +708,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         lock_recover(&self.startup_failures).remove(session_id);
         lock_recover(&self.respawned_in_place).remove(session_id);
+        lock_recover(&self.retired_through).remove(session_id);
         Ok(())
     }
 
@@ -672,9 +718,21 @@ impl<S: BroadcastSink> Supervisor<S> {
             guard.extend(
                 pairs
                     .into_iter()
-                    .map(|(id, seq)| (id, Arc::new(std::sync::Mutex::new(seq)))),
+                    .map(|(id, seq)| (id, Arc::new(SeqCounter::starting_at(seq)))),
             );
         }
+    }
+
+    /// The last seq allocated for the session, 0 before any. Never waits on a publish in
+    /// progress, so it is safe under other locks.
+    pub(crate) fn latest_seq(&self, session_id: &str) -> u64 {
+        latest_seq_in(&self.next_seqs, session_id)
+    }
+
+    /// The `(epoch, seq)` the session's last install published through for the worker it
+    /// replaced. Takes only its own lock, so it is safe under other locks.
+    pub(crate) fn retired_through(&self, session_id: &str) -> Option<(u64, u64)> {
+        lock_recover(&self.retired_through).get(session_id).copied()
     }
 
     /// The running epoch, for a caller that must stop only that epoch.
@@ -819,11 +877,23 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Fence new admission without cancelling pending requests or the current constructor.
     pub(crate) fn fence_spawn_admission(&self, session_id: &str) -> StopRequestGuard {
-        self.acquire_spawn_fence(session_id, false)
+        self.acquire_spawn_fence(session_id, false, false)
     }
 
-    fn acquire_spawn_fence(&self, session_id: &str, is_stop: bool) -> StopRequestGuard {
+    fn acquire_spawn_fence(
+        &self,
+        session_id: &str,
+        is_stop: bool,
+        cancels_launches: bool,
+    ) -> StopRequestGuard {
         let mut requests = lock_recover(&self.spawn_requests);
+        if cancels_launches {
+            // Published with the fence, before any launch is cancelled or woken.
+            *requests
+                .launch_cancelling_stops
+                .entry(session_id.to_string())
+                .or_default() += 1;
+        }
         let request_id = if let Some(fence) = requests.stop_fences.get_mut(session_id) {
             fence.owners += 1;
             fence.stop_owners += usize::from(is_stop);
@@ -858,7 +928,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         captured: bool,
         cancel_pending: bool,
     ) -> StopRequestGuard {
-        let mut stop_request = self.acquire_spawn_fence(session_id, true);
+        let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
         stop_request.cancelled_pending = {
             let requests = lock_recover(&self.spawn_requests);
             let mut cancelled = 0;
@@ -893,6 +963,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         stop_request.cancelled_launch = cancelled_launch;
         stop_request
+    }
+
+    /// Whether a stop is in flight for this session, so a launch refused now was refused by it.
+    pub(crate) fn stop_in_flight(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .stop_fences
+            .get(session_id)
+            .is_some_and(|fence| fence.stop_owners > 0)
+    }
+
+    /// How many launch-cancelling stops this session has seen; a later read that differs
+    /// means one began in between.
+    pub(crate) fn launch_cancelling_stops(&self, session_id: &str) -> u64 {
+        lock_recover(&self.spawn_requests)
+            .launch_cancelling_stops
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Claim the session's restart lane while holding the same gate used by
@@ -937,7 +1025,13 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
-fn session_seq(next_seqs: &SeqMap, session_id: &str) -> Arc<std::sync::Mutex<u64>> {
+fn latest_seq_in(next_seqs: &SeqMap, session_id: &str) -> u64 {
+    session_seq(next_seqs, session_id)
+        .last
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn session_seq(next_seqs: &SeqMap, session_id: &str) -> Arc<SeqCounter> {
     Arc::clone(
         lock_recover(next_seqs)
             .entry(session_id.to_string())
@@ -956,9 +1050,9 @@ fn publish_with_next_seq<R>(
     let counter = session_seq(next_seqs, session_id);
     // A holder blocks on store I/O, so waiters and the holder both run off the async worker.
     sink::blocking_io(|| {
-        let mut last = lock_recover(&counter);
-        *last = last.saturating_add(1);
-        publish(*last)
+        let mut last = lock_recover(&counter.next);
+        let seq = counter.allocate(&mut last);
+        publish(seq)
     })
 }
 
@@ -977,6 +1071,24 @@ fn publish_next_persisted<S: BroadcastSink + ?Sized>(
     (seq, persisted.wait())
 }
 
+impl SupervisorError {
+    /// Builds `SpawnCancelled` and logs the raising site.
+    #[track_caller]
+    pub(crate) fn spawn_cancelled(session_id: impl Into<String>) -> Self {
+        Self::spawn_cancelled_at(session_id, std::panic::Location::caller())
+    }
+
+    /// For async callers, which capture `Location::caller()` before the future starts.
+    pub(crate) fn spawn_cancelled_at(
+        session_id: impl Into<String>,
+        site: &'static std::panic::Location<'static>,
+    ) -> Self {
+        let session_id = session_id.into();
+        warn!(target: "acp.supervisor", %site, session = %session_id, "spawn cancelled");
+        Self::SpawnCancelled(session_id)
+    }
+}
+
 fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| {
         warn!(
@@ -989,8 +1101,35 @@ fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// #5921: a Retry reads the latest seq under `instances.write()`, so it must not wait for
+    /// the counter lock a publish holds through store I/O. It reads the seq that publish took.
+    #[test]
+    fn latest_seq_does_not_wait_on_a_publish_in_progress() {
+        let seqs: Arc<SeqMap> = Arc::default();
+        lock_recover(&seqs).insert("s".into(), Arc::new(SeqCounter::starting_at(5)));
+        let read = publish_with_next_seq(&seqs, "s", |seq| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = Arc::clone(&seqs);
+            std::thread::spawn(move || {
+                let _ = tx.send(latest_seq_in(&reader, "s"));
+            });
+            (seq, rx.recv_timeout(std::time::Duration::from_secs(5)))
+        });
+        assert_eq!(read, (6, Ok(6)));
+    }
+
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn spawn_cancelled_keeps_variant_and_display() {
+        let error = SupervisorError::spawn_cancelled("s-1");
+        assert!(matches!(&error, SupervisorError::SpawnCancelled(id) if id == "s-1"));
+        assert_eq!(
+            error.to_string(),
+            "resume of session \"s-1\" was cancelled by a concurrent shutdown"
+        );
+    }
 
     #[tokio::test]
     async fn explicit_restart_guard_serializes_same_session_and_releases_on_drop() {

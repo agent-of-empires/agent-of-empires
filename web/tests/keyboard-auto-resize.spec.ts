@@ -90,6 +90,8 @@ test.describe("Keyboard auto-resize (#1432)", () => {
     const paneHeightBefore = await paneHeight(page);
 
     // iOS Safari: inset by the occlusion, show fewer rows, never resize tmux.
+    const input = page.locator('textarea[aria-label="Live terminal input"]');
+    await input.focus();
     await setKeyboard(page, { open: true, px: 320, pwa: false });
     await expect.poll(() => paneHeight(page)).toBeLessThan(paneHeightBefore);
 
@@ -98,6 +100,7 @@ test.describe("Keyboard auto-resize (#1432)", () => {
       expect(extractResizes(handle).length, "keyboard open must not resize tmux").toBe(baselineCount);
     });
 
+    await input.blur();
     await setKeyboard(page, { open: false, pwa: false });
     await expect.poll(() => paneHeight(page)).toBeGreaterThanOrEqual(paneHeightBefore - 2);
 
@@ -115,7 +118,7 @@ test.describe("Keyboard auto-resize (#1432)", () => {
     });
     await expect(page.getByRole("button", { name: "Back to live" })).toBeVisible();
 
-    await page.locator('textarea[aria-label="Live terminal input"]').focus();
+    await input.focus();
 
     // The prompt is on the first row with blanks below; the target anchors the prompt, not the tail.
     await setKeyboard(page, { open: true, px: 320, pwa: false });

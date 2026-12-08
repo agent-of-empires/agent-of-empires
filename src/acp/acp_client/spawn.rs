@@ -1,6 +1,7 @@
 //! `SpawnConfig` and agent subprocess spawning, including the environment
 //! filter that decides which host variables the agent sees.
 
+use crate::acp::agent_compat::{DeclaredCompat, ProxyCompat};
 use crate::acp::agent_registry::AgentSpec;
 use crate::session::SandboxInfo;
 use agent_client_protocol::v1::schema::McpServer;
@@ -10,6 +11,31 @@ use tracing::{debug, info, warn};
 
 use super::errors::AcpError;
 use super::resolve_command::{resolve_agent_command, Unresolved};
+
+/// What to do when a launched proxy fails before a valid hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyFailurePolicy {
+    Refuse,
+    NeutralBoot,
+}
+
+/// A plugin-supplied process that sits between the runner and the adapter.
+/// The runner launches `command args... <adapter argv>`; `SpawnConfig::spec`
+/// stays the adapter.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProxySpec {
+    pub plugin_id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub failure_policy: ProxyFailurePolicy,
+    pub display_name: String,
+    pub compat: ProxyCompat,
+    /// Holds the adapter behind the proxy to its plugin's declared compat in place of the
+    /// `ExpectedAgent` policy; `None` keeps that policy.
+    #[serde(default)]
+    pub adapter: Option<DeclaredCompat>,
+}
 
 #[derive(Debug, Clone)]
 pub struct SpawnConfig {
@@ -80,6 +106,18 @@ pub struct SpawnConfig {
     /// outrank both, and a respawn that re-derives `host_environment` from
     /// `base_host_environment` must not drop it.
     pub provider_routing: Vec<(String, String)>,
+    /// `(variable, credential)` pairs the agent's MCP entries reference as `${variable}`.
+    /// Recomputed on every launch, and applied only to the agent process environment, which
+    /// other local users cannot read, unlike the command line the entries end up on.
+    pub mcp_credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
+    /// Runner launches only; the in-proc stdio spawn never uses a proxy.
+    pub proxy: Option<ProxySpec>,
+    /// The compat the plugin declared for the adapter. It outlives a `NeutralBoot` fallback
+    /// that drops `proxy`, so a raw relaunch is still held to the declared floors.
+    pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
+    /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
+    /// runs raw under the neutral profile.
+    pub degraded: Option<String>,
 }
 
 impl SpawnConfig {
@@ -94,12 +132,14 @@ impl SpawnConfig {
 
 /// Request-sourced keys may not redirect infrastructure the operator env
 /// controls or hook the dynamic linker. Provider auth keys are allowed.
-pub(super) fn provider_env_denyreason(key: &str) -> Option<&'static str> {
+pub(crate) fn provider_env_denyreason(key: &str) -> Option<&'static str> {
     const INFRA_KEYS: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM"];
     if key.is_empty() {
         Some("empty key")
     } else if key == "AOE_TOKEN" {
         Some("aoe auth token, must not reach the agent")
+    } else if key == crate::process::worker_registry::PROXY_LAUNCH_CONFIG_ENV {
+        Some("reserved proxy launch carrier")
     } else if INFRA_KEYS.contains(&key) {
         Some("infrastructure key, controlled by operator env")
     } else if key.starts_with("LD_") || key.starts_with("DYLD_") {
@@ -126,6 +166,8 @@ pub(crate) fn host_environment_denyreason(key: &str) -> Option<&'static str> {
         Some("aoe auth token, must not reach the agent")
     } else if key == crate::process::runner::ACP_AGENT_ENV {
         Some("reserved structured-worker environment carrier")
+    } else if key == crate::process::worker_registry::PROXY_LAUNCH_CONFIG_ENV {
+        Some("reserved proxy launch carrier")
     } else {
         None
     }
@@ -155,18 +197,20 @@ pub(super) fn inherited_host_env_pairs(config: &SpawnConfig) -> Vec<(String, Str
 }
 
 /// Path-valued allowlist entries: valid on the host, meaningless in a
-/// container. A path-valued key added to `env_allowlist_for` belongs here.
-pub(super) fn is_host_only_path_env(key: &str) -> bool {
-    matches!(
-        key,
-        "CLAUDE_CONFIG_DIR"
-            | "CODEX_HOME"
-            | "GOOGLE_APPLICATION_CREDENTIALS"
-            | "AWS_CONFIG_FILE"
-            | "AWS_SHARED_CREDENTIALS_FILE"
-            | "AWS_WEB_IDENTITY_TOKEN_FILE"
-            | "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"
-    )
+/// container. A path-valued key added to `env_allowlist_for` belongs here, as does
+/// any key a plugin declared `host_only` (`declared`).
+pub(super) fn is_host_only_path_env(key: &str, declared: &[String]) -> bool {
+    declared.iter().any(|k| k == key)
+        || matches!(
+            key,
+            "CLAUDE_CONFIG_DIR"
+                | "CODEX_HOME"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "AWS_CONFIG_FILE"
+                | "AWS_SHARED_CREDENTIALS_FILE"
+                | "AWS_WEB_IDENTITY_TOKEN_FILE"
+                | "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"
+        )
 }
 
 /// The adapter's `env_allowlist` (#3238) resolved against the live env, with
@@ -193,10 +237,17 @@ pub(super) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(St
     pairs
 }
 
-/// AoE's own adapter defaults, applied below every explicit env layer so a
-/// user-set value always wins.
-pub(super) fn adapter_default_env_pairs(config: &SpawnConfig) -> Vec<(String, String)> {
-    crate::acp::agent_compat::ExpectedAgent::from_command(&config.spec.command)
+/// AoE's own adapter defaults, or a plugin's declared ones, applied below every explicit
+/// env layer so a user-set value always wins.
+pub(super) fn adapter_default_env_pairs(spec: &AgentSpec) -> Vec<(String, String)> {
+    if let Some(env) = &spec.plugin_env {
+        return env
+            .defaults
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+    }
+    crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command)
         .default_env()
         .iter()
         .map(|&(key, value)| (key.to_string(), value.to_string()))
@@ -222,7 +273,7 @@ pub(super) fn apply_env_filter(
     extra_path_dirs: &[PathBuf],
 ) -> EnvKeys {
     let mut keys = EnvKeys::default();
-    for (key, value) in adapter_default_env_pairs(config) {
+    for (key, value) in adapter_default_env_pairs(&config.spec) {
         cmd.env(&key, value);
         keys.forwarded.push(key);
     }
@@ -312,11 +363,12 @@ fn apply_stdio_env(
     let mut keys = apply_env_filter(cmd.as_std_mut(), config, extra_path_dirs);
     // Last, so trusted operator config outranks request-sourced env, and the
     // session's provider pick outranks even that. The runner path carries both
-    // on `ACP_AGENT_ENV` instead.
+    // on `ACP_AGENT_ENV` instead. The minted MCP credentials come after all of them.
     for (key, value) in config
         .host_environment
         .iter()
         .chain(&config.provider_routing)
+        .chain(&config.mcp_credentials)
     {
         if let Some(reason) = host_environment_denyreason(key) {
             warn!(target: "acp", key = %key, reason, "rejecting configured host environment key");
@@ -720,6 +772,9 @@ mod tests {
             );
         }
         assert!(host_environment_denyreason(crate::process::runner::ACP_AGENT_ENV).is_some());
+        let carrier = crate::process::worker_registry::PROXY_LAUNCH_CONFIG_ENV;
+        assert!(host_environment_denyreason(carrier).is_some());
+        assert!(request_env_denyreason(carrier).is_some());
     }
 
     /// #3262: structured-view agents get the desktop env; sandboxed ones
@@ -755,8 +810,28 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         assert!(inherited_host_env_pairs(&config).is_empty());
+    }
+
+    /// The minted MCP credentials land in the in-process agent's environment last.
+    #[test]
+    fn stdio_env_applies_mcp_credentials_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
+        config.host_environment = vec![("AOE_PLUGIN_MCP_CRED_01".into(), "operator".into())];
+        config.mcp_credentials = vec![(
+            "AOE_PLUGIN_MCP_CRED_01".to_string(),
+            "fake-credential".to_string(),
+        )]
+        .into();
+        let mut cmd = tokio::process::Command::new("/bin/true");
+        apply_stdio_env(&mut cmd, &config, &[]);
+        assert_eq!(
+            effective_env_value(cmd.as_std(), "AOE_PLUGIN_MCP_CRED_01").as_deref(),
+            Some("fake-credential")
+        );
     }
 
     /// #5088: `claude-agent-acp` gets a summarized thinking default, other
@@ -915,6 +990,41 @@ mod tests {
             }
         }
     }
+    /// A plugin row takes its allowlist and defaults from its declaration: a host value
+    /// beats a default, a host-only key still applies on the host, and the built-in adapter
+    /// defaults are not guessed from the command name.
+    #[test]
+    #[serial_test::serial]
+    fn apply_env_filter_applies_a_plugin_env_declaration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("ZZ_TOKEN", "host-token"),
+            ("ZZ_HOME", "/host/zz"),
+            ("ZZ_UNLISTED", "leak"),
+        ]);
+        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
+        config.spec.command = "claude-agent-acp".into();
+        config.spec.env_allowlist = Some(vec!["ZZ_TOKEN".into(), "ZZ_HOME".into()]);
+        config.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
+            allowlist: vec!["ZZ_TOKEN".into(), "ZZ_HOME".into()],
+            host_only: vec!["ZZ_HOME".into()],
+            defaults: [
+                ("ZZ_TOKEN".to_string(), "default-token".to_string()),
+                ("ZZ_REGION".to_string(), "eu".to_string()),
+            ]
+            .into(),
+        });
+
+        let applied = applied_env(&config);
+        let get = |key: &str| applied.get(key).map(String::as_str);
+        assert_eq!(get("ZZ_TOKEN"), Some("host-token"));
+        assert_eq!(get("ZZ_REGION"), Some("eu"));
+        assert_eq!(get("ZZ_HOME"), Some("/host/zz"));
+        assert_eq!(get("ZZ_UNLISTED"), None);
+        assert_eq!(get("CLAUDE_CODE_THINKING_DISPLAY"), None);
+    }
+
     #[test]
     #[serial_test::serial]
     fn unpinned_claude_allowlist_preserves_an_operator_store() {

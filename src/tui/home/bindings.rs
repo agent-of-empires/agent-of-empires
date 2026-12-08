@@ -3,10 +3,11 @@
 //! Every relocatable action (one that binds to a different chord in strict vs
 //! non-strict mode) is declared exactly once in [`BINDINGS`]. The dispatcher
 //! ([`resolve`]), the command palette, and the help overlay all derive from
-//! this table, so a binding can no longer drift between those surfaces.
+//! this table, with the user's `[keybinds]` overrides (`keybinds.rs`) layered
+//! on top, so a binding can no longer drift between those surfaces.
 //!
 //! Pure navigation keys (arrows, `j`/`k`/`h`/`l`, Home/End, PageUp/Down,
-//! `{`/`}`, `<`/`>`, Enter, Tab) are NOT here: they never relocate between
+//! `{`/`}`, `<`/`>`) are NOT here: they never relocate between
 //! modes and were never the source of the strict-mode bugs. They stay as
 //! explicit arms in `dispatch_action_key`, tried after this table.
 //!
@@ -23,8 +24,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::keybinds::{self, Keymap};
 use super::ViewMode;
-use crate::session::config::SortOrder;
 use crate::tui::dialogs::PaletteGroup;
 
 /// Logical action. Each variant is dispatched by `HomeView::run_action`.
@@ -58,9 +59,10 @@ pub enum ActionId {
     Restart,
     Update,
     ToggleArchive,
-    ToggleFavorite,
+    TogglePin,
     MoveRowUp,
     MoveRowDown,
+    UndoOrderChange,
     JumpPrevFinished,
     JumpNextFinished,
     ToggleSnooze,
@@ -75,6 +77,7 @@ pub enum ActionId {
     /// `session.show_diagnostics_pane` so it survives restarts.
     ToggleDiagnostics,
     ToggleHideStopped,
+    ToggleNeedsYou,
     /// Open the read-only host and running-agent resource view.
     OpenSystemHealth,
     SortPicker,
@@ -112,6 +115,15 @@ pub enum ActionId {
     /// Scroll the preview back or forward a page.
     PreviewScrollUp,
     PreviewScrollDown,
+    /// Log the sandboxes in (palette only; no chord). Listed only while
+    /// `sandbox.shared_credential = "separate_login"`.
+    SandboxLogin,
+    McpLogin,
+    /// Open the selected session the way `default_attach_mode` says, or toggle the
+    /// group under the cursor.
+    Activate,
+    /// Whichever of live-send and tmux attach [`ActionId::Activate`] does not do.
+    ActivateAlt,
 }
 
 impl ActionId {
@@ -124,7 +136,7 @@ impl ActionId {
             ActionId::NewFromSelection => F::NewFromSelection,
             ActionId::SearchStart => F::Search,
             ActionId::ToggleArchive => F::ArchiveToggle,
-            ActionId::ToggleFavorite => F::FavoriteToggle,
+            ActionId::TogglePin => F::PinToggle,
             ActionId::MoveRowUp | ActionId::MoveRowDown => F::RowReorder,
             ActionId::JumpPrevFinished | ActionId::JumpNextFinished => F::JumpFinished,
             ActionId::ToggleSnooze => F::SnoozeToggle,
@@ -169,7 +181,7 @@ impl ActionId {
                 | Self::Diff
                 | Self::Restart
                 | Self::ToggleArchive
-                | Self::ToggleFavorite
+                | Self::TogglePin
                 | Self::ToggleSnooze
                 | Self::ToggleUnread
                 | Self::ToggleContainer
@@ -221,6 +233,15 @@ const fn f(n: u8) -> Chord {
     }
 }
 
+const fn code(code: KeyCode) -> Chord {
+    Chord {
+        code,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    }
+}
+
 const fn ctrl_code(code: KeyCode) -> Chord {
     Chord {
         code,
@@ -253,12 +274,10 @@ const fn shift_code(code: KeyCode) -> Chord {
 pub enum Context {
     Always,
     TerminalView,
-    AttentionSort,
-    /// Favorites are actionable: either the Attention sort is active, where
-    /// favorite is a within-tier tiebreak, or `session.favorites_first` is on,
-    /// where it pins in every sort order. With neither, toggling a favorite
-    /// would have no visible effect, so the key stays inert.
-    FavoritesUsable,
+    /// A session row sits under the cursor, whatever the sort order. Snooze acts on
+    /// that session, and must not claim the chord on a group header, where `h` still
+    /// collapses the group.
+    SessionSelected,
     SearchActive,
     /// The cursor is on a real (non-synthetic) project header in project view.
     ProjectGroupSelected,
@@ -266,9 +285,6 @@ pub enum Context {
     /// off, the binding is removed from dispatch so the key isn't swallowed by
     /// a dead action; help and the command palette skip it separately.
     UnreadEnabled,
-    /// Rows can be arranged by hand. Under a computed sort the action still resolves, so
-    /// the keys are not silently swallowed by cursor movement: it explains itself instead.
-    CustomSortable,
     /// Preview scrolling is available for live-send and visible retained history.
     PreviewScroll,
     /// `App` dispatches the chord before the home view, so it never resolves here and the
@@ -308,8 +324,9 @@ pub struct Binding {
 /// Runtime state the guards consult.
 pub struct Ctx {
     pub view_mode: ViewMode,
-    pub sort_order: SortOrder,
     pub has_search: bool,
+    /// True when the cursor sits on a session row rather than a group or suggestion header.
+    pub session_selected: bool,
     /// True when the cursor sits on a real project header in project view, so
     /// the pin toggle can claim its chord ahead of the projects-dialog binding.
     pub project_group_selected: bool,
@@ -333,30 +350,39 @@ fn context_holds(context: Context, ctx: &Ctx) -> bool {
     match context {
         Context::Always => true,
         Context::TerminalView => ctx.view_mode == ViewMode::Terminal,
-        Context::AttentionSort => ctx.sort_order == SortOrder::Attention,
-        Context::FavoritesUsable => {
-            ctx.sort_order == SortOrder::Attention || crate::session::favorites_first()
-        }
+        Context::SessionSelected => ctx.session_selected,
         Context::SearchActive => ctx.has_search,
         Context::ProjectGroupSelected => ctx.project_group_selected,
         Context::UnreadEnabled => crate::session::unread_enabled(),
-        Context::CustomSortable => true,
         Context::PreviewScroll => ctx.preview_scroll,
         Context::AppOnly => false,
     }
 }
 
-/// Resolve a key event to an action, honoring strict mode and context guards.
-/// Returns the first matching binding in table order; context-guarded entries
-/// are listed before the unguarded entries that share their chord.
-pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
-    for b in BINDINGS {
-        let chords = if strict { b.strict } else { b.non_strict };
-        if context_holds(b.context, ctx) && chords.iter().any(|c| chord_matches(c, key)) {
-            return Some(b.id);
-        }
+/// The shipped chords for a binding in the given mode, ignoring `[keybinds]` overrides.
+pub(super) fn default_chords(b: &Binding, strict: bool) -> &'static [Chord] {
+    if strict {
+        b.strict
+    } else {
+        b.non_strict
     }
-    None
+}
+
+/// Resolve a key event to an action, honoring strict mode, context guards and the active
+/// `[keybinds]` overrides. Returns the first matching binding in table order;
+/// context-guarded entries are listed before the unguarded entries that share their chord.
+pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
+    keybinds::with_active(|km| resolve_in(km, key, strict, ctx))
+}
+
+pub(super) fn resolve_in(km: &Keymap, key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
+    BINDINGS
+        .iter()
+        .find(|b| {
+            context_holds(b.context, ctx)
+                && km.chords(b, strict).iter().any(|c| chord_matches(c, key))
+        })
+        .map(|b| b.id)
 }
 
 /// A plugin-contributed action a key resolved to: a plugin id plus the command
@@ -444,35 +470,48 @@ fn plugin_bindings() -> Vec<(Chord, PluginAction)> {
 /// Returns `None` for anything the live-send grammar rejects.
 pub fn parse_chord(s: &str) -> Option<Chord> {
     let (code, mods) = super::live_send::parse_chord(s)?;
+    Some(chord_from_parts(code, mods))
+}
+
+/// The [`Chord`] for a live-send `(code, modifiers)` pair, normalized as [`parse_chord`] does.
+pub(super) fn chord_from_parts(code: KeyCode, mods: KeyModifiers) -> Chord {
     let shift = mods.contains(KeyModifiers::SHIFT);
     let code = match code {
         KeyCode::Char(c) if shift => KeyCode::Char(c.to_ascii_uppercase()),
         KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
         other => other,
     };
-    Some(Chord {
+    Chord {
         code,
         ctrl: mods.contains(KeyModifiers::CONTROL),
         alt: mods.contains(KeyModifiers::ALT),
-        shift: shift && !matches!(code, KeyCode::Char(_)),
-    })
+        // A letter carries Shift in its case; other characters (Space, digits) keep the flag
+        // so `S-Space` does not collapse to bare Space.
+        shift: shift && !matches!(code, KeyCode::Char(c) if c.is_ascii_alphabetic()),
+    }
 }
 
 /// Whether a core binding already claims `chord` in either mode. Used by
 /// `aoe plugin info` to flag a plugin keybind that core shadows.
 pub fn core_shadows(chord: &Chord) -> bool {
-    BINDINGS.iter().any(|b| {
-        // App-only chords run before the home view and only while a banner shows, so they
-        // do not statically shadow a plugin chord.
-        if b.context == Context::AppOnly {
-            return false;
-        }
-        b.non_strict.iter().chain(b.strict).any(|c| {
-            // Same rule as `chord_matches`: an unset core `shift` also matches shifted events.
-            c.code == chord.code
-                && c.ctrl == chord.ctrl
-                && c.alt == chord.alt
-                && (!c.shift || chord.shift)
+    keybinds::with_active(|km| {
+        BINDINGS.iter().any(|b| {
+            // App-only chords run before the home view and only while a banner shows, so
+            // they do not statically shadow a plugin chord.
+            if b.context == Context::AppOnly {
+                return false;
+            }
+            km.chords(b, false)
+                .iter()
+                .chain(km.chords(b, true))
+                .any(|c| {
+                    // Same rule as `chord_matches`: an unset core `shift` also matches shifted
+                    // events.
+                    c.code == chord.code
+                        && c.ctrl == chord.ctrl
+                        && c.alt == chord.alt
+                        && (!c.shift || chord.shift)
+                })
         })
     })
 }
@@ -481,26 +520,45 @@ pub fn core_shadows(chord: &Chord) -> bool {
 /// `"D"`, `"Ctrl+D"`, `"F5"`. Returns `""` if the action has no binding in the
 /// requested mode (e.g. `NextWaiting` in strict).
 pub fn label(id: ActionId, strict: bool) -> String {
-    let Some(b) = BINDINGS.iter().find(|b| b.id == id) else {
-        return String::new();
-    };
-    let chords = if strict { b.strict } else { b.non_strict };
-    chords.first().map(format_chord).unwrap_or_default()
+    keybinds::with_active(|km| label_in(km, id, strict))
+}
+
+pub(super) fn label_in(km: &Keymap, id: ActionId, strict: bool) -> String {
+    binding(id)
+        .and_then(|b| km.chords(b, strict).first())
+        .map(format_chord)
+        .unwrap_or_default()
 }
 
 /// Whether `key` is one of the action's chords in the given mode, ignoring context
 /// guards. For handlers that run outside the home dispatcher.
 pub fn is_bound(id: ActionId, strict: bool, key: &KeyEvent) -> bool {
-    BINDINGS.iter().any(|b| {
-        let chords = if strict { b.strict } else { b.non_strict };
-        b.id == id && chords.iter().any(|c| chord_matches(c, key))
+    keybinds::with_active(|km| {
+        binding(id).is_some_and(|b| km.chords(b, strict).iter().any(|c| chord_matches(c, key)))
     })
 }
 
 /// The key event a click on the action's footer button synthesizes: its primary chord.
 pub fn key_event(id: ActionId, strict: bool) -> Option<KeyEvent> {
-    let b = BINDINGS.iter().find(|b| b.id == id)?;
-    let c = if strict { b.strict } else { b.non_strict }.first()?;
+    key_event_unshadowed(id, None, strict).map(|(event, _)| event)
+}
+
+/// The action's first chord that `shadow` does not also claim, as the key event a footer
+/// click synthesizes plus its label.
+pub fn key_event_unshadowed(
+    id: ActionId,
+    shadow: Option<ActionId>,
+    strict: bool,
+) -> Option<(KeyEvent, String)> {
+    let c = keybinds::with_active(|km| {
+        let shadowed: &[Chord] = shadow
+            .and_then(binding)
+            .map_or(&[], |s| km.chords(s, strict));
+        km.chords(binding(id)?, strict)
+            .iter()
+            .find(|c| !shadowed.contains(c))
+            .copied()
+    })?;
     let mut modifiers = KeyModifiers::NONE;
     if c.ctrl {
         modifiers |= KeyModifiers::CONTROL;
@@ -511,11 +569,24 @@ pub fn key_event(id: ActionId, strict: bool) -> Option<KeyEvent> {
     if c.shift {
         modifiers |= KeyModifiers::SHIFT;
     }
-    Some(KeyEvent::new(c.code, modifiers))
+    Some((KeyEvent::new(c.code, modifiers), format_chord(&c)))
 }
 
-fn format_chord(c: &Chord) -> String {
+fn binding(id: ActionId) -> Option<&'static Binding> {
+    BINDINGS.iter().find(|b| b.id == id)
+}
+
+/// The action whose stable name (its [`palette_id`]) is `name`.
+pub(super) fn action_by_name(name: &str) -> Option<ActionId> {
+    BINDINGS
+        .iter()
+        .map(|b| b.id)
+        .find(|id| palette_id(*id) == name)
+}
+
+pub(super) fn format_chord(c: &Chord) -> String {
     let key = match c.code {
+        KeyCode::Char(' ') => "Space".to_string(),
         KeyCode::Char(ch) => ch.to_ascii_uppercase().to_string(),
         KeyCode::F(n) => format!("F{n}"),
         KeyCode::Up => "Up".to_string(),
@@ -524,20 +595,33 @@ fn format_chord(c: &Chord) -> String {
         KeyCode::Right => "Right".to_string(),
         KeyCode::PageUp => "PgUp".to_string(),
         KeyCode::PageDown => "PgDn".to_string(),
+        KeyCode::Home => "Home".to_string(),
+        KeyCode::End => "End".to_string(),
+        KeyCode::Enter => "Enter".to_string(),
+        KeyCode::Tab => "Tab".to_string(),
+        KeyCode::BackTab => "BackTab".to_string(),
+        KeyCode::Esc => "Esc".to_string(),
+        KeyCode::Backspace => "Backspace".to_string(),
+        KeyCode::Delete => "Del".to_string(),
+        KeyCode::Insert => "Ins".to_string(),
         _ => return String::new(),
     };
     // A bare letter keeps its lone-character form; every modified chord is spelled out, or
     // the help overlay and the palette show the new arrow bindings with no key at all.
-    if c.shift {
-        return format!("Shift+{key}");
+    match c.code {
+        KeyCode::Char(ch) if ch != ' ' && !c.ctrl && !c.alt && !c.shift => return ch.to_string(),
+        _ => {}
     }
-    match (c.ctrl, c.alt, c.code) {
-        (false, false, KeyCode::Char(ch)) => ch.to_string(),
-        (true, true, _) => format!("Ctrl+Alt+{key}"),
-        (true, false, _) => format!("Ctrl+{key}"),
-        (false, true, _) => format!("Alt+{key}"),
-        (false, false, _) => key,
+    // Shift on a letter lives in its uppercase code; spell it out once Ctrl or Alt joins it,
+    // or `C-S-e` would read as `Ctrl+E`.
+    let shifted = c.shift || matches!(c.code, KeyCode::Char(ch) if ch.is_ascii_uppercase());
+    let mut out = String::new();
+    for (on, prefix) in [(c.ctrl, "Ctrl+"), (c.alt, "Alt+"), (shifted, "Shift+")] {
+        if on {
+            out.push_str(prefix);
+        }
     }
+    out + &key
 }
 
 // Order matters: context-guarded bindings that share a chord with an unguarded
@@ -560,10 +644,10 @@ pub static BINDINGS: &[Binding] = &[
         id: ActionId::MoveRowUp,
         non_strict: &[ctrl_code(KeyCode::Up)],
         strict: &[ctrl_code(KeyCode::Up)],
-        context: Context::CustomSortable,
+        context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Actions,
-            desc: "Move row up (Custom sort)",
+            desc: "Move row up (switches to Custom)",
         }),
         palette: Some(PaletteMeta {
             title: "Move row up",
@@ -575,10 +659,10 @@ pub static BINDINGS: &[Binding] = &[
         id: ActionId::MoveRowDown,
         non_strict: &[ctrl_code(KeyCode::Down)],
         strict: &[ctrl_code(KeyCode::Down)],
-        context: Context::CustomSortable,
+        context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Actions,
-            desc: "Move row down (Custom sort)",
+            desc: "Move row down (switches to Custom)",
         }),
         palette: Some(PaletteMeta {
             title: "Move row down",
@@ -635,17 +719,17 @@ pub static BINDINGS: &[Binding] = &[
     },
     // --- attention-sort triage ---
     Binding {
-        id: ActionId::ToggleFavorite,
+        id: ActionId::TogglePin,
         non_strict: &[k('f')],
         strict: &[k('F')],
-        context: Context::FavoritesUsable,
+        context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Attention,
-            desc: "Toggle favorite (pin to top)",
+            desc: "Toggle pin (top of its header)",
         }),
         palette: Some(PaletteMeta {
-            title: "Toggle favorite",
-            keywords: &["star", "pin", "fav"],
+            title: "Toggle pin",
+            keywords: &["pin", "unpin", "favorite", "star"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -653,10 +737,10 @@ pub static BINDINGS: &[Binding] = &[
         id: ActionId::ToggleSnooze,
         non_strict: &[k('h')],
         strict: &[k('H')],
-        context: Context::AttentionSort,
+        context: Context::SessionSelected,
         help: Some(HelpMeta {
             section: HelpSection::Attention,
-            desc: "Snooze (toggle, Attention sort)",
+            desc: "Snooze (toggle)",
         }),
         palette: Some(PaletteMeta {
             title: "Toggle snooze",
@@ -1188,6 +1272,18 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     Binding {
+        id: ActionId::ToggleNeedsYou,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Show only sessions that need you",
+            keywords: &["needs", "attention", "waiting", "error", "filter"],
+            group: PaletteGroup::Views,
+        }),
+    },
+    Binding {
         id: ActionId::SortPicker,
         // Shift+O sorts in both modes; bare `o` only outside strict.
         non_strict: &[k('o'), k('O'), ctrl('o')],
@@ -1225,11 +1321,11 @@ pub static BINDINGS: &[Binding] = &[
         context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Attention,
-            desc: "Jump to next waiting/idle",
+            desc: "Jump to next waiting/error/idle",
         }),
         palette: Some(PaletteMeta {
-            title: "Jump to next waiting / idle session",
-            keywords: &["jump", "next", "waiting", "idle"],
+            title: "Jump to next session that needs you or just finished",
+            keywords: &["jump", "next", "waiting", "idle", "error", "needs"],
             group: PaletteGroup::Views,
         }),
     },
@@ -1276,7 +1372,7 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Settings,
         }),
     },
-    // Palette-only: Shift+F collides with strict-mode ToggleFavorite under Attention sort
+    // Palette-only: Shift+F collides with strict-mode TogglePin
     // and the home keyspace is saturated, so fork is reached from the palette and the
     // context menu.
     Binding {
@@ -1288,6 +1384,18 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Fork session (resume context, diverge)",
             keywords: &["fork", "branch", "duplicate", "clone", "context", "resume"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    Binding {
+        id: ActionId::UndoOrderChange,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Undo switch to Custom",
+            keywords: &["sort", "order", "custom", "undo"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -1327,6 +1435,37 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
+    Binding {
+        id: ActionId::SandboxLogin,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Log the sandboxes in",
+            keywords: &[
+                "claude",
+                "sandbox",
+                "login",
+                "log in",
+                "credential",
+                "sign in",
+            ],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    Binding {
+        id: ActionId::McpLogin,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Log in to an MCP server",
+            keywords: &["mcp", "login", "log in", "oauth", "sign in", "server"],
+            group: PaletteGroup::Actions,
+        }),
+    },
     // The mnemonic keys (a/A, n/N, r/R, t/T) are taken and the home keyspace is saturated
     // (see Fork), so "Auto-name now" lands on the free v/V pair. Gated to a
     // still-default-named session by the daemon handler.
@@ -1357,10 +1496,28 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
+    // Help lists these first itself, since their descriptions follow the attach mode.
+    Binding {
+        id: ActionId::Activate,
+        non_strict: &[code(KeyCode::Enter)],
+        strict: &[code(KeyCode::Enter)],
+        context: Context::Always,
+        help: None,
+        palette: None,
+    },
+    Binding {
+        id: ActionId::ActivateAlt,
+        non_strict: &[code(KeyCode::Tab)],
+        strict: &[code(KeyCode::Tab)],
+        context: Context::Always,
+        help: None,
+        palette: None,
+    },
 ];
 
 /// Stable palette/test id for an action (matches the legacy `builtin_commands`
-/// ids). Only actions that surface in the palette need one.
+/// ids). It is also the action's name in a user's `[keybinds]` table, so a
+/// rename turns their override into an "unknown action" warning.
 pub fn palette_id(id: ActionId) -> &'static str {
     match id {
         ActionId::NewSession => "new-session",
@@ -1383,9 +1540,10 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::Projects => "projects",
         ActionId::Restart => "restart",
         ActionId::ToggleArchive => "archive",
-        ActionId::ToggleFavorite => "favorite",
+        ActionId::TogglePin => "pin",
         ActionId::MoveRowUp => "move-row-up",
         ActionId::MoveRowDown => "move-row-down",
+        ActionId::UndoOrderChange => "undo-order-change",
         ActionId::JumpPrevFinished => "previous-finished",
         ActionId::JumpNextFinished => "next-finished",
         ActionId::ToggleSnooze => "snooze",
@@ -1393,6 +1551,7 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::TogglePreviewInfo => "toggle-preview-info",
         ActionId::ToggleSplitTerminal => "toggle-split-terminal",
         ActionId::ToggleHideStopped => "toggle-hide-stopped",
+        ActionId::ToggleNeedsYou => "toggle-needs-you",
         ActionId::ToggleDiagnostics => "toggle-diagnostics",
         ActionId::OpenSystemHealth => "open-system-health",
         ActionId::SortPicker => "pick-sort",
@@ -1419,6 +1578,10 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::DismissUpdateBanner => "dismiss-update-banner",
         ActionId::PreviewScrollUp => "preview-scroll-up",
         ActionId::PreviewScrollDown => "preview-scroll-down",
+        ActionId::SandboxLogin => "sandbox-login",
+        ActionId::McpLogin => "mcp-login",
+        ActionId::Activate => "activate",
+        ActionId::ActivateAlt => "activate-alt",
     }
 }
 
@@ -1429,8 +1592,8 @@ mod tests {
     fn ctx() -> Ctx {
         Ctx {
             view_mode: ViewMode::Structured,
-            sort_order: SortOrder::Newest,
             has_search: false,
+            session_selected: true,
             project_group_selected: false,
             preview_scroll: false,
         }
@@ -1469,6 +1632,8 @@ mod tests {
             ("Shift+PgDn", shift_code(KeyCode::PageDown).into()),
             ("C-Up", ctrl_code(KeyCode::Up).into()),
             ("Ctrl+Alt+K", chord(k('k'), true, true, false)),
+            ("S-Space", chord(k(' '), false, false, true)),
+            ("S-1", chord(k('1'), false, false, true)),
             ("", None),
             ("Ctrl+", None),
             ("Ctrl+K+J", None),
@@ -1501,6 +1666,13 @@ mod tests {
             assert!(parse_chord(spec).is_some(), "{spec:?}");
             assert!(keybind_matches(spec, &event), "{spec:?}");
         }
+        // Shift on a caseless key is kept, not dropped to the bare key.
+        assert!(!keybind_matches("S-Space", &key(' ')));
+        assert_eq!(
+            format_chord(&parse_chord("S-Space").unwrap()),
+            "Shift+Space"
+        );
+        assert_eq!(format_chord(&parse_chord("S-1").unwrap()), "Shift+1");
         // A modified chord is not claimed by the bare-letter binding it resembles.
         assert!(!core_shadows(&parse_chord("M-n").unwrap()));
         assert!(core_shadows(&parse_chord("M-Up").unwrap()));
@@ -1646,31 +1818,13 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn context_guards_gate_attention_and_terminal_actions() {
-        // Snooze resolves only in the Attention sort. Favorite resolves there regardless
-        // of `session.favorites_first`, which only opens it outside Attention.
-        let original = crate::session::favorites_first();
-        crate::session::set_favorites_first(false);
-
+    fn context_guards_gate_snooze_and_terminal_actions() {
         let mut c = ctx();
-        assert_eq!(resolve(&key('f'), false, &c), None);
-        assert_eq!(resolve(&key('h'), false, &c), None);
-        crate::session::set_favorites_first(true);
-        assert_eq!(
-            resolve(&key('f'), false, &c),
-            Some(ActionId::ToggleFavorite),
-            "favorites-first on: 'f' must work outside the Attention sort"
-        );
-        crate::session::set_favorites_first(false);
-        c.sort_order = SortOrder::Attention;
-        assert_eq!(
-            resolve(&key('f'), false, &c),
-            Some(ActionId::ToggleFavorite)
-        );
+        assert_eq!(resolve(&key('f'), false, &c), Some(ActionId::TogglePin));
         assert_eq!(resolve(&key('h'), false, &c), Some(ActionId::ToggleSnooze));
-
-        crate::session::set_favorites_first(original);
+        // Without a session under the cursor `h` is a group collapse, not a snooze.
+        c.session_selected = false;
+        assert_eq!(resolve(&key('h'), false, &c), None);
 
         // Container toggle only resolves in Terminal view.
         let mut c = ctx();
@@ -1698,6 +1852,39 @@ mod tests {
             assert!(binding.help.is_none());
             assert!(binding.palette.is_some());
         }
+    }
+
+    #[test]
+    fn sandbox_login_is_palette_only() {
+        let binding = BINDINGS
+            .iter()
+            .find(|b| b.id == ActionId::SandboxLogin)
+            .unwrap();
+        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
+        assert!(binding.help.is_none());
+        assert_eq!(
+            binding.palette.as_ref().map(|p| p.title),
+            Some("Log the sandboxes in")
+        );
+        assert_eq!(palette_id(ActionId::SandboxLogin), "sandbox-login");
+    }
+
+    #[test]
+    fn mcp_login_is_a_palette_entry() {
+        let binding = BINDINGS
+            .iter()
+            .find(|b| b.id == ActionId::McpLogin)
+            .unwrap();
+        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
+        assert!(binding.help.is_none());
+        assert_eq!(
+            binding.palette.as_ref().map(|p| p.title),
+            Some("Log in to an MCP server")
+        );
+        assert_eq!(palette_id(ActionId::McpLogin), "mcp-login");
+        assert!(crate::tui::dialogs::builtin_commands(false)
+            .iter()
+            .any(|c| c.id == "mcp-login"));
     }
 
     #[test]
@@ -1760,7 +1947,7 @@ mod tests {
                 assert_eq!(label(id, strict), expected, "{id:?} strict={strict}");
             }
         }
-        assert_eq!(label(ActionId::ToggleFavorite, false), "f");
+        assert_eq!(label(ActionId::TogglePin, false), "f");
     }
 
     #[test]

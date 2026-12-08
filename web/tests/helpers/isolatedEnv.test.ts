@@ -35,6 +35,7 @@ const NON_SUFFIX_HOST_STATE: Record<string, string> = {
   AOE_NO_AUTOSTART: "1",
   AOE_E2E_INPUT_BARRIER: `${HOST}/input-barrier`,
   AOE_E2E_RUNTIME_STATE: `${HOST}/runtime-state`,
+  AOE_E2E_ADAPTER_FRAMES_FILE: `${HOST}/adapter-frames`,
   AOE_E2E_PARTIAL_FRAME_FILE: `${HOST}/partial-frame`,
   AOE_E2E_PROMPT_COMPLETED_FILE: `${HOST}/prompt-completed`,
   AOE_E2E_STORAGE_LOCK_CONTENDED: `${HOST}/lock-contended`,
@@ -55,6 +56,7 @@ const NON_SUFFIX_HOST_STATE: Record<string, string> = {
   AOE_OMP_CAPTURE_META: "host-meta",
   AOE_OMP_CAPTURE_READY: "1",
   AOE_OMP_LAUNCH_ID: "host-launch",
+  AOE_PROXY_LAUNCH_CONFIG: `${HOST}/proxy-launch`,
   AOE_OPEN_URL_TO: `${HOST}/opened-urls.txt`,
   AOE_SERVE_INSTANCE_ID: "host-daemon",
   AOE_SERVE_PASSPHRASE: "host-secret",
@@ -69,6 +71,7 @@ const NON_SUFFIX_HOST_STATE: Record<string, string> = {
   GIT_SSH_COMMAND: `ssh -i ${HOST}/.ssh/id_ed25519`,
   GIT_WORK_TREE: `${HOST}/repo`,
   NOTIFY_SOCKET: `${HOST}/systemd-notify.sock`,
+  XPC_SERVICE_NAME: "com.example.host-job",
   TMUX: "/tmp/tmux-1000/default,4242,0",
   TMUX_PANE: "%7",
 };

@@ -82,7 +82,7 @@ describe("installFetchErrorToasts", () => {
   }
 
   const sentHeaders = (call = 0) => new Headers((original.mock.calls[call]![1] as RequestInit).headers);
-  const networkToast = "Network error contacting /api/sessions. Check your connection.";
+  const networkToast = "Network error contacting /api/projects. Check your connection.";
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -166,6 +166,25 @@ describe("installFetchErrorToasts", () => {
         if (value === "*") expect(headers.get(key)).toBeTruthy();
         else expect(headers.get(key)).toBe(value);
       }
+    });
+
+    it.each<[string, string | null, string | null]>([
+      ["no credentials", null, null],
+      ["credentials", "tok", "binding-secret"],
+    ])("keeps a Request input's own headers with %s and no init", async (_name, token, secret) => {
+      storedToken = token;
+      bindingSecret = secret;
+      await install();
+      original.mockResolvedValue(json(200, {}));
+      const req = new Request(`${window.location.origin}/api/sessions`, {
+        method: "POST",
+        headers: { Authorization: "Bearer own", "Content-Type": "application/json" },
+      });
+      await window.fetch(req);
+      const headers = sentHeaders();
+      expect(headers.get("Authorization")).toBe("Bearer own");
+      expect(headers.get("Content-Type")).toBe("application/json");
+      expect(headers.get("X-Request-Id")).toBeTruthy();
     });
 
     it("leaves cross-origin requests untouched", async () => {
@@ -259,6 +278,41 @@ describe("installFetchErrorToasts", () => {
       expect(clearToken).not.toHaveBeenCalled();
     });
 
+    it.each<[string, string | null, () => [RequestInfo, RequestInit?]]>([
+      ["init headers, token stored", "tok", () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
+      ["init headers, no token", null, () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
+      [
+        "a Request input, token stored",
+        "tok",
+        () => [new Request(`${window.location.origin}/api/sessions`, { headers: { Authorization: "Bearer own" } })],
+      ],
+      [
+        "a Request input, no token",
+        null,
+        () => [new Request(`${window.location.origin}/api/sessions`, { headers: { Authorization: "Bearer own" } })],
+      ],
+    ])("a 401 for a request with its own Authorization (%s) leaves token state alone", async (_name, stored, args) => {
+      storedToken = stored;
+      await install();
+      original.mockResolvedValue(json(401, { error: "unauthorized" }, { "x-aoe-token": "rotated" }));
+      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+      await window.fetch(...args());
+      expect(clearToken).not.toHaveBeenCalled();
+      expect(onExpired).not.toHaveBeenCalled();
+      expect(saveToken).not.toHaveBeenCalled();
+    });
+
+    it.each<string | null>(["tok", null])(
+      "a 200 rotation header on a request with its own Authorization is not saved (stored %s)",
+      async (stored) => {
+        storedToken = stored;
+        await install();
+        original.mockResolvedValue(json(200, {}, { "x-aoe-token": "rotated" }));
+        await window.fetch("/api/sessions", { headers: { Authorization: "Bearer own" } });
+        expect(saveToken).not.toHaveBeenCalled();
+      },
+    );
+
     it.each(["/api/login", "/not-api"])("a 401 on %s fires no token event", async (path) => {
       await install();
       original.mockResolvedValue(json(401, { error: "unauthorized" }));
@@ -280,6 +334,21 @@ describe("installFetchErrorToasts", () => {
       expect(onElevation).toHaveBeenCalledTimes(calls);
     });
 
+    it("a 403 judges the inline-elevation header the request was sent with", async () => {
+      await install();
+      const onElevation = listen(mod.ELEVATION_REQUIRED_EVENT);
+      const req = new Request("http://localhost/api/settings", {
+        method: "PATCH",
+        headers: { [mod.INLINE_ELEVATION_HEADER]: "1" },
+      });
+      original.mockImplementation(async () => {
+        req.headers.delete(mod.INLINE_ELEVATION_HEADER);
+        return json(403, { error: "elevation_required" });
+      });
+      await window.fetch(req);
+      expect(onElevation).not.toHaveBeenCalled();
+    });
+
     it("a 403 on an inline-elevation request leaves the global prompt alone", async () => {
       await install();
       const onElevation = listen(mod.ELEVATION_REQUIRED_EVENT);
@@ -292,8 +361,8 @@ describe("installFetchErrorToasts", () => {
   });
 
   it.each<[string, Response, string, RequestInit | undefined, boolean, string | null]>([
-    ["an /api 5xx", json(503, {}), "/api/sessions", undefined, false, "Server error 503 from /api/sessions"],
-    ["a 5xx while the server is known down", json(500, {}), "/api/sessions", undefined, true, null],
+    ["an /api 5xx", json(503, {}), "/api/projects", undefined, false, "Server error 503 from /api/projects"],
+    ["a 5xx while the server is known down", json(500, {}), "/api/projects", undefined, true, null],
     ["a non-/api 5xx", json(500, {}), "/static", undefined, false, null],
     // Every view that loads suggestions shows its own error.
     ["the suggestions snapshot", json(500, {}), "/api/suggestions", undefined, false, null],
@@ -340,8 +409,9 @@ describe("installFetchErrorToasts", () => {
   });
 
   it.each<[string, Error, string, boolean, string | null]>([
-    ["an /api failure", new TypeError("Failed to fetch"), "/api/sessions", false, networkToast],
-    ["a known-down server", new TypeError("Failed to fetch"), "/api/sessions", true, null],
+    ["an /api failure", new TypeError("Failed to fetch"), "/api/projects", false, networkToast],
+    ["a known-down server", new TypeError("Failed to fetch"), "/api/projects", true, null],
+    ["the sessions poll, which raises the banner", new TypeError("Failed to fetch"), "/api/sessions", false, null],
     ["the suggestions snapshot", new TypeError("Failed to fetch"), "/api/suggestions", false, null],
     ["AbortError", new DOMException("aborted", "AbortError"), "/api/sessions", false, null],
     ["TimeoutError", new DOMException("timed out", "TimeoutError"), "/api/sessions", false, null],
@@ -355,12 +425,21 @@ describe("installFetchErrorToasts", () => {
     else expect(reportError).not.toHaveBeenCalled();
   });
 
+  it("suppresses network toasts on a device with no network", async () => {
+    await install();
+    original.mockRejectedValue(new TypeError("Failed to fetch"));
+    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    await expect(window.fetch("/api/projects")).rejects.toThrow();
+    expect(reportError).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
   it("suppresses network toasts while hidden", async () => {
     await install();
     original.mockRejectedValue(new TypeError("Failed to fetch"));
     Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
     document.dispatchEvent(new Event("visibilitychange"));
-    await expect(window.fetch("/api/sessions")).rejects.toThrow();
+    await expect(window.fetch("/api/projects")).rejects.toThrow();
     expect(reportError).not.toHaveBeenCalled();
   });
 
@@ -370,10 +449,10 @@ describe("installFetchErrorToasts", () => {
     await install();
     original.mockRejectedValue(new TypeError("Failed to fetch"));
     window.dispatchEvent(new Event("focus"));
-    await expect(window.fetch("/api/sessions")).rejects.toThrow();
+    await expect(window.fetch("/api/projects")).rejects.toThrow();
     expect(reportError).not.toHaveBeenCalled();
     vi.setSystemTime(13_000);
-    await expect(window.fetch("/api/sessions")).rejects.toThrow();
+    await expect(window.fetch("/api/projects")).rejects.toThrow();
     expect(reportError).toHaveBeenCalledWith(networkToast);
   });
 });

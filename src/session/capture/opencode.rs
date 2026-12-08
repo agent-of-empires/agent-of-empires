@@ -497,6 +497,7 @@ mod tests {
     #[test]
     fn serve_cleanup_waits_for_a_cooperative_descendant_on_every_return_path() {
         let Ok(python) = which::which("python3") else {
+            crate::test_require::skip_or_fail("python3 not available");
             return;
         };
         let directory = tempfile::tempdir().unwrap();
@@ -561,22 +562,40 @@ while True:
                     });
                     let _ = sender.send(result);
                 });
-                let deadline = Instant::now() + Duration::from_secs(8);
+                // Each wait below ends on its event; the deadline only bounds a real failure.
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let diagnostics = || {
+                    format!(
+                        "handler entered: {}; stderr: {:?}",
+                        signalled.exists(),
+                        std::fs::read_to_string(&stderr).unwrap_or_default()
+                    )
+                };
                 let mut control = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if let Ok(early) = receiver.try_recv() {
+                                panic!(
+                                    "{outcome}: helper returned before the descendant connected: {early:?}; {}",
+                                    diagnostics()
+                                );
+                            }
+                            assert!(
+                                Instant::now() < deadline,
+                                "{outcome}: descendant never connected; {}",
+                                diagnostics()
+                            );
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        Err(error) => panic!("shutdown control did not connect: {error}"),
+                        Err(error) => panic!("{outcome}: accept failed: {error}"),
                     }
                 };
                 control.set_nonblocking(false).unwrap();
+                // SIGTERM is sent only after readiness and the call finish, so this waits for
+                // the helper's cleanup to begin.
                 control
-                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
                     .unwrap();
                 control
                     .set_write_timeout(Some(Duration::from_secs(3)))
@@ -584,9 +603,8 @@ while True:
                 let mut entered = [0];
                 if let Err(error) = control.read_exact(&mut entered) {
                     panic!(
-                        "{outcome}: no SIGTERM acknowledgement ({error}); handler entered: {}; stderr: {:?}",
-                        signalled.exists(),
-                        std::fs::read_to_string(&stderr).unwrap_or_default()
+                        "{outcome}: no SIGTERM acknowledgement ({error}); {}",
+                        diagnostics()
                     );
                 }
                 assert_eq!(entered, *b"T");
@@ -600,6 +618,7 @@ while True:
                 );
                 control.write_all(b"R").unwrap();
                 let result = receiver
+                    // Below the grace, so only an early return passes.
                     .recv_timeout(Duration::from_secs(10))
                     .expect("helper must return once the group settles, not after the grace");
                 worker.join().unwrap();

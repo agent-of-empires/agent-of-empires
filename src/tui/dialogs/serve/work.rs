@@ -44,6 +44,7 @@ pub(super) struct Snapshot {
     pub(super) target: TuiControlTarget,
     pub(super) passphrase: Option<String>,
     pub(super) local_primary: Option<String>,
+    pub(super) tailnet: bool,
 }
 
 pub(super) struct StartingObservation {
@@ -51,6 +52,8 @@ pub(super) struct StartingObservation {
     pub(super) target: TuiControlTarget,
     pub(super) urls: Vec<crate::cli::serve::ServeUrl>,
     pub(super) funnel: crate::server::tunnel::FunnelReach,
+    /// The daemon serves a `--tailnet` route, whose healthy state is a private one.
+    pub(super) tailnet: bool,
     pub(super) passphrase: Option<String>,
     pub(super) log_offset: u64,
     pub(super) tail: crate::acp::client::autostart::LogContext,
@@ -103,6 +106,7 @@ async fn picker(
         target: lease.into_target(),
         passphrase,
         local_primary: Some(primary),
+        tailnet: false,
     }))
 }
 
@@ -135,6 +139,7 @@ fn dashboard(
         target: observation.target,
         passphrase,
         local_primary: None,
+        tailnet: observation.tailnet,
     }))
 }
 
@@ -159,13 +164,14 @@ fn observe(
     read_passphrase: bool,
     cancel: &CancellationToken,
 ) -> anyhow::Result<StartingObservation> {
-    let (mut urls, funnel) = if lease.has_dashboard() {
+    let (mut urls, funnel, tailnet) = if lease.has_dashboard() {
         (
             crate::cli::serve::read_serve_urls(),
             crate::cli::serve::read_serve_funnel(),
+            crate::cli::serve::serving_tailnet(),
         )
     } else {
-        (Vec::new(), crate::server::tunnel::FunnelReach::Ours)
+        (Vec::new(), crate::server::tunnel::FunnelReach::Ours, false)
     };
     let log_offset = log_file_size();
     let passphrase = observe_passphrase(&mut lease, read_passphrase && !urls.is_empty(), cancel)?;
@@ -178,6 +184,7 @@ fn observe(
         running,
         urls,
         funnel,
+        tailnet,
         passphrase,
         log_offset,
         tail,
@@ -308,6 +315,7 @@ pub(super) fn run_job(job: Job, control: &Control, runtime: &tokio::runtime::Run
                     target: observation.target,
                     passphrase: None,
                     local_primary: None,
+                    tailnet: observation.tailnet,
                 }))
             })
             .unwrap_or_else(|error| JobResult::Failed(error.to_string())),

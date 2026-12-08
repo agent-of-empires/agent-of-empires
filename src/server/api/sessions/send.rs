@@ -26,6 +26,10 @@ pub(crate) enum SendKeysError {
     StructuredView,
     Ignored,
     Blocked(crate::session::StartBlocked),
+    /// The agent's input box held a person's unsent text for the whole wait.
+    InputLineBusy,
+    /// The agent is showing a dialog of its own, drawn over that input box.
+    AgentBlocked,
     Gone,
     Tmux(anyhow::Error),
     Preparation {
@@ -40,6 +44,21 @@ pub(crate) struct TerminalSendError {
     committed_cursor: Option<Box<(axum::http::HeaderValue, axum::http::HeaderValue)>>,
 }
 
+/// Which pane a terminal send types into, and how long it waits there for a draft to clear.
+pub(crate) struct SendPane {
+    /// A pane the caller already checked (MCP's dialog check), addressed instead of the live one.
+    pub checked: Option<String>,
+    pub draft_wait: std::time::Duration,
+}
+
+impl SendPane {
+    /// The session's live pane, with [`INPUT_LINE_WAIT`] for a draft.
+    pub(crate) const LIVE: SendPane = SendPane {
+        checked: None,
+        draft_wait: INPUT_LINE_WAIT,
+    };
+}
+
 /// Revive through the native lifecycle command, then send under immutable pane ownership.
 pub(crate) async fn send_terminal_message(
     service: &SessionService,
@@ -47,6 +66,7 @@ pub(crate) async fn send_terminal_message(
     message: String,
     revive: bool,
     refuse_if_ignored: bool,
+    target: SendPane,
 ) -> Result<bool, TerminalSendError> {
     let mut committed_cursor = None;
     send_terminal_message_inner(
@@ -55,6 +75,7 @@ pub(crate) async fn send_terminal_message(
         message,
         revive,
         refuse_if_ignored,
+        target,
         &mut committed_cursor,
     )
     .await
@@ -70,6 +91,7 @@ async fn send_terminal_message_inner(
     message: String,
     revive: bool,
     refuse_if_ignored: bool,
+    target: SendPane,
     committed_cursor: &mut Option<(axum::http::HeaderValue, axum::http::HeaderValue)>,
 ) -> Result<bool, SendKeysError> {
     let state = service.native_state().map_err(SendKeysError::Tmux)?;
@@ -221,11 +243,59 @@ async fn send_terminal_message_inner(
                 TerminalNotRunning
             );
             let session = instance.tmux_session()?;
-            session.wait_until_ready(
+            // Readiness, the draft check and the keys all address this one pane.
+            let pane = match target.checked {
+                Some(pane) => pane,
+                None => session
+                    .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+                    .map_err(|_| TerminalNotRunning)?,
+            };
+            // Readiness says the box is drawn rather than that it takes input, and a declared
+            // dialog can replace the ready caption, so the plugin's blocked markers are checked
+            // during both waits: a refusal must not wait out the readiness budget.
+            let blocked = instance.blocked_markers();
+            let is_declared = |screen: &str| {
+                crate::server::session_service::TerminalPromptBlocker::declared(&blocked, screen)
+                    .is_some()
+            };
+            match session.wait_until_ready_in_unless(
+                &pane,
                 std::time::Duration::from_secs(5),
-                crate::agents::ready_markers(&instance.tool),
+                &instance.ready_markers(),
+                is_declared,
+            ) {
+                crate::tmux::ReadyIn::Blocked => {
+                    return Err(anyhow::Error::new(
+                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
+                    ))
+                }
+                crate::tmux::ReadyIn::PaneGone => {
+                    return Err(anyhow::Error::new(TerminalNotRunning))
+                }
+                crate::tmux::ReadyIn::Ready | crate::tmux::ReadyIn::TimedOut => {}
+            }
+            let declarations = (!blocked.is_empty()).then_some(is_declared);
+            let waited = instance.wait_for_input_line_unless(
+                &session,
+                &pane,
+                target.draft_wait,
+                declarations,
             );
-            session.send_keys_with_delay(&message, instance.send_keys_enter_delay())?;
+            match waited {
+                crate::tmux::InputLineWait::Cleared => {}
+                crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),
+                crate::tmux::InputLineWait::Blocked => {
+                    return Err(anyhow::Error::new(
+                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
+                    ))
+                }
+                // The pane went unreadable, so nothing shows it is free of a dialog. Same
+                // refusal the readiness wait gives a pane it cannot reach.
+                crate::tmux::InputLineWait::Unreadable => {
+                    return Err(anyhow::Error::new(TerminalNotRunning))
+                }
+            }
+            session.send_keys_to_pane(&pane, &message, instance.send_keys_enter_delay())?;
             anyhow::Ok((instance, ownership))
         })
         .await
@@ -272,6 +342,13 @@ async fn send_terminal_message_inner(
             SendKeysError::Gone
         } else if error.is::<TerminalNotRunning>() {
             SendKeysError::NotRunning
+        } else if error.is::<InputLineBusy>() {
+            SendKeysError::InputLineBusy
+        } else if matches!(
+            error.downcast_ref::<crate::server::session_service::TerminalPromptBlocker>(),
+            Some(crate::server::session_service::TerminalPromptBlocker::DeclaredBlock)
+        ) {
+            SendKeysError::AgentBlocked
         } else if let Some(response) = super::lifecycle::lifecycle_rejection(&state, &error) {
             SendKeysError::Preparation {
                 response: Box::new(response),
@@ -291,6 +368,13 @@ struct TerminalNotRunning;
 #[error("Session is ignored")]
 struct IgnoredSession;
 
+#[derive(Debug, thiserror::Error)]
+#[error("The agent's input box holds unsent text")]
+struct InputLineBusy;
+
+/// How long a send waits for a person's draft to clear before refusing.
+const INPUT_LINE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl IntoResponse for TerminalSendError {
     fn into_response(self) -> axum::response::Response {
         let mut response = match self.error {
@@ -298,6 +382,14 @@ impl IntoResponse for TerminalSendError {
             SendKeysError::NotRunning => crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::SessionNotRunning,
                 "Terminal session is not running",
+            ),
+            SendKeysError::InputLineBusy => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::InputLineBusy,
+                crate::tmux::InputLine::BUSY_MESSAGE,
+            ),
+            SendKeysError::AgentBlocked => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentBlocked,
+                "The agent is showing a dialog of its own, so the message was not typed",
             ),
             SendKeysError::Preparation { response, .. } => *response,
             SendKeysError::Transient(status) => (
@@ -379,7 +471,16 @@ pub async fn send_message(
     }
 
     let revive = req.revive;
-    match send_terminal_message(&state.session_service, &id, req.message, revive, false).await {
+    match send_terminal_message(
+        &state.session_service,
+        &id,
+        req.message,
+        revive,
+        false,
+        SendPane::LIVE,
+    )
+    .await
+    {
         Ok(_) => {
             tracing::info!(target: "session.lifecycle", session = %id, len, revive, "terminal message sent");
             match state.runtime.publish(&state).await {
@@ -800,6 +901,17 @@ mod send_output_tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"],
             "session_not_running"
+        );
+
+        let response = TerminalSendError {
+            error: SendKeysError::InputLineBusy,
+            committed_cursor: None,
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "input_line_busy"
         );
 
         let response = TerminalSendError {

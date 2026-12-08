@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
+import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
@@ -12,7 +13,8 @@ import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import { visibleSessionNotices } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { isNewSessionStarting, notRunningCopy } from "./startupWait";
-import { AgentProfileProvider, useClearAliases, useCompactAliases } from "../../lib/agentProfileContext";
+import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
+import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
@@ -31,7 +33,7 @@ import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, Sessi
 import type { NewSessionLike } from "./ContainerGoneBanner";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
-import type { RecreateContainerBlock } from "../sidebar/sessionActionTargets";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { StartupErrorScreen } from "./StartupErrorScreen";
 import { SystemNotices } from "./SystemNotices";
@@ -64,16 +66,15 @@ interface Props {
   agentDefaultsHref?: string | null;
   /** Opens a Settings link in the app. */
   onOpenSettings?: (href: string) => void;
-  /** Session `tool` registry key; selects the AgentProfile. */
+  /** Session `tool` registry key. */
   tool: string | null | undefined;
+  /** The session's `agent_profile`; the default profile when an older daemon omits it. */
+  agentProfile?: AgentProfile;
   /** Resolved ACP agent key; the switch-agent modal's fallback before any `AgentSwitched`. */
   acpAgent: string | null;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
   acpProvider: string | null;
-  /** Server-owned conversation-reset slash aliases (`/clear`, `/new`). */
-  clearAliases?: readonly string[];
-  compactAliases?: readonly string[];
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
   archivedAt: string | null;
@@ -86,10 +87,8 @@ interface Props {
   onOpenFileRef?: (ref: FileRef) => void;
   fileRefSession?: FileRefSession | null;
   isSandboxed?: boolean;
-  /** The Session's title when the dashboard may recreate its container. */
-  recreateContainerTitle?: string;
-  /** Why the dashboard can't recreate its container, or null when it can. */
-  recreateContainerBlock: RecreateContainerBlock | null;
+  /** Whether the dashboard may recreate the container, and the title the dialog names. */
+  recreateContainer: RecreateContainer;
   onOpenAgentsPane?: (agentId?: string) => void;
   /** The server is read-only, so the session cannot be interrupted. */
   serverReadOnly?: boolean;
@@ -113,9 +112,7 @@ export function StructuredView(props: Props) {
   const {
     sessionId,
     acpWorkerState,
-    tool,
-    clearAliases,
-    compactAliases,
+    agentProfile,
     archivedAt,
     snoozedUntil,
     queuedCount,
@@ -126,7 +123,7 @@ export function StructuredView(props: Props) {
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
   return (
     <AcpFileRefContext.Provider value={{ onOpenFileRef, fileRefSession }}>
-      <AgentProfileProvider toolKey={tool} clearAliases={clearAliases} compactAliases={compactAliases}>
+      <AgentProfileProvider profile={agentProfile}>
         <ToolDisplayModeProvider density={toolDensity}>
           <ToolExpansionProvider>
             <AcpRuntime
@@ -179,10 +176,11 @@ function structuredViewRootStyle(keyboardHeight: number): React.CSSProperties | 
 export function StructuredViewRoot({ active = true, children }: { active?: boolean; children: React.ReactNode }) {
   const { keyboardHeight } = useMobileKeyboard();
   const { settings } = useWebSettings();
+  const coarse = useIsCoarsePointer();
   return (
     <div
       data-testid="structured-view-root"
-      className="acp-conversation-scope flex h-full flex-col bg-surface-900 text-text-primary"
+      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
       style={
         {
           ...structuredViewRootStyle(active ? keyboardHeight : 0),
@@ -191,6 +189,11 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
         } as React.CSSProperties
       }
     >
+      <div
+        aria-hidden="true"
+        data-pane-frame
+        className={`pointer-events-none absolute inset-0 z-10 ring-inset ${coarse ? "" : "ring-1 ring-surface-700/40"}`}
+      />
       {children}
     </div>
   );
@@ -259,56 +262,59 @@ function AcpChrome({
           detail={state.incompatibleAgent}
           sessionId={sessionId}
           isSandboxed={view.isSandboxed}
-          recreateContainerTitle={view.recreateContainerTitle}
+          recreateContainer={view.recreateContainer}
+          onSwitchToTerminal={view.onSwitchToTerminal}
         />
       </div>
     );
   }
   return (
     <StructuredViewRoot active={view.active}>
-      {view.selected !== false && (
-        <AttentionChime
+      {/* A phone's header floats over the transcript; banners stay clear of it, and the transcript scrolls under. */}
+      <div data-phone-banners className="max-md:mt-[var(--phone-overlay-top,0px)] max-md:empty:mt-0">
+        {view.selected !== false && (
+          <AttentionChime
+            sessionId={sessionId}
+            approvals={state.pendingApprovals.length}
+            elicitations={state.pendingElicitations.length}
+          />
+        )}
+        <PlanStrip plan={state.plan} />
+
+        {(status !== "open" || state.lagged || exhaustedWithoutLimit || ctx.reconnecting) && (
+          <SystemNotices
+            status={status}
+            lagged={state.lagged}
+            rateLimitRetriesExhausted={exhaustedWithoutLimit}
+            hasEverOpened={ctx.hasEverOpened}
+            replayedWhileDown={ctx.replayedWhileDown}
+            reconnecting={ctx.reconnecting}
+            retryCount={ctx.retryCount}
+            maxRetries={ctx.maxRetries}
+            manualReconnect={ctx.manualReconnect}
+            newSessionStarting={startingAgent !== null}
+          />
+        )}
+
+        <SessionBanners
           sessionId={sessionId}
-          approvals={state.pendingApprovals.length}
-          elicitations={state.pendingElicitations.length}
+          tool={view.tool}
+          state={state}
+          acpWorkerState={acpWorkerState}
+          trashedAt={view.trashedAt}
+          archivedAt={view.archivedAt}
+          snoozedUntil={view.snoozedUntil}
+          onRestore={view.onRestore}
+          onSwitchToTerminal={view.onSwitchToTerminal}
+          dismissError={ctx.dismissError}
+          startingAgent={startingAgent}
+          canRestart={!!view.canRestartAgent}
+          onRestarted={ctx.markRestartStarted}
+          onRestartFailed={ctx.markRestartFailed}
+          recreateContainer={view.recreateContainer}
+          newSession={view.newSessionLike}
         />
-      )}
-      <PlanStrip plan={state.plan} />
-
-      {(status !== "open" || state.lagged || exhaustedWithoutLimit || ctx.reconnecting) && (
-        <SystemNotices
-          status={status}
-          lagged={state.lagged}
-          rateLimitRetriesExhausted={exhaustedWithoutLimit}
-          hasEverOpened={ctx.hasEverOpened}
-          replayedWhileDown={ctx.replayedWhileDown}
-          reconnecting={ctx.reconnecting}
-          retryCount={ctx.retryCount}
-          retryCountdown={ctx.retryCountdown}
-          maxRetries={ctx.maxRetries}
-          manualReconnect={ctx.manualReconnect}
-          newSessionStarting={startingAgent !== null}
-        />
-      )}
-
-      <SessionBanners
-        sessionId={sessionId}
-        state={state}
-        acpWorkerState={acpWorkerState}
-        trashedAt={view.trashedAt}
-        archivedAt={view.archivedAt}
-        snoozedUntil={view.snoozedUntil}
-        onRestore={view.onRestore}
-        onSwitchToTerminal={view.onSwitchToTerminal}
-        dismissError={ctx.dismissError}
-        startingAgent={startingAgent}
-        canRestart={!!view.canRestartAgent}
-        onRestarted={ctx.markRestartStarted}
-        onRestartFailed={ctx.markRestartFailed}
-        recreateContainerTitle={view.recreateContainerTitle}
-        recreateContainerBlock={view.recreateContainerBlock}
-        newSession={view.newSessionLike}
-      />
+      </div>
 
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">
         <div className="relative flex min-h-0 flex-1 flex-col">
@@ -319,7 +325,7 @@ function AcpChrome({
             tabIndex={0}
             className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
           >
-            <div ref={messagesContentRef} className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
+            <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
               {!readOnly && (
                 <ThreadPrimitive.Empty>
                   <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
@@ -457,8 +463,7 @@ function ComposerDock({
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
   const agentName = useAgentDisplayNames();
   const signInAgent = state.agent ?? acpAgent ?? view.tool;
-  const clearAliases = useClearAliases();
-  const compactAliases = useCompactAliases();
+  const { clear_aliases: clearAliases, compact_aliases: compactAliases } = useAgentProfile();
   // The Daemon's solo commands: they run as their own turn, never steered into one.
   const soloAliases = useMemo(() => [...clearAliases, ...compactAliases], [clearAliases, compactAliases]);
   const { agentDefaultsHref, onOpenSettings } = view;
@@ -474,7 +479,7 @@ function ComposerDock({
   // A send would start the Session, which rebuilds the container without Recreate's warning.
   const blockedReason =
     state.startupError && state.startupCause?.kind === "container_missing"
-      ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainerBlock))
+      ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
       : null;
   return (
     <>
@@ -528,7 +533,9 @@ function ComposerDock({
         rejected={state.rejectedPrompts}
         onRetry={ctx.retryRejectedPrompt}
         onDismiss={ctx.dismissRejectedPrompt}
-        disabled={state.workerRestarting || state.workerStopped || Boolean(state.startupError)}
+        disabled={
+          state.workerRestarting || state.workerStopped || Boolean(state.startupError) || Boolean(state.integrationLost)
+        }
       />
 
       <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />
@@ -560,7 +567,6 @@ function ComposerDock({
 
       {collapsible && (
         <ChromeCollapseHandle
-          edge="bottom"
           collapsed={collapsed}
           onToggle={onToggleCollapsed}
           collapseLabel="Collapse message composer"

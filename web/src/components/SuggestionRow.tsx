@@ -1,10 +1,11 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import { failureText, lockTitle, STALE_REASON } from "../lib/suggestionPlan";
 import { updateSuggestionPrefs, type SuggestionResult } from "../lib/api";
 import type { StartedSession, SuggestionProvider } from "../lib/types";
 import { agoLabel } from "../lib/suggestionTime";
 import { MENU_ITEM, MenuPopover, StartInMenu, StartMenu, type StartMenuProps } from "./SuggestionStartMenu";
+import { BUTTON_INLINE } from "../lib/surfaces";
 
 /** Buttons look 32px; on a phone an invisible 44px area around them takes the tap. */
 export const TAP =
@@ -46,6 +47,8 @@ interface RowProps {
   /** One line on wide screens, with this short reference (`#12`) ahead of the reason. */
   inlineRef?: string;
   reason: string;
+  /** The provider's login for the item's author; untrusted text. */
+  author?: string | null;
   project?: string | null;
   /** Replaces the reason with the started Session's state. */
   session?: StartedSession;
@@ -55,6 +58,8 @@ interface RowProps {
   failure?: { reason: string; hint?: string };
   /** Under the reason line, e.g. why a started Session's prompt was not typed. */
   note?: ReactNode;
+  /** A checkbox ahead of the row, for starting several suggestions at once. */
+  select?: { checked: boolean; onChange: (checked: boolean) => void; label: string };
   actions: ReactNode;
 }
 
@@ -83,11 +88,13 @@ export function SuggestionRow({
   sourceRef,
   inlineRef,
   reason,
+  author,
   project,
   session,
   stale,
   failure,
   note,
+  select,
   actions,
 }: RowProps) {
   return (
@@ -97,6 +104,15 @@ export function SuggestionRow({
         failure ? "flex-wrap bg-status-error/[0.07] md:flex-nowrap" : ""
       }`}
     >
+      {select && (
+        <input
+          type="checkbox"
+          aria-label={select.label}
+          checked={select.checked}
+          onChange={(e) => select.onChange(e.target.checked)}
+          className="h-4 w-4 flex-none cursor-pointer accent-brand-500"
+        />
+      )}
       <div className={`min-w-0 flex-1 ${failure ? "max-md:basis-full" : ""}`}>
         {sourceRef && <SourceRef value={sourceRef} />}
         <div className={inlineRef !== undefined ? "md:flex md:items-baseline md:gap-3" : ""}>
@@ -119,6 +135,12 @@ export function SuggestionRow({
                 <span className="font-mono font-medium text-text-secondary">{project}</span>
               </>
             )}
+            {author && (
+              <>
+                {" · by "}
+                <span className="font-mono font-medium text-text-secondary">{author}</span>
+              </>
+            )}
           </p>
         </div>
         {failure && <p className="mt-0.5 break-words text-xs text-status-error">{failureText(failure)}</p>}
@@ -138,6 +160,10 @@ interface ActionsProps {
   busy: boolean;
   onStart: () => void;
   onToggleDismiss: () => void;
+  /** On a dismissed row: make the dismissal permanent, so a new trigger does not return it. */
+  onDismissForever?: () => void;
+  /** The dismissal is already permanent, so no trigger can bring the item back. */
+  permanent?: boolean;
   /** A started item: Open replaces Start, and the others move into a menu. */
   started?: { onOpen: () => void; onStartAnother: () => void; providerName: string; sourceUrl: string };
   /** The source closed or changed: Start is removed. */
@@ -239,6 +265,25 @@ function MoreMenu({
   );
 }
 
+/** "Forever" unmounts once the dismissal is permanent. When that button held the
+ * keyboard, `fallback` takes its place; a user who focused elsewhere keeps it. */
+function useForeverHandoff(fallback: RefObject<HTMLButtonElement | null>) {
+  const owed = useRef(false);
+  // After every render, so a fallback the request in flight has disabled takes the
+  // focus once that request lets go of it. The moment to focus arrives with the
+  // request's answer, not with a key or click this component can handle.
+  useEffect(() => {
+    if (!owed.current) return;
+    fallback.current?.focus();
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- focus follows the request's answer
+    if (document.activeElement === fallback.current) owed.current = false;
+  });
+  /** Wrap the button's `onClick`: records whether it is the focused control. */
+  return (event: { currentTarget: Element }) => {
+    owed.current = document.activeElement === event.currentTarget;
+  };
+}
+
 /** Start plus the dismiss (or, for a dismissed item, restore) button. */
 export function SuggestionActions({
   dismissed = false,
@@ -248,6 +293,8 @@ export function SuggestionActions({
   busy,
   onStart,
   onToggleDismiss,
+  onDismissForever,
+  permanent = false,
   started,
   stale = false,
   failed = false,
@@ -258,6 +305,8 @@ export function SuggestionActions({
 }: ActionsProps) {
   const disabled = busy || readOnly || offline;
   const label = dismissed ? "Restore" : "Dismiss";
+  const restoreRef = useRef<HTMLButtonElement>(null);
+  const rememberForeverFocus = useForeverHandoff(restoreRef);
   if (started && !dismissed) {
     return (
       <>
@@ -316,11 +365,27 @@ export function SuggestionActions({
       {showStart && menu && !failed && !starting && !startIn && (
         <StartMenu {...menu} disabled={disabled} locked={readOnly ? unavailable : undefined} />
       )}
+      {!readOnly && dismissed && !permanent && onDismissForever && (
+        <button
+          type="button"
+          aria-label="Dismiss forever"
+          title="Dismiss forever, even when its trigger changes"
+          onClick={(event) => {
+            rememberForeverFocus(event);
+            onDismissForever();
+          }}
+          disabled={disabled}
+          className={`${TAP} inline-flex h-8 items-center justify-center rounded-md px-3 text-xs text-text-secondary hover:bg-surface-700/50 disabled:opacity-50`}
+        >
+          Forever
+        </button>
+      )}
       {!readOnly && (
         <button
           type="button"
+          ref={restoreRef}
           aria-label={label}
-          title={label}
+          title={dismissed ? label : "Dismiss until this trigger changes"}
           onClick={onToggleDismiss}
           disabled={disabled}
           className={`${TAP} inline-flex h-8 items-center justify-center rounded-md text-text-secondary hover:bg-surface-700/50 disabled:opacity-50 ${
@@ -358,12 +423,7 @@ export function SuggestionsOffNote({
       {readOnly ? (
         `Read-only: this dashboard can't turn ${one ? "it" : "them"} on.`
       ) : (
-        <button
-          type="button"
-          onClick={() => void turnOn()}
-          disabled={disabled}
-          className="cursor-pointer text-brand-500 hover:underline disabled:opacity-50"
-        >
+        <button type="button" onClick={() => void turnOn()} disabled={disabled} className={BUTTON_INLINE}>
           {one ? "Turn it on" : "Turn them on"}
         </button>
       )}
@@ -405,6 +465,8 @@ export function UndoBar({
   title,
   disabled,
   onUndo,
+  onDismissForever,
+  permanent = false,
   onStop,
   onResume,
   stopLabel,
@@ -412,6 +474,10 @@ export function UndoBar({
   title: string;
   disabled: boolean;
   onUndo: () => void;
+  /** Makes the dismissal permanent instead of only hiding this trigger. */
+  onDismissForever?: () => void;
+  /** The dismissal is already permanent. */
+  permanent?: boolean;
   /** Resolves true once the kind is off. */
   onStop?: () => Promise<boolean>;
   /** Undoes Stop; resolves true once the kind is back on. */
@@ -419,8 +485,10 @@ export function UndoBar({
   stopLabel?: string;
 }) {
   const [stopped, setStopped] = useState(false);
+  const undoRef = useRef<HTMLButtonElement>(null);
+  const rememberForeverFocus = useForeverHandoff(undoRef);
   return (
-    <div className="mt-2 flex w-max max-w-full flex-wrap items-baseline gap-x-1 rounded-md bg-surface-800 px-3 py-1.5 text-[13px] text-text-secondary">
+    <div className="mt-2 flex w-max max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-surface-800 px-3 py-1.5 text-[13px] text-text-secondary">
       {stopped ? (
         <>
           <span>Stopped suggesting {stopLabel}.</span>
@@ -430,7 +498,7 @@ export function UndoBar({
                 type="button"
                 onClick={() => void onResume().then((ok) => setStopped(!ok))}
                 disabled={disabled}
-                className="flex-none cursor-pointer text-brand-500 hover:underline disabled:opacity-50"
+                className={`${BUTTON_INLINE} flex-none`}
               >
                 Undo
               </button>
@@ -444,12 +512,31 @@ export function UndoBar({
           <span className="max-w-full truncate">Dismissed &ldquo;{title}&rdquo;.</span>
           <button
             type="button"
+            ref={undoRef}
             onClick={onUndo}
             disabled={disabled}
-            className="flex-none cursor-pointer text-brand-500 hover:underline disabled:opacity-50"
+            className={`${BUTTON_INLINE} flex-none`}
           >
             Undo
           </button>
+          {onDismissForever && !permanent && (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                aria-label="Dismiss forever, even when its trigger changes"
+                onClick={(event) => {
+                  rememberForeverFocus(event);
+                  onDismissForever();
+                }}
+                disabled={disabled}
+                className={`${BUTTON_INLINE} flex-none`}
+                title="Dismiss forever, even when its trigger changes"
+              >
+                Dismiss forever
+              </button>
+            </>
+          )}
           {onStop && stopLabel && (
             <>
               <span aria-hidden="true">·</span>
@@ -457,7 +544,7 @@ export function UndoBar({
                 type="button"
                 onClick={() => void onStop().then(setStopped)}
                 disabled={disabled}
-                className="flex-none cursor-pointer text-brand-500 hover:underline disabled:opacity-50"
+                className={`${BUTTON_INLINE} flex-none`}
               >
                 Stop suggesting {stopLabel}
               </button>

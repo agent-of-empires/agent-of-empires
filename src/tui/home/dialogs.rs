@@ -3,9 +3,16 @@
 use super::*;
 
 impl HomeView {
-    pub fn show_intro(&mut self, current_theme: &str) {
-        tracing::info!(target: "tui.dialog", dialog = "intro", "opening");
-        self.intro_dialog = Some(IntroDialog::new(current_theme));
+    pub fn show_welcome(&mut self) {
+        tracing::info!(target: "tui.dialog", dialog = "welcome", "opening");
+        // `aoe serve` refuses while the aoe.web plugin is disabled.
+        let browser = cfg!(feature = "web") && !super::input::web_plugin_disabled();
+        self.welcome_dialog = Some(WelcomeDialog::new(browser));
+    }
+
+    /// The browser handoff the welcome asked for, if any; the TUI runs it after it exits.
+    pub fn take_browser_handoff(&mut self) -> Option<crate::tui::first_run::BrowserHandoff> {
+        self.browser_handoff.take()
     }
 
     pub fn show_no_agents(&mut self) {
@@ -19,6 +26,17 @@ impl HomeView {
         self.available_tools = tools;
     }
 
+    /// Record what the detection worker found about the bundled adapter.
+    pub fn set_bundled_ready(&mut self, ready: bool) {
+        self.bundled_ready = ready;
+    }
+
+    /// Record the worker's detection, so the wizard does not probe on the UI
+    /// thread when it opens.
+    pub fn set_detection(&mut self, detection: crate::acp::quickstart::Detection) {
+        self.detection = detection;
+    }
+
     pub fn show_changelog(&mut self, from_version: Option<String>) {
         tracing::info!(
             target: "tui.dialog",
@@ -29,9 +47,29 @@ impl HomeView {
         self.changelog_dialog = Some(ChangelogDialog::new(from_version));
     }
 
-    pub fn show_telemetry_consent(&mut self) {
-        tracing::info!(target: "tui.dialog", dialog = "telemetry_consent", "opening");
-        self.telemetry_consent_dialog = Some(crate::tui::dialogs::TelemetryConsentDialog::new());
+    /// Show the usage-count question as a line on Home; it never takes keys Home binds.
+    pub fn ask_telemetry(&mut self) {
+        tracing::info!(target: "tui.dialog", dialog = "telemetry_ask", "opening");
+        self.telemetry_ask = true;
+    }
+
+    /// Record the answer, unless Settings or the dashboard already gave one; the Daemon
+    /// marks the question answered either way.
+    pub(super) fn answer_telemetry_ask(&mut self, opt_in: bool) {
+        self.drop_telemetry_ask_if_answered();
+        if std::mem::take(&mut self.telemetry_ask) {
+            crate::tui::telemetry::set_consent(opt_in);
+        }
+    }
+
+    /// Settings and the dashboard can answer the question too, so stop asking once one has.
+    pub(super) fn drop_telemetry_ask_if_answered(&mut self) {
+        if self.telemetry_ask
+            && crate::session::config::AppStateConfig::load()
+                .is_ok_and(|state| state.has_responded_to_telemetry)
+        {
+            self.telemetry_ask = false;
+        }
     }
 
     /// Show the profile picker for the profiles in the latest Daemon snapshot.
@@ -77,7 +115,63 @@ impl HomeView {
 
     /// Show the group-by picker dialog seeded with the current mode.
     pub(in crate::tui) fn show_group_picker(&mut self) {
-        self.group_picker_dialog = Some(GroupPickerDialog::new(self.group_by));
+        self.group_picker_dialog = Some(GroupPickerDialog::new(
+            self.group_by,
+            self.sidebar_view_lock(),
+            !self.session_feed.daemon_read_only(),
+        ));
+    }
+
+    /// Why the Daemon refuses grouping and sort changes, as the pickers show it.
+    pub(in crate::tui) fn sidebar_view_lock(&self) -> Option<&'static str> {
+        if self.session_feed.daemon_read_only() {
+            Some("This Daemon is read-only.")
+        } else if self.session_feed.cityhall_mode() {
+            Some("Managed by CityHall.")
+        } else {
+            None
+        }
+    }
+
+    /// Ask for a new Group's name and the Sessions that move into it, offering the
+    /// selected Session's profile with that Session checked.
+    pub(in crate::tui) fn open_new_group_dialog(&mut self) {
+        let selected = self
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
+            .map(|inst| (inst.id.clone(), inst.source_profile.clone()));
+        let profile = selected
+            .as_ref()
+            .map(|(_, profile)| profile.clone())
+            .or_else(|| self.selected_group_profile.clone())
+            .unwrap_or_else(|| self.config_profile());
+        let cityhall = self.session_feed.cityhall_mode();
+        let mut candidates: Vec<(String, String)> = self
+            .instances()
+            .filter(|inst| {
+                inst.source_profile == profile
+                    && !inst.is_trashed()
+                    && !matches!(
+                        inst.status,
+                        crate::session::Status::Creating | crate::session::Status::Deleting
+                    )
+                    && (!cityhall || inst.is_structured())
+            })
+            .map(|inst| (inst.id.clone(), inst.title.clone()))
+            .collect();
+        candidates.sort_by_cached_key(|(_, title)| title.to_lowercase());
+        let existing = self
+            .group_trees
+            .get(&profile)
+            .map(|tree| tree.get_all_groups().into_iter().map(|g| g.path).collect())
+            .unwrap_or_default();
+        self.new_group_dialog = Some(crate::tui::dialogs::NewGroupDialog::new(
+            profile,
+            candidates,
+            existing,
+            selected.as_ref().map(|(id, _)| id.as_str()),
+        ));
     }
 
     /// Open the saved-project picker that starts a new session pre-filled with
@@ -103,7 +197,10 @@ impl HomeView {
 
     /// Show the sort-order picker dialog seeded with the current order.
     pub(in crate::tui) fn show_sort_picker(&mut self) {
-        self.sort_picker_dialog = Some(SortPickerDialog::new(self.sort_order));
+        self.sort_picker_dialog = Some(SortPickerDialog::new(
+            self.sort_order,
+            self.sidebar_view_lock(),
+        ));
     }
 
     /// Open the attach-a-project picker for the selected session (#3103).

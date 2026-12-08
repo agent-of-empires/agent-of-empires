@@ -216,12 +216,72 @@ describe("applyEvent control state", () => {
     [
       "AgentStartupError closes the turn",
       [prompt(), { AgentStartupError: { message: "boom" } }],
-      { turnActive: false, startupError: "boom" },
+      { turnActive: false, startupError: "boom", startupCause: null },
+    ],
+    [
+      "AgentStartupError keeps its machine-readable cause",
+      [{ AgentStartupError: { message: "login", cause: { kind: "sandbox_login_required" } } }],
+      { startupError: "login", startupCause: { kind: "sandbox_login_required" } },
+    ],
+    [
+      "an unsupported sandbox login cause is kept as it came",
+      [{ AgentStartupError: { message: "no", cause: { kind: "sandbox_login_unsupported" } } }],
+      { startupError: "no", startupCause: { kind: "sandbox_login_unsupported" } },
+    ],
+    [
+      "a container_missing cause is kept as it came",
+      [{ AgentStartupError: { message: "gone", cause: { kind: "container_missing" } } }],
+      { startupError: "gone", startupCause: { kind: "container_missing" } },
+    ],
+    [
+      "AgentStartupError keeps the command and profile its recovery needs",
+      [
+        {
+          AgentStartupError: {
+            message: "login",
+            cause: { kind: "sandbox_login_required", command: "claude", profile: "work" },
+          },
+        },
+      ],
+      {
+        startupError: "login",
+        startupCause: { kind: "sandbox_login_required", command: "claude", profile: "work" },
+      },
+    ],
+    [
+      "an AgentStartupError without a cause drops the previous one",
+      [
+        {
+          AgentStartupError: {
+            message: "login",
+            cause: { kind: "sandbox_login_required", command: "claude", profile: "work" },
+          },
+        },
+        { AgentStartupError: { message: "boom" } },
+      ],
+      { startupError: "boom", startupCause: null },
+    ],
+    [
+      "a new prompt clears the startup cause",
+      [
+        {
+          AgentStartupError: {
+            message: "login",
+            cause: { kind: "sandbox_login_required", command: "claude", profile: "work" },
+          },
+        },
+        prompt(),
+      ],
+      { startupError: null, startupCause: null },
     ],
     [
       "IntegrationLost closes the turn and surfaces the reason",
       [prompt(), { IntegrationLost: { reason: { kind: "contract_violation", detail: "bad key" } } }],
-      { turnActive: false, startupError: "Agent integration lost: bad key" },
+      {
+        turnActive: false,
+        startupError: null,
+        integrationLost: { kind: "contract_violation", detail: "bad key" },
+      },
     ],
     [
       "a reset after a prompt arms the primer",
@@ -402,6 +462,39 @@ describe("applyEvent control state", () => {
 
     // A daemon without the field must not blow up the picker-style adoption.
     expect(applyReducedState(adopted, reduced()).sessionNotices).toEqual([]);
+  });
+
+  it("adopts integration_lost from the daemon snapshot and clears a stale live loss", () => {
+    const reduced = (extra: object = {}) =>
+      ({
+        agent: "claude",
+        model: null,
+        mode: "default",
+        current_plan: null,
+        in_flight_tool: null,
+        pending_approvals: [],
+        pending_elicitations: [],
+        thinking: null,
+        rate_limit: null,
+        available_commands: [],
+        available_modes: [],
+        current_mode_id: null,
+        turn_active: false,
+        cancelling: false,
+        compacting: false,
+        ...extra,
+      }) as ReducedState;
+
+    const adopted = applyReducedState(emptyAcpState(), reduced({ integration_lost: { kind: "proxy_exited" } }));
+    expect(adopted.integrationLost).toEqual({ kind: "proxy_exited" });
+
+    const live = applyEvent(emptyAcpState(), {
+      session_id: "s-1",
+      seq: 1,
+      event: { IntegrationLost: { reason: { kind: "hold_overflow" } } },
+    });
+    expect(live.integrationLost).toEqual({ kind: "hold_overflow" });
+    expect(applyReducedState(live, reduced()).integrationLost).toBeNull();
   });
 
   it("adopts a live child whose last update is older than the replay tail", () => {
@@ -667,11 +760,14 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
     });
     const active = [bg(null)];
 
-    expect(hasActiveBackgroundAgent({ backgroundAgents: [], backgroundTasks: [], subagents: [] })).toBe(false);
+    expect(
+      hasActiveBackgroundAgent({ backgroundAgents: [], backgroundTasks: [], lifecycleRuns: [], subagents: [] }),
+    ).toBe(false);
     expect(
       hasActiveBackgroundAgent({
         backgroundAgents: active,
         backgroundTasks: [],
+        lifecycleRuns: [],
         subagents: [],
       }),
     ).toBe(true);
@@ -679,6 +775,7 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
       hasActiveBackgroundAgent({
         backgroundAgents: [bg("2026-06-27T00:00:10Z")],
         backgroundTasks: [],
+        lifecycleRuns: [],
         subagents: [],
       }),
     ).toBe(false);
@@ -688,6 +785,7 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
         turnActive: false,
         backgroundAgents: [],
         backgroundTasks: [],
+        lifecycleRuns: [],
         subagents: [],
       }),
     ).toBe(false);
@@ -696,6 +794,7 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
         turnActive: true,
         backgroundAgents: [],
         backgroundTasks: [],
+        lifecycleRuns: [],
         subagents: [],
       }),
     ).toBe(true);
@@ -704,6 +803,7 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
         turnActive: false,
         backgroundAgents: active,
         backgroundTasks: [],
+        lifecycleRuns: [],
         subagents: [],
       }),
     ).toBe(true);
@@ -718,12 +818,82 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
     });
 
     const running = fold(emptyAcpState(), started("t1"), started("t2"), started("t1"));
-    expect(running.backgroundTasks).toEqual(["t1", "t2"]);
+    expect(running.backgroundTasks.map((t) => t.taskId)).toEqual(["t2", "t1"]);
     expect(isVisiblyBusy(running)).toBe(true);
 
     const oneLeft = fold(running, finished("t1"));
     expect(isVisiblyBusy(oneLeft)).toBe(true);
-    expect(isVisiblyBusy(fold(oneLeft, finished("t2")))).toBe(false);
+    const done = fold(oneLeft, finished("t2"));
+    expect(done.backgroundTasks.map((t) => t.status)).toEqual(["completed", "completed"]);
+    expect(isVisiblyBusy(done)).toBe(false);
+  });
+
+  describe("workflow runs from _meta.aoe", () => {
+    const started = (run_id: string): AcpEvent => ({ WorkflowRunStarted: { run_id } });
+    const progress = (run_id: string, completed: number, label = "step"): AcpEvent => ({
+      WorkflowRunProgress: { run_id, progress: { label, completed, total: 3 } },
+    });
+    const finished = (run_id: string): AcpEvent => ({ WorkflowRunFinished: { run_id } });
+    const ids = (s: AcpState) => s.lifecycleRuns.map((r) => r.runId);
+
+    it("tracks start, progress and finish, and a repeated start keeps the progress", () => {
+      let s = fold(emptyAcpState(), started("a"), progress("a", 1), started("a"), started("b"));
+      expect(ids(s)).toEqual(["a", "b"]);
+      expect(s.lifecycleRuns[0]!.progress).toEqual({ label: "step", completed: 1, total: 3 });
+      expect(isVisiblyBusy(s)).toBe(true);
+
+      s = fold(s, progress("a", 2), progress("c", 1));
+      expect(s.lifecycleRuns[0]!.progress?.completed).toBe(2);
+      expect(ids(s)).toEqual(["a", "b", "c"]);
+
+      s = fold(s, finished("a"), finished("zzz"));
+      expect(ids(s)).toEqual(["b", "c"]);
+      expect(isVisiblyBusy(fold(s, finished("b"), finished("c")))).toBe(false);
+    });
+
+    it.each<[string, AcpEvent]>([
+      ["SessionContextReset", reset()],
+      ["SessionCleared", "SessionCleared"],
+    ])("%s clears open runs", (_name, boundary) => {
+      expect(fold(emptyAcpState(), started("a"), boundary).lifecycleRuns).toEqual([]);
+    });
+
+    it("a snapshot replaces the runs, and omitting the field clears them", () => {
+      const base = {
+        agent: "claude",
+        model: null,
+        mode: "default",
+        current_plan: null,
+        in_flight_tool: null,
+        pending_approvals: [],
+        pending_elicitations: [],
+        thinking: null,
+        rate_limit: null,
+        available_commands: [],
+        available_modes: [],
+        current_mode_id: null,
+        turn_active: false,
+        cancelling: false,
+        compacting: false,
+      } as ReducedState;
+      const local = fold(emptyAcpState(), started("old"));
+      const adopted = applyReducedState(local, {
+        ...base,
+        lifecycle_runs: [{ run_id: "a", progress: { label: "x", completed: 1 } }, { run_id: "b" }],
+      });
+      expect(adopted.lifecycleRuns).toEqual([
+        { runId: "a", progress: { label: "x", completed: 1 } },
+        { runId: "b", progress: null },
+      ]);
+      expect(applyReducedState(adopted, base).lifecycleRuns).toEqual([]);
+    });
+  });
+
+  it("a generic background task without a description lists a commandless shell until it finishes", () => {
+    const started = fold(emptyAcpState(), { BackgroundTaskStarted: { task_id: "g", description: null } });
+    expect(started.backgroundTasks).toMatchObject([{ taskId: "g", command: "", status: "running" }]);
+    const done = fold(started, { BackgroundTaskFinished: { task_id: "g" } });
+    expect(done.backgroundTasks).toMatchObject([{ taskId: "g", status: "completed" }]);
   });
 
   it("a stalled background agent still reads as active, since Progress never sets endedAt (#4001)", () => {
@@ -1058,5 +1228,35 @@ describe("auth status", () => {
     });
     // A daemon that omits the field has nothing to report, so neither do we.
     expect(applyReducedState(base, reduced(undefined)).authStatus).toBeNull();
+  });
+});
+
+describe("a refused launch answered after a recovery event", () => {
+  const sent = (state: AcpState) => acpHookReducer(state, { kind: "user_prompt", id: "p-1", text: "hi" });
+  const refused = (state: AcpState) =>
+    acpHookReducer(state, {
+      kind: "blocked_launch",
+      message: "sandbox login required",
+      cause: { kind: "sandbox_login_required" },
+      promptId: "p-1",
+    });
+  const apply = (state: AcpState, event: AcpEvent) => applyEvent(state, { session_id: "s", seq: 1, event });
+
+  it("sets the login cause when nothing recovered meanwhile", () => {
+    expect(refused(sent(emptyAcpState())).startupCause).toEqual({ kind: "sandbox_login_required" });
+  });
+
+  it.each<[string, AcpEvent]>([
+    ["AcpSessionAssigned", assigned],
+    ["UserPromptSent", { UserPromptSent: { text: "hi" } } as AcpEvent],
+  ])("ignores the cause when %s landed while the response was in flight", (_name, event) => {
+    const state = refused(apply(sent(emptyAcpState()), event));
+    expect(state.startupCause).toBeNull();
+    expect(state.startupError).toBeNull();
+  });
+
+  it("keeps the guidance for a prompt sent after the recovery", () => {
+    const recovered = apply(emptyAcpState(), assigned);
+    expect(refused(sent(recovered)).startupCause).toEqual({ kind: "sandbox_login_required" });
   });
 });

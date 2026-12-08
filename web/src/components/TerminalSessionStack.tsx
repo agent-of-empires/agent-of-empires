@@ -3,6 +3,7 @@ import { usePersistentSessionIds } from "../hooks/usePersistentSessionIds";
 import type { SessionResponse } from "../lib/types";
 import { DEFAULT_PERSISTENT_TERMINALS, normalizePersistentTerminalLimit } from "../lib/persistentTerminals";
 import { TerminalView } from "./TerminalView";
+import { TrashedWorkerStoppedBanner } from "./acp/SessionBanners";
 
 interface Props {
   readOnly: boolean;
@@ -11,6 +12,7 @@ interface Props {
   sessions: SessionResponse[];
   persistent: boolean;
   maxPersistentTerminals?: number;
+  onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
 }
 
 export function TerminalSessionStack({
@@ -20,6 +22,7 @@ export function TerminalSessionStack({
   sessions,
   persistent,
   maxPersistentTerminals = DEFAULT_PERSISTENT_TERMINALS,
+  onRestoreTrashed,
 }: Props) {
   const limit = normalizePersistentTerminalLimit(maxPersistentTerminals);
   const sessionsById = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
@@ -45,7 +48,18 @@ export function TerminalSessionStack({
                 : "absolute inset-0 flex flex-col min-h-0 invisible pointer-events-none"
             }
           >
-            <TerminalView session={session} readOnly={readOnly} active={active && selected} />
+            {session.trashed_at ? (
+              // The Daemon refuses a trashed Session, so no live terminal (and no ensure) mounts for it.
+              <div className="flex-1 min-h-0 overflow-y-auto max-md:pt-[var(--phone-overlay-top,0px)]">
+                <TrashedWorkerStoppedBanner
+                  sessionId={session.id}
+                  terminal
+                  onRestore={onRestoreTrashed && !readOnly ? () => onRestoreTrashed(session.id) : undefined}
+                />
+              </div>
+            ) : (
+              <TerminalView session={session} readOnly={readOnly} active={active && selected} />
+            )}
           </div>
         );
       })}

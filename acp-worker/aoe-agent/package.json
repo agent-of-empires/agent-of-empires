@@ -17,11 +17,11 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^1.9.0",
-    "@ai-sdk/anthropic": "^4.0.90",
-    "@ai-sdk/google": "^4.0.107",
-    "@ai-sdk/openai": "^4.0.104",
-    "@ai-sdk/openai-compatible": "^3.0.80",
-    "ai": "^7.0.155",
+    "@ai-sdk/anthropic": "^4.0.109",
+    "@ai-sdk/google": "^4.0.127",
+    "@ai-sdk/openai": "^4.0.124",
+    "@ai-sdk/openai-compatible": "^3.0.95",
+    "ai": "^7.0.182",
     "zod": "^4.6.7"
   },
   "license": "MIT"

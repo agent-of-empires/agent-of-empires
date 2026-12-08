@@ -3,7 +3,7 @@
 use super::*;
 
 impl HomeView {
-    fn session_row(&self, session_id: &str) -> Option<usize> {
+    pub(super) fn session_row(&self, session_id: &str) -> Option<usize> {
         self.flat_items
             .iter()
             .position(|item| matches!(item, Item::Session { id, .. } if id == session_id))
@@ -25,6 +25,14 @@ impl HomeView {
     pub(super) fn rebuild_flat_items_keeping_cursor(&mut self) {
         let on_suggested = self.on_suggested_row();
         self.rebuild_flat_items();
+        if self.flat_items.is_empty() {
+            self.cursor = 0;
+            self.selected_session = None;
+            self.selected_group = None;
+            self.selected_group_profile = None;
+            self.needs_you_kept = None;
+            return;
+        }
         let restored = match (&self.selected_session, &self.selected_group) {
             // The Suggested row carries neither selection; once it is gone the cursor
             // stays on the index, which now holds its neighbour.
@@ -66,30 +74,6 @@ impl HomeView {
                 self.cursor = self.flat_items.len() - 1;
             }
             None => {}
-        }
-    }
-    pub fn sort_order(&self) -> SortOrder {
-        self.sort_order
-    }
-
-    /// Move the cursor to the first session row, skipping `returning_id` unless it is the only one.
-    pub fn select_top_attention(&mut self, returning_id: Option<&str>) {
-        let mut sessions =
-            self.flat_items
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, item)| match item {
-                    Item::Session { id, .. } => Some((idx, returning_id == Some(id.as_str()))),
-                    _ => None,
-                });
-        let first = sessions.next();
-        let pick = match first {
-            Some((_, true)) => sessions.find(|(_, returning)| !returning).or(first),
-            other => other,
-        };
-        if let Some((idx, _)) = pick {
-            self.cursor = idx;
-            self.update_selected();
         }
     }
 
@@ -155,21 +139,16 @@ impl HomeView {
         };
         match self.group_by {
             GroupByMode::Project => {
-                let key = project_group_key(instance);
-                self.project_group_collapsed.insert(key, false);
+                // Expand the repository header and every Group nested under it.
+                let path = project_view_path(instance);
+                for (at, _) in path.match_indices('/') {
+                    self.project_group_collapsed
+                        .insert(path[..at].to_string(), false);
+                }
+                self.project_group_collapsed.insert(path, false);
                 self.save_project_group_collapsed();
             }
-            GroupByMode::Org => {
-                let key = self.org_group_key(instance);
-                self.org_group_collapsed.insert(key, false);
-                self.save_org_group_collapsed();
-            }
-            GroupByMode::Status => {
-                let key = super::rows::status_group_key(instance);
-                self.status_group_collapsed.insert(key, false);
-                self.save_status_group_collapsed();
-            }
-            GroupByMode::Manual => {
+            GroupByMode::Group => {
                 let path = self.session_feed.applied_snapshot().and_then(|snapshot| {
                     snapshot
                         .contents
@@ -200,6 +179,15 @@ impl HomeView {
                     return Ok(false);
                 }
             }
+        }
+        // A session asked for by name must show, so the needs-you filter steps aside.
+        if self.needs_you_only
+            && self
+                .get_instance(id)
+                .is_some_and(|inst| !self.listed_by_needs_you(inst))
+        {
+            self.needs_you_only = false;
+            self.flash_status("Showing every session");
         }
         self.rebuild_flat_items();
         let position = self

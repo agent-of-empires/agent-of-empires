@@ -78,6 +78,7 @@ fn legacy_runtime_requires_worker_declaration() {
                     grant: Some(CapabilityGrant {
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities,
+                        env_policy: None,
                         granted_at: agent_of_empires::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -600,6 +601,190 @@ async fn outdated_tracks_release_not_default_branch() {
     std::env::remove_var("AOE_UPDATE_API_BASE");
 }
 
+async fn status_of(id: &str) -> agent_of_empires::plugin::update_check::UpdateStatus {
+    update_check::outdated()
+        .await
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap_or_else(|| panic!("{id} is present"))
+}
+
+/// Only a release this build pins by version and tree hash counts as an
+/// update. A newer upstream release with no pin is not advertised, while the
+/// pinned control still previews and installs through the update path.
+#[tokio::test]
+#[serial]
+async fn outdated_advertises_only_featured_pinned_releases() {
+    let _home = isolate();
+    let id = "agent-of-empires.pinned";
+    let base = tempfile::tempdir().unwrap();
+    let manifest = |version: &str| {
+        format!("id = \"{id}\"\nname = \"Pinned\"\nversion = \"{version}\"\napi_version = 2\n")
+    };
+    let source = "gh:agent-of-empires/pinned";
+    make_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "pinned",
+        &[("aoe-plugin.toml", &manifest("1.0.0"))],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "pinned", "v1.0.0", false);
+    let work = base.path().join("work");
+    let v1_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    write_featured_versions(base.path(), id, source, &[("1.0.0", v1_hash.as_str())]);
+    let v1_server = spawn_latest_release("agent-of-empires", "pinned", "v1.0.0").await;
+    install::install(source, true, false).await.unwrap();
+    v1_server.abort();
+
+    // Upstream publishes 1.1.0; this build has no vetted tree for it.
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "pinned",
+        &[("aoe-plugin.toml", &manifest("1.1.0"))],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "pinned", "v1.1.0", false);
+    let v2_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    let server = spawn_latest_release("agent-of-empires", "pinned", "v1.1.0").await;
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.error.is_none(),
+        "a newer unpinned release is not an update: {status:?}"
+    );
+
+    // The same release, once pinned, is an installable update.
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("1.1.0", v2_hash.as_str()), ("1.0.0", v1_hash.as_str())],
+    );
+    let status = status_of(id).await;
+    assert_eq!(status.current, "1.0.0");
+    assert_eq!(status.available.as_deref(), Some("1.1.0"), "{status:?}");
+    assert!(status.needs_update, "{status:?}");
+
+    install::update(id, true).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.1.0");
+    assert!(
+        !status_of(id).await.needs_update,
+        "the update is now current"
+    );
+
+    server.abort();
+    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    std::env::remove_var("AOE_UPDATE_API_BASE");
+}
+
+/// A manifest version semver cannot order (`1.0`, then `1.1`) still installs
+/// and updates through the same featured gate, so a release that moved has to
+/// stay discoverable: the version comparison cannot call it newer, and hiding
+/// it would leave the user on the old release with no automatic update.
+#[tokio::test]
+#[serial]
+async fn outdated_reports_a_partial_version_release_that_moved() {
+    let _home = isolate();
+    let id = "agent-of-empires.partial";
+    let base = tempfile::tempdir().unwrap();
+    let manifest = |version: &str| {
+        format!("id = \"{id}\"\nname = \"Partial\"\nversion = \"{version}\"\napi_version = 2\n")
+    };
+    let source = "gh:agent-of-empires/partial";
+    make_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "partial",
+        &[("aoe-plugin.toml", &manifest("1.0"))],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "partial", "v1.0", false);
+    let work = base.path().join("work");
+    let v1_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    write_featured_versions(base.path(), id, source, &[("1.0", v1_hash.as_str())]);
+    let v1_server = spawn_latest_release("agent-of-empires", "partial", "v1.0").await;
+    install::install(source, true, false).await.unwrap();
+    v1_server.abort();
+
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "partial",
+        &[("aoe-plugin.toml", &manifest("1.1"))],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "partial", "v1.1", false);
+    let v2_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("1.1", v2_hash.as_str()), ("1.0", v1_hash.as_str())],
+    );
+    let server = spawn_latest_release("agent-of-empires", "partial", "v1.1").await;
+
+    let status = status_of(id).await;
+    assert_eq!(status.current, "1.0", "{status:?}");
+    assert_eq!(status.available.as_deref(), Some("1.1"), "{status:?}");
+    assert!(status.needs_update, "{status:?}");
+
+    install::update(id, true).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.1");
+    assert!(
+        !status_of(id).await.needs_update,
+        "the moved release is current once installed"
+    );
+
+    server.abort();
+    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    std::env::remove_var("AOE_UPDATE_API_BASE");
+}
+
+/// A branch-tracked plugin reports the commit it tracks on both sides, so an
+/// update reads as commit to commit even when the two commits share a manifest
+/// version.
+#[tokio::test]
+#[serial]
+async fn outdated_reports_commits_for_an_explicit_ref() {
+    let _home = isolate();
+    let base = tempfile::tempdir().unwrap();
+    make_bare_repo(
+        base.path(),
+        "acme",
+        "branch",
+        &[("aoe-plugin.toml", PLAIN_MANIFEST)],
+    );
+    install::install("gh:acme/branch@main", true, false)
+        .await
+        .unwrap();
+    let installed = Lockfile::load()
+        .unwrap()
+        .get("acme.upd")
+        .and_then(|l| l.resolved_commit.clone())
+        .expect("resolved commit recorded");
+    let status = status_of("acme.upd").await;
+    assert!(!status.needs_update && status.error.is_none(), "{status:?}");
+    assert_eq!(status.current, installed[..8], "{status:?}");
+
+    // The new commit leaves the manifest version alone.
+    push_new_commit(base.path(), "acme", "branch", &[("extra.txt", "new")]);
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(base.path().join("work"))
+        .output()
+        .expect("rev-parse");
+    let head = String::from_utf8(head.stdout).unwrap();
+    let status = status_of("acme.upd").await;
+    assert!(status.needs_update, "{status:?}");
+    assert_eq!(status.current, installed[..8], "{status:?}");
+    assert_eq!(
+        status.available.as_deref(),
+        Some(&head.trim()[..8]),
+        "{status:?}"
+    );
+
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+}
+
 #[tokio::test]
 #[serial]
 async fn featured_reserved_namespace_loads_after_tree_mutating_build() {
@@ -725,7 +910,11 @@ async fn featured_pins_gate_the_reserved_namespace() {
     let cases: [(&str, bool, Result<&str, &str>); 3] = [
         ("agent-of-empires.official", true, Ok("featured")),
         ("acme.featured", false, Ok("local")),
-        ("agent-of-empires.official", false, Err("reserved")),
+        (
+            "agent-of-empires.official",
+            false,
+            Err("does not hash to its pinned"),
+        ),
     ];
     for (id, vetted, expected) in cases {
         let _home = isolate();

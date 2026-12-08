@@ -17,6 +17,15 @@ export interface WizardData {
   profileSandboxDefault: boolean;
   /** The selected saved project's sandbox override; outranks `profileSandboxDefault`. */
   projectSandboxOverride: boolean | undefined;
+  /** Profile-resolved tool default, independent of any project override. */
+  profileToolDefault: string;
+  /** The selected saved project's agent; outranks `profileToolDefault`. */
+  projectToolOverride: string | undefined;
+  /** The agent this session would run without a project: the manual pick, else the profile
+   *  default, else the remembered one. A departed project's agent must not outlive it. */
+  baseTool: string;
+  /** Set only by a direct tool choice, so a project seed does not clobber it. */
+  toolDirty: boolean;
   /** Set only by a direct `sandboxEnabled` edit, so a project override seed does not clobber it. */
   sandboxDirty: boolean;
   /** Set only by a direct `useWorktree` edit, so an unrelated profile-field edit does not block
@@ -44,6 +53,8 @@ export interface WizardData {
   repoBases: Record<string, string>;
   customInstruction: string;
   initialPrompt: string;
+  /** Send the suggestion's source text as `issue_text`; the text itself stays out of state. */
+  includeIssueText: boolean;
   extraArgs: string;
   commandOverride: string;
   /** Set when the user edits an agent-step field after defaults were applied. */
@@ -57,6 +68,10 @@ export interface WizardData {
   useStructuredView: boolean;
   /** False when the profile's `acp.structured_view` is `off`: the toggle is hidden and the view stays off. */
   structuredViewOffered: boolean;
+  /** `acp.structured_view` picks Structured for every Agent; the Agent list below narrows it. */
+  profileStructuredDefault: boolean;
+  /** `acp.structured_view_agents`: Agents whose new Sessions open in Structured view. */
+  structuredViewAgents: string[];
   /** Set by a direct `useStructuredView` edit so mount-time seeding keeps it. */
   structuredViewDirty: boolean;
   agentModel: string;
@@ -68,6 +83,9 @@ export interface WizardData {
 
 export interface WizardState {
   data: WizardData;
+  /** The profile the Daemon serves, used while `data.profile` is unset: the wizard resolves
+   *  agents and defaults for it, so the reducer must name it too. */
+  servedProfile: string;
   isSubmitting: boolean;
   error: string | null;
   /** A create the server refused, shown as the failure box instead of `error`. */
@@ -97,7 +115,8 @@ export type Action =
   | { type: "SUBMIT_FAILED"; failure: CreateFailure }
   | { type: "SUBMIT_SUCCESS" }
   | { type: "SUBMIT_CANCEL" }
-  | { type: "SET_AGENTS"; agents: AgentInfo[]; agentsFor: string; agentsProject: string }
+  /** `resetTool` replaces a remembered tool the list no longer offers; it is not a user edit, so profileDirty stays. */
+  | { type: "SET_AGENTS"; agents: AgentInfo[]; agentsFor: string; agentsProject: string; resetTool?: string }
   | { type: "AGENTS_FAILED"; agentsFor: string; missing: boolean }
   | { type: "SET_GROUPS"; groups: GroupInfo[]; groupsFor: string }
   | { type: "SET_PROFILES"; profiles: ProfileInfo[] }
@@ -114,6 +133,8 @@ export type Action =
       agentEffort?: string;
       useStructuredView?: boolean;
       structuredViewOffered?: boolean;
+      profileStructuredDefault?: boolean;
+      structuredViewAgents?: string[];
       /** Mount-time seeding sets this so a late settings response cannot clobber user edits. */
       skipIfDirty?: boolean;
     }
@@ -133,6 +154,10 @@ export const initialData: WizardData = {
   projectWorktreeOverride: undefined,
   profileSandboxDefault: false,
   projectSandboxOverride: undefined,
+  profileToolDefault: "",
+  projectToolOverride: undefined,
+  baseTool: "",
+  toolDirty: false,
   sandboxDirty: false,
   worktreeDirty: false,
   useWorkspace: false,
@@ -153,12 +178,15 @@ export const initialData: WizardData = {
   profileDirty: false,
   customInstruction: "",
   initialPrompt: "",
+  includeIssueText: false,
   extraArgs: "",
   commandOverride: "",
   scratch: false,
   pathIsGitRepo: true,
   useStructuredView: true,
   structuredViewOffered: true,
+  profileStructuredDefault: true,
+  structuredViewAgents: [],
   structuredViewDirty: false,
   agentModel: "",
   agentEffort: "",
@@ -186,6 +214,8 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
   if (field === "worktreeBranch") next.worktreeBranchDirty = true;
   // The seeded model and effort belong to the previous agent; unset, the server uses the new agent's defaults.
   if (field === "tool" && value !== data.tool) Object.assign(next, { agentModel: "", agentEffort: "" });
+  // A direct choice is what the session falls back to once no project applies.
+  if (field === "tool") next.baseTool = String(value);
   if (field === "scratch" && value === true) {
     Object.assign(next, {
       path: "",
@@ -197,8 +227,15 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
       // The project's overrides leave with it; only a manual sandbox choice outlives it.
       projectWorktreeOverride: undefined,
       projectSandboxOverride: undefined,
+      projectToolOverride: undefined,
     });
     if (!data.sandboxDirty) next.sandboxEnabled = data.profileSandboxDefault;
+    // The project's agent leaves with it; a hand-picked one stays.
+    const scratchTool = data.baseTool || data.tool;
+    if (!data.toolDirty && scratchTool !== data.tool) {
+      Object.assign(next, { tool: scratchTool, agentModel: "", agentEffort: "" });
+      if (!next.structuredViewDirty) next.useStructuredView = defaultStructuredView(next, scratchTool);
+    }
   }
   if (
     (field === "path" && typeof value === "string" && value.length > 0) ||
@@ -226,6 +263,7 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
       baseBranch: "",
       projectWorktreeOverride: undefined,
       projectSandboxOverride: undefined,
+      projectToolOverride: undefined,
       worktreeDirty: false,
       sandboxDirty: false,
     });
@@ -233,6 +271,12 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
   if (field === "path") next.pathIsGitRepo = true;
   if (field === "pathIsGitRepo" && value === false) next.useWorktree = false;
   if (PROFILE_FIELDS.includes(field)) next.profileDirty = true;
+  if (field === "tool") {
+    next.toolDirty = true;
+    // Each Agent can carry its own default view, so another Agent's view is not its own.
+    if (!next.structuredViewDirty && !next.importAcpSessionId)
+      next.useStructuredView = defaultStructuredView(next, String(value));
+  }
   if (field === "useWorktree") next.worktreeDirty = true;
   if (field === "useWorkspace") next.workspaceDirty = true;
   if (field === "sandboxEnabled") next.sandboxDirty = true;
@@ -244,6 +288,19 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
   return next;
 }
 
+/** The view `tool` opens in when the user has not chosen one: its own opt-in outranks the
+ *  profile default, and `off` offers no Structured view at all. Agent names are trimmed as
+ *  the Daemon trims them, so a padded entry still names its Agent. */
+function defaultStructuredView(
+  data: Pick<WizardData, "structuredViewOffered" | "profileStructuredDefault" | "structuredViewAgents">,
+  tool: string,
+): boolean {
+  return (
+    data.structuredViewOffered &&
+    (data.structuredViewAgents.some((agent) => agent.trim() === tool) || data.profileStructuredDefault)
+  );
+}
+
 /** An import (structured on disk) outranks everything; `off` outranks a hand-set view. */
 function seededStructuredView(data: WizardData, action: { useStructuredView?: boolean }, offered: boolean): boolean {
   if (data.importAcpSessionId) return data.useStructuredView;
@@ -253,6 +310,21 @@ function seededStructuredView(data: WizardData, action: { useStructuredView?: bo
 }
 
 const NO_AGENTS: AgentInfo[] = [];
+
+/** The profile this wizard resolves to: an explicit pick, else the one the Daemon serves. */
+function profileKey(state: WizardState): string {
+  return state.data.profile || state.servedProfile;
+}
+
+/** The loaded agent list, when it answers for `profile`; a list for another profile is still loading. */
+function listFor(state: WizardState, profile: string): AgentInfo[] | null {
+  return state.agentsStatus === "ready" && state.agentsFor === profile ? state.agents : null;
+}
+
+/** `tool` when the list offers it. An unloaded list offers nothing yet, so it keeps the name. */
+function offeredTool(listed: AgentInfo[] | null, tool: string | undefined): string | undefined {
+  return tool && (!listed || listed.some((a) => a.name === tool)) ? tool : undefined;
+}
 
 /** The agent list for `profile`: one loaded for another profile reads as still loading. One loaded
  *  for another `project` keeps its agents but not their `acp_create_ready`, which may differ there. */
@@ -293,6 +365,13 @@ function reduce(state: WizardState, action: Action): WizardState {
       const projectWorktreeOverride = action.overrides?.worktree_enabled;
       const projectSandboxOverride = action.overrides?.sandbox_enabled;
       const { data } = state;
+      // An agent this profile does not offer cannot run here, so the project reads as having none.
+      const projectToolOverride = offeredTool(listFor(state, profileKey(state)), action.overrides?.default_tool);
+      // A project with no agent inherits the profile's, which may still be loading. With neither,
+      // fall back to what the session would run outside a project, not to the one being left.
+      const fallback = data.profileToolDefault || data.baseTool || data.tool;
+      const baseTool = data.toolDirty ? data.tool : fallback;
+      const tool = data.toolDirty ? data.tool : (projectToolOverride ?? fallback);
       const useWorktree = data.worktreeDirty
         ? data.useWorktree
         : data.scratch || data.pathIsGitRepo === false
@@ -303,7 +382,21 @@ function reduce(state: WizardState, action: Action): WizardState {
         : (projectSandboxOverride ?? data.profileSandboxDefault);
       return {
         ...state,
-        data: { ...data, projectWorktreeOverride, projectSandboxOverride, useWorktree, sandboxEnabled },
+        data: {
+          ...data,
+          projectWorktreeOverride,
+          projectSandboxOverride,
+          projectToolOverride,
+          useWorktree,
+          sandboxEnabled,
+          tool,
+          baseTool,
+          // Whoever the new agent is, another agent's model and effort are not its defaults,
+          // and its own default view is not the departing one's.
+          ...(tool !== data.tool && { agentModel: "", agentEffort: "" }),
+          ...(tool !== data.tool &&
+            !data.structuredViewDirty && { useStructuredView: defaultStructuredView(data, tool) }),
+        },
       };
     }
     case "SUBMIT_START":
@@ -316,14 +409,68 @@ function reduce(state: WizardState, action: Action): WizardState {
       return { ...state, isSubmitting: false };
     case "SUBMIT_CANCEL":
       return { ...state, isSubmitting: false, error: null, failure: null };
-    case "SET_AGENTS":
+    case "SET_AGENTS": {
+      // A remembered agent the list drops must not survive as the fallback a departed project
+      // restores, whether or not a project's agent is the one showing.
+      const offered = (tool: string | undefined) => !tool || action.agents.some((a) => a.name === tool);
+      const baseTool = offered(state.data.baseTool)
+        ? state.data.baseTool
+        : (action.resetTool ?? action.agents[0]?.name ?? "claude");
+      // Same for a profile default already applied by a settings response that beat the list: a
+      // project seed or Scratch would otherwise restore an agent this profile cannot run.
+      const profileToolDefault =
+        action.agentsFor === profileKey(state) && !offered(state.data.profileToolDefault)
+          ? ""
+          : state.data.profileToolDefault;
+      // A project's agent this list drops is not one the session can run: drop the override with it
+      // and show what the session would run instead, as a project seed would.
+      const projectToolOverride =
+        action.agentsFor === profileKey(state) && !offered(state.data.projectToolOverride)
+          ? undefined
+          : state.data.projectToolOverride;
+      // The agent showing is one this list drops: the project's, or the profile default it inherited.
+      const lostTool =
+        (projectToolOverride !== state.data.projectToolOverride &&
+          state.data.tool === state.data.projectToolOverride) ||
+        (profileToolDefault !== state.data.profileToolDefault && state.data.tool === state.data.profileToolDefault);
+      const reconciled =
+        baseTool !== state.data.baseTool ||
+        profileToolDefault !== state.data.profileToolDefault ||
+        projectToolOverride !== state.data.projectToolOverride;
+      const viewed = (data: typeof state.data, tool: string) =>
+        data.structuredViewDirty || data.importAcpSessionId
+          ? {}
+          : { useStructuredView: defaultStructuredView(data, tool) };
+      const data = action.resetTool
+        ? {
+            ...state.data,
+            tool: action.resetTool,
+            baseTool,
+            profileToolDefault,
+            projectToolOverride,
+            agentModel: "",
+            agentEffort: "",
+            ...viewed(state.data, action.resetTool),
+          }
+        : reconciled
+          ? {
+              ...state.data,
+              baseTool,
+              profileToolDefault,
+              projectToolOverride,
+              ...(lostTool && { tool: profileToolDefault || baseTool, agentModel: "", agentEffort: "" }),
+              ...(lostTool && viewed(state.data, profileToolDefault || baseTool)),
+            }
+          : state.data;
       return {
         ...state,
+        data,
         agents: action.agents,
         agentsStatus: "ready",
         agentsFor: action.agentsFor,
         agentsProject: action.agentsProject,
       };
+    }
     case "AGENTS_FAILED":
       // Another project's list for this Profile stays usable; only its readiness is dropped.
       if (action.agentsFor === state.agentsFor && state.agentsStatus === "ready" && !action.missing) return state;
@@ -353,22 +500,60 @@ function reduce(state: WizardState, action: Action): WizardState {
           ? false
           : (state.data.projectWorktreeOverride ?? action.worktreeEnabled);
       const keepWorktree = !!action.skipIfDirty && state.data.worktreeDirty;
+      const keepSandbox = !!action.skipIfDirty && state.data.sandboxDirty;
       const structuredViewOffered = action.structuredViewOffered ?? state.data.structuredViewOffered;
-      const useStructuredView = seededStructuredView(state.data, action, structuredViewOffered);
+      const profileStructuredDefault = action.profileStructuredDefault ?? state.data.profileStructuredDefault;
+      const structuredViewAgents = action.structuredViewAgents ?? state.data.structuredViewAgents;
       const resolvedSandbox = state.data.importAcpSessionId
         ? false
         : (state.data.projectSandboxOverride ?? action.sandboxEnabled);
+      // A prefilled or typed agent survives the initial load; a confirmed profile reset discards
+      // it, so its ownership flag goes with the choice it described.
+      const keepTool = !!action.skipIfDirty && state.data.toolDirty;
+      // The list can already be loaded for this profile when the settings response arrives, so a
+      // default it does not offer is not a tool this session can run: keep the fallback instead.
+      const known = !!listFor(state, profileKey(state));
+      const seededTool =
+        known && action.tool && !state.agents.some((a) => a.name === action.tool)
+          ? state.data.baseTool || state.data.tool
+          : action.tool;
+      const baseTool = keepTool ? state.data.tool : seededTool || state.data.baseTool || state.data.tool;
+      const resolvedTool = keepTool ? state.data.tool : (state.data.projectToolOverride ?? baseTool);
+      // The view follows the Agent the branch keeps, not whichever one the settings seeded.
+      const defaultViewFor = (tool: string) =>
+        defaultStructuredView({ structuredViewOffered, profileStructuredDefault, structuredViewAgents }, tool);
+      const useStructuredView = seededStructuredView(
+        state.data,
+        { useStructuredView: defaultViewFor(resolvedTool) },
+        structuredViewOffered,
+      );
+      // The seeded model and effort describe `action.tool`; another agent's are not its defaults.
+      // Without a `default_tool` the settings still carry the current agent's model and effort.
+      const agentDefaults =
+        resolvedTool === (action.tool || state.data.tool)
+          ? { agentModel: action.agentModel ?? "", agentEffort: action.agentEffort ?? "" }
+          : { agentModel: "", agentEffort: "" };
       if (action.skipIfDirty && state.data.profileDirty) {
         // Still record the real default, or a later project with no override falls back to `false`.
-        // The view is not a profile-tracked field, so it seeds past other edits.
+        // The view is not a profile-tracked field, so it seeds past other edits, for the tool
+        // this branch keeps rather than the one the settings seeded.
         return {
           ...state,
           data: {
             ...state.data,
-            useStructuredView,
+            useStructuredView: seededStructuredView(
+              state.data,
+              { useStructuredView: defaultViewFor(state.data.tool) },
+              structuredViewOffered,
+            ),
             structuredViewOffered,
+            profileStructuredDefault,
+            structuredViewAgents,
             profileWorktreeDefault: action.worktreeEnabled,
             profileSandboxDefault: action.sandboxEnabled,
+            profileToolDefault: seededTool,
+            // The fallback scratch restores follows the new default unless the user chose.
+            baseTool: state.data.toolDirty ? state.data.tool : seededTool || state.data.baseTool,
             useWorktree: state.data.worktreeDirty ? state.data.useWorktree : resolvedUseWorktree(),
             useWorkspace: state.data.workspaceDirty ? state.data.useWorkspace : action.workspaceByDefault,
             sandboxEnabled: state.data.sandboxDirty ? state.data.sandboxEnabled : resolvedSandbox,
@@ -380,22 +565,27 @@ function reduce(state: WizardState, action: Action): WizardState {
         data: {
           ...state.data,
           yoloMode: action.yoloMode,
-          sandboxEnabled: resolvedSandbox,
+          sandboxEnabled: keepSandbox ? state.data.sandboxEnabled : resolvedSandbox,
           profileSandboxDefault: action.sandboxEnabled,
           // A prefilled or typed choice survives the first load; a profile reset drops it.
           useWorktree: keepWorktree ? state.data.useWorktree : resolvedUseWorktree(),
           profileWorktreeDefault: action.worktreeEnabled,
+          profileToolDefault: seededTool,
           useWorkspace: action.workspaceByDefault,
           workspaceDirty: false,
-          tool: action.tool || state.data.tool,
+          // The project's agent outranks the profile's, whichever resolved first.
+          tool: resolvedTool,
+          baseTool,
+          toolDirty: keepTool,
           extraEnv: action.extraEnv,
-          agentModel: action.agentModel ?? "",
-          agentEffort: action.agentEffort ?? "",
+          ...agentDefaults,
           useStructuredView,
           structuredViewOffered,
+          profileStructuredDefault,
+          structuredViewAgents,
           profileDirty: false,
           worktreeDirty: keepWorktree,
-          sandboxDirty: false,
+          sandboxDirty: keepSandbox,
         },
       };
     }

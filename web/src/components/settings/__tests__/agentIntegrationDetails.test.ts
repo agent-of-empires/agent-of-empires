@@ -2,32 +2,59 @@ import { describe, expect, it } from "vitest";
 import { agentIntegrationDetails, displayAgentText } from "../agentIntegrationDetails";
 
 describe("agentIntegrationDetails", () => {
+  it("shows a profile change on an otherwise identical integration", () => {
+    const base = { tool: "agent", replies: false };
+    const before = agentIntegrationDetails(base);
+    const after = agentIntegrationDetails({
+      ...base,
+      profile: {
+        skills: true,
+        card_aliases: { read: ["Open"] },
+        special_titles: { workflow_names: ["Flow"] },
+        memory_path_regex: "memory/[a-z]+$",
+        free_text_options: { selected: ">", labels: ["No, and tell me", 'Say "stop"'] },
+      },
+    });
+    expect(after).toEqual([
+      "profile: skills",
+      "profile read cards: Open",
+      "profile workflow titles: Flow",
+      "profile memory path regex (runs in the browser): memory/[a-z]+$",
+      'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
+      "native replies: no",
+    ]);
+    expect(before).toEqual(["native replies: no"]);
+  });
+
   it("discloses launch, detection and fallback behavior safely", () => {
     expect(
-      agentIntegrationDetails({
-        tool: "agent",
-        provider_versions: ["^1.0"],
-        replies: false,
-        launch: {
-          aliases: ["alias"],
-          oneshot_flag: "-p",
-          instruction_flag: "--prompt={}",
-          model_flag: "--model",
-          yolo: { kind: "env", key: "AUTO", value: "1" },
-          container_env: { HOME_DIR: "/tmp\u001b[2J" },
-          install_hint: "install \u202enow",
-          host_only: true,
-          send_keys_enter_delay_ms: 150,
-          resume: { kind: "flag_pair", existing: "--continue", new_session: "--new" },
-          capture: { backend: "omp", host: "pane_scoped", sandbox: "unsupported" },
+      agentIntegrationDetails(
+        {
+          tool: "agent",
+          provider_versions: ["^1.0"],
+          replies: false,
+          launch: {
+            aliases: ["alias"],
+            oneshot_flag: "-p",
+            instruction_flag: "--prompt={}",
+            model_flag: "--model",
+            yolo: { kind: "env", key: "AUTO", value: "1" },
+            container_env: { HOME_DIR: "/tmp\u001b[2J" },
+            install_hint: "install \u202enow",
+            host_only: true,
+            send_keys_enter_delay_ms: 150,
+            resume: { kind: "flag_pair", existing: "--continue", new_session: "--new" },
+            capture: { backend: "omp", host: "pane_scoped", sandbox: "unsupported" },
+          },
+          detection: { mode: "native_only" },
+          reply_fallback: {
+            allow: [{ kind: "literal", value: "y" }],
+            deny: [{ kind: "named", value: "Escape" }],
+            allow_always: [{ kind: "named", value: "Enter" }],
+          },
         },
-        detection: { mode: "native_only" },
-        reply_fallback: {
-          allow: [{ kind: "literal", value: "y" }],
-          deny: [{ kind: "named", value: "Escape" }],
-          allow_always: [{ kind: "named", value: "Enter" }],
-        },
-      }),
+        "/tmp/aoe-hooks",
+      ),
     ).toEqual([
       "launch flags: oneshot -p; instruction --prompt={}; model --model; yolo AUTO=1",
       "enter delay: 150 ms",
@@ -47,17 +74,110 @@ describe("agentIntegrationDetails", () => {
 
   it("discloses alternative launch variants", () => {
     expect(
-      agentIntegrationDetails({
-        tool: "agent",
-        launch: { yolo: { kind: "flag", flag: "--yes" }, resume: { kind: "flag", flag: "--resume" } },
-      }),
-    ).toEqual(["launch flags: yolo --yes", "resume: flag --resume", "native replies: no"]);
+      agentIntegrationDetails(
+        {
+          tool: "agent",
+          launch: { yolo: { kind: "flag", flag: "--yes" }, resume: { kind: "flag", flag: "--resume" } },
+        },
+        "/tmp/aoe-hooks",
+      ),
+    ).toEqual([
+      "launch flags: yolo --yes",
+      "resume: flag --resume",
+      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "native replies: no",
+    ]);
+    expect(
+      agentIntegrationDetails(
+        {
+          tool: "agent",
+          replies: true,
+          launch: { yolo: { kind: "always" }, resume: { kind: "subcommand", command: "resume" } },
+        },
+        "/tmp/aoe-hooks",
+      ),
+    ).toEqual([
+      "launch flags: yolo always",
+      "resume: subcommand resume",
+      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "native replies: yes",
+    ]);
+  });
+
+  it("omits the sandbox report path for a host-only declaration", () => {
+    expect(agentIntegrationDetails({ tool: "agent", launch: { host_only: true } }, "/tmp/aoe-hooks")).toEqual([
+      "host only",
+      "native replies: no",
+    ]);
+  });
+
+  it("reads the sandbox report directory from the host, not a literal", () => {
+    expect(agentIntegrationDetails({ tool: "agent" }, "/srv/hooks")).toContain(
+      "sandbox reports: /srv/hooks/<session id>",
+    );
+    // A host that reports no directory says nothing rather than a wrong path.
+    expect(agentIntegrationDetails({ tool: "agent" }, "")).not.toContainEqual(
+      expect.stringContaining("sandbox reports"),
+    );
+  });
+  it("discloses the ACP declaration with host-only keys marked and text escaped", () => {
     expect(
       agentIntegrationDetails({
         tool: "agent",
-        replies: true,
-        launch: { yolo: { kind: "always" }, resume: { kind: "subcommand", command: "resume" } },
+        acp: {
+          id: "agent-acp",
+          display_name: "Agent\u202e",
+          proxy: { command: "bin/proxy" },
+          adapter: {
+            upstream_package: "@acme/agent-acp",
+            upstream_pin: "2.1.0",
+            package_dir: "adapter",
+            binary: { assets: { "aarch64-apple-darwin": "agent-darwin" }, digests: "sha256_asset" },
+          },
+          env: { allowlist: ["KEY", "HOME_DIR"], host_only: ["HOME_DIR"], defaults: { REGION: "eu" } },
+          compat: {
+            expected_agent_name: "@acme/agent-acp",
+            min_version: "2.0.0",
+            capability_min_versions: { steering: "2.1.0" },
+          },
+          profile: { modes: [{ id: "auto", approval_class: "unattended" }] },
+          failure_policy: "refuse",
+        },
       }),
-    ).toEqual(["launch flags: yolo always", "resume: subcommand resume", "native replies: yes"]);
+    ).toEqual([
+      "native replies: no",
+      "Provides ACP agent agent-acp (Agent\\u{202e}) through proxy bin/proxy",
+      "ACP adapter: @acme/agent-acp@2.1.0",
+      "ACP adapter directory: adapter",
+      "ACP adapter binaries: aarch64-apple-darwin = agent-darwin; digests from sha256 asset",
+      "ACP env forwarded: KEY, HOME_DIR (host only)",
+      "ACP env defaults: REGION=eu",
+      "ACP compat: name @acme/agent-acp; min version 2.0.0; steering from 2.1.0",
+      "ACP modes: auto (unattended)",
+      "ACP failure policy: refuse the session",
+    ]);
+  });
+
+  it("omits absent ACP sections and an empty launch table", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        launch: { container_env: {} },
+        acp: {
+          id: "min",
+          aliases: ["min-cli", "m"],
+          display_name: "Min",
+          proxy: { command: "bin/p" },
+          compat: { capability_min_versions: { steering: "1.2.0" } },
+          failure_policy: "neutral_boot",
+        },
+      }),
+    ).toEqual([
+      "native replies: no",
+      "Provides ACP agent min (Min) through proxy bin/p",
+      "ACP aliases: min-cli, m",
+      "ACP compat: steering from 1.2.0",
+      "ACP failure policy: start on the neutral boot",
+    ]);
   });
 });

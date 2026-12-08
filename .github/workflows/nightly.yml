@@ -30,6 +30,9 @@ jobs:
       github.ref == 'refs/heads/main' &&
       vars.NIGHTLY_ENABLED == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       skip: ${{ steps.plan.outputs.skip }}
       version: ${{ steps.plan.outputs.version }}
@@ -38,7 +41,7 @@ jobs:
       stable: ${{ steps.plan.outputs.stable }}
       previous: ${{ steps.plan.outputs.previous }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -76,6 +79,49 @@ jobs:
             echo "previous=$PREVIOUS"
           } >> "$GITHUB_OUTPUT"
 
+      # Never ship a commit whose own CI is red or still running.
+      - name: Require green tests and CI
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          WAIT_TIMEOUT_SECONDS: 5400
+        run: bash .github/scripts/require-green-workflows.sh "$SHA"
+
+  # CI tests debug builds; the shipped binary is a release-profile build, where
+  # debug_assertions is off and code under `cfg(debug_assertions)` differs.
+  release-profile-tests:
+    name: Release-profile tests
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - uses: $/.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: cargo-nextest
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Run release-profile tests
+        run: >
+          cargo nextest run --lib --cargo-profile dev-release --features web --no-tests=fail
+          -E 'test(resolve_socket) | test(control_protocol)'
+
   build:
     needs: prepare
     if: needs.prepare.outputs.skip == 'false'
@@ -86,19 +132,19 @@ jobs:
 
   publish:
     name: Publish
-    needs: [prepare, build]
+    needs: [prepare, build, release-profile-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           path: artifacts
           merge-multiple: true
@@ -133,7 +179,7 @@ jobs:
           cat release-notes.md
 
       - name: Create prerelease
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@v3.0.4
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ needs.prepare.outputs.sha }}
@@ -157,10 +203,104 @@ jobs:
               done
 
   docker:
-    needs: [prepare, build]
+    needs: [prepare, build, release-profile-tests]
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/docker.yml
     with:
       tag: nightly
+
+  # Test legs for platforms and tmux versions the per-PR suite does not cover.
+  # They publish nothing and gate nothing here.
+  arm64-tests:
+    name: Tests (linux arm64)
+    if: github.repository == 'agent-of-empires/agent-of-empires'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: cargo-nextest
+      - name: Install runtime test prerequisites
+        run: sudo apt-get update && sudo apt-get install -y tmux bubblewrap iproute2 apparmor
+      - name: Enable isolated namespace tests
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apparmor_parser -r -K <<'PROFILE'
+          abi <abi/4.0>,
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+      - name: Cargo test (lib + bins)
+        run: cargo nextest run --lib --bins --no-fail-fast
+      # The seccomp filter picks per-arch syscalls (src/process/linux.rs).
+      - name: Exercise bounded plugin staging
+        run: cargo nextest run --run-ignored only --no-tests=fail -E 'test(staging_volume_) | test(startup_reclaims)'
+
+  tmux-versions:
+    name: Tests (tmux ${{ matrix.tmux }})
+    if: github.repository == 'agent-of-empires/agent-of-empires'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # 3.4 is the supported floor; older tmux is best effort, so 3.3a only reports.
+    continue-on-error: ${{ matrix.tmux == '3.3a' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tmux: '3.3a'
+            sha256: e4fd347843bd0772c4f48d6dde625b0b109b7a380ff15db21e97c11a4dcdf93f
+          - tmux: '3.4'
+            sha256: 551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa
+          - tmux: '3.8'
+            sha256: e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: cargo-nextest
+      - name: Cache tmux ${{ matrix.tmux }}
+        id: tmux-cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/tmux
+          key: tmux-${{ matrix.tmux }}-${{ runner.os }}-${{ runner.arch }}
+      # The cached tmux links libevent and ncurses dynamically, so install them on every run.
+      - name: Install tmux libraries
+        run: sudo apt-get update && sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
+      - name: Build tmux ${{ matrix.tmux }}
+        if: steps.tmux-cache.outputs.cache-hit != 'true'
+        env:
+          TMUX_VERSION: ${{ matrix.tmux }}
+          TMUX_SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/tmux/tmux/releases/download/${TMUX_VERSION}/tmux-${TMUX_VERSION}.tar.gz"
+          echo "${TMUX_SHA256}  tmux-${TMUX_VERSION}.tar.gz" | sha256sum -c -
+          tar -xzf "tmux-${TMUX_VERSION}.tar.gz"
+          cd "tmux-${TMUX_VERSION}"
+          ./configure --prefix="$RUNNER_TEMP/tmux"
+          make -j2
+          make install
+      - name: Put tmux ${{ matrix.tmux }} on PATH
+        run: |
+          echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
+          test "$("$RUNNER_TEMP/tmux/bin/tmux" -V)" = "tmux ${{ matrix.tmux }}"
+      - name: Cargo test (tmux module)
+        run: cargo nextest run --features e2e-tests --lib -E 'test(tmux::)' --no-tests=fail --no-fail-fast
+      - name: Cargo test (live input and hyperlink e2e)
+        # A filter that matches nothing still exits 0, so require tests to have run.
+        run: |
+          set -o pipefail
+          cargo test --features e2e-tests --test e2e -- live_ ignore_direct_input preview_hyperlink tool_sessions::native_attach | tee e2e.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' e2e.log

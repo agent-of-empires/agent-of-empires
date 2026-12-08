@@ -38,15 +38,22 @@ function stubVisualViewport(initialHeight: number) {
   };
 }
 
-let rafQueue: FrameRequestCallback[] = [];
+// A 120 Hz display: frame timestamps advance 8 ms each.
+const FRAME_MS = 8;
+let rafQueue = new Map<number, FrameRequestCallback>();
+let rafId = 0;
+let frameTime = 0;
 
 beforeEach(() => {
-  rafQueue = [];
+  rafQueue = new Map();
+  frameTime = 0;
   vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb: FrameRequestCallback) => {
-    rafQueue.push(cb);
-    return rafQueue.length;
+    rafQueue.set(++rafId, cb);
+    return rafId;
   });
-  vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+  vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id: number) => {
+    rafQueue.delete(id);
+  });
   Object.defineProperty(window, "innerHeight", { configurable: true, value: 800, writable: true });
   window.scrollTo = vi.fn();
 });
@@ -57,11 +64,22 @@ afterEach(() => {
   delete window.visualViewport;
 });
 
-function drainRaf(rounds = 30) {
-  for (let i = 0; i < rounds && rafQueue.length > 0; i++) {
-    const next = rafQueue.shift()!;
-    next(performance.now());
+/** Runs frames until none is requested; `beforeFrame` moves the viewport the way an animation does. */
+function drainRaf(beforeFrame?: (t: number) => void, maxFrames = 1000) {
+  for (let i = 0; i < maxFrames && rafQueue.size > 0; i++) {
+    frameTime += FRAME_MS;
+    beforeFrame?.(frameTime);
+    const frame = [...rafQueue.values()];
+    rafQueue.clear();
+    for (const cb of frame) cb(frameTime);
   }
+}
+
+function focusTextInput() {
+  const input = document.createElement("textarea");
+  document.body.appendChild(input);
+  act(() => input.focus());
+  return input;
 }
 
 function mountMobile(height = 800) {
@@ -93,12 +111,68 @@ describe("useMobileKeyboard", () => {
 
   it("measures the keyboard inset, ignores a URL-bar nudge, and closes on dismiss", () => {
     const { result, resizeTo } = mountMobile();
+    const input = focusTextInput();
     resizeTo(760);
     expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
     resizeTo(500);
     expect(result.current).toMatchObject({ keyboardOpen: true, keyboardHeight: 300 });
     resizeTo(800);
     expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
+    input.remove();
+  });
+
+  it("reads closed once nothing editable has focus, whatever height the viewport once reported", () => {
+    const { result, vp, resizeTo } = mountMobile();
+    const input = focusTextInput();
+    resizeTo(500);
+    // One reading taller than the layout viewport, as iOS can report mid-transition, raises the baseline.
+    resizeTo(920);
+    resizeTo(500);
+    expect(result.current.keyboardOpen).toBe(true);
+    // The dismissal blurs before the viewport settles, with no further event.
+    act(() => {
+      const start = frameTime;
+      input.blur();
+      drainRaf((t) => vp.setHeight(Math.min(800, 500 + (t - start) * 2)));
+    });
+    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
+    // Refocusing (a hardware keyboard, say) at the whole viewport finds no occlusion against the repaired baseline.
+    act(() => {
+      input.focus();
+      drainRaf();
+    });
+    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
+    input.remove();
+  });
+
+  it("follows a dismissal that animates on after the viewport events stop", () => {
+    const { result, vp, resizeTo } = mountMobile();
+    const input = focusTextInput();
+    resizeTo(500);
+    expect(result.current.keyboardOpen).toBe(true);
+    // One resize starts the dismissal; the keyboard then slides away over 300 ms with no more events.
+    act(() => {
+      const start = frameTime;
+      vp.fire("resize");
+      drainRaf((t) => vp.setHeight(Math.min(800, 500 + (t - start))));
+    });
+    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
+    input.remove();
+  });
+
+  it("follows a dismissal sliding under 1 px a frame across the threshold", () => {
+    const { result, vp, resizeTo } = mountMobile();
+    const input = focusTextInput();
+    resizeTo(670);
+    expect(result.current.keyboardOpen).toBe(true);
+    // 0.75 px a frame at 120 Hz moves about 14 px in the 150 ms window, never 1 px between two frames.
+    act(() => {
+      const start = frameTime;
+      vp.fire("resize");
+      drainRaf((t) => vp.setHeight(Math.min(800, 670 + ((t - start) / FRAME_MS) * 0.75)));
+    });
+    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
+    input.remove();
   });
 
   it("starts polling when a text input gains focus", () => {
@@ -107,7 +181,7 @@ describe("useMobileKeyboard", () => {
     document.body.appendChild(input);
     act(() => {
       vp.setHeight(500);
-      input.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+      input.focus();
       drainRaf();
     });
     expect(result.current.keyboardOpen).toBe(true);

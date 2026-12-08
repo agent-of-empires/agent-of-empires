@@ -19,18 +19,24 @@ env:
   # requested tag's release.
   RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
 
+# One release pipeline per tag; a rerun waits instead of racing the first run.
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   validate:
     name: Validate Version
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     # Required-reviewer gate. Pauses every release (tag push or manual
     # dispatch) until njbrake approves in the Actions UI. The whole pipeline
     # waits here, so no build compute or release publish runs without sign-off.
     environment: release
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.RELEASE_REF }}
           # No job here pushes back to the repo; the Release is created via
@@ -56,6 +62,34 @@ jobs:
           fi
           echo "✓ Versions match"
 
+      # The gate script comes from the workflow's own commit, so rebuilding a
+      # tag that predates it still works.
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      # Binaries are built from this commit, so its own CI must be green.
+      - name: Require green tests and CI on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT_TIMEOUT_SECONDS: 5400
+        run: bash .workflow-tools/.github/scripts/require-green-workflows.sh "$(git rev-parse "$RELEASE_REF^{commit}")"
+
+  deny-advisories:
+    name: Deny Advisories
+    # Dispatch rebuilds old tags whose deny.toml predates current ignores, and is the escape hatch for a tag blocked by a new advisory; Supply Chain still runs full cargo deny in the merge queue.
+    if: github.event_name != 'workflow_dispatch'
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deny-advisories.yml
+    with:
+      # RELEASE_REF; `env` is not available to a reusable workflow call.
+      ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+
   build:
     needs: validate
     permissions:
@@ -67,18 +101,19 @@ jobs:
 
   release:
     name: Create Release
-    needs: build
+    needs: [build, deny-advisories]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.deny-advisories.result != 'failure' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           path: artifacts
           merge-multiple: true
@@ -113,12 +148,36 @@ jobs:
           fi
           cat release-notes.md
 
+      # action-gh-release keeps an existing release's draft state on update, so
+      # a rebuild of a published tag must be re-drafted explicitly. Publishing
+      # makes a release latest by default, so record whether to keep that status
+      # before drafting: a draft hides the current latest.
+      - name: Re-draft an already published release
+        id: redraft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.version }}
+        run: |
+          make_latest=legacy
+          if out="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1)"; then
+            if [ "$out" = "false" ]; then
+              latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+              if [ "$latest" = "$TAG" ]; then make_latest=true; else make_latest=false; fi
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft
+            fi
+          elif [ "$out" != "release not found" ]; then
+            echo "::error::Could not look up release $TAG: $out"
+            exit 1
+          fi
+          echo "make_latest=$make_latest" >> "$GITHUB_OUTPUT"
+
       - name: Create Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@v3.0.4
         with:
           tag_name: ${{ steps.version.outputs.version }}
           name: Agent of Empires ${{ steps.version.outputs.version }}
-          draft: false
+          # Promoted by the `promote` job once every asset is verified.
+          draft: true
           prerelease: false
           body_path: release-notes.md
           files: |
@@ -127,22 +186,88 @@ jobs:
 
     outputs:
       version: ${{ steps.version.outputs.version }}
+      make_latest: ${{ steps.redraft.outputs.make_latest }}
+
+  promote:
+    name: Publish Release
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.release.outputs.version }}
+      MAKE_LATEST: ${{ needs.release.outputs.make_latest }}
+    steps:
+      # Drafts are invisible to tag lookups, so find the draft by listing releases.
+      - name: Download draft release assets
+        run: |
+          set -euo pipefail
+          ID="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            | jq -r --arg t "$TAG" '.[] | select(.draft and .tag_name == $t) | .id' | head -1)"
+          [ -n "$ID" ] || { echo "::error::No draft release for $TAG"; exit 1; }
+          echo "RELEASE_ID=$ID" >> "$GITHUB_ENV"
+          mkdir assets
+          gh api "repos/$GITHUB_REPOSITORY/releases/$ID" --jq '.assets[] | "\(.id) \(.name)"' \
+            | while read -r aid name; do
+                gh api -H "Accept: application/octet-stream" \
+                  "repos/$GITHUB_REPOSITORY/releases/assets/$aid" > "assets/$name"
+              done
+
+      - name: Verify assets
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          expected=""
+          for n in aoe-darwin-amd64 aoe-darwin-arm64 aoe-linux-amd64 aoe-linux-arm64; do
+            expected="$expected$n.tar.gz"$'\n'"$n.tar.gz.sha256"$'\n'
+          done
+          if [ "$(printf '%s\n' * | sort)" != "$(printf '%s' "$expected" | sort)" ]; then
+            echo "::error::Unexpected release assets:"
+            printf '%s\n' *
+            exit 1
+          fi
+          for f in *.tar.gz.sha256; do
+            shasum -a 256 -c "$f"
+          done
+
+      # A newer tag may have been published while this run was in flight; do not
+      # move /releases/latest back to an older one.
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          make_latest="$MAKE_LATEST"
+          if [ "$make_latest" = true ]; then
+            if current="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>&1)"; then
+              case "$current" in v[0-9]*) ;; *) echo "::error::Unexpected latest release: $current"; exit 1 ;; esac
+            elif [[ "$current" == *"Not Found"* ]]; then
+              current=""
+            else
+              echo "::error::Could not read the latest release: $current"
+              exit 1
+            fi
+            if [ -n "$current" ] && [ "$current" != "$TAG" ] \
+              && [ "$(printf '%s\n%s\n' "$current" "$TAG" | sort -V | tail -1)" = "$current" ]; then
+              make_latest=false
+            fi
+          fi
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest="$make_latest"
 
   publish-clawhub:
     name: Publish to ClawHub
-    needs: release
+    needs: [release, promote]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     env:
       CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - uses: oven-sh/setup-bun@v2.2.0
         if: env.CLAWHUB_TOKEN != ''
 
       - name: Install clawhub CLI

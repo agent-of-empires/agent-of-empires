@@ -552,12 +552,21 @@ mod tests {
         (ingress, shared, events)
     }
 
-    async fn drain(shared: Shared, mut events: mpsc::Receiver<Event>) -> Vec<Event> {
+    /// Every event published.
+    async fn drain_all(shared: Shared, mut events: mpsc::Receiver<Event>) -> Vec<Event> {
         drop(shared);
         let mut all = Vec::new();
         while let Some(event) = events.recv().await {
             all.push(event);
         }
+        all
+    }
+
+    /// Every event published, without the `TurnStarted` that idle child
+    /// traffic opens a turn with.
+    async fn drain(shared: Shared, events: mpsc::Receiver<Event>) -> Vec<Event> {
+        let mut all = drain_all(shared, events).await;
+        all.retain(|event| !matches!(event, Event::TurnStarted { .. }));
         all
     }
 
@@ -654,7 +663,7 @@ mod tests {
         assert!(ingress.child_route(&"child".to_string().into()).is_some());
         assert!(!shared.has_active_subagent());
         assert!(lifecycle.try_recv().is_err());
-        let events = drain(shared, events).await;
+        let events = drain_all(shared, events).await;
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -907,8 +916,10 @@ mod tests {
         drop(shared);
 
         let mut flags = Vec::new();
-        while let Some(Event::SubagentUpdated { subagent, .. }) = events.recv().await {
-            flags.push(subagent.cancel_capable);
+        while let Some(event) = events.recv().await {
+            if let Event::SubagentUpdated { subagent, .. } = event {
+                flags.push(subagent.cancel_capable);
+            }
         }
         assert_eq!(flags, [false, true]);
     }
@@ -1081,6 +1092,13 @@ mod tests {
             assert!(lifecycle.try_recv().is_err());
             drop(shared);
 
+            if !in_flight {
+                // Child traffic with no prompt opens a turn before its first event.
+                assert!(matches!(
+                    events.recv().await,
+                    Some(Event::TurnStarted { .. })
+                ));
+            }
             let Some(Event::SubagentUpdated { subagent, .. }) = events.recv().await else {
                 panic!("expected the announcement first");
             };

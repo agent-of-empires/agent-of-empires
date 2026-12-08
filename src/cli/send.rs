@@ -86,6 +86,14 @@ fn refusal(error: HttpError, identifier: &str) -> anyhow::Error {
         "session_not_running" => anyhow::anyhow!(
             "Session is not running. Start it first with: aoe session start {identifier}"
         ),
+        "input_line_busy" => anyhow::anyhow!(
+            "Someone has typed text into {identifier}'s input box and not sent it. Send or clear \
+             it in the terminal, then retry."
+        ),
+        "agent_blocked" => anyhow::anyhow!(
+            "{identifier}'s agent is showing a dialog of its own. Answer it in the terminal, then \
+             retry."
+        ),
         "session_archived" => anyhow::anyhow!(StartBlocked::Archived),
         "session_trashed" => anyhow::anyhow!(StartBlocked::Trashed),
         _ => error.into(),
@@ -113,6 +121,10 @@ mod tests {
                         ApiErrorCode::SessionNotRunning,
                         "Terminal session is not running",
                     ),
+                    "drafted" => api_error_with_code_header(ApiErrorCode::InputLineBusy, "busy"),
+                    "blocked" => {
+                        api_error_with_code_header(ApiErrorCode::AgentBlocked, "agent blocked")
+                    }
                     _ => api_error_with_code_header(ApiErrorCode::StartFailed, "boom"),
                 }
             }),
@@ -131,6 +143,16 @@ mod tests {
             (
                 "dead",
                 "Session is not running. Start it first with: aoe session start dead",
+            ),
+            (
+                "drafted",
+                "Someone has typed text into drafted's input box and not sent it. Send or clear \
+                 it in the terminal, then retry.",
+            ),
+            (
+                "blocked",
+                "blocked's agent is showing a dialog of its own. Answer it in the terminal, then \
+                 retry.",
             ),
             ("archived", "session is archived; unarchive it first"),
             ("trashed", "session is in trash; restore it first"),

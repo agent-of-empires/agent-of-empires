@@ -76,7 +76,7 @@ profile's registry is a symlink outside the application directory.
 Recovered absent-row purges confirm that same directory barrier before accepting
 the retained owner as cleanup authority; another sync failure keeps the owner.
 
-Purge journals retain exact captured scope ownership, so a reaped leader cannot authorize checkout cleanup while escaped cgroup members remain. Legacy unknown scope evidence stays unresolved until complete authoritative inventory proves its unknown component absent; captured units and all process-birth and filesystem authority remain unchanged. Native child birth, scope capture and immediate PID/generation recording share durable launch-admission exclusion. Cancellation and birth publication fencing prevent a dropped constructor waiter from publishing after ownership release. See [Ownership recovery](../../installation.md#ownership-recovery) for strict recovery prerequisites and original-journal restoration.
+Purge journals retain exact captured scope ownership, so a reaped leader cannot authorize checkout cleanup while escaped cgroup members remain. Legacy unknown scope evidence stays unresolved until complete authoritative inventory proves its unknown component absent; captured units and all process-birth and filesystem authority remain unchanged. Native child birth, scope capture and immediate PID/generation recording share durable launch-admission exclusion. Cancellation and birth publication fencing prevent a dropped constructor waiter from publishing after ownership release. See [Ownership recovery](../../upgrading.md#ownership-recovery) for strict recovery prerequisites and original-journal restoration.
 
 Terminal scope ownership is recorded in each instance row before
 physical pane birth, under the existing launch generation and instance lifecycle
@@ -107,7 +107,7 @@ receipts use per-row revisions so an older Retry cannot overwrite restored state
 
 The daemon folds the event stream once per WebSocket connection into two projections, so clients do not re-derive them:
 
-- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect and after every event. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame is folded over the whole session even with a `since` cursor, because clients adopt it verbatim.
+- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame is folded over the whole session even with a `since` cursor, because clients adopt it verbatim.
 - **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side.
 
 With a `since` cursor, retained prefix events advance the projection watermark
@@ -116,6 +116,19 @@ the cursor, so later completions keep their correlation and turn ends close
 only still-open tools once. Turn endings discard orphaned output; metadata
 alone does not reopen completed or elicited tools. After broadcast lag, both
 projections rebuild from retained history before processing queued frames.
+
+A non-zero `since` outside the retained window makes the daemon send one
+`cursor_outside_retained_history` frame (`since`, `lowest_seq`,
+`highest_seq`) before `reduced_state`; the snapshot is rebuilt from retained
+rows.
+When a replay ends incomplete, the frame has `lowest_seq: null` and
+`highest_seq` is the last forwarded seq, which can be below the session
+head. Clients treat both shapes the same: reset and resync.
+The native client resets its cursor and transcript, then applies the rebuilt
+snapshot. The web client ignores `highest_seq`: it drops its cursor, reloads
+the tail once over HTTP and resumes from the head that reload returns. It holds
+the rebuilt snapshot as a fallback used only if the tail reload fails, and
+queues live updates until the tail commits.
 
 Trash inspection orders unfinished snapshots by their first content event rather
 than tool start order. Replacement snapshots keep that order. Turn endings move
@@ -155,7 +168,9 @@ cursor includes the maximum stored signed sequence rather than dropping it.
 
 ## Persistence and the context primer
 
-Transcripts persist in a SQLite event log. The web client mirrors each session's reduced state into `localStorage` (7-day expiry, full replay past the origin quota) so a reload hydrates instantly and fetches only the seq delta.
+Transcripts persist in a SQLite event log. The web client mirrors each session's reduced state into `localStorage` (`aoe:acp-state:v1:<sessionId>`, 7-day expiry, full replay past the origin quota) so a reload hydrates instantly and fetches only the seq delta.
+
+Unconfirmed queued prompts without attachments are persisted separately per row under `aoe:acp-pending:v1:<sessionId>:<rowId>` (7-day expiry; attachment rows are excluded to protect origin quota), while confirmed or removed rows write a terminal tombstone under `aoe:acp-pending-done:v1:<sessionId>:<rowId>` before deleting the pending entry. When a tab reloads or opens a session, `withStoredPendingRows` and `adoptPendingRows` merge active pending entries from other tabs and drop any legacy transcript copy that another tab already marked done, so edits never resurrect a confirmed or cancelled prompt. `clearAcpCache` removes all three key families (per session on session delete, and globally on logout).
 
 Native ACP HTTP history decodes each existing JSON replay page incrementally, with a fixed-size read buffer and no copy of the entire encoded body. Replay pages and individual events or rows may exceed 16 MiB; the generic daemon response decoder remains size-bounded. The native history decoder retains the 15-second body-read deadline, requires a complete valid document through EOF, and cancels a pending body read if its caller is dropped. Count-based paging and raw/rows cursor metadata are unchanged. This does not change the pre-existing WebSocket message limits.
 
@@ -202,7 +217,7 @@ Client busy indicators include tasks without changing the main-turn rules for se
 
 ## Rate-limit handling
 
-A backend reporting an account-level limit (`errorKind` `rate_limit` or `billing_error`) is a clean terminal state, not a crash. The quota window (`five_hour`, `seven_day`) is not an `errorKind`: it becomes `RateLimitInfo.kind` from the rejected window the agent reported or from the status text. The daemon emits `RateLimit` plus `Stopped { reason: "rate_limited" }`, drops the worker handle, and does not respawn into the same limit. The park is durable (the latest `RateLimit` with no prompt, agent switch, or unrelated stop after it) and survives a daemon restart, so a failed resume neither clears the banner nor disarms auto-resume. `RateLimitInfo.resets_at` is filled from a reset the agent attributed to the window it rejected, or from a reset the status text names (parsed in the stated time zone); it stays `None` when neither exists, so no guessed time reaches the UI.
+A backend reporting an account-level limit (`errorKind` `rate_limit` or `billing_error`) is a clean terminal state, not a crash. The quota window (`five_hour`, `seven_day`) is not an `errorKind`: it becomes `RateLimitInfo.kind` from the rejected window the agent reported or from the status text. The daemon emits `RateLimit` plus `Stopped { reason: "rate_limited" }`, drops the worker handle, and does not respawn into the same limit. The park is durable (the latest `RateLimit` with no prompt, agent switch, or unrelated stop after it) and survives a daemon restart, so a failed resume neither clears the banner nor disarms auto-resume. `RateLimitInfo.resets_at` is filled from a reset the agent attributed to the window it rejected, or from a reset the status text names (parsed in the stated time zone); it stays `None` when neither exists, so no guessed time reaches the UI. An agent-initiated turn reports a limit with no error. When it ran no tool, the connection's idle tick parks it on a captured rejected window or on a lone usage-limit sentence. Terminal-repair sees only the transcript, so it parks a missed turn only when that sentence is its sole text, instead of closing it as `inferred_prompt_complete`.
 
 With `[acp] rate_limit_auto_resume`, the reconciler resumes the same worker once `resets_at` plus a 15s grace passes, or, with no reset from either source, an hour after the park with the wait doubling per redelivery (1h, 2h, 4h, 8h, 16h). Each resume re-delivers the interrupted prompt once, capped at 5 per streak, after which the session parks on `Stopped { reason: "rate_limit_exhausted_retries" }`. The streak is counted from persisted `RateLimitAutoResumed` breadcrumbs since the last organic turn end or agent switch, kept in a per-session row outside the pruned transcript. Nothing un-parks a session on a timer otherwise: dispatch treats the park like idle dormancy, which is what makes "send a new prompt" true.
 
@@ -235,19 +250,16 @@ Claude-family provider changes restart the worker, preserve conversation and rea
 
 ## Agent profiles
 
-Each agent has two profile sources, kept aligned by registry key:
+A profile holds capability gates, the card-classifier alias map, MCP prefixes, special-title patterns, the memory path regex and the free-text options (`free_text_options`). `resolve_for` in `src/acp/agent_profiles.rs` takes it from the `[agent_integrations.profile]` declaration of the plugin that wins the tool (see Agent profile in `docs/plugin-api.md`; only a reserved-namespace plugin such as `aoe.claude` can supply the profile of a replaceable bundled fallback key (`claude`, `omp`), and no plugin can for other built-in keys; a user custom agent with the same name shadows the plugin tool and its profile), else from the core table in that file. Each session row sends it to clients as the versioned `agent_profile` object (`AgentProfileWire`, `v`); the web client reads it from the row and keeps no per-agent table. A plugin profile sets the presentation fields; one it omits takes a neutral default, not the core entry's value. The host-owned fields always come from the core profile for the agent id (what the daemon executes; neutral for an id with no core entry), under the session's configured reset alias: clear and compact aliases, driven reset, the YOLO mode id, the legacy mode fallback and the fullscreen probe. The one-shot banner patterns, `native_config_agent` and `expands_mcp_env_refs` stay daemon-only and come only from the core table. It changes only the payload clients receive. Prompt execution (reset aliases, queue batching), reviewed status and approval-mode classification (`classify_mode`) read the core profile for the agent id, until the resolved ACP implementation (#5319) supplies provenance. Changing its shape needs a `WIRE_VERSION` bump. An added field doesn't, since the wire reads a missing field as its default.
 
-- **Server**, `src/acp/agent_profiles.rs`: `parent_meta_namespaces`, `clear_aliases`, and the `supports_exit_plan_mode` / `supports_wakeup_tools` gates.
-- **Frontend**, `web/src/lib/agentProfiles.ts`: the card-classifier alias map, claude-specialized capabilities (`todos`, `skills`, `wakeup`), the MCP prefix list, and special-title patterns matched only when the capability is on.
-
-Profiles are conservative: an unverified tool surface is omitted rather than guessed, so the generic tool card is the fallback. Mode-picker sources resolve in order: a `category:"mode"` config option, then the ACP `SessionModeState` channel, then, for claude-family agents only, the built-in taxonomy. Subagent indentation needs the adapter to emit `_meta.<namespace>.parentToolUseId` on child tool calls; for a profile that supports subagents the link comes from the delegation `session_message` instead (see Subagent sessions). An off-protocol subagent that streams no children (opencode's `task`) is classified by `ToolCall.raw_name` through the profile's `subagentToolNames`, not by the mutable title an update overwrites. To diagnose a tool rendering as a generic card, compare the tool-start frame's `tool.kind` / `tool.name` against the profile; the alias map only fires when `kind` is `"other"`.
+Profiles are conservative: an unverified tool surface is omitted rather than guessed, so the generic tool card is the fallback. Mode-picker sources resolve in order: a `category:"mode"` config option, then the ACP `SessionModeState` channel, then, for claude-family agents only, the built-in taxonomy. Subagent indentation needs the adapter to emit `_meta.<namespace>.parentToolUseId` on child tool calls; for a profile that supports subagents the link comes from the delegation `session_message` instead (see Subagent sessions). An off-protocol subagent that streams no children (opencode's `task`) is classified by `ToolCall.raw_name` through the profile's `subagent_tool_names`, not by the mutable title an update overwrites. To diagnose a tool rendering as a generic card, compare the tool-start frame's `tool.kind` / `tool.name` against the profile; the alias map only fires when `kind` is `"other"`.
 
 ## Security model
 
 - `fs/read_text_file` / `fs/write_text_file`: agents never touch the disk directly. aoe reads and writes on their behalf and enforces the sandbox roots (the session's worktree plus any explicit `--repo` paths).
 - `terminal/*`: commands run in aoe's process, in the worktree, or inside the sandbox container via `docker exec`.
 - Approval nonces are server-generated and single-use, so a compromised agent cannot synthesize one. `AOE_TOKEN` is not forwarded to the agent subprocess.
-- **Sandboxed sessions** wrap the agent argv in `docker exec` while the daemon stays on the host, and `fs/*` paths are translated from container to host before the inside-roots check. Translation covers the workspace mounts only, so config, credential, and `extra_volumes` mounts are rejected. The image must bundle the ACP adapters, or the handshake exits with status 127.
+- **Sandboxed sessions** wrap the agent argv in `docker exec` while the daemon stays on the host, and `fs/*` paths are translated from container to host before the inside-roots check. Translation covers the workspace mounts only, so config, credential, and `extra_volumes` mounts are rejected. The project root's `dev`/`ino` is recorded in `SandboxInfo` and as the `com.agent-of-empires.workspace-root` container label at creation. `spawn` and `resume` refuse with `FsRootIdentityMismatch` when the pinned root is another directory; a container with no recorded identity stays unchecked. A mismatch keeps the container: **Recreate container** is the recovery, since it discards files outside the mounts. A workspace mount that `extra_volumes` points away from the project is refused as a configuration conflict before any container is touched; Terminal launches are unaffected. The image must bundle the ACP adapters, or the handshake exits with status 127.
 
 ## Prompt origin
 

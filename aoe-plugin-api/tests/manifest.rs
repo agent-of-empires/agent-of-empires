@@ -134,14 +134,14 @@ deny = [{ kind = "literal", value = "n" }]
                 "[agent_integrations.launch.capture]\nbackend = \"omp\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n",
                 "",
             ),
-            "resume requires OMP capture",
+            "resume requires pane-scoped capture",
         ),
         (
             valid.replace(
                 "host = \"pane_scoped\"\nsandbox = \"pane_scoped\"",
                 "host = \"unsupported\"\nsandbox = \"unsupported\"",
             ),
-            "resume requires OMP capture",
+            "resume requires pane-scoped capture",
         ),
         (
             valid.replace("backend = \"omp\"", "backend = \"codex\""),
@@ -473,6 +473,147 @@ fn send_keys_enter_delay_requires_api_22_and_caps_at_two_seconds() {
     );
 
     parse(22, &declaration.replace("150", "2000"));
+}
+
+#[test]
+fn ready_markers_require_api_31_and_reject_unusable_text() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\n\
+                       ready_markers = [\"ask anything\"]\n";
+
+    let parsed = parse(31, declaration);
+    let markers = &parsed.agent_integrations[0]
+        .launch
+        .as_ref()
+        .expect("declared")
+        .ready_markers;
+    assert_eq!(markers, &["ask anything"]);
+    assert_eq!(
+        &PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0]
+            .launch
+            .as_ref()
+            .expect("declared")
+            .ready_markers,
+        markers
+    );
+
+    let errors = invalid(30, declaration);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("ready_markers requires api_version >= 31")),
+        "{errors:?}"
+    );
+
+    // Empty and blank markers cannot identify an input box, and no marker may
+    // carry control or format characters onto the screen the host matches.
+    for marker in ["\"\"", "\"  \"", "\"ask\\u001b[2J\""] {
+        let errors = invalid(31, &declaration.replace("\"ask anything\"", marker));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("ready_markers[0] must be a nonempty on-screen string")),
+            "{marker}: {errors:?}"
+        );
+    }
+
+    let too_many: Vec<String> = (0..17).map(|i| format!("\"m{i}\"")).collect();
+    let errors = invalid(
+        31,
+        &declaration.replace("[\"ask anything\"]", &format!("[{}]", too_many.join(", "))),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("at most 16 markers")),
+        "{errors:?}"
+    );
+
+    // The length cap counts characters, so a 128-character marker of multi-byte
+    // screen text fits and one character over does not.
+    parse(
+        31,
+        &declaration.replace("\"ask anything\"", &format!("\"{}\"", "é".repeat(128))),
+    );
+    let errors = invalid(
+        31,
+        &declaration.replace("\"ask anything\"", &format!("\"{}\"", "é".repeat(129))),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("ready_markers[0] must be a nonempty on-screen string")),
+        "{errors:?}"
+    );
+
+    // An empty list declares nothing, so it stays valid before API 31.
+    parse(21, &declaration.replace("[\"ask anything\"]", "[]"));
+}
+
+#[test]
+fn blocked_markers_require_api_36_and_reject_unusable_text() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\n\
+                       blocked_markers = [\"reached the limit\"]\n";
+
+    let parsed = parse(36, declaration);
+    let launch = parsed.agent_integrations[0]
+        .launch
+        .as_ref()
+        .expect("declared");
+    assert_eq!(launch.blocked_markers, ["reached the limit"]);
+    assert_eq!(
+        &PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0]
+            .launch
+            .as_ref()
+            .expect("declared")
+            .blocked_markers,
+        &["reached the limit"]
+    );
+
+    // No published host advertises this floor: the last nightly says 35.
+    let errors = invalid(35, declaration);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("blocked_markers requires api_version >= 36")),
+        "{errors:?}"
+    );
+
+    // A blocked marker is the same kind of value as a ready marker: on-screen
+    // text compared against a capture. It holds to the same rules.
+    for marker in ["\"\"", "\"  \"", "\"blocked\\u001b[2J\""] {
+        let errors = invalid(36, &declaration.replace("\"reached the limit\"", marker));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error
+                    .contains("blocked_markers[0] must be a nonempty on-screen string")),
+            "{marker}: {errors:?}"
+        );
+    }
+
+    let too_many: Vec<String> = (0..17).map(|i| format!("\"m{i}\"")).collect();
+    let errors = invalid(
+        36,
+        &declaration.replace(
+            "[\"reached the limit\"]",
+            &format!("[{}]", too_many.join(", ")),
+        ),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("blocked_markers must declare at most 16 markers")),
+        "{errors:?}"
+    );
+
+    // An empty list declares nothing, so it stays valid before API 36.
+    parse(35, &declaration.replace("[\"reached the limit\"]", "[]"));
 }
 
 #[test]
@@ -913,4 +1054,927 @@ fn composer_status_slot_parses_at_api_25() {
     let parsed = parse(25, "[[ui]]\nslot = \"composer-status\"\nid = \"ctx\"\n");
     assert_eq!(parsed.ui[0].slot, UiSlot::ComposerStatus);
     assert!(parsed.ui[0].slot.is_per_session());
+}
+
+const HOOKS: &str = "[agent_integrations.hooks]\n\
+    settings_rel_path = \".example/settings.json\"\n\
+    config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n\
+    format = \"json_settings\"\n\
+    [[agent_integrations.hooks.events]]\n\
+    event = \"PreToolUse\"\n\
+    status = \"running\"\n\
+    waiting_tools = [\"AskUserQuestion\"]\n\
+    [[agent_integrations.hooks.events]]\n\
+    event = \"Notification\"\n\
+    matcher = \"permission_prompt\"\n\
+    status = \"waiting\"\n";
+const TRUST: &str = "[agent_integrations.trust]\n\
+    file = \".example.json\"\n\
+    location = \"config_dir_or_home\"\n\
+    config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n\
+    pointer = \"/projects/{path}/trusted\"\n\
+    value = true\n\
+    sandbox = \"always\"\n";
+
+fn agent(tables: &str) -> String {
+    format!(
+        "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+         [agent_integrations.launch.container_env]\nEXAMPLE_CONFIG_DIR = \"/opt/example\"\n{tables}"
+    )
+}
+
+#[test]
+fn hooks_and_trust_require_api_26() {
+    let body = agent(&format!("{HOOKS}{TRUST}"));
+    let parsed = parse(28, &body);
+    let integration = &parsed.agent_integrations[0];
+    assert_eq!(integration.hooks.as_ref().unwrap().events.len(), 2);
+    assert!(integration.trust.is_some());
+    assert_eq!(
+        PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0],
+        *integration
+    );
+
+    let errors = invalid(27, &body);
+    for table in ["hooks", "trust"] {
+        let want = format!("agent_integrations[0].{table} requires api_version >= 28");
+        assert!(
+            errors.iter().any(|error| error.contains(&want)),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_display_name_and_icon_are_validated() {
+    let body = |fields: &str| {
+        format!("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n{fields}")
+    };
+    let ok = parse(
+        33,
+        &body("display_name = \"Example CLI\"\nicon = \"bot\"\n"),
+    );
+    let integration = &ok.agent_integrations[0];
+    assert_eq!(integration.display_name.as_deref(), Some("Example CLI"));
+    assert_eq!(integration.icon.as_deref(), Some("bot"));
+
+    let gated = invalid(32, &body("display_name = \"Example\"\nicon = \"bot\"\n"));
+    for field in ["display_name", "icon"] {
+        let want = format!("agent_integrations[0].{field} requires api_version >= 33");
+        assert!(gated.iter().any(|error| error.contains(&want)), "{gated:?}");
+    }
+
+    let long = "x".repeat(41);
+    for (fields, want) in [
+        ("display_name = \"\"\n".to_string(), "display_name"),
+        (format!("display_name = \"{long}\"\n"), "display_name"),
+        ("display_name = \" Padded\"\n".to_string(), "display_name"),
+        (
+            "display_name = \"A\\u001b[2J\"\n".to_string(),
+            "display_name",
+        ),
+        ("display_name = \"A\\u202eB\"\n".to_string(), "display_name"),
+        ("icon = \"Not An Icon\"\n".to_string(), "icon"),
+    ] {
+        let errors = invalid(33, &body(&fields));
+        assert!(
+            errors.iter().any(|error| error.contains(want)),
+            "{fields}: {errors:?}"
+        );
+    }
+}
+
+const PROFILE: &str = r#"
+[[agent_integrations]]
+tool = "example"
+command = "example"
+[agent_integrations.profile]
+parent_meta_namespaces = ["example"]
+supports_subagents = true
+todos = true
+subagent_tool_names = ["Task"]
+mcp_prefixes = ["mcp__"]
+memory_path_regex = "(^|/)\\.example/memory/[^/]+\\.md$"
+[agent_integrations.profile.card_aliases]
+execute = ["Bash"]
+[agent_integrations.profile.special_titles]
+skill_names = ["Skill"]
+"#;
+
+#[test]
+fn agent_profile_round_trips_and_rejects_unknown_fields() {
+    let m = parse(35, PROFILE);
+    let profile = m.agent_integrations[0].profile.as_ref().unwrap();
+    assert_eq!(profile.subagent_tool_names, ["Task"]);
+    assert_eq!(profile.card_aliases.execute, ["Bash"]);
+    assert_eq!(profile.special_titles.skill_names, ["Skill"]);
+    assert!(profile.supports_subagents && !profile.skills);
+    let reparsed = PluginManifest::from_toml_str(&toml::to_string(&m).unwrap()).unwrap();
+    assert_eq!(reparsed.agent_integrations[0], m.agent_integrations[0]);
+
+    for extra in [
+        "key = \"x\"\n",
+        "oneshot_gate = \"x\"\n",
+        "fullscreen_probe = \"x\"\n",
+        "clear_aliases = [\"/clear\"]\n",
+        "compact_aliases = [\"/compact\"]\n",
+        "clear_requires_driven_reset = true\n",
+        "yolo_mode_id = \"bypass\"\n",
+    ] {
+        let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
+        let err = PluginManifest::from_toml_str(&manifest(32, &body)).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{extra}: {err}");
+    }
+}
+
+#[test]
+fn agent_profile_requires_api_35() {
+    let errors = invalid(34, PROFILE);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("agent_integrations[0].profile requires api_version >= 35")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn agent_profile_free_text_options_need_api_38_and_are_bounded() {
+    let with = |options: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nfree_text_options = {options}\n"),
+        )
+    };
+    let ok = with(r#"{ selected = "❯", labels = ["Type something.", "No, and tell me"] }"#);
+    let m = parse(38, &ok);
+    let options = m.agent_integrations[0].profile.as_ref().unwrap();
+    let options = options.free_text_options.as_ref().unwrap();
+    assert_eq!(options.selected, "❯");
+    assert_eq!(options.labels, ["Type something.", "No, and tell me"]);
+    let errors = invalid(37, &ok);
+    assert!(
+        errors.iter().any(|e| e.contains(
+            "agent_integrations[0].profile.free_text_options requires api_version >= 38"
+        )),
+        "api_version 37 must refuse free_text_options: {errors:?}"
+    );
+
+    let long = "x".repeat(129);
+    let many = (0..9)
+        .map(|n| format!("\"a{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        // A blank label would start every option; a padded one would match none.
+        (
+            r#"{ selected = ">", labels = [" "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = [" a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = "", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (
+            r#"{ selected = "abcde", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (
+            r#"{ selected = "> ", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (r#"{ selected = ">", labels = [] }"#.to_string(), "labels"),
+        (
+            format!(r#"{{ selected = ">", labels = [{many}] }}"#),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a", "a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            format!(r#"{{ selected = ">", labels = ["{long}"] }}"#),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a\u001b"] }"#.to_string(),
+            "labels",
+        ),
+    ];
+    for (options, field) in cases {
+        let errors = invalid(38, &with(&options));
+        let want = format!("agent_integrations[0].profile.free_text_options.{field} must");
+        assert!(
+            errors.iter().any(|e| e.contains(&want)),
+            "{options}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_profile_is_validated() {
+    let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
+    let with_regex = |regex: &str| {
+        PROFILE.replace(
+            "memory_path_regex = \"(^|/)\\\\.example/memory/[^/]+\\\\.md$\"",
+            &format!("memory_path_regex = \"{regex}\""),
+        )
+    };
+    let long = "x".repeat(129);
+    let many = (0..33)
+        .map(|n| format!("\"a{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        (with("skills = true"), None),
+        ("".to_string(), None),
+        (
+            PROFILE.replace("[\"mcp__\"]", "[\"\"]"),
+            Some("mcp_prefixes"),
+        ),
+        (
+            PROFILE.replace("[\"mcp__\"]", "[\"a\\u001b\"]"),
+            Some("mcp_prefixes"),
+        ),
+        (
+            PROFILE.replace("[\"mcp__\"]", &format!("[\"{long}\"]")),
+            Some("mcp_prefixes"),
+        ),
+        (
+            PROFILE.replace("[\"mcp__\"]", &format!("[{many}]")),
+            Some("mcp_prefixes"),
+        ),
+        (
+            PROFILE.replace("[\"Bash\"]", "[\"Bash\", \"Bash\"]"),
+            Some("card_aliases.execute"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"(unclosed"),
+            Some("memory_path_regex"),
+        ),
+        (with_regex(r"(a+)+"), Some("must not repeat a group")),
+        (
+            with_regex(r"((a|b*)c){2,}"),
+            Some("must not repeat a group"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", &format!("\"{}", "a".repeat(257))),
+            Some("memory_path_regex"),
+        ),
+        (with_regex(r"(a|b)?"), Some("must not repeat a group")),
+        (with_regex(r"(a|b){2}"), Some("must not repeat a group")),
+        (with_regex(r"(?:a+){3}"), Some("must not repeat a group")),
+        (
+            PROFILE.replace("\"(^|/)", "\"(?i)a"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"(?P<n>a)"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Aa"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\z"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\Z"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"(?>a)"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\p{L}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\P{L}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\pL"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[\\\\p{L}]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\x{41}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\u{41}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\U00000041"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\a"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\<a"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\>"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\b{start}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\d"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\w+"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Wa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[\\\\d]"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\b"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Ba"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\sa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Sa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[]a]"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[^]a]"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"^a*a*a*b$"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a+a+a+"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a{1,}b{1,}c{2,}"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"(?:a)(?P<n>b)"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace(
+                "\"(^|/)",
+                &format!("\"{}{}", "a?".repeat(36), "a".repeat(36)),
+            ),
+            Some("memory_path_regex"),
+        ),
+        (with_regex(r"a?b?c?"), Some("at most 2 quantifiers")),
+        (with_regex(r"a+*"), Some("stack a second quantifier")),
+        (with_regex(r"a*+"), Some("stack a second quantifier")),
+        (with_regex(r"a{2}+"), Some("stack a second quantifier")),
+        (with_regex(r"a+{2}"), Some("stack a second quantifier")),
+        (with_regex(r"a+?*"), Some("stack a second quantifier")),
+        (with_regex("[😀-🙏]"), Some("printable ASCII regex")),
+        (with_regex("é"), Some("printable ASCII regex")),
+        (
+            PROFILE.replace("\"(^|/)", "\"[[:alpha:]]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[a[b]]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[a-z&&[^b]]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[a-z--b]"),
+            Some("memory_path_regex"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[a~~b]"),
+            Some("memory_path_regex"),
+        ),
+        // Allowed: the core Claude regex (two quantifiers), lazy quantifiers counted once,
+        // and `(?:` not counted.
+        (
+            with_regex(r"/\\.claude/projects/[^/]+/memory/.*\\.md$"),
+            None,
+        ),
+        (with_regex(r"a{1,3}b{2}d\\."), None),
+        (with_regex(r"a?b?"), None),
+        (with_regex(r"a*?b+?"), None),
+        (with_regex(r"a??"), None),
+        (with_regex(r"a+b*"), None),
+        (with_regex(r"[a&b~c-]x"), None),
+        (with_regex(r"[\\]a]x"), None),
+        (with_regex(r"[ \\t]x"), None),
+        (with_regex(r"[a]]"), None),
+        (with_regex(r"(?:a)b+c?"), None),
+        (
+            PROFILE.replace("command = \"example\"\n", ""),
+            Some("profile requires command"),
+        ),
+    ];
+    for (body, want) in cases {
+        let body = if body.is_empty() {
+            PROFILE.to_string()
+        } else {
+            body
+        };
+        match want {
+            None => {
+                parse(35, &body);
+            }
+            Some(want) => {
+                let errors = invalid(35, &body);
+                assert!(
+                    errors.iter().any(|e| e.contains(want)),
+                    "{want}: {errors:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oversized_profile_regex_reports_only_the_length_error() {
+    // The prefix would also trip the stacked-group and inline-flag scanners.
+    let body = PROFILE.replace("\"(^|/)", &format!("\"(?i){}", "(a+)+".repeat(60)));
+    let errors = invalid(35, &body);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("1..=256 bytes"), "{errors:?}");
+}
+
+#[test]
+fn hooks_declarations_are_validated() {
+    let with = |from: &str, to: &str| agent(&HOOKS.replace(from, to));
+    let cases = [
+        (with(".example/settings.json", "/etc/settings.json"), "settings_rel_path"),
+        (with(".example/settings.json", "../settings.json"), "settings_rel_path"),
+        (with(".example/settings.json", ".example/./settings.json"), "settings_rel_path"),
+        (with(".example/settings.json", ""), "settings_rel_path"),
+        (with(".example/settings.json", ".zshrc"), "settings_rel_path"),
+        (with(".example/settings.json", ".example:invalid/settings.json"), "settings_rel_path"),
+        (with(".example/settings.json", ".ex,ample/settings.json"), "settings_rel_path"),
+        (with(".example/settings.json", ".ex\\\\ample/settings.json"), "settings_rel_path"),
+        (with(".example/settings.json", ".example/.zshrc"), "settings_rel_path"),
+        (with(".example/settings.json", "settings.json"), "settings_rel_path"),
+        (with("EXAMPLE_CONFIG_DIR", "1BAD"), "config_dir_env_var"),
+        (with("\"PreToolUse\"", "\"Bogus\""), "events[0].event"),
+        (with("json_settings", "toml"), "unknown variant"),
+        (with("status = \"running\"", "status = \"busy\""), "unknown variant"),
+        (
+            agent(&format!(
+                "{HOOKS}[[agent_integrations.hooks.events]]\nevent = \"Stop\"\n"
+            )),
+            "needs a status or an identity_field",
+        ),
+        (
+            agent(&format!(
+                "{HOOKS}[[agent_integrations.hooks.events]]\nevent = \"Notification\"\nmatcher = \"permission_prompt\"\n"
+            )),
+            "repeats an event and matcher",
+        ),
+        (
+            agent(
+                "[agent_integrations.hooks]\nsettings_rel_path = \".x/s.json\"\nformat = \"json_settings\"\nevents = []\n",
+            ),
+            "hooks.events must hold",
+        ),
+    ];
+    for (body, want) in cases {
+        match PluginManifest::from_toml_str(&manifest(28, &body)) {
+            Err(error) => assert!(error.to_string().contains(want), "{want}: {error}"),
+            Ok(_) => panic!("{want}: should be rejected\n{body}"),
+        }
+    }
+    // The same event may repeat with different matchers.
+    parse(28, &agent(&format!("{HOOKS}[[agent_integrations.hooks.events]]\nevent = \"Notification\"\nmatcher = \"idle_prompt\"\nstatus = \"idle\"\n")));
+}
+
+#[test]
+fn trust_declarations_are_validated() {
+    let with = |from: &str, to: &str| agent(&TRUST.replace(from, to));
+    let pointers = [
+        "projects/{path}/trusted",
+        "/projects/trusted",
+        "/projects/{path}/{path}",
+        "/projects//{path}/trusted",
+        "/projects/{path}/0",
+        "/projects/x{path}/trusted",
+        "/projects/{path}/a~1b",
+        "/a/b/c/d/e/f/g/{path}/h",
+    ];
+    for pointer in pointers {
+        let body = with("/projects/{path}/trusted", pointer);
+        assert!(
+            PluginManifest::from_toml_str(&manifest(28, &body))
+                .unwrap_err()
+                .to_string()
+                .contains("trust.pointer"),
+            "{pointer}"
+        );
+    }
+    for file in ["sub/.example.json", "../x.json", "/abs.json", ".."] {
+        let body = with(".example.json", file);
+        assert!(
+            PluginManifest::from_toml_str(&manifest(28, &body))
+                .unwrap_err()
+                .to_string()
+                .contains("trust.file"),
+            "{file}"
+        );
+    }
+    for (from, to, want) in [
+        (
+            "location = \"config_dir_or_home\"",
+            "location = \"elsewhere\"",
+            "unknown variant",
+        ),
+        (
+            "sandbox = \"always\"",
+            "sandbox = \"sometimes\"",
+            "unknown variant",
+        ),
+        ("value = true", "value = 3", "data did not match"),
+    ] {
+        let error = PluginManifest::from_toml_str(&manifest(28, &with(from, to))).unwrap_err();
+        assert!(error.to_string().contains(want), "{want}: {error}");
+    }
+    parse(28, &with("value = true", "value = \"TRUST_FOLDER\""));
+    parse(28, &with("/projects/{path}/trusted", "/{path}"));
+    parse(28, &with("sandbox = \"always\"", "sandbox = \"yolo_only\""));
+}
+
+#[test]
+fn declaration_bounds_each_reject() {
+    let hooks_with = |from: &str, to: &str| agent(&HOOKS.replace(from, to));
+    let trust_with = |from: &str, to: &str| agent(&TRUST.replace(from, to));
+    let with_env = |tables: &str, var: &str, dir: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.container_env]\n{var} = \"{dir}\"\n{}",
+            tables.replace("EXAMPLE_CONFIG_DIR", var)
+        )
+    };
+    let event = |n: usize| {
+        format!("[[agent_integrations.hooks.events]]\nevent = \"Stop\"\nstatus = \"idle\"\nmatcher = \"m{n}\"\n")
+    };
+    let long_path = format!("{}/settings.json", "d".repeat(260));
+    let too_many_tools = format!(
+        "waiting_tools = [{}]",
+        (0..33)
+            .map(|n| format!("\"t{n}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    // Without a config-dir variable the hooks directory is `/root/.example.json`.
+    let home_relative = |hooks_path: &str| {
+        let tables = format!("{HOOKS}{TRUST}")
+            .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", "")
+            .replace(".example/settings.json", hooks_path);
+        agent(&tables)
+    };
+    parse(28, &home_relative(".example/settings.json"));
+    let cases: Vec<(String, &str)> = vec![
+        (
+            home_relative(".example.json/settings.json"),
+            "must not be, or contain, the sandbox path",
+        ),
+        (
+            agent(&format!(
+                "{HOOKS}{}",
+                TRUST.replace(".example.json", "settings.json")
+            )),
+            "must not be, or contain, the sandbox path",
+        ),
+        (
+            hooks_with(".example/settings.json", &long_path),
+            "settings_rel_path",
+        ),
+        (
+            agent(&format!(
+                "{}{}",
+                HOOKS
+                    .split("[[agent_integrations.hooks.events]]")
+                    .next()
+                    .unwrap(),
+                (0..33).map(event).collect::<String>()
+            )),
+            "hooks.events must hold",
+        ),
+        (
+            hooks_with("waiting_tools = [\"AskUserQuestion\"]", &too_many_tools),
+            "waiting_tools",
+        ),
+        (
+            hooks_with(
+                "waiting_tools = [\"AskUserQuestion\"]",
+                &format!("waiting_tools = [\"{}\"]", "w".repeat(129)),
+            ),
+            "waiting_tools",
+        ),
+        (
+            hooks_with("permission_prompt", &"m".repeat(257)),
+            "matcher must be 1..=256",
+        ),
+        (
+            trust_with("value = true", &format!("value = \"{}\"", "v".repeat(257))),
+            "trust.value must be 1..=256",
+        ),
+        (trust_with(".example.json", ".example"), "trust.file"),
+        (trust_with(".example.json", "a:b.json"), "trust.file"),
+        (trust_with(".example.json", "a,b.json"), "trust.file"),
+        (trust_with(".example.json", ".example.yaml"), "trust.file"),
+        (
+            trust_with(
+                "/projects/{path}/trusted",
+                &format!("/{}/{{path}}", ["s"; 8].join("/")),
+            ),
+            "trust.pointer",
+        ),
+        (
+            trust_with(
+                "/projects/{path}/trusted",
+                &format!("/{}/{{path}}", "s".repeat(257)),
+            ),
+            "trust.pointer",
+        ),
+    ];
+    for (body, want) in cases {
+        match PluginManifest::from_toml_str(&manifest(28, &body)) {
+            Err(error) => assert!(error.to_string().contains(want), "{want}: {error}"),
+            Ok(_) => panic!("{want}: should be rejected\n{body}"),
+        }
+    }
+
+    // Another file in the shared directory is fine.
+    parse(
+        28,
+        &agent(&format!(
+            "{HOOKS}{}",
+            TRUST.replace(".example.json", "other.json")
+        )),
+    );
+
+    // Config-directory variables: credential-shaped, reserved and undeclared names.
+    for var in [
+        "HOME",
+        "PATH",
+        "AOE_CONFIG_DIR",
+        "LD_LIBRARY_DIR",
+        "DYLD_FALLBACK_DIR",
+        "XDG_CONFIG_HOME",
+        "GITHUB_TOKEN",
+        "API_KEY_DIR",
+        "DB_PASSWORD",
+        "CLIENT_SECRET_DIR",
+        "1BAD",
+        "BAD-NAME",
+    ] {
+        for tables in [HOOKS, TRUST] {
+            let body = with_env(tables, var, "/opt/example");
+            let error = PluginManifest::from_toml_str(&manifest(28, &body))
+                .map(|_| ())
+                .expect_err(var);
+            assert!(
+                error.to_string().contains("config_dir_env_var"),
+                "{var}: {error}"
+            );
+        }
+    }
+    let undeclared =
+        format!("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n{HOOKS}");
+    assert!(PluginManifest::from_toml_str(&manifest(28, &undeclared))
+        .unwrap_err()
+        .to_string()
+        .contains("launch.container_env key"));
+
+    // Container directories the sandbox would mount read-write.
+    let too_long = format!("/{}", "d".repeat(300));
+    for dir in [
+        "relative/dir",
+        "/",
+        "/root",
+        "/opt/../etc",
+        "/opt/./x",
+        "/opt//x",
+        "/opt/x/",
+        "/opt/a:b",
+        "/opt/a,b",
+        "/workspace",
+        "/workspace/project",
+        "/aoe/artifacts",
+        "/tmp/aoe-hooks/x",
+        "/proc/self",
+        &too_long,
+    ] {
+        let body = with_env(HOOKS, "EXAMPLE_CONFIG_DIR", dir);
+        let error = PluginManifest::from_toml_str(&manifest(28, &body))
+            .map(|_| ())
+            .expect_err(dir);
+        assert!(
+            error.to_string().contains("container_env"),
+            "{dir}: {error}"
+        );
+    }
+    for dir in ["/opt/example", "/root/.example", "/home/agent/.cfg"] {
+        parse(28, &with_env(HOOKS, "EXAMPLE_CONFIG_DIR", dir));
+    }
+}
+
+#[test]
+fn identity_hooks_need_a_bare_executable_name() {
+    let body = |command: &str, identity: bool| {
+        let events = if identity {
+            "[[agent_integrations.hooks.events]]\nevent = \"SessionStart\"\nidentity_field = \"session_id\"\n"
+        } else {
+            ""
+        };
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"{command}\"\n\
+             [agent_integrations.launch.container_env]\nEXAMPLE_CONFIG_DIR = \"/opt/example\"\n\
+             {HOOKS}{events}"
+        )
+    };
+    for command in [
+        "example+cli",
+        "/opt/bin/example",
+        "FOO=bar ex@mple",
+        "ex,ample",
+    ] {
+        let error = PluginManifest::from_toml_str(&manifest(28, &body(command, true)))
+            .map(|_| ())
+            .expect_err(command);
+        assert!(
+            error.to_string().contains("bare name"),
+            "{command}: {error}"
+        );
+        // Without an identity event there is no publisher guard to lose.
+        parse(28, &body(command, false));
+    }
+    for command in [
+        "example-cli",
+        "example.v2 --flag",
+        "PATH_HINT=x example_cli",
+    ] {
+        parse(28, &body(command, true));
+    }
+}
+
+const ACP_CAP: &str = "capabilities = [\"acp.agent.provide\"]\n";
+const ACP: &str = "[agent_integrations.acp]\n\
+    id = \"example\"\n\
+    aliases = [\"example-cli\"]\n\
+    display_name = \"Example\"\n\
+    failure_policy = \"neutral_boot\"\n\
+    [agent_integrations.acp.proxy]\n\
+    command = \"bin/proxy\"\n\
+    protocol_version = 1\n\
+    primitive_schema_version = 3\n\
+    [agent_integrations.acp.adapter]\n\
+    upstream_package = \"@example/acp\"\n\
+    upstream_pin = \"1.2.3\"\n\
+    package_dir = \"adapter\"\n\
+    [agent_integrations.acp.adapter.binary]\n\
+    digests = \"sha256_asset\"\n\
+    [agent_integrations.acp.adapter.binary.assets]\n\
+    aarch64-apple-darwin = \"example-darwin-arm64.zip\"\n\
+    [agent_integrations.acp.env]\n\
+    allowlist = [\"EXAMPLE_API_KEY\", \"EXAMPLE_HOME\"]\n\
+    host_only = [\"EXAMPLE_HOME\"]\n\
+    [agent_integrations.acp.env.defaults]\n\
+    EXAMPLE_MODE = \"fast\"\n\
+    [agent_integrations.acp.compat]\n\
+    expected_agent_name = \"example\"\n\
+    min_version = \"1.0.0\"\n\
+    [agent_integrations.acp.compat.capability_min_versions]\n\
+    steering = \"1.1.0\"\n\
+    [[agent_integrations.acp.profile.modes]]\n\
+    id = \"plan\"\n\
+    approval_class = \"guarded\"\n";
+
+fn acp_body(acp: &str) -> String {
+    format!("{ACP_CAP}{}", agent(acp))
+}
+
+#[test]
+fn acp_declaration_is_gated_and_round_trips() {
+    let body = acp_body(ACP);
+    let parsed = parse(37, &body);
+    let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(acp.id, "example");
+    assert_eq!(acp.profile.modes.len(), 1);
+    assert_eq!(
+        PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0],
+        parsed.agent_integrations[0]
+    );
+
+    let errors = invalid(29, &body);
+    let want = "agent_integrations[0].acp requires api_version >= 37";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let errors = invalid(37, &agent(ACP));
+    let want = "acp requires the acp.agent.provide capability";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let unknown = ACP.replace("display_name", "unknown_field = 1\ndisplay_name");
+    let err = PluginManifest::from_toml_str(&manifest(37, &acp_body(&unknown))).unwrap_err();
+    assert!(err.to_string().contains("unknown_field"), "{err}");
+}
+
+#[test]
+fn acp_declaration_rejects_bad_fields() {
+    let cases: [(&str, &str, &str); 41] = [
+        ("id = \"example\"", "id = \"Bad Id\"", "acp.id"),
+        ("id = \"example\"", "id = \"\"", "acp.id"),
+        ("[\"example-cli\"]", "[\"example\"]", "aliases"),
+        ("[\"example-cli\"]", "[\"a\", \"a\"]", "aliases"),
+        ("display_name = \"Example\"", "display_name = \"\"", "display_name"),
+        ("command = \"bin/proxy\"", "command = \"/bin/proxy\"", "proxy.command"),
+        ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
+        ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
+        ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
+        ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
+        ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
+        ("package_dir = \"adapter\"", "package_dir = \"/adapter\"", "package_dir"),
+        ("\"example-darwin-arm64.zip\"", "\"\"", "binary.assets"),
+        ("[agent_integrations.acp.adapter.binary.assets]", "[agent_integrations.acp.adapter.binary.assets]\nlinux = \"a/b\"", "binary.assets"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"EXAMPLE_*\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"1BAD\"", "env.allowlist"),
+        ("\"@example/acp\"", "\"@example/\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@/acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/acp@2.1.0\"", "upstream_package"),
+        ("\"@example/acp\"", "\"acp@1\"", "upstream_package"),
+        ("\"@example/acp\"", "\".\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/..\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/example%acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@exa mple/acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@_example/acp\"", "upstream_package"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"NODE_OPTIONS\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"AOE_TOKEN\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"LD_PRELOAD\"", "env.allowlist"),
+        ("EXAMPLE_MODE = \"fast\"", "PYTHONPATH = \"/x\"", "env.defaults"),
+        ("EXAMPLE_MODE = \"fast\"", "DYLD_INSERT_LIBRARIES = \"/x\"", "env.defaults"),
+        ("host_only = [\"EXAMPLE_HOME\"]", "host_only = [\"OTHER\"]", "host_only"),
+        ("EXAMPLE_MODE = \"fast\"", "EXAMPLE_MODE = \"a\\u0000b\"", "env.defaults"),
+        ("EXAMPLE_MODE = \"fast\"", "\"BAD-NAME\" = \"x\"", "env.defaults"),
+        ("min_version = \"1.0.0\"", "min_version = \"one\"", "compat"),
+        ("steering = \"1.1.0\"", "steering = \"latest\"", "compat"),
+        ("steering = \"1.1.0\"", "fork = \"1.1.0\"", "capability_min_versions"),
+        ("id = \"plan\"", "id = \"\"", "profile.modes"),
+        ("approval_class = \"guarded\"\n", "approval_class = \"guarded\"\n[[agent_integrations.acp.profile.modes]]\nid = \"plan\"\napproval_class = \"interactive\"\n", "profile.modes"),
+    ];
+    for (from, to, want) in cases {
+        assert!(ACP.contains(from), "{from}");
+        let errors = invalid(37, &acp_body(&ACP.replace(from, to)));
+        assert!(
+            errors.iter().any(|e| e.contains("acp") && e.contains(want)),
+            "{to}: {errors:?}"
+        );
+    }
 }

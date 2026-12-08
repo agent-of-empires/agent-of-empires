@@ -51,8 +51,9 @@ fn render_home(env: &mut TestEnv, width: u16, height: u16) -> ratatui::buffer::B
 #[serial]
 fn stacked_layout_has_single_horizontal_seam() {
     let mut env = create_test_env_with_sessions(2);
-    const { assert!(60 < responsive::STACKED_BREAKPOINT) };
-    let buf = render_home(&mut env, 60, 40);
+    let width = 60;
+    assert!(responsive::is_narrow(width, env.view.narrow_breakpoint));
+    let buf = render_home(&mut env, width, 40);
 
     let border_rows = horizontal_dense_rows(&buf);
     assert!(
@@ -75,8 +76,9 @@ fn stacked_layout_has_single_horizontal_seam() {
 #[serial]
 fn side_by_side_layout_preserves_horizontal_borders() {
     let mut env = create_test_env_with_sessions(2);
-    const { assert!(120 >= responsive::STACKED_BREAKPOINT) };
-    let buf = render_home(&mut env, 120, 40);
+    let width = 120;
+    assert!(!responsive::is_narrow(width, env.view.narrow_breakpoint));
+    let buf = render_home(&mut env, width, 40);
 
     let border_rows = horizontal_dense_rows(&buf);
     assert!(

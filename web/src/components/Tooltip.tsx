@@ -11,7 +11,7 @@ import {
 import { createPortal } from "react-dom";
 import { clampMenuPosition } from "../lib/menuPosition";
 
-// Shared hover tooltip used by the sidebar control row (grouping axis, filter, new session) and the sort picker.
+// Shared hover tooltip used by the sidebar control row (filter, new session) and other compact controls.
 export function Tooltip({
   text,
   detail,
@@ -25,7 +25,7 @@ export function Tooltip({
   /** A second, dimmer line. */
   detail?: string;
   children: ReactNode;
-  // Single-line callers (sidebar, sort picker) keep the default `whitespace-nowrap` pill.
+  /** Wraps within the viewport, for text that can outgrow a phone; the default is a one-line pill. */
   multiline?: boolean;
   /** Extra classes for the bubble. */
   bubbleClassName?: string;
@@ -118,9 +118,11 @@ export function Tooltip({
         if (e.pointerType === "mouse") touchRef.current = false;
       }}
       onMouseEnter={() => !controlled && !touchRef.current && show()}
-      onMouseLeave={() => !controlled && hide()}
+      // Leaving still clears the hover a caller's `open={false}` was masking, so it can't resurface once the
+      // caller lets go (a menu closing); a controlled tooltip keeps its position.
+      onMouseLeave={() => (controlled ? setOpen(false) : hide())}
       onFocus={() => !controlled && !touchRef.current && show()}
-      onBlur={() => !controlled && hide()}
+      onBlur={() => (controlled ? setOpen(false) : hide())}
     >
       {trigger}
       {open &&

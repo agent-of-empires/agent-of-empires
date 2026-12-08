@@ -31,6 +31,19 @@ describe("parseRequest", () => {
   });
 });
 
+describe("openSession newTab", () => {
+  const grants: BridgeGrants = { capabilities: [], readOnly: false, cityhall: false };
+  const call = (params: Record<string, unknown>) => resolveRequest({ id: 1, method: "openSession", params }, grants);
+
+  it("carries newTab through, false when absent", () => {
+    expect(call({ id: "s" })).toEqual({ call: { method: "openSession", sessionId: "s", newTab: false } });
+    expect(call({ id: "s", newTab: true })).toEqual({ call: { method: "openSession", sessionId: "s", newTab: true } });
+    expect(call({ id: "s", newTab: false })).toEqual({
+      call: { method: "openSession", sessionId: "s", newTab: false },
+    });
+  });
+});
+
 describe("resolveRequest", () => {
   const resolve = (method: string, params: Record<string, unknown>, grants: Partial<BridgeGrants> = {}) =>
     resolveRequest({ id: 1, method, params }, { ...open, ...grants });
@@ -50,6 +63,13 @@ describe("resolveRequest", () => {
     { method: "action", params: { method: "move", sessionId: 3 }, grants: {}, error: "invalid_params" },
     { method: "openSession", params: { id: "s" }, grants: { readOnly: true, cityhall: true }, error: null },
     { method: "openSession", params: {}, grants: {}, error: "invalid_params" },
+    {
+      method: "openSession",
+      params: { id: "s", newTab: true },
+      grants: { readOnly: true, cityhall: true },
+      error: null,
+    },
+    { method: "openSession", params: { id: "s", newTab: "yes" }, grants: {}, error: "invalid_params" },
     { method: "session.archive", params: { id: "s" }, grants: { capabilities: RW }, error: null },
     { method: "session.trash", params: { id: "s" }, grants: { capabilities: RW }, error: null },
     { method: "session.archive", params: { id: "s" }, grants: {}, error: "capability_denied" },

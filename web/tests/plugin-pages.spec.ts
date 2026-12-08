@@ -37,7 +37,7 @@ fetch("/api/sessions").then(() => "reached", (e) => "blocked:" + e.name).then((a
 </script>`;
 
 // A page driving the bridge the way the docs/plugin-api.md client snippet does.
-const BRIDGE_FIXTURE = `<!doctype html><p>bridge fixture</p><script>
+const BRIDGE_FIXTURE = `<!doctype html><p>bridge fixture</p><button id="tab" onclick="call('openSession', { id: 'sess-a', newTab: true })">tab</button><script>
 let next = 0;
 const pending = new Map();
 const pushes = [];
@@ -94,6 +94,8 @@ async function mockApis(page: Page, pages: unknown[]) {
   await mockSessionShellApis(page);
   await mockSessionsList(page, () => [{ id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires" }]);
   await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
+  await page.route("**/api/plugins/*/sessions", (r) => r.fulfill({ json: { sessions: [] } }));
+  await page.route("**/api/plugins/*/action", (r) => r.fulfill({ status: 202, json: { ok: true } }));
   await page.route(`**${PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
   await page.route(`**${PAGE.url}`, (r) =>
     r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: FIXTURE }),
@@ -137,7 +139,8 @@ test.describe("Plugin pages (#4460)", () => {
   test.beforeEach(async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.addInitScript(() => {
-      localStorage.setItem("aoe_auth_token", "secret-token");
+      // The sandboxed plugin frame has an opaque origin and no storage.
+      if (window.origin !== "null") localStorage.setItem("aoe_auth_token", "secret-token");
       const w = window as typeof window & { __frameReports: unknown[] };
       w.__frameReports = [];
       window.addEventListener("message", (e) => w.__frameReports.push(e.data));
@@ -276,6 +279,27 @@ test.describe("Plugin pages (#4460)", () => {
       (window as typeof window & { call: (m: string, p: unknown) => unknown }).call("openSession", { id: "sess-a" }),
     );
     await expect(page).toHaveURL("/session/sess-a");
+  });
+
+  test("openSession with newTab opens the session page in a new tab, also in split view", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    await openPanelsByDefault(page);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page.route("**/api/plugins/*/action", (r) => r.fulfill({ status: 202, json: { ok: true } }));
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
+    await page.getByRole("button", { name: "Split view" }).click();
+    await expect(page.getByRole("button", { name: "Split view" })).toHaveAttribute("aria-pressed", "true");
+
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    const popup = page.waitForEvent("popup");
+    await frame.locator("#tab").click();
+    expect(new URL((await popup).url()).pathname).toBe("/session/sess-a");
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
   });
 
   test("split view shows the opened session below the page and tells the page", async ({ page }) => {
