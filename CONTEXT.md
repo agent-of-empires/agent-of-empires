@@ -174,12 +174,20 @@ _Avoid_: hook (unqualified), git hook
 
 ### Turns and views
 
+**Runtime**:
+How a Session's agent process is held: a tmux pane, or a detached ACP runner. One per Session, owned by the Daemon.
+_Avoid_: container runtime (that is Docker), backend, mode
+
+**Surface**:
+What a Client draws for a Session, its Structured view or its Terminal view. Today a Client reaches one directly. The target is that the Daemon serves the surfaces a Session offers, reports what each can do, and a Client attaches to one (ADR 0009).
+_Avoid_: Client (that is the program), frontend
+
 **Structured view**:
-A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. The Agent runs under a Worker instead of a tmux pane.
+A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. Today it exists only over a Worker runtime.
 _Avoid_: web dashboard (that is a Client), ACP-native, structured session
 
 **Terminal view**:
-A Session rendered as its raw tmux pane.
+A Session rendered as its raw tmux pane. Today it exists only over a pane runtime.
 _Avoid_: terminal (unqualified)
 
 **Paired terminal**:
@@ -231,7 +239,7 @@ _Avoid_: server, agent daemon
 
 **Client**:
 A program that pilots a Daemon: the TUI, the CLI or the Web dashboard. Target (#2734): reaches the Daemon only through its API, holding no Session runtime state. Today the Web dashboard and both local and remote TUI use the Daemon for canonical Session state; the CLI cutover is incomplete.
-_Avoid_: surface, frontend
+_Avoid_: surface (that is the surface), frontend
 
 **Client-only build**:
 An `aoe` build without the Daemon. It cannot start one, so it only pilots a Daemon that is already running. Target (#4504): what Windows ships.
