@@ -78,10 +78,10 @@ export function TerminalComposeSheet({
     ta.setSelectionRange(ta.value.length, ta.value.length);
   }, [grow]);
 
-  const deliver = (submit: boolean, keepTyping = !submit) => {
+  const deliver = (keepTyping: boolean) => {
     const text = textRef.current?.value ?? "";
     if (readOnly || !text.trim()) return;
-    if (!onSubmit(text, submit)) {
+    if (!onSubmit(text, true)) {
       setRefused(notSentReason);
       return;
     }
@@ -104,7 +104,7 @@ export function TerminalComposeSheet({
       onClose(false);
     } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      deliver(true, true);
+      deliver(true);
     }
   };
 
@@ -181,7 +181,7 @@ export function TerminalComposeSheet({
           <span className="flex-1 min-w-0 text-xs text-text-dim">
             {stored ? "Draft saved" : "Draft kept until you reload"} · dictate with the keyboard’s mic
           </span>
-          <button type="button" disabled={readOnly || empty} className={BUTTON_PRIMARY} onClick={() => deliver(true)}>
+          <button type="button" disabled={readOnly || empty} className={BUTTON_PRIMARY} onClick={() => deliver(false)}>
             Send
           </button>
         </div>

@@ -53,12 +53,13 @@ test.describe("Live terminal mobile controls", () => {
     await page.keyboard.press("Enter");
     await page.keyboard.type("for later");
 
-    const box = (await page.getByRole("button", { name: "Minimize. Your draft is kept" }).boundingBox())!;
+    // The drag starts on the header's title, which belongs to the swipe area.
+    const box = (await page.getByRole("dialog").getByText("Compose", { exact: true }).boundingBox())!;
     const cdp = await page.context().newCDPSession(page);
     const touch = (type: string, y: number) =>
       cdp.send("Input.dispatchTouchEvent", {
         type,
-        touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width * 2, y }],
+        touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width / 2, y }],
       } as never);
     const y = box.y + box.height / 2;
     await touch("touchStart", y);

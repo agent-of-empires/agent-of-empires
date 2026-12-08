@@ -212,9 +212,9 @@ describe("TerminalComposeSheet", () => {
     expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
     expect(document.activeElement).toBe(last);
 
-    // Mid-sheet Tab is left to the browser.
+    // Mid-sheet Tab is left to the browser: Shift+Tab from the textarea, with or without a draft.
     sheet.text.focus();
-    if (draft) expect(fireEvent.keyDown(sheet.text, { key: "Tab", shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(sheet.text, { key: "Tab", shiftKey: true })).toBe(true);
   });
 
   it("closes on Escape from every control and keeps the draft", () => {

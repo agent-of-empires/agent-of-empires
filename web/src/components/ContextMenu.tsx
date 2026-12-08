@@ -31,7 +31,6 @@ import { moveMenuFocus } from "./menuFocus";
 
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
 const MOBILE_QUERY = "(max-width: 767.98px)";
-// How far the sheet's header must be dragged down to dismiss it.
 /** A phone's floating menu is frosted; a menu docked as a sheet takes SHEET instead. */
 /** MENU_HEADING's type, for a heading row that sets its own padding. */
 
