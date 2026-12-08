@@ -24,7 +24,7 @@ interface Props {
   /** Soft keyboard height above the home-indicator inset, which the sheet adds since its parent drops it. */
   bottomInset: number;
   /** Whether the pane will receive the text. */
-  onSubmit: (text: string, submit: boolean) => boolean;
+  onSubmit: (text: string) => boolean;
   /** Shown in the sheet after a refused send, since the sheet covers the terminal's own notice. */
   notSentReason: string;
   /** Whether a Send would reach the pane now; once it would, a refusal shown earlier no longer holds. */
@@ -88,7 +88,7 @@ export function TerminalComposeSheet({
   const deliver = (keepTyping: boolean) => {
     const text = textRef.current?.value ?? "";
     if (readOnly || !text.trim()) return;
-    if (!onSubmit(text, true)) {
+    if (!onSubmit(text)) {
       setRefused(notSentReason);
       return;
     }

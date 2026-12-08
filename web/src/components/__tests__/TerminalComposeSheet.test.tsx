@@ -18,7 +18,7 @@ afterEach(() => {
 const MINIMIZE = "Minimize. Your draft is kept";
 
 function renderSheet(draftKey: string, delivered = true) {
-  const onSubmit = vi.fn<(text: string, submit: boolean) => boolean>(() => delivered);
+  const onSubmit = vi.fn<(text: string) => boolean>(() => delivered);
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
   const utils = render(
     <TerminalComposeSheet
@@ -45,7 +45,7 @@ describe("TerminalComposeSheet", () => {
 
     first.type("fix the\nbug");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(first.onSubmit.mock.calls).toEqual([["fix the\nbug", true]]);
+    expect(first.onSubmit.mock.calls).toEqual([["fix the\nbug"]]);
     expect(first.onClose).toHaveBeenCalledWith(false);
     expect(document.activeElement === first.text).toBe(false);
     first.unmount();
@@ -210,7 +210,7 @@ describe("TerminalComposeSheet", () => {
     sheet.type("still here");
     expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(sheet.onSubmit).toHaveBeenCalledWith("still here", true);
+    expect(sheet.onSubmit).toHaveBeenCalledWith("still here");
     expect(sheet.onClose).not.toHaveBeenCalled();
     expect(screen.getByRole("alert").textContent).toBe("Not sent: terminal not connected.");
     sheet.type("still here!");
@@ -226,7 +226,7 @@ describe("TerminalComposeSheet", () => {
     expect(fireEvent.keyDown(sheet.text, { key: "Enter" })).toBe(true);
     expect(sheet.onSubmit).not.toHaveBeenCalled();
     fireEvent.keyDown(sheet.text, { key: "Enter", metaKey: true });
-    expect(sheet.onSubmit).toHaveBeenCalledWith("go", true);
+    expect(sheet.onSubmit).toHaveBeenCalledWith("go");
     expect(sheet.onClose).toHaveBeenCalledWith(true);
   });
 

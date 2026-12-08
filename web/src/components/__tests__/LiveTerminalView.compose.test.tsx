@@ -22,7 +22,7 @@ const live = vi.hoisted(() => ({
   },
   sendData: vi.fn<(data: string) => boolean>(),
   sendPaste: vi.fn<(text: string, submit: boolean) => boolean>(),
-  submitPaste: vi.fn<(text: string, submit: boolean) => boolean>(),
+  submitPaste: vi.fn<(text: string) => boolean>(),
 }));
 
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -94,7 +94,7 @@ describe("LiveTerminalView compose", () => {
 
   it("sends the draft as a submitting paste and leaves the terminal input unfocused", async () => {
     const { error } = await openCompose("compose-ok", true);
-    expect(live.submitPaste).toHaveBeenCalledWith("ship it", true);
+    expect(live.submitPaste).toHaveBeenCalledWith("ship it");
     expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
     expect(document.activeElement).toBe(document.body);
     expect(error).not.toHaveBeenCalled();
