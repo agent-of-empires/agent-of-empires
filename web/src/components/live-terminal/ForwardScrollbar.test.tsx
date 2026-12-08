@@ -65,24 +65,54 @@ describe("ForwardScrollbar", () => {
     expect(scrollNotches.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("ends a held arrow once disabled, and enabling again doesn't resume it", () => {
+  it("ends a held arrow once disabled, drops its queued notches, and enabling again doesn't resume it", () => {
     const scrollNotches = vi.fn();
+    const cancelScroll = vi.fn();
     const bar = (disabled: boolean) => (
       <ForwardScrollbar
         disabled={disabled}
         pageNotches={() => PAGE}
         scrollNotches={scrollNotches}
-        cancelScroll={vi.fn()}
+        cancelScroll={cancelScroll}
       />
     );
     const { rerender } = render(bar(false));
     fireEvent.pointerDown(screen.getByLabelText("Scroll up"), { button: 0 });
     act(() => vi.advanceTimersByTime(400 + 80));
     expect(scrollNotches, "held").toHaveBeenCalledTimes(2);
+    expect(cancelScroll, "nothing dropped while enabled").not.toHaveBeenCalled();
     rerender(bar(true));
+    expect(cancelScroll, "queued notches dropped").toHaveBeenCalled();
     rerender(bar(false));
     act(() => vi.advanceTimersByTime(80 * 5));
     expect(scrollNotches).toHaveBeenCalledTimes(2);
+  });
+
+  it("ends a drag once disabled", () => {
+    const scrollNotches = vi.fn();
+    const cancelScroll = vi.fn();
+    const bar = (disabled: boolean) => (
+      <ForwardScrollbar
+        disabled={disabled}
+        pageNotches={() => PAGE}
+        scrollNotches={scrollNotches}
+        cancelScroll={cancelScroll}
+      />
+    );
+    const { rerender } = render(bar(false));
+    const group = screen.getByRole("group", { name: "Scroll controls" });
+    (group.children[1] as HTMLElement).getBoundingClientRect = () => ({ height: 200 }) as DOMRect;
+    const thumb = screen.getByLabelText("Drag to scroll");
+    fireEvent.pointerDown(thumb, down(100));
+    fireEvent.pointerMove(thumb, { pointerId: 1, clientY: 186 });
+    act(() => vi.advanceTimersByTime(300));
+    const dragged = sum(scrollNotches);
+    expect(dragged, "dragging").toBeGreaterThan(0);
+    rerender(bar(true));
+    expect(cancelScroll).toHaveBeenCalled();
+    expect(thumb.style.transform).toContain("+ 0px");
+    act(() => vi.advanceTimersByTime(500));
+    expect(sum(scrollNotches)).toBe(dragged);
   });
 
   it("ignores every control while disabled", () => {
