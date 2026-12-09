@@ -151,6 +151,22 @@ describe("highlightsFreeTextOption", () => {
     expect(highlightsFreeTextOption(rows, { selected: "2", labels: ["Type something"] })).toBe(match);
   });
 
+  // A marker as long as an option number ("2." over "2. Yes") is told apart by column: an unhighlighted option's
+  // number sits where the highlighted row's option number does, past the marker.
+  it.each([
+    { case: "an option number below is not the marker", rows: ["2. 1. Type something", "   2. Yes"], match: true },
+    { case: "the highlighted fixed option still counts", rows: ["   1. Type something", "2. 2. Yes"], match: false },
+  ])("a marker as long as an option number: $case", ({ rows, match }) => {
+    expect(highlightsFreeTextOption(rows, { selected: "2.", labels: ["Type something"] })).toBe(match);
+  });
+
+  // The terminal draws a keycap emoji two cells wide, so this row's right border meets the frame's corner.
+  it("measures a frame's edges in terminal cells", () => {
+    expect(
+      highlightsFreeTextOption(["╭─────────╮", "│ ❯ 1. 1️⃣ │", "╰─────────╯"], { selected: "❯", labels: ["1️⃣"] }),
+    ).toBe(true);
+  });
+
   it("matches nothing without options", () => {
     expect(highlightsFreeTextOption(["❯ 1. Type something"], null)).toBe(false);
     expect(highlightsFreeTextOption(["❯ 1. Type something"], { selected: "❯", labels: [] })).toBe(false);

@@ -1,5 +1,5 @@
 import type { FreeTextOptions } from "./agentProfile";
-import { cellWidth } from "./liveTermLines";
+import { textWidth } from "./liveTermLines";
 
 const NUMBER = /^\d+\.\s+/;
 const OPTION_NUMBER = /^\d+\./;
@@ -7,19 +7,10 @@ const OPTION_NUMBER = /^\d+\./;
 const BORDERED = /^\s*│.*│\s*$/;
 const FRAME_EDGE = /^\s*[╭┌╰└├].*[╮┐╯┘┤]\s*$/;
 
-/** The terminal columns of a row's first and last non-space cells. */
+/** Where a row's drawing starts and ends, in terminal cells: a keycap or flag emoji takes two. */
 function edges(row: string): string {
-  let col = 0;
-  let first = -1;
-  let last = -1;
-  for (const ch of row) {
-    if (ch !== " ") {
-      if (first < 0) first = col;
-      last = col;
-    }
-    col += cellWidth(ch);
-  }
-  return `${first}:${last}`;
+  const drawn = row.trimEnd();
+  return `${drawn.length - drawn.trimStart().length}:${textWidth(drawn)}`;
 }
 
 /** The rows inside a box: a run of rows bordered at both ends in the same two columns that is two rows or more, or
@@ -87,15 +78,24 @@ export function highlightsFreeTextOption(
   if (!spec?.selected || spec.labels.length === 0) return false;
   const rows = joinSoftWraps(screenRows, wrapped);
   const boxed = boxedRows(rows);
+  const marker = spec.selected;
+  // Where a marked row's option number starts. A marker as long as an option number ("2." over "2. Yes") also starts
+  // an unhighlighted option, whose number sits in that column rather than the marker's.
+  const numberColumns = new Set<number>();
+  rows.forEach((row, i) => {
+    const { text, indent } = unboxed(row, boxed.has(i));
+    const rest = text.slice(marker.length);
+    if (startsWithMarker(text, marker) && NUMBER.test(rest.trimStart()))
+      numberColumns.add(indent + marker.length + rest.length - rest.trimStart().length);
+  });
   for (let i = rows.length - 1; i >= 0; i--) {
     const { text, indent } = unboxed(rows[i]!, boxed.has(i));
-    if (!startsWithMarker(text, spec.selected)) continue;
-    const parts = [text.slice(spec.selected.length).trimStart().replace(NUMBER, "")];
+    if (!startsWithMarker(text, marker) || numberColumns.has(indent)) continue;
+    const parts = [text.slice(marker.length).trimStart().replace(NUMBER, "")];
     // A continuation row sits deeper than the marker and starts no option of its own.
     for (let j = i + 1; j < rows.length; j++) {
       const row = unboxed(rows[j]!, boxed.has(j));
-      if (!row.text || row.indent <= indent || startsWithMarker(row.text, spec.selected) || NUMBER.test(row.text))
-        break;
+      if (!row.text || row.indent <= indent || startsWithMarker(row.text, marker) || NUMBER.test(row.text)) break;
       parts.push(row.text);
     }
     const option = parts.join(" ");
