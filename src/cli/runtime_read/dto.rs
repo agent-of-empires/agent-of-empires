@@ -564,8 +564,6 @@ pub(crate) fn validate_hello(hello: &HelloData) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Bound ancestry walks on session rows.
-const MAX_SESSION_DEPTH: usize = 64;
 pub(crate) fn validate_snapshot(snapshot: &SnapshotData) -> Result<(), &'static str> {
     if !valid_namespace(&snapshot.namespace)
         || !valid_uuid(&snapshot.cursor.epoch)
@@ -702,13 +700,11 @@ pub(crate) fn invalid_session_profiles(sessions: &[SessionRead]) -> HashSet<&str
         }
         seen.clear();
         let mut cursor = Some(*id);
-        let mut depth = 0;
         while let Some(node) = cursor {
-            if !seen.insert(node) || depth >= MAX_SESSION_DEPTH {
+            if !seen.insert(node) {
                 rejected.insert(*profile);
                 break;
             }
-            depth += 1;
             cursor = parents.get(&(*profile, node)).copied().flatten();
         }
     }
@@ -1452,17 +1448,8 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_chain_deeper_than_the_bound_is_refused() {
-        assert_eq!(
-            validate_snapshot(&parent_chain_snapshot(MAX_SESSION_DEPTH + 1)),
-            Err("schema_invalid"),
-            "a chain one row past the bound is refused"
-        );
-        assert_eq!(
-            validate_snapshot(&parent_chain_snapshot(MAX_SESSION_DEPTH)),
-            Ok(()),
-            "a chain of exactly the bound is still accepted"
-        );
+    fn a_deep_parent_chain_is_accepted() {
+        assert_eq!(validate_snapshot(&parent_chain_snapshot(500)), Ok(()));
     }
 
     /// The Hello aggregate is a roll-up of the snapshot's components, so every

@@ -17,6 +17,19 @@ pub enum InputLine {
     Unknown,
 }
 
+/// What waiting for the input line to clear ended as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputLineWait {
+    /// The box is clear, or the agent has no input-line rule to read it with.
+    Cleared,
+    /// A person's draft stayed in the box for the whole budget.
+    Busy,
+    /// A blocker the caller passed matched the same read that would have cleared the box.
+    Blocked,
+    /// The pane could not be read, so a caller looking for a blocker saw nothing at all.
+    Unreadable,
+}
+
 impl InputLine {
     pub const BUSY_MESSAGE: &'static str =
         "The agent's input box holds text someone typed and has not sent, so nothing was typed. \

@@ -58,6 +58,7 @@ pub(crate) fn register_provider() -> crate::plugin::ReloadRegistryOnDrop {
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(MANIFEST.as_bytes()),
                     capabilities: vec!["runtime.worker".to_string()],
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()
@@ -375,6 +376,7 @@ async fn dismiss_and_undismiss() {
     assert_eq!((status, body), (StatusCode::OK, json!({ "ok": true })));
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert_eq!(snapshot["items"][0]["dismissed"], true);
+    assert_eq!(snapshot["items"][0]["dismissal"], "item", "the default");
 
     let (status, _, _) = f
         .call(
@@ -386,6 +388,63 @@ async fn dismiss_and_undismiss() {
     assert_eq!(status, StatusCode::OK);
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert_eq!(snapshot["items"][0]["dismissed"], false);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    assert_eq!(snapshot["items"][0]["dismissal"], "trigger");
+    assert_eq!(snapshot["items"][0]["dismissed"], true);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/undismiss",
+            item(PROVIDER, "a"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let occurrence = snapshot["items"][0]["trigger"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A client that rendered an older occurrence must not hide the newer one.
+    let (status, code, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger", "trigger": "the replaced one" }),
+        )
+        .await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "stale_suggestion")
+    );
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    assert_eq!(snapshot["items"][0]["dismissed"], false);
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger", "trigger": occurrence }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a", "scope": "bogus" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "unknown scope");
 
     for uri in ["/api/suggestions/dismiss", "/api/suggestions/undismiss"] {
         let (status, code, _) = f.call(Method::POST, uri, item(PROVIDER, "gone")).await;

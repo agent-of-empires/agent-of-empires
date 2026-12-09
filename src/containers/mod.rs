@@ -25,17 +25,23 @@ pub(crate) use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot}
 pub(crate) use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};
 
+impl ContainerRuntimeName {
+    /// The runtime's CLI binary name.
+    pub fn binary(self) -> &'static str {
+        match self {
+            Self::AppleContainer => "container",
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+        }
+    }
+}
+
 /// Returns the CLI binary name for the configured container runtime.
 pub fn runtime_binary() -> &'static str {
-    if let Ok(cfg) = Config::load() {
-        match cfg.sandbox.container_runtime {
-            ContainerRuntimeName::AppleContainer => "container",
-            ContainerRuntimeName::Docker => "docker",
-            ContainerRuntimeName::Podman => "podman",
-        }
-    } else {
-        "docker"
-    }
+    Config::load()
+        .map(|cfg| cfg.sandbox.container_runtime)
+        .unwrap_or_default()
+        .binary()
 }
 
 /// Name prefix every aoe sandbox container carries. Also the filter a batch

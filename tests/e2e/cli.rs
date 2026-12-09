@@ -1314,7 +1314,7 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
     std::fs::write(profile.join("config.toml"), "").unwrap();
     let project = h.project_path();
     let title = "Shared title";
-    let default_id = h.add_session(&[project.to_str().unwrap(), "-t", title]);
+    let default_id = h.add_session(&[project.to_str().unwrap(), "-t", title, "--terminal-view"]);
     h.run_cli_ok(&[
         "--profile",
         "work",
@@ -1322,6 +1322,7 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
         project.to_str().unwrap(),
         "-t",
         title,
+        "--terminal-view",
     ]);
     h.run_cli_ok(&["serve", "--stop"]);
     let path = profile.join("sessions.json");
@@ -2979,7 +2980,7 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
                 shell_words::quote(launch_effect.to_str().unwrap())
             ),
         ));
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         std::fs::write(&engine_down, "").unwrap();
         let project = h.project_path();
         let mut args = vec![

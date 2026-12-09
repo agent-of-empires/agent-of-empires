@@ -25,6 +25,101 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
     (key, config)
 }
 
+/// The bundled agent's built-in model is an Anthropic id an Otari key cannot
+/// authenticate, so its first Structured launch saves the gateway model `aoe setup`
+/// would. `config` gets it too, so this launch runs on it. The save goes to `profile`,
+/// whose credentials chose it, so another profile's launch detects its own. A host launch
+/// with a `before_session` hook is left on the adapter's default and saves nothing: the
+/// hook's env, which may carry the key, is not known yet.
+fn pin_bundled_gateway_model(
+    agent: &str,
+    profile: &str,
+    config: &mut crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) {
+    let hook_env_unknown = !sandbox.is_some_and(|sandbox| sandbox.enabled)
+        && !config.host_hooks.before_session.is_empty();
+    if hook_env_unknown {
+        return;
+    }
+    let Some(model) = launch_gateway_model_for(agent, config, sandbox) else {
+        return;
+    };
+    let profile = crate::session::config::effective_profile(profile);
+    if let Err(error) = save_profile_agent_model(&profile, agent, model) {
+        tracing::warn!(target: "session.spawn", agent = %agent, profile = %profile, error = %error, "could not save the gateway model");
+    }
+    config
+        .acp
+        .acp_defaults
+        .entry(agent.to_string())
+        .or_default()
+        .model = Some(model.to_string());
+}
+
+/// Sets `acp.acp_defaults.<agent>.model` in `profile`'s overrides, unless it has one.
+fn save_profile_agent_model(profile: &str, agent: &str, model: &str) -> anyhow::Result<()> {
+    use serde_json::{Map, Value};
+    fn table<'a>(
+        map: &'a mut Map<String, Value>,
+        key: &str,
+    ) -> anyhow::Result<&'a mut Map<String, Value>> {
+        map.entry(key)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .with_context(|| format!("`{key}` is not a table"))
+    }
+    crate::session::config::profile_config::update_profile_config(profile, |config| {
+        let defaults = table(
+            table(table(&mut config.overrides, "acp")?, "acp_defaults")?,
+            agent,
+        )?;
+        defaults
+            .entry("model")
+            .or_insert_with(|| Value::String(model.to_string()));
+        Ok(())
+    })
+}
+
+/// The env pairs a Structured launch hands the adapter, and whether the Daemon's own env
+/// reaches it underneath. A sandboxed adapter gets its sandbox environment plus the
+/// allowlisted Daemon variables the launch forwards, and nothing else of the Daemon's.
+fn adapter_launch_pairs(
+    agent: &str,
+    config: &crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) -> (Vec<(String, String)>, bool) {
+    let Some(sandbox) = sandbox.filter(|sandbox| sandbox.enabled) else {
+        let host = crate::session::environment::resolve_host_environment_pairs(&config.environment);
+        return (host, true);
+    };
+    let env = crate::session::environment::collect_environment(&config.sandbox, sandbox);
+    let env = crate::acp::sandbox::effective_launch_env(agent, &config.session, &env, &[]);
+    let pairs = env
+        .iter()
+        .map(|entry| (entry.key().to_string(), entry.value().to_string()))
+        .collect();
+    (pairs, false)
+}
+
+/// [`crate::acp::quickstart::launch_gateway_model`] over the env the adapter gets: the
+/// launch's env pairs, then the Daemon's own env where it reaches the adapter.
+fn launch_gateway_model_for(
+    agent: &str,
+    config: &crate::session::Config,
+    sandbox: Option<&crate::session::SandboxInfo>,
+) -> Option<&'static str> {
+    let (pairs, daemon_env) = adapter_launch_pairs(agent, config, sandbox);
+    let env = |name: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .or_else(|| daemon_env.then(|| std::env::var(name).ok()).flatten())
+    };
+    crate::acp::quickstart::launch_gateway_model(agent, &config.acp, &env)
+}
+
 /// Validated creation inputs shared by HTTP and plugin callers.
 pub(crate) struct StructuredSessionSpec {
     pub title: Option<String>,
@@ -79,6 +174,8 @@ pub(crate) struct StructuredSessionSpec {
     pub pending_initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
     /// The session this one is a sub-session of, already checked by the caller.
     pub parent_session_id: Option<String>,
+    /// The new session's own `mcp.access` level.
+    pub mcp_access: Option<crate::session::config::McpAccess>,
     /// Explicit ACP approval-mode id to persist on the instance; the
     /// supervisor applies it after every worker (re)spawn. Stamped by the
     /// plugin host create path after host-side classification.
@@ -90,6 +187,7 @@ pub(crate) struct StructuredSessionSpec {
     pub import_acp_session_id: Option<String>,
     pub import_binding: Option<crate::session::ConversationBinding>,
     pub fork_seed: Option<crate::session::ForkSeed>,
+    pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
     /// Id the new Session takes, when the caller named it before creating.
     pub session_id: Option<String>,
     /// Where the web wizard polls this create's stage and hook output.
@@ -263,6 +361,7 @@ pub(crate) async fn spawn_structured_session(
             suggestion,
             pending_initial_turn,
             parent_session_id,
+            mcp_access,
             acp_mode_id,
             view,
             agent_name,
@@ -271,6 +370,7 @@ pub(crate) async fn spawn_structured_session(
             import_acp_session_id,
             import_binding,
             fork_seed,
+            mcp_toggles,
             session_id,
             progress,
             cli,
@@ -386,9 +486,15 @@ pub(crate) async fn spawn_structured_session(
         instance.source_profile = profile.clone();
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
+        instance.mcp_access = mcp_access.unwrap_or_default();
         if let Some(parent) = cli.as_ref().and_then(|options| options.parent.as_deref()) {
             let rows = worker_state.instances.blocking_read();
-            let parent = super::api::sessions::resolve_cli_parent(&rows, &profile, parent)?;
+            let parent = super::api::sessions::resolve_cli_parent(
+                &rows,
+                &profile,
+                parent,
+                Some(instance.sandbox_info.is_some()),
+            )?;
             instance.parent_session_id = Some(parent.id.clone());
             instance.group_path = parent.group_path.clone();
         }
@@ -397,6 +503,7 @@ pub(crate) async fn spawn_structured_session(
         instance.created_by_plugin = created_by_plugin;
         instance.plugin_create_idempotency = plugin_create_idempotency;
         instance.suggestion = suggestion;
+        instance.mcp_toggles = mcp_toggles;
         instance.pending_initial_turn =
             pending_initial_turn.map(|(text, origin)| crate::session::PendingInitialTurn {
                 text,
@@ -498,7 +605,24 @@ pub(crate) async fn spawn_structured_session(
         let created_workspace_worktrees = build_result.created_workspace_worktrees;
         let mut validation_error = None;
         let agent_effort = if provision_error.is_none() {
-            let (agent_key, resolved_config) = spawn_defaults_agent(&instance);
+            let (agent_key, mut resolved_config) = spawn_defaults_agent(&instance);
+            if instance.is_structured()
+                && agent_model.as_deref().is_none_or(|model| model.trim().is_empty())
+            {
+                // The launch claims the session's provider pick in the sandbox env.
+                let sandbox = instance.sandbox_info.as_ref().map(|sandbox| {
+                    crate::session::SandboxInfo {
+                        provider: instance.agent_provider.clone(),
+                        ..sandbox.clone()
+                    }
+                });
+                pin_bundled_gateway_model(
+                    &agent_key,
+                    &instance.source_profile,
+                    &mut resolved_config,
+                    sandbox.as_ref(),
+                );
+            }
             let acp_registry = crate::acp::AgentRegistry::with_defaults();
             let defaults = resolved_config.acp.acp_defaults_for(&agent_key);
             // Preserve the explicit request model separately (trimmed to match the
@@ -714,6 +838,13 @@ pub(crate) async fn spawn_structured_session(
             None => creation_guard
                 .check()
                 .map_err(anyhow::Error::from)
+                .and_then(|()| {
+                    // A CLI Terminal create defers its launch, which asks then.
+                    if cli.is_none() || instance.is_structured() {
+                        instance.ensure_host_hooks_approved()?;
+                    }
+                    Ok(())
+                })
                 .and_then(|()| {
                     creation_guard.phase(CreationPhase::CreateHooks);
                     if let Some(sandbox) = instance.sandbox_info.as_ref().filter(|_| pull_latest_image) {
@@ -1259,6 +1390,122 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_launch_gateway_model_reads_the_configured_environment_too() {
+        use crate::acp::quickstart::{BUNDLED_AGENT, OTARI_MODEL_EXAMPLE};
+        let keys = [
+            "OTARI_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+        ];
+        let sandbox = crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test".to_string(),
+            container_name: "test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        };
+        let entry = |key: &str| vec![format!("{key}=k")];
+        // (Daemon env key, `environment`, `sandbox.environment`, sandboxed, model)
+        for (daemon, environment, sandbox_environment, sandboxed, model) in [
+            (None, entry("ANTHROPIC_API_KEY"), Vec::new(), false, None),
+            (
+                Some("OTARI_API_KEY"),
+                Vec::new(),
+                Vec::new(),
+                false,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (
+                None,
+                entry("OTARI_API_KEY"),
+                Vec::new(),
+                false,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+            (None, Vec::new(), entry("ANTHROPIC_API_KEY"), true, None),
+            (
+                None,
+                entry("ANTHROPIC_API_KEY"),
+                entry("OTARI_API_KEY"),
+                true,
+                Some(OTARI_MODEL_EXAMPLE),
+            ),
+        ] {
+            let _guard = match daemon {
+                Some(key) => crate::session::test_support::EnvGuard::unset(&keys).and_set(key, "k"),
+                None => crate::session::test_support::EnvGuard::unset(&keys),
+            };
+            let mut config = crate::session::Config {
+                environment,
+                ..Default::default()
+            };
+            config.sandbox.environment = sandbox_environment;
+            let case = format!(
+                "{daemon:?} {:?} {:?}",
+                config.environment, config.sandbox.environment
+            );
+            assert_eq!(
+                launch_gateway_model_for(BUNDLED_AGENT, &config, sandboxed.then_some(&sandbox)),
+                model,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_gateway_model_is_saved_for_the_profile_that_chose_it() {
+        use crate::acp::quickstart::{BUNDLED_AGENT, OTARI_MODEL_EXAMPLE};
+        use crate::session::config::profile_config::{load_profile_config, resolve_config};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&[
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+        ])
+        .and_set("OTARI_API_KEY", "k");
+        let saved = |profile: &str| {
+            load_profile_config(profile)
+                .unwrap()
+                .overrides
+                .get("acp")
+                .and_then(|acp| acp.pointer(&format!("/acp_defaults/{BUNDLED_AGENT}/model")))
+                .cloned()
+        };
+        let model = |config: &crate::session::Config| {
+            config
+                .acp
+                .acp_defaults_for(BUNDLED_AGENT)
+                .and_then(|defaults| defaults.model.clone())
+        };
+
+        let mut config = resolve_config("otari").unwrap();
+        pin_bundled_gateway_model(BUNDLED_AGENT, "otari", &mut config, None);
+        assert_eq!(model(&config).as_deref(), Some(OTARI_MODEL_EXAMPLE));
+        assert_eq!(saved("otari"), Some(OTARI_MODEL_EXAMPLE.into()));
+        assert_eq!(
+            model(&resolve_config("otari").unwrap()).as_deref(),
+            Some(OTARI_MODEL_EXAMPLE)
+        );
+        // Another profile detects its own credentials instead of inheriting the choice.
+        assert_eq!(model(&resolve_config("other").unwrap()), None);
+
+        // The hook may supply the key, so its launch gets no guessed model, saved or not.
+        let mut hooked = resolve_config("hooked").unwrap();
+        hooked.host_hooks.before_session = vec!["print-keys".to_string()];
+        pin_bundled_gateway_model(BUNDLED_AGENT, "hooked", &mut hooked, None);
+        assert_eq!(model(&hooked), None);
+        assert_eq!(saved("hooked"), None);
+    }
+
+    #[test]
     fn a_pull_cancelled_for_everyone_fails_the_create_but_its_own_cancel_stops_it() {
         use crate::containers::error::DockerError;
         let own = create_pull_error(DockerError::Cancelled("pull of img".into()));
@@ -1390,6 +1637,7 @@ mod tests {
             suggestion: None,
             pending_initial_turn: None,
             parent_session_id: None,
+            mcp_access: None,
             acp_mode_id: None,
             view: crate::session::View::Terminal,
             agent_name: Some("claude".into()),
@@ -1398,6 +1646,7 @@ mod tests {
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,
+            mcp_toggles: Default::default(),
             session_id: None,
             progress: None,
             cli: None,
@@ -1545,6 +1794,7 @@ mod tests {
                 session_id: None,
                 pending_initial_turn: None,
                 parent_session_id: None,
+                mcp_access: None,
                 acp_mode_id: None,
                 view: crate::session::View::Terminal,
                 agent_name: None,
@@ -1553,6 +1803,7 @@ mod tests {
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
+                mcp_toggles: Default::default(),
                 progress: None,
                 cli: None,
             };
@@ -1827,6 +2078,7 @@ mod tests {
                 plugin_create_idempotency: None,
                 pending_initial_turn: None,
                 parent_session_id: None,
+                mcp_access: None,
                 acp_mode_id: None,
                 view: crate::session::View::Terminal,
                 agent_name: None,
@@ -1835,6 +2087,7 @@ mod tests {
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
+                mcp_toggles: Default::default(),
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),
                 cli: Some(crate::daemon::CliCreationOptions {
@@ -2075,6 +2328,7 @@ mod tests {
                     Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
                     None,
                     None,
+                    None,
                     axum::http::HeaderMap::new(),
                     Ok(Json(body)),
                 )
@@ -2141,6 +2395,7 @@ mod tests {
                 crate::server::api::sessions::create_session(
                     State(state),
                     Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
+                    None,
                     None,
                     None,
                     axum::http::HeaderMap::new(),
@@ -2246,6 +2501,7 @@ mod tests {
         let response = crate::server::api::sessions::create_session(
             State(Arc::clone(&state)),
             Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),
@@ -2435,6 +2691,7 @@ mod tests {
         let response = crate::server::api::sessions::create_session(
             State(state.clone()),
             Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),

@@ -514,6 +514,15 @@ impl Instance {
         Path::new(launch_repo.map_or(&self.project_path, |repo| &repo.worktree_path))
     }
 
+    /// The path a registered Project is keyed by: the launch repo's main checkout for a
+    /// workspace, else [`Self::repo_path`].
+    pub(crate) fn project_registry_path(&self) -> &str {
+        match self.workspace_info.as_ref().and_then(|w| w.repos.first()) {
+            Some(repo) => &repo.main_repo_path,
+            None => self.repo_path(),
+        }
+    }
+
     /// Repo hooks run where their config lives; global and profile hooks run in the
     /// session directory.
     pub(crate) fn hook_workdir(&self, from_repo: bool) -> &Path {
@@ -621,6 +630,26 @@ impl Instance {
         }
     }
 
+    /// Refuses a host launch whose agent hooks the user has not approved. A create
+    /// calls it before `on_create`, so approving and retrying cannot rerun setup.
+    pub(crate) fn ensure_host_hooks_approved(&mut self) -> Result<()> {
+        self.with_hook_agent(|this, agent| {
+            let unapproved = agent.is_some_and(|agent| this.host_hook_install_required(agent))
+                && !host_hooks_acknowledged();
+            anyhow::ensure!(!unapproved, HostHookApprovalRequired);
+            Ok(())
+        })
+    }
+
+    fn host_hook_install_required(&self, agent: &crate::agents::AgentDef<'_>) -> bool {
+        !self.is_sandboxed() && {
+            let config = crate::session::config::profile_config::resolve_config_or_warn(
+                &self.effective_profile(),
+            );
+            crate::agents::hook_install_required(agent, config.session.agent_status_hooks)
+        }
+    }
+
     fn ensure_disclosed_host_hook_path(
         &self,
         agent: Option<&crate::agents::AgentDef<'_>>,
@@ -628,15 +657,12 @@ impl Instance {
         let Some(agent) = agent else {
             return Ok(());
         };
-        if self.is_sandboxed() {
+        if !self.host_hook_install_required(agent) {
             return Ok(());
         }
         let config = crate::session::config::profile_config::resolve_config_or_warn(
             &self.effective_profile(),
         );
-        if !crate::agents::hook_install_required(agent, config.session.agent_status_hooks) {
-            return Ok(());
-        }
         if !host_hooks_acknowledged() {
             return Err(HostHookApprovalRequired.into());
         }

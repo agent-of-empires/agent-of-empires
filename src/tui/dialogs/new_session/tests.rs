@@ -332,20 +332,20 @@ fn tab_walks_the_visible_fields_in_both_directions() {
     let mut worktree_on = single_tool_dialog();
     worktree_on.worktree_enabled = true;
     for mut dialog in [single_tool_dialog(), worktree_on] {
-        for expected in [1, 2, 3, 4, 0] {
+        for expected in [1, 2, 3, 4, 5, 0] {
             dialog.handle_key(key(KeyCode::Tab));
             assert_eq!(dialog.focused_field, expected);
         }
     }
 
     let mut dialog = multi_tool_dialog();
-    for expected in [1, 2, 3, 4, 5, 0] {
+    for expected in [1, 2, 3, 4, 5, 6, 0] {
         dialog.handle_key(key(KeyCode::Tab));
         assert_eq!(dialog.focused_field, expected);
     }
 
     let mut dialog = single_tool_dialog();
-    for expected in [4, 3, 2, 1, 0] {
+    for expected in [5, 4, 3, 2, 1, 0] {
         dialog.handle_key(shift_key(KeyCode::BackTab));
         assert_eq!(dialog.focused_field, expected);
     }
@@ -356,12 +356,12 @@ fn tab_walks_the_visible_fields_in_both_directions() {
         let mut dialog = multi_tool_dialog();
         dialog.docker_available = true;
         dialog.sandbox_enabled = enabled;
-        for _ in 0..5 {
+        for _ in 0..6 {
             dialog.handle_key(key(KeyCode::Tab));
         }
-        assert_eq!(dialog.focused_field, 5, "sandbox row");
+        assert_eq!(dialog.focused_field, 6, "sandbox row");
         dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 6, "group row");
+        assert_eq!(dialog.focused_field, 7, "group row");
         dialog.handle_key(key(KeyCode::Tab));
         assert_eq!(dialog.focused_field, 0);
     }
@@ -374,7 +374,7 @@ fn text_keys_edit_the_focused_field() {
     let cases: &[(usize, &str, &str, Read)] = &[
         (1, "Hi", "Hi", |d| d.title.value().to_string()),
         (0, "/a", "./a", |d| d.path.value().to_string()),
-        (4, "work", "work", |d| d.group.value().to_string()),
+        (5, "work", "work", |d| d.group.value().to_string()),
     ];
     for (field, typed, want, read) in cases {
         let mut dialog = single_tool_dialog();
@@ -593,6 +593,39 @@ fn the_deprecated_tool_badge_survives_every_tool_row_layout() {
 }
 
 #[test]
+fn the_aoe_tools_row_cycles_both_ways_and_submits_its_level() {
+    use aoe_daemon_client::McpAccess::{Full, Inherit, Profile, Tree};
+    let mut dialog = single_tool_dialog();
+    dialog.title = Input::new("Test".to_string());
+    dialog.focused_field = dialog.field_indices().mcp_access;
+    assert_eq!(dialog.mcp_access, Inherit);
+    for expected in [Tree, Profile, Full, Inherit] {
+        dialog.handle_key(key(KeyCode::Right));
+        assert_eq!(dialog.mcp_access, expected);
+    }
+    for expected in [Full, Profile, Tree, Inherit] {
+        dialog.handle_key(key(KeyCode::Left));
+        assert_eq!(dialog.mcp_access, expected);
+    }
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert_eq!(
+        submitted(dialog.handle_key(key(KeyCode::Enter))).mcp_access,
+        Tree
+    );
+}
+
+#[test]
+fn the_aoe_tools_row_sits_between_yolo_and_worktree_and_is_drawn() {
+    let mut dialog = single_tool_dialog();
+    let fields = dialog.field_indices();
+    assert_eq!(fields.mcp_access, fields.yolo + 1);
+    assert_eq!(fields.worktree, fields.mcp_access + 1);
+    let screen = screen_of(&mut dialog, 90, 40);
+    assert!(screen.contains("AoE tools:"), "{screen}");
+    assert!(screen.contains("‹ inherit ›"), "{screen}");
+}
+
+#[test]
 fn yolo_toggles_on_its_own_row_independently_of_the_sandbox() {
     let mut dialog = sandboxed_dialog();
     dialog.focused_field = 3;
@@ -615,7 +648,7 @@ fn yolo_toggles_on_its_own_row_independently_of_the_sandbox() {
     // Turning the sandbox off leaves yolo alone.
     let mut dialog = sandboxed_dialog();
     dialog.yolo_mode = true;
-    dialog.focused_field = 5;
+    dialog.focused_field = 6;
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(!dialog.sandbox_enabled);
     assert!(dialog.yolo_mode);
@@ -654,7 +687,7 @@ fn the_sandbox_image_always_submits_whatever_the_field_holds() {
 #[serial_test::serial]
 fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
     let mut dialog = sandboxed_dialog();
-    dialog.focused_field = 5;
+    dialog.focused_field = 6;
     assert!(matches!(
         dialog.handle_key(ctrl_key(KeyCode::Char('p'))),
         DialogResult::Continue
@@ -694,7 +727,7 @@ fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
     // On the main form the sandbox row submits on Enter, and Ctrl+P is inert
     // while the sandbox is off.
     let mut dialog = sandboxed_dialog();
-    dialog.focused_field = 6;
+    dialog.focused_field = 7;
     assert!(matches!(
         dialog.handle_key(key(KeyCode::Enter)),
         DialogResult::Submit(_)
@@ -703,7 +736,7 @@ fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
 
     let mut dialog = sandboxed_dialog();
     dialog.sandbox_enabled = false;
-    dialog.focused_field = 6;
+    dialog.focused_field = 7;
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(!dialog.sandbox_config_mode);
 }
@@ -712,7 +745,7 @@ fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
 fn the_worktree_row_toggles_and_its_overlay_carries_name_and_branch() {
     // Toggling the row alone submits a worktree with no name.
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 3;
+    dialog.focused_field = 4;
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.worktree_enabled);
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
@@ -723,7 +756,7 @@ fn the_worktree_row_toggles_and_its_overlay_carries_name_and_branch() {
     // The overlay's name field becomes the branch override.
     let mut dialog = single_tool_dialog();
     dialog.worktree_enabled = true;
-    dialog.focused_field = 3;
+    dialog.focused_field = 4;
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(dialog.worktree_config_mode);
     assert_eq!(dialog.worktree_config_focused_field, 0);
@@ -737,7 +770,7 @@ fn the_worktree_row_toggles_and_its_overlay_carries_name_and_branch() {
     let mut dialog = single_tool_dialog();
     dialog.worktree_enabled = true;
     dialog.worktree_branch = Input::new("feature-branch".to_string());
-    dialog.focused_field = 3;
+    dialog.focused_field = 4;
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     dialog.handle_key(key(KeyCode::Tab));
     assert_eq!(dialog.worktree_config_focused_field, 1);
@@ -788,14 +821,14 @@ fn scratch_sessions_exclude_worktrees_and_skip_the_path_check() {
     // must agree.
     let mut by_key = single_tool_dialog();
     by_key.handle_key(ctrl_key(KeyCode::Char('t')));
-    by_key.focused_field = 3;
+    by_key.focused_field = 4;
     by_key.handle_key(key(KeyCode::Char(' ')));
 
     let mut by_click = single_tool_dialog();
     by_click.handle_key(ctrl_key(KeyCode::Char('t')));
     by_click
         .focusable_rects
-        .push((3, ratatui::layout::Rect::new(0, 7, 30, 1)));
+        .push((4, ratatui::layout::Rect::new(0, 7, 30, 1)));
     by_click.error_message = None;
     by_click.handle_click(10, 7);
 
@@ -998,7 +1031,7 @@ fn inherited_sandbox_env_is_shown_but_never_submitted_as_a_session_override() {
             d.path = Input::new(path.to_string_lossy().to_string());
             // path 0, title 1, then Structured when the tool is ACP-capable,
             // then yolo, worktree, sandbox.
-            d.focused_field = 4 + usize::from(d.structured_capable);
+            d.focused_field = 5 + usize::from(d.structured_capable);
             assert!(matches!(
                 d.handle_key(ctrl_key(KeyCode::Char('p'))),
                 DialogResult::Continue
@@ -1216,6 +1249,7 @@ kind = "always"
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: Vec::new(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..Default::default()
@@ -1562,6 +1596,40 @@ fn structured_default_reseeds_only_until_the_user_decides() {
     }
 }
 
+/// Each Agent can carry its own default view, so another Agent's view is not its own.
+#[test]
+#[serial_test::serial]
+fn switching_agent_reseeds_the_view_from_that_agents_default() {
+    use crate::session::config::StructuredView;
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = StructuredView::Terminal;
+        config.acp.structured_view_agents = vec!["codex".to_string()];
+    })
+    .expect("config");
+
+    let mut dialog = NewSessionDialog::new_with_config(
+        vec!["claude", "codex"],
+        TEST_PATH.to_string(),
+        Config::default(),
+    );
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(!dialog.structured_value(), "claude keeps terminal view");
+
+    dialog.set_tool("codex");
+    dialog.set_structured_capable(true);
+    assert!(dialog.structured_value(), "codex opens structured view");
+
+    // A hand-set view outlives the switch, so the Agent's default cannot override it.
+    dialog.set_structured(false);
+    dialog.set_tool("claude");
+    dialog.set_tool("codex");
+    dialog.set_structured_capable(true);
+    assert!(!dialog.structured_value(), "the user's choice survives");
+}
+
 /// The bundled adapter is only an ACP agent, so its tool cannot run as a
 /// terminal command. Submitting it with Structured off would launch `aoe-agent`
 /// as a terminal tool, so the view cannot be turned off.
@@ -1611,7 +1679,7 @@ fn branch_picker_repo_in(parent: &std::path::Path) -> std::path::PathBuf {
 fn worktree_config_dialog(path: String) -> NewSessionDialog {
     let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], path);
     dialog.worktree_enabled = true;
-    dialog.focused_field = 3;
+    dialog.focused_field = 4;
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(dialog.worktree_config_mode);
     dialog

@@ -388,7 +388,6 @@ fn start_daemon(h: &TuiTestHarness) -> u16 {
     let port = pick_free_port();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port.to_string(),
         "--no-auth",
@@ -708,12 +707,15 @@ fn keyboard_confirmed_view_switch_fires_immediately() {
     require_node!();
     let mut h = structured_tui_harness("structured_switch");
     let project = h.project_path();
+    // The fixture defaults new Sessions to structured view, so the switch needs a
+    // terminal Session to start from.
     h.add_session(&[
         project.to_str().unwrap(),
         "-t",
         "switchme",
         "-c",
         "fake-agent",
+        "--terminal-view",
     ]);
 
     h.spawn_tui();

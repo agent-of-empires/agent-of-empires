@@ -6,11 +6,6 @@ use super::*;
 /// How to bind a Structured view conversation so a switch to Terminal view can carry it.
 pub(crate) const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
 
-/// A sub-session was named as a new session's parent.
-#[derive(Debug, thiserror::Error)]
-#[error("Cannot create sub-session of a sub-session (single level only)")]
-pub struct NestedSubSession;
-
 pub(crate) fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
@@ -29,6 +24,7 @@ impl Instance {
             project_path: project_path.to_string(),
             group_path: String::new(),
             parent_session_id: None,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             command: String::new(),
             extra_args: String::new(),
             tool: "claude".to_string(),
@@ -88,6 +84,7 @@ impl Instance {
             notify_on_waiting: None,
             notify_on_idle: None,
             notify_on_error: None,
+            mcp_toggles: Default::default(),
             callback_url: None,
             idempotency_key: None,
             base_branch_override: None,
@@ -403,6 +400,28 @@ impl Instance {
                 .map(|marker| marker.to_lowercase())
                 .collect()
         })
+    }
+
+    /// Lowercased screen text that says the agent is blocking input on its own
+    /// dialog, whatever its input box shows.
+    ///
+    /// Scoped like [`Self::ready_markers`]: only the program a declaration
+    /// actually owns takes its markers, so a custom wrapper, command override,
+    /// stored command or ambiguous claim declares nothing and the host's own
+    /// blocker rules decide. A built-in agent declares none here either; its
+    /// dialogs stay in the host's own blocker rules.
+    pub(crate) fn blocked_markers(&self) -> Vec<String> {
+        self.declared_agent()
+            .and_then(|agent| {
+                agent.contribution().launch.as_ref().map(|launch| {
+                    launch
+                        .blocked_markers
+                        .iter()
+                        .map(|marker| marker.to_lowercase())
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 
     /// Whether the row launches the agent's own program: nothing stored, the
@@ -961,15 +980,6 @@ impl Instance {
         self.parent_session_id.is_some()
     }
 
-    /// Sessions nest one level deep, so a sub-session cannot parent another.
-    pub fn ensure_can_parent(&self) -> Result<(), NestedSubSession> {
-        if self.is_sub_session() {
-            Err(NestedSubSession)
-        } else {
-            Ok(())
-        }
-    }
-
     pub fn is_sandboxed(&self) -> bool {
         self.sandbox_info.as_ref().is_some_and(|s| s.enabled)
     }
@@ -1300,6 +1310,7 @@ replies = true
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

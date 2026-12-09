@@ -11,6 +11,13 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+    super::SupervisorSignals {
+        container_init: std::process::id() == 1,
+        ..Default::default()
+    }
+}
+
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.
 pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
     read_mount_points(Path::new("/proc/self/mountinfo"))
@@ -2512,14 +2519,20 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+/// Every readable entry, and whether the whole table was read before `deadline`.
+fn read_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut complete = true;
     let proc_dir = Path::new("/proc");
     let Ok(entries) = fs::read_dir(proc_dir) else {
-        return children_map;
+        return None;
     };
 
     for entry in entries.flatten() {
+        if std::time::Instant::now() >= deadline {
+            complete = false;
+            break;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
@@ -2528,8 +2541,19 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
         };
 
         let stat_path = entry.path().join("stat");
-        let Ok(content) = fs::read_to_string(&stat_path) else {
-            continue;
+        // `comm` may hold arbitrary bytes, so read lossily; only a vanished entry is skipped.
+        let content = match fs::read(&stat_path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if process_disappeared(&error) => continue,
+            Err(error) => {
+                use std::os::unix::fs::MetadataExt as _;
+                let owner = entry.metadata().ok().map(|metadata| metadata.uid());
+                // A foreign entry hidden by hidepid cannot be our descendant.
+                if !foreign_process_permission_error(&error, owner, unsafe { libc::geteuid() }) {
+                    complete = false;
+                }
+                continue;
+            }
         };
 
         if let Some(ppid) = parse_stat_field(&content, 3) {
@@ -2537,7 +2561,44 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
         }
     }
 
-    children_map
+    Some((children_map, complete))
+}
+
+/// Pidfds capture may hold: half the free descriptors, so group settlement keeps the rest.
+/// Zero when usage is unknown, so capture never runs without proven headroom.
+pub(super) fn descriptor_budget() -> usize {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    let soft = unsafe { limit.assume_init() }.rlim_cur;
+    let open = fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|entries| entries.count());
+    budget_from(soft, open)
+}
+
+fn budget_from(soft: u64, open: Option<usize>) -> usize {
+    let Some(open) = open else { return 0 };
+    usize::try_from(soft.saturating_sub(open as u64) / 2).unwrap_or(usize::MAX)
+}
+
+pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+    read_children_map(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        .map(|(map, _)| map)
+        .unwrap_or_default()
+}
+
+/// `pid`'s descendants among the entries read, and whether the table was read completely;
+/// `None` when it could not be opened.
+pub(super) fn collect_descendant_pids(
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Option<(Vec<u32>, bool)> {
+    let (children_map, read_complete) = read_children_map(deadline)?;
+    let mut pids = vec![pid];
+    let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
+    Some((pids, read_complete && walked))
 }
 
 /// One `/proc` walk deciding, for each candidate `i`, whether a live process
@@ -2741,6 +2802,17 @@ impl ProcessHandle {
         Self::capture_identity(identity, false)
     }
 
+    /// A handle on `pid`'s current incarnation, kept across exec.
+    pub(super) fn capture_descendant(
+        pid: u32,
+        _deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(start_id) = process_start_id(pid)? else {
+            return Ok(None);
+        };
+        Self::capture(&super::PrimeProcessIdentity { pid, start_id })
+    }
+
     pub(super) fn capture_owned(
         identity: &super::PrimeProcessIdentity,
         _root: &super::OwnedProcessGroup,
@@ -2843,6 +2915,11 @@ impl ProcessHandle {
     }
 
     pub(super) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+        self.signal_delivered(signal).map(|_| ())
+    }
+
+    /// Whether the signal reached the live incarnation; false once it is gone.
+    pub(super) fn signal_delivered(&self, signal: i32) -> anyhow::Result<bool> {
         use std::os::fd::AsRawFd as _;
         let result = unsafe {
             libc::syscall(
@@ -2858,8 +2935,9 @@ impl ProcessHandle {
             if !process_disappeared(&error) {
                 return Err(error).context("signalling owned process handle");
             }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -3301,6 +3379,15 @@ pub(super) fn foreground_arguments(shell_pid: u32) -> Vec<super::ProcessArgument
         .collect()
 }
 
+pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
+    match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => Ok(parse_stat_field(&String::from_utf8_lossy(&stat), 3)
+            .and_then(|ppid| u32::try_from(ppid).ok())),
+        Err(error) if process_disappeared(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let ppid = u32::try_from(parse_stat_field(&stat, 3)?).ok()?;
@@ -3391,6 +3478,34 @@ impl super::SleepInhibit for SystemdInhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reaped_process_is_gone_not_unreadable() {
+        for (errno, gone) in [
+            (libc::ENOENT, true),
+            (libc::ESRCH, true),
+            (libc::EACCES, false),
+            (libc::EIO, false),
+        ] {
+            assert_eq!(
+                process_disappeared(&std::io::Error::from_raw_os_error(errno)),
+                gone
+            );
+        }
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_the_proc_walk_as_incomplete() {
+        let (map, complete) = read_children_map(std::time::Instant::now()).unwrap();
+        assert!(map.is_empty() && !complete);
+    }
+
+    #[test]
+    fn an_unreadable_fd_census_grants_no_capture_budget() {
+        assert_eq!(budget_from(1024, None), 0);
+        assert_eq!(budget_from(1024, Some(24)), 500);
+        assert_eq!(budget_from(10, Some(50)), 0);
+    }
 
     #[test]
     fn mount_points_come_from_the_fifth_mountinfo_field_unescaped() {

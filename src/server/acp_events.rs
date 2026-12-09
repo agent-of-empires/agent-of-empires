@@ -57,8 +57,8 @@ fn log_frame(frame: &crate::acp::protocol::AcpBroadcastFrame) {
             target: "acp.event_listener",
             session = %frame.session_id,
             nonce = %elicitation.nonce.0,
-            questions = elicitation.questions.len(),
-            "question asked"
+            url_mode = matches!(elicitation.kind, crate::acp::elicitations::ElicitationKind::Url { .. }),
+            "elicitation requested"
         ),
         Event::ElicitationResolved { nonce, outcome, .. } => tracing::info!(
             target: "acp.event_listener",
@@ -3682,6 +3682,8 @@ mod tests {
             (
                 Event::BackgroundTaskFinished {
                     task_id: "t".into(),
+                    status: None,
+                    exit_code: None,
                     ended_at: None,
                 },
                 Some(Background),
@@ -3971,6 +3973,8 @@ mod tests {
                     events.len() as u64 + 1,
                     &crate::acp::Event::BackgroundTaskFinished {
                         task_id: "task-1".into(),
+                        status: None,
+                        exit_code: None,
                         ended_at: None,
                     },
                 )

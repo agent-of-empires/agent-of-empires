@@ -41,6 +41,12 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   if (profile.memory_path_regex) {
     details.push(`profile memory path regex (runs in the browser): ${profile.memory_path_regex}`);
   }
+  if (profile.free_text_options) {
+    const { selected, labels } = profile.free_text_options;
+    // Quoted, so a label holding ", " cannot read as two.
+    const quoted = labels.map((label) => JSON.stringify(label)).join(", ");
+    details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quoted}`);
+  }
   return details;
 }
 
@@ -104,6 +110,45 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       `reply fallback: allow [${agent.reply_fallback.allow.map(label).join(", ")}], deny [${agent.reply_fallback.deny
         .map(label)
         .join(", ")}]${always}`,
+    );
+  }
+  const acp = agent.acp;
+  if (acp) {
+    details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
+    if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
+    if (acp.adapter) {
+      details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
+      details.push(`ACP adapter directory: ${acp.adapter.package_dir}`);
+      const binary = acp.adapter.binary;
+      if (binary) {
+        const assets = Object.entries(binary.assets).map(([target, asset]) => `${target} = ${asset}`);
+        const digests = binary.digests === "sha256_asset" ? "sha256 asset" : "release API";
+        details.push(`ACP adapter binaries: ${assets.join(", ")}; digests from ${digests}`);
+      }
+    }
+    const hostOnly = acp.env?.host_only ?? [];
+    if (acp.env?.allowlist?.length) {
+      const keys = acp.env.allowlist.map((key) => (hostOnly.includes(key) ? `${key} (host only)` : key));
+      details.push(`ACP env forwarded: ${keys.join(", ")}`);
+    }
+    const defaults = Object.entries(acp.env?.defaults ?? {});
+    if (defaults.length > 0) {
+      details.push(`ACP env defaults: ${defaults.map(([key, value]) => `${key}=${value}`).join(", ")}`);
+    }
+    if (acp.compat) {
+      const parts: string[] = [];
+      if (acp.compat.expected_agent_name) parts.push(`name ${acp.compat.expected_agent_name}`);
+      if (acp.compat.min_version) parts.push(`min version ${acp.compat.min_version}`);
+      for (const [name, min] of Object.entries(acp.compat.capability_min_versions ?? {})) {
+        parts.push(`${name} from ${min}`);
+      }
+      details.push(`ACP compat: ${parts.join("; ")}`);
+    }
+    if (acp.profile?.modes?.length) {
+      details.push(`ACP modes: ${acp.profile.modes.map((m) => `${m.id} (${m.approval_class})`).join(", ")}`);
+    }
+    details.push(
+      `ACP failure policy: ${acp.failure_policy === "refuse" ? "refuse the session" : "start on the neutral boot"}`,
     );
   }
   return details.map(displayAgentText);

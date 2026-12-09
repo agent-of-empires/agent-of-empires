@@ -13,6 +13,7 @@ import {
 import type { HooksOverride, ProfileInfo, ProfileSettingsResponse } from "../../lib/types";
 import { buildEffectiveHooks } from "../../lib/profileHooks";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
+import { McpToggles } from "../McpToggles";
 import { validateProfileName } from "./profileName";
 import { isImeComposing } from "../../lib/ime";
 
@@ -284,6 +285,12 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
               </div>
 
               <HooksReadOnlyPanel groups={buildEffectiveHooks(profileSettings?.hooks, globalHooks)} />
+
+              <McpToggles
+                key={selectedInfo.name}
+                scope={{ layer: "profile", profile: selectedInfo.name }}
+                readOnly={readOnly}
+              />
             </div>
           ) : (
             <p className="text-sm text-text-dim">

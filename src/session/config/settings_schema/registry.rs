@@ -402,6 +402,7 @@ mod tests {
             fields,
             [
                 "structured_view",
+                "structured_view_agents",
                 "default_agent",
                 "restrict_agents",
                 "allowed_agents",

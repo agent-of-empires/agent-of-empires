@@ -21,7 +21,7 @@ pub enum ManagerError {
     #[error("local daemon unavailable: {0}")]
     NoDaemonRunning(#[from] DiscoveryError),
     #[error(
-        "could not start a local aoe daemon: {0}\n\nStart one by hand with `aoe serve --core-only --daemon`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …"
+        "could not start a local aoe daemon: {0}\n\nStart one by hand with `aoe serve --core-only`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …"
     )]
     AutostartFailed(String),
 }

@@ -171,12 +171,18 @@ pub struct AddArgs {
     cmd_override: Option<String>,
 
     /// Render this session in the structured view (ACP-based native
-    /// rendering) instead of the default terminal view. `aoe add` defaults
-    /// to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this
-    /// (or `--agent`) to opt into the structured rendering. Ignored for
-    /// tools with no ACP adapter.
+    /// rendering) instead of the Agent's default view. Without this (or
+    /// `--agent`) the session opens in the view configured for its Agent:
+    /// `acp.structured_view_agents` first, then `acp.structured_view`, and
+    /// terminal view for an Agent that cannot run structured view. Ignored
+    /// for tools with no ACP adapter.
     #[arg(long = "structured-view")]
     structured_view: bool,
+
+    /// Render this session in the terminal view even when its Agent's
+    /// configured default view is structured.
+    #[arg(long = "terminal-view", conflicts_with_all = ["structured_view", "agent"])]
+    terminal_view: bool,
 
     /// First turn sent to the agent once it is ready. A structured session gets
     /// it when `aoe serve` starts the worker. A terminal session keeps it until
@@ -509,10 +515,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         custom_instruction: None,
         suggestion: None,
         profile: Some(profile.clone()),
+        // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
+        // configured default view. A terminal fork keeps its required terminal view.
         view: if args.structured_view || args.agent.is_some() {
-            crate::session::View::Structured
+            Some(crate::session::View::Structured)
+        } else if args.terminal_view || args.fork_from.is_some() {
+            Some(crate::session::View::Terminal)
         } else {
-            crate::session::View::Terminal
+            None
         },
         agent_name: args.agent,
         agent_model: args.model,
@@ -529,6 +539,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         retry_origin: None,
         // The CLI names its parent by selector in `cli.parent`, resolved on the Daemon host.
         parent_session_id: None,
+        mcp_access: None,
         cli: Some(CliCreationOptions {
             parent: args.parent,
             projects: args.projects,
@@ -1365,6 +1376,30 @@ mod tests {
         assert!(
             crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
         );
+    }
+
+    /// `--terminal-view` states a view, so it conflicts with the flags that ask for the
+    /// structured one.
+    #[test]
+    fn terminal_view_conflicts_with_the_structured_flags() {
+        assert!(
+            parse_add(&["aoe", "add", ".", "--terminal-view"])
+                .unwrap()
+                .terminal_view
+        );
+        for argv in [
+            &["aoe", "add", ".", "--terminal-view", "--structured-view"][..],
+            &[
+                "aoe",
+                "add",
+                ".",
+                "--terminal-view",
+                "--agent",
+                "claude-code",
+            ][..],
+        ] {
+            assert!(parse_add(argv).is_err(), "{argv:?}");
+        }
     }
 
     #[test]

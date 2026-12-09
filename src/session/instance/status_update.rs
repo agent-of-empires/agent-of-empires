@@ -811,16 +811,18 @@ impl Instance {
         }
     }
 
-    /// Polls [`Self::input_line_in`] until the box reads empty. A first read that is `Empty` or
-    /// `Unknown` passes at once, as for an agent with no input-line rule. Once a draft is seen,
-    /// only an empty read that completes before `budget` runs out passes: an unreadable pane
-    /// proves nothing.
-    pub(crate) fn wait_for_input_line(
+    /// Polls [`Self::input_line_in`] until the box reads empty; once a draft is seen, only an
+    /// empty read that completes before `budget` runs out passes. `blocked` decides on the plain
+    /// screen each read came from, and a match ends the wait as [`tmux::InputLineWait::Blocked`]
+    /// before the box's own state. `None` is a caller with nothing to match, and then no screen
+    /// is read for it.
+    pub(crate) fn wait_for_input_line_unless(
         &self,
         session: &tmux::Session,
         pane: &str,
         budget: std::time::Duration,
-    ) -> bool {
+        mut blocked: Option<impl FnMut(&str) -> bool>,
+    ) -> tmux::InputLineWait {
         let deadline = std::time::Instant::now() + budget;
         #[cfg(test)]
         tmux::test_helpers::record_input_wait_deadline(pane, deadline);
@@ -828,9 +830,45 @@ impl Instance {
         // The first read always gets a full command timeout, so a zero budget still reads once.
         let mut read = tmux::TmuxCommandDeadline::new();
         loop {
-            match self.input_line_in(session, pane, &read) {
-                tmux::InputLine::Empty => return !drafted || std::time::Instant::now() < deadline,
-                tmux::InputLine::Unknown if !drafted => return true,
+            let tool = self.input_line_tool();
+            let has_rule = tmux::detect::has_input_line(&tool);
+            // An agent with no input-line rule needs no capture of its own, but a caller's
+            // blockers do, so only such a caller pays for one.
+            let capture = (has_rule || blocked.is_some())
+                .then(|| session.try_capture_pane_in_with(pane, 0, &read));
+            let (line, screen) = match capture {
+                Some(Ok(capture)) => {
+                    #[cfg(test)]
+                    tmux::test_helpers::after_input_captured(pane);
+                    let line = if has_rule {
+                        tmux::detect::input_line(&tool, &capture)
+                    } else {
+                        tmux::InputLine::Unknown
+                    };
+                    (line, Some(capture))
+                }
+                // An unreadable pane proves nothing about a dialog, so a caller looking for one
+                // is told nobody saw the screen instead of being told it was clear.
+                Some(Err(_)) if blocked.is_some() => return tmux::InputLineWait::Unreadable,
+                Some(Err(_)) => (tmux::InputLine::Unknown, None),
+                None => (tmux::InputLine::Unknown, None),
+            };
+            if let Some(blocked) = blocked.as_mut() {
+                if let Some(screen) = screen {
+                    if blocked(&tmux::utils::strip_ansi(&screen)) {
+                        return tmux::InputLineWait::Blocked;
+                    }
+                }
+            }
+            match line {
+                tmux::InputLine::Empty => {
+                    return if !drafted || std::time::Instant::now() < deadline {
+                        tmux::InputLineWait::Cleared
+                    } else {
+                        tmux::InputLineWait::Busy
+                    };
+                }
+                tmux::InputLine::Unknown if !drafted => return tmux::InputLineWait::Cleared,
                 tmux::InputLine::Unknown => {}
                 tmux::InputLine::Draft => {
                     #[cfg(test)]
@@ -842,11 +880,11 @@ impl Instance {
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return false;
+                return tmux::InputLineWait::Busy;
             }
             std::thread::sleep(left.min(std::time::Duration::from_millis(200)));
             if std::time::Instant::now() >= deadline {
-                return false;
+                return tmux::InputLineWait::Busy;
             }
             read = tmux::TmuxCommandDeadline::until(deadline);
         }
@@ -937,16 +975,20 @@ impl Instance {
     }
 
     /// [`Self::detect_pane_now`] of `pane` and what its input box holds, both from one capture,
-    /// so a frame change can't pair one screen's status with another's box. A failed capture is
-    /// retried once, and both are read from the one that succeeds. The box is read from the
-    /// capture's visible rows, as [`Self::input_line_in`] reads it: one left in the scrollback is
-    /// no box.
+    /// so a frame change can't pair one screen's status with another's box, plus that capture's
+    /// text so a caller can match it for anything else. A failed capture is retried once, and all
+    /// three are read from the one that succeeds. The box is read from the capture's visible
+    /// rows, as [`Self::input_line_in`] reads it: one left in the scrollback is no box.
     pub(crate) fn detect_pane_and_input_line_now(
         &self,
         profile: &str,
         session: &tmux::Session,
         pane: &str,
-    ) -> (Option<(Option<Status>, &'static str)>, tmux::InputLine) {
+    ) -> (
+        Option<(Option<Status>, &'static str)>,
+        tmux::InputLine,
+        Option<String>,
+    ) {
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
@@ -968,21 +1010,25 @@ impl Instance {
             } else {
                 Some((None, CAPTURE_FAILED_RULE))
             };
-            return (status, tmux::InputLine::Unknown);
+            return (status, tmux::InputLine::Unknown, None);
         };
         #[cfg(test)]
         tmux::test_helpers::after_screen_captured(pane);
+        let visible = if lines == 0 {
+            Some(capture.as_str())
+        } else {
+            tmux::utils::pane_height_at(pane).map(|height| visible_rows(&capture, height))
+        };
         let input = if !tmux::detect::has_input_line(&self.input_line_tool()) {
             tmux::InputLine::Unknown
-        } else if lines == 0 {
-            self.input_line_of(&capture)
         } else {
-            tmux::utils::pane_height_at(pane).map_or(tmux::InputLine::Unknown, |height| {
-                self.input_line_of(visible_rows(&capture, height))
-            })
+            visible.map_or(tmux::InputLine::Unknown, |rows| self.input_line_of(rows))
         };
         let status = self.detect_pane_now(profile, session, Some((&capture, lines)), Some(pane));
-        (status, input)
+        // Only the visible screen, as a marker check reads it: text in the scrollback is no box
+        // and no dialog.
+        let screen = visible.map(tmux::utils::strip_ansi);
+        (status, input, screen)
     }
 
     /// Whether the agent, not a shell it left, owns the session's live pane, or `pane` when

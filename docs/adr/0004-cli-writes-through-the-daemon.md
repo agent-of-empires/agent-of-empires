@@ -18,7 +18,7 @@ Today almost every mutating CLI command writes `sessions.json`, tmux, worktrees 
   - Daemon and install management: `killall`, `update`, `uninstall`, `migrate`, `sandbox reclaim`, `acp recover`, `serve`. `acp recover` is the operator escape hatch for when the Daemon cannot prove worker ownership, so it must not depend on that Daemon. `migrate` refuses while a Daemon runs.
   - `log-level` only changes a running Daemon, so it errors instead of starting one.
 - **Migration is per command, `add` first,** with no interim notify for commands not yet migrated. Until `add` is migrated, a request that resolves a just-added session can still 404 inside #4035's window; the Daemon's next reload restores the row but does not retry that request. The window closes once no Client writes out of band.
-- **The `aoe serve` flags stay the control surface** (`--daemon`, `--stop`, `--status`, `--restart`). `--stop` stops the Daemon only until the next Client call auto-starts it, unless `--no-autostart` is set; Workers and tmux sessions outlive it.
+- **The `aoe serve` flags stay the control surface** (`--foreground`, `--stop`, `--status`, `--restart`; plain `aoe serve` starts in the background). `--stop` stops the Daemon only until the next Client call auto-starts it, unless `--no-autostart` is set; Workers and tmux sessions outlive it.
 - **Web serving and Tunnel are Daemon settings,** so an auto-started Daemon honors their persisted values. They are written through the Daemon like other config it reads, and changing one makes the Daemon perform the coordinated restart from #3838. `aoe serve` exposure flags (`--remote`, `--host`, `--port`, `--auth`) against a running Daemon update these settings instead of bailing.
 
 ## Considered options
@@ -34,4 +34,4 @@ Today almost every mutating CLI command writes `sessions.json`, tmux, worktrees 
 - Once auto-start lands, ADR 0003's three disk read paths are removed, and a CLI that cannot reach the Daemon hard fails.
 - `require_daemon` stops refusing to spawn; the TUI's confirm-before-start prompt for structured views is replaced by the shared auto-start.
 - `aoe daemon start|stop|status|restart` verbs and launchd/systemd service units are low-priority follow-ups.
-- Running `init` and `hooks approve` against a remote Daemon is left to the remote registry work in #2734.
+- Running `init` and `hooks approve` against a remote Daemon is left to the remote registry work in #2734. The dashboard already approves hooks through the elevated `POST /api/hooks/approve`.

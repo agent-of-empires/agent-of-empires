@@ -1,5 +1,5 @@
 {
-  "current_version": 72,
+  "current_version": 75,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -32,6 +32,7 @@
       ],
       "setup_deferred": "boolean",
       "setup_finished": "boolean",
+      "setup_project_path": "string",
       "setup_skipped_steps": [
         "string"
       ],
@@ -150,7 +151,11 @@
         }
       },
       "mcp": {
-        "enabled": "boolean"
+        "access": "string",
+        "enabled": "boolean",
+        "toggles": {
+          "docs": "boolean"
+        }
       },
       "plugins": {
         "aoe.web": {
@@ -516,6 +521,9 @@
         "at": "string",
         "generation": "number",
         "op": "string"
+      },
+      "mcp_toggles": {
+        "docs": "boolean"
       },
       "notify_on_error": "boolean",
       "notify_on_idle": "boolean",
@@ -1405,6 +1413,11 @@
       "yolo_mode": "boolean"
     },
     "WorkerRecord": {
+      "adapter_compat": {
+        "expected_agent_name": "string",
+        "min_version": "string",
+        "steering_min_version": "string"
+      },
       "additional_dirs": [
         "string"
       ],
@@ -1447,6 +1460,11 @@
         "string"
       ],
       "proxy": {
+        "adapter": {
+          "expected_agent_name": "string",
+          "min_version": "string",
+          "steering_min_version": "string"
+        },
         "args": [
           "string"
         ],
@@ -1455,7 +1473,7 @@
           "agent_names": [
             "string"
           ],
-          "version_req": "string"
+          "min_version": "string"
         },
         "display_name": "string",
         "failure_policy": "string",

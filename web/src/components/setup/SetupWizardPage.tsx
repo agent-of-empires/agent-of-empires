@@ -11,7 +11,9 @@ import {
   type ServerAbout,
   type SettingsResponse,
   type SetupStatus,
+  type SetupStep,
   type SetupStepKey,
+  approveAgentHooks,
 } from "../../lib/api";
 import { configuredCount, firstOpenIndex, openRequiredStep, SETUP_STEP_INFO } from "../../lib/setup";
 import type { SettingsFieldDescriptor } from "../../lib/types";
@@ -20,11 +22,13 @@ import { SetupRail } from "./SetupRail";
 import { GhostButton } from "./ui";
 import { AccessStep } from "./steps/AccessStep";
 import { AgentsStep } from "./steps/AgentsStep";
+import { FirstSessionStep } from "./steps/FirstSessionStep";
 import { ProjectStep } from "./steps/ProjectStep";
 import { SandboxStep } from "./steps/SandboxStep";
 import { ThemeTelemetryStep, type TelemetryLoad } from "./steps/ThemeTelemetryStep";
 import { WorktreesStep } from "./steps/WorktreesStep";
 import { BUTTON_INLINE } from "../../lib/surfaces";
+import type { WizardPrefill } from "../session-wizard/SessionWizard";
 import { CloseButton } from "../Dialog";
 
 interface Props {
@@ -33,22 +37,26 @@ interface Props {
   profile: string;
   /** Re-read setup status; the page renders whatever the caller then passes back. */
   refresh: () => Promise<SetupStatus | null>;
-  /** Back to the dashboard. */
-  onLeave: () => void;
+  /** Back to the dashboard; with a prefill, straight into the new-session form. */
+  onLeave: (firstSession?: WizardPrefill) => void;
 }
 
 type MachineValues = Partial<Record<string, Record<string, unknown>>>;
 
-const LEAVE_NOTE = "Leave whenever you like. Anything unfinished stays on your dashboard.";
 const RELOAD_FAILED = "Saved, but couldn't reload setup. Try again.";
 
 export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Props) {
   const steps = status.steps;
   const [params] = useSearchParams();
-  const [index, setIndex] = useState(() => {
+  // Held by key: a status refresh can add or drop Worktrees and Sandbox around it.
+  const [selected, setSelected] = useState(() => {
     const requested = steps.findIndex((s) => s.key === params.get("step"));
-    return requested >= 0 ? requested : firstOpenIndex(steps);
+    const at = requested >= 0 ? requested : firstOpenIndex(steps);
+    return { key: steps[at]?.key, at };
   });
+  const found = steps.findIndex((s) => s.key === selected.key);
+  // A step that stopped applying hands its place to the one that follows it.
+  const index = found >= 0 ? found : Math.max(0, Math.min(steps.length - 1, selected.at));
   const [schema, setSchema] = useState<SettingsFieldDescriptor[]>([]);
   const [schemaLoad, setSchemaLoad] = useState<TelemetryLoad>("loading");
   const [schemaChecks, setSchemaChecks] = useState(0);
@@ -166,16 +174,28 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
     return ok;
   };
 
-  const goTo = (i: number) => {
-    setIndex(Math.max(0, Math.min(steps.length - 1, i)));
+  const goTo = (i: number, list: SetupStep[] = steps) => {
+    const at = Math.max(0, Math.min(list.length - 1, i));
+    setSelected({ key: list[at]?.key, at });
     setError(null);
     setSheetOpen(false);
   };
 
-  const finish = async (current: SetupStatus) => {
+  /** Past this step in the freshly read list, or finish when it was the last. */
+  const advance = async (current: SetupStatus) => {
+    const at = current.steps.findIndex((s) => s.key === step.key);
+    if (at === current.steps.length - 1) await finish(current);
+    else goTo(at >= 0 ? at + 1 : index, current.steps);
+  };
+
+  // With no repo to start in, the first session runs in a scratch folder.
+  const projectStep = status.steps.find((s) => s.key === "project");
+  const scratch = !status.project_path && !(projectStep?.configured && !projectStep.confirmed);
+
+  const finish = async (current: SetupStatus, firstSession?: WizardPrefill) => {
     const open = openRequiredStep(current.steps);
     if (open) {
-      goTo(current.steps.indexOf(open));
+      goTo(current.steps.indexOf(open), current.steps);
       setError(`${SETUP_STEP_INFO[open.key].title} is required to start Sessions.`);
       return;
     }
@@ -189,7 +209,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
       setError(RELOAD_FAILED);
       return;
     }
-    onLeave();
+    onLeave(firstSession);
   };
 
   const run = async (action: () => Promise<void>) => {
@@ -213,6 +233,16 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         }
         current = (await refresh()) ?? status;
       }
+      if (step.key === "first_session") {
+        // With a repo but no recorded folder, the form opens on its picker, never a remembered project.
+        const prefill: WizardPrefill = scratch
+          ? { scratch: true }
+          : status.project_path
+            ? { path: status.project_path }
+            : { initialTab: "recent" };
+        await finish(current, prefill);
+        return;
+      }
       // Next on an optional step keeps its defaults, which counts as set up.
       if (
         !step.required &&
@@ -226,8 +256,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         }
         current = (await refresh()) ?? current;
       }
-      if (last) await finish(current);
-      else goTo(index + 1);
+      await advance(current);
     });
 
   const skip = () =>
@@ -237,9 +266,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         setError(result.message ?? "Couldn't skip this step.");
         return;
       }
-      const current = (await refresh()) ?? status;
-      if (last) await finish(current);
-      else goTo(index + 1);
+      await advance((await refresh()) ?? status);
     });
 
   const leave = () =>
@@ -258,7 +285,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
 
   const done = configuredCount(steps);
   const percent = Math.round((done / steps.length) * 100);
-  const needsMachine = step.key !== "theme_telemetry" && step.key !== "project";
+  const needsMachine = step.key !== "theme_telemetry" && step.key !== "project" && step.key !== "first_session";
   const needsSchema = step.key === "worktrees" || step.key === "sandbox" || step.key === "notifications";
   const blocked =
     (step.required && !step.configured) ||
@@ -270,7 +297,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
 
   const rail = <SetupRail steps={steps} current={index} onSelect={goTo} />;
   const leaveLink = (
-    <button type="button" onClick={() => void leave()} className={BUTTON_INLINE}>
+    <button type="button" onClick={() => void leave()} disabled={busy} className={BUTTON_INLINE}>
       Go to dashboard <ArrowRight size={12} />
     </button>
   );
@@ -296,10 +323,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         <nav aria-label="Setup steps" className="p-3 flex-1 overflow-y-auto">
           {rail}
         </nav>
-        <div className="p-6 border-t border-surface-700 flex flex-col gap-3">
-          <p className="text-sm text-text-secondary">{LEAVE_NOTE}</p>
-          {leaveLink}
-        </div>
+        <div className="p-6 border-t border-surface-700 flex flex-col gap-3">{leaveLink}</div>
       </aside>
 
       <main className="flex-1 min-w-0 flex flex-col">
@@ -363,7 +387,21 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 onAgentsChecked={onAgentsChecked}
               />
             )}
-            {step.key === "project" && <ProjectStep profile={profile} onAdded={() => void markConfigured("project")} />}
+            {step.key === "project" && (
+              <ProjectStep
+                profile={profile}
+                track={run}
+                // The first session starts in the Project added here.
+                onAdded={async (path) => {
+                  const result = await updateSetup({ project_path: path });
+                  if (!result.ok) {
+                    setError(result.message ?? "Couldn't save this Project as the first session's folder.");
+                    return;
+                  }
+                  await markConfigured("project");
+                }}
+              />
+            )}
             {machine !== null && step.key === "worktrees" && (
               <WorktreesStep schema={schema} values={values("worktree")} onSaveField={saveField} />
             )}
@@ -377,6 +415,18 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 schema={schema}
                 values={values("web")}
                 onSaveField={saveField}
+              />
+            )}
+            {step.key === "first_session" && (
+              <FirstSessionStep
+                projectPath={status.project_path ?? null}
+                scratch={scratch}
+                hooksApproved={status.agent_hooks_acknowledged}
+                onAllowHooks={async () => {
+                  const error = await approveAgentHooks();
+                  if (error === null) await refresh();
+                  return error;
+                }}
               />
             )}
             {error && (
@@ -418,7 +468,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 disabled={busy || blocked}
                 className="h-10 px-4 rounded-md bg-brand-600 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-50 cursor-pointer"
               >
-                {last ? "Finish setup" : "Next"}
+                {step.key === "first_session" ? "Start session" : last ? "Finish setup" : "Next"}
               </button>
             </div>
           </footer>
@@ -441,7 +491,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
               <CloseButton onClick={() => setSheetOpen(false)} />
             </div>
             {rail}
-            <p className="text-sm text-text-secondary">{LEAVE_NOTE}</p>
             {leaveLink}
           </div>
         )}

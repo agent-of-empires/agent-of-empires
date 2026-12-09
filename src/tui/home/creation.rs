@@ -159,9 +159,6 @@ impl HomeView {
             ));
             return Err(Box::new(request));
         }
-        // Consumed: later sessions follow the tool, which is what an explicit
-        // choice on the dialog means.
-        self.first_session_agent = None;
         self.pending_creation = Some(PendingCreation {
             request,
             daemon_id: None,
@@ -737,11 +734,13 @@ fn wizard_create_body(
         issue_text: data.issue_text.clone(),
         suggestion: data.suggestion.clone(),
         profile: Some(data.profile.clone()),
-        view: if data.structured {
+        // The dialog resolved this against the selected Agent's default view, so it is
+        // the view the user saw in the toggle.
+        view: Some(if data.structured {
             crate::session::View::Structured
         } else {
             crate::session::View::Terminal
-        },
+        }),
         agent_name,
         agent_model: None,
         agent_effort: None,
@@ -767,6 +766,7 @@ fn wizard_create_body(
         idempotency_key: None,
         retry_origin: None,
         parent_session_id: None,
+        mcp_access: Some(data.mcp_access).filter(|level| !level.is_inherit()),
         cli: None,
     }
 }
@@ -837,6 +837,29 @@ impl HomeView {
             self.update_selected();
         } else {
             self.selected_session = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aoe_daemon_client::McpAccess;
+
+    #[test]
+    fn the_create_body_carries_a_chosen_level_and_leaves_inherit_unset() {
+        for (level, expected) in [
+            (McpAccess::Inherit, None),
+            (McpAccess::Tree, Some(McpAccess::Tree)),
+            (McpAccess::Profile, Some(McpAccess::Profile)),
+            (McpAccess::Full, Some(McpAccess::Full)),
+        ] {
+            let data = NewSessionData {
+                mcp_access: level,
+                ..NewSessionData::default()
+            };
+            let body = wizard_create_body(&data, None, None, None);
+            assert_eq!(body.mcp_access, expected, "{level:?}");
         }
     }
 }

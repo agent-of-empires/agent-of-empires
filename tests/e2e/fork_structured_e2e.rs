@@ -1,7 +1,7 @@
 //! Full-stack e2e: a structured (ACP) fork mints a fresh child session id via
 //! the real `session/fork` handshake, leaving the parent untouched.
 //!
-//! This drives a real `aoe serve --daemon`, the shared Node fake-ACP agent
+//! This drives a real `aoe serve`, the shared Node fake-ACP agent
 //! (`web/tests/helpers/fakeAcpAgent.mjs`, which advertises the `fork`
 //! capability and mints a distinct id for `session/fork`), and the structured
 //! view supervisor. The parent is created with `aoe add --structured-view`; its
@@ -145,7 +145,6 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -155,7 +154,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon failed.\nstdout: {}\nstderr: {}",
+        "aoe serve failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -354,7 +353,6 @@ fn structured_fork_failure_keeps_fork_pending_and_stops_retrying() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -362,7 +360,7 @@ fn structured_fork_failure_keeps_fork_pending_and_stops_retrying() {
         "--allowed-host",
         "127.0.0.1",
     ]);
-    assert!(start.status.success(), "aoe serve --daemon failed");
+    assert!(start.status.success(), "aoe serve failed");
     assert!(
         wait_for_port(port, Duration::from_secs(10)),
         "daemon never bound port {port}"
@@ -520,7 +518,6 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -528,7 +525,7 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
         "--allowed-host",
         "127.0.0.1",
     ]);
-    assert!(start.status.success(), "aoe serve --daemon failed");
+    assert!(start.status.success(), "aoe serve failed");
     assert!(
         wait_for_port(port, Duration::from_secs(10)),
         "daemon never bound port {port}"

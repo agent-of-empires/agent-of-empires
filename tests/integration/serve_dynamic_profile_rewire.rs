@@ -461,6 +461,7 @@ impl ServeDaemon {
         cmd.args([
             "serve",
             "--no-open",
+            "--foreground",
             "--no-auth",
             "--behind-proxy",
             "--allowed-host",

@@ -408,7 +408,7 @@ async fn daemon_group_move_preserves_live_terminal_and_restarts_in_target_profil
     );
     std::fs::write(app.join(".schema_version"), b"30").unwrap();
     std::fs::remove_file(app.join("pending-purge-owners.json")).unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -726,7 +726,7 @@ async fn native_creation_hooks_preserve_borrowed_scratch_resources() {
             let git = h.install_path_command("git").join("git");
             std::fs::write(&git, add_shim(&probe, stage == "post_checkout")).unwrap();
         }
-        let daemon = h.run_cli(&["serve", "--core-only", "--daemon"]);
+        let daemon = h.run_cli(&["serve", "--core-only"]);
         assert!(
             daemon.status.success(),
             "{}",
@@ -963,7 +963,7 @@ async fn cancelled_creation_is_gone_from_the_first_read_after_the_failure() {
     ));
     std::fs::write(&config_path, &config).unwrap();
 
-    let daemon = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let daemon = h.run_cli(&["serve", "--core-only"]);
     assert!(
         daemon.status.success(),
         "{}",
@@ -1122,7 +1122,7 @@ async fn native_creation_progress_reports_phases_to_the_local_stream() {
         serde_json::to_string(&command).unwrap()
     ));
     std::fs::write(&config_path, &config).unwrap();
-    let daemon = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let daemon = h.run_cli(&["serve", "--core-only"]);
     assert!(
         daemon.status.success(),
         "{}",
@@ -1310,7 +1310,7 @@ exec cat
     // Seed tmux with the later TUI's marker. Only the Daemon gets a different value.
     h.tmux_new_detached("client-environment", "exec cat");
     let daemon = h
-        .cli_command(&["serve", "--core-only", "--daemon"])
+        .cli_command(&["serve", "--core-only"])
         .env("AOE_TEST_PANE_SOURCE", "daemon-marker")
         .output()
         .expect("start core daemon");
@@ -1395,7 +1395,7 @@ async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
             serde_json::to_vec(&[row]).unwrap(),
         )
         .unwrap();
-        let daemon = h.run_cli(&["serve", "--core-only", "--daemon"]);
+        let daemon = h.run_cli(&["serve", "--core-only"]);
         assert!(
             daemon.status.success(),
             "{}",
@@ -1607,7 +1607,7 @@ printf done > "{completed}"
                 &ready.outcome.tmux_session,
             ]);
             assert!(h.run_cli(&["serve", "--stop"]).status.success());
-            let readonly = h.run_cli(&["serve", "--core-only", "--read-only", "--daemon"]);
+            let readonly = h.run_cli(&["serve", "--core-only", "--read-only"]);
             assert!(
                 readonly.status.success(),
                 "{}",
@@ -1713,7 +1713,7 @@ async fn daemon_trash_restore_purge_preserves_collisions_and_allows_retry() {
         serde_json::to_vec(&[row]).unwrap(),
     )
     .unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -2087,7 +2087,7 @@ async fn daemon_terminal_commands_apply_dimensions_archive_and_abandon_policy() 
         serde_json::to_vec(&[row]).unwrap(),
     )
     .unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -2332,7 +2332,7 @@ async fn daemon_terminal_commands_apply_dimensions_archive_and_abandon_policy() 
         std::fs::read_to_string(repo.join("payload.txt")).unwrap(),
         "retained after abandon\n"
     );
-    let restarted = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let restarted = h.run_cli(&["serve", "--core-only"]);
     assert!(
         restarted.status.success(),
         "{}",
@@ -2427,7 +2427,7 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
     h.wait_for(&format!("R \u{25CF} {what}"));
 }
 
-/// `aoe serve --daemon` must spawn a child that actually binds the port and
+/// `aoe serve` must spawn a child that actually binds the port and
 /// stays alive. Regression guard for the self-detection bug where the parent
 /// pre-wrote the child's PID into `serve.pid`, then the child re-entered
 /// `run()`, found its own PID via `daemon_pid()`, and bailed with
@@ -2436,70 +2436,101 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
 #[parallel]
 fn cli_serve_daemon_starts_and_stops_cleanly() {
     let h = TuiTestHarness::new("serve_daemon_lifecycle");
-    let port = pick_free_port();
-    let port_s = port.to_string();
+    // Plain `aoe serve` backgrounds; the deprecated `--daemon` does the same and says so.
+    let mut plain_port = 0;
+    for deprecated in [false, true] {
+        let port = pick_free_port();
+        if !deprecated {
+            plain_port = port;
+        }
+        let port_s = port.to_string();
 
-    let start = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--port",
-        &port_s,
-        "--no-auth",
-        "--behind-proxy",
-        "--allowed-host",
-        "127.0.0.1",
-    ]);
-    assert!(
-        start.status.success(),
-        "aoe serve --daemon failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&start.stdout),
-        String::from_utf8_lossy(&start.stderr),
-    );
+        let mut argv = vec![
+            "serve",
+            "--port",
+            &port_s,
+            "--no-auth",
+            "--behind-proxy",
+            "--allowed-host",
+            "127.0.0.1",
+        ];
+        if deprecated {
+            argv.push("--daemon");
+        }
+        let start = h.run_cli(&argv);
+        let stdout = String::from_utf8_lossy(&start.stdout);
+        let stderr = String::from_utf8_lossy(&start.stderr);
+        assert!(
+            start.status.success(),
+            "aoe serve failed.\nstdout: {stdout}\nstderr: {stderr}",
+        );
+        assert!(
+            stdout.contains("aoe is running in the background"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(&format!(":{port}/")), "{stdout}");
+        assert_eq!(
+            stderr.contains("--daemon is now the default"),
+            deprecated,
+            "{stderr}"
+        );
+        // Only plain `aoe serve` opens its loopback URL, once; the deprecated
+        // `--daemon` iteration runs second and must add nothing.
+        let opens =
+            std::fs::read_to_string(h.home_path().join("browser-opens.txt")).unwrap_or_default();
+        let opened: Vec<&str> = opens.lines().collect();
+        if cfg!(feature = "web") {
+            assert_eq!(opened.len(), 1, "{opens}");
+            assert!(opened[0].contains(&format!(":{plain_port}/")), "{opens}");
+        } else {
+            assert!(opened.is_empty(), "{opens}");
+        }
 
-    let pid_path = daemon_pid_path(&h);
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "daemon never bound port {} (child likely self-detected and exited).\n\
+        let pid_path = daemon_pid_path(&h);
+        assert!(
+            wait_for_port(port, Duration::from_secs(10)),
+            "daemon never bound port {} (child likely self-detected and exited).\n\
          pid file exists: {}\n\
          debug.log:\n{}",
-        port,
-        pid_path.exists(),
-        std::fs::read_to_string(pid_path.with_file_name("debug.log")).unwrap_or_default(),
-    );
+            port,
+            pid_path.exists(),
+            std::fs::read_to_string(pid_path.with_file_name("debug.log")).unwrap_or_default(),
+        );
 
-    let pid: i32 = std::fs::read_to_string(&pid_path)
-        .expect("serve.pid should exist after daemon starts")
-        .trim()
-        .parse()
-        .expect("serve.pid should contain a valid integer");
-    assert!(
-        pid_alive(pid),
-        "child PID {} not alive after port bind",
-        pid
-    );
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .expect("serve.pid should exist after daemon starts")
+            .trim()
+            .parse()
+            .expect("serve.pid should contain a valid integer");
+        assert!(
+            pid_alive(pid),
+            "child PID {} not alive after port bind",
+            pid
+        );
 
-    let stop = h.run_cli(&["serve", "--stop"]);
-    assert!(
-        stop.status.success(),
-        "aoe serve --stop failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&stop.stdout),
-        String::from_utf8_lossy(&stop.stderr),
-    );
+        let stop = h.run_cli(&["serve", "--stop"]);
+        assert!(
+            stop.status.success(),
+            "aoe serve --stop failed.\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&stop.stdout),
+            String::from_utf8_lossy(&stop.stderr),
+        );
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while pid_alive(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pid_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !pid_alive(pid),
+            "daemon PID {} still alive after --stop",
+            pid
+        );
+        assert!(
+            !pid_path.exists(),
+            "serve.pid should be cleaned up after --stop, found at {}",
+            pid_path.display()
+        );
     }
-    assert!(
-        !pid_alive(pid),
-        "daemon PID {} still alive after --stop",
-        pid
-    );
-    assert!(
-        !pid_path.exists(),
-        "serve.pid should be cleaned up after --stop, found at {}",
-        pid_path.display()
-    );
 }
 #[cfg(target_os = "linux")]
 #[test]
@@ -2537,7 +2568,7 @@ fn migration_contention_does_not_block_runtime_publication() {
     let id = row["id"].as_str().unwrap().to_owned();
     row["status"] = serde_json::json!("stopped");
     std::fs::write(&rows_path, serde_json::to_vec(&rows).unwrap()).unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -2670,7 +2701,13 @@ exit 0
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     h.add_path_dir(&bin);
     let project = h.project_path();
-    let added = h.run_cli(&["add", project.to_str().unwrap(), "--title", "stop-failure"]);
+    let added = h.run_cli(&[
+        "add",
+        project.to_str().unwrap(),
+        "--title",
+        "stop-failure",
+        "--terminal-view",
+    ]);
     assert!(
         added.status.success(),
         "{}",
@@ -2705,7 +2742,7 @@ exit 0
         },
     });
     std::fs::write(&rows_path, serde_json::to_vec(&rows).unwrap()).unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -2805,7 +2842,7 @@ fn read_only_terminal_view_does_not_create_shell() {
         .unwrap()["id"]
         .as_str()
         .unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--read-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only", "--read-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -2853,7 +2890,7 @@ fn cli_serve_restart_replays_launch_state() {
     let port = pick_free_port();
     let port_s = port.to_string();
 
-    let core = h.run_cli(&["serve", "--daemon", "--core-only"]);
+    let core = h.run_cli(&["serve", "--core-only"]);
     assert!(
         core.status.success(),
         "{}",
@@ -2866,7 +2903,6 @@ fn cli_serve_restart_replays_launch_state() {
         .unwrap();
     let invalid = h.run_cli(&[
         "serve",
-        "--daemon",
         "--host",
         "0.0.0.0",
         "--no-auth",
@@ -2882,7 +2918,6 @@ fn cli_serve_restart_replays_launch_state() {
 
     let provisional = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -2919,7 +2954,6 @@ fn cli_serve_restart_replays_launch_state() {
 
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -3056,7 +3090,7 @@ fn cli_serve_disabled_web_replay_preserves_owner_and_credentials() {
     h.stop_daemon_on_drop();
     let passphrase = "retained-web-policy-passphrase";
 
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     let port = h.start_daemon_with(&["--passphrase", passphrase]);
     h.run_cli_ok(&["plugin", "disable", "aoe.web"]);
     let predecessor = daemon_pid(&h).unwrap();
@@ -3083,7 +3117,7 @@ fn cli_serve_disabled_web_replay_preserves_owner_and_credentials() {
     std::fs::remove_file(&workers).unwrap();
     std::fs::create_dir(&workers).unwrap();
     std::fs::write(&version_path, version).unwrap();
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     h.run_cli_ok(&["plugin", "disable", "aoe.web"]);
     let predecessor = daemon_pid(&h).unwrap();
 
@@ -3157,7 +3191,6 @@ fn cli_serve_replay_rejects_missing_or_unbound_passphrases() {
     let port = pick_free_port().to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port,
         "--auth",
@@ -3337,7 +3370,6 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -3396,7 +3428,6 @@ fn cli_serve_daemon_writes_marker_to_debug_log_not_serve_log() {
 
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -3404,7 +3435,7 @@ fn cli_serve_daemon_writes_marker_to_debug_log_not_serve_log() {
         "--allowed-host",
         "127.0.0.1",
     ]);
-    assert!(start.status.success(), "aoe serve --daemon failed");
+    assert!(start.status.success(), "aoe serve failed");
 
     assert!(
         wait_for_port(port, Duration::from_secs(10)),
@@ -3443,7 +3474,6 @@ fn cli_serve_auth_passphrase_login_round_trip() {
     // XFF is trusted only on configured proxy ingress.
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -3456,7 +3486,7 @@ fn cli_serve_auth_passphrase_login_round_trip() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon --auth=passphrase failed.\nstdout: {}\nstderr: {}",
+        "aoe serve --auth=passphrase failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -3601,7 +3631,6 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
 
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -3611,7 +3640,7 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon --auth=passphrase failed.\nstdout: {}\nstderr: {}",
+        "aoe serve --auth=passphrase failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -3694,7 +3723,6 @@ fn cli_serve_auth_passphrase_behind_proxy_gates_unforwarded_requests() {
 
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -3707,7 +3735,7 @@ fn cli_serve_auth_passphrase_behind_proxy_gates_unforwarded_requests() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
+        "aoe serve --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -3957,7 +3985,6 @@ fn cli_acp_prompt_authenticates_against_behind_proxy_passphrase_daemon() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -3970,7 +3997,7 @@ fn cli_acp_prompt_authenticates_against_behind_proxy_passphrase_daemon() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
+        "aoe serve --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -4157,7 +4184,6 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -4170,7 +4196,7 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
+        "aoe serve --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -4275,7 +4301,6 @@ fn cli_serve_daemon_profile_reaches_the_served_layer() {
         "--profile",
         "work",
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -4285,7 +4310,7 @@ fn cli_serve_daemon_profile_reaches_the_served_layer() {
     ]);
     assert!(
         start.status.success(),
-        "`aoe --profile work serve --daemon` failed.\nstdout: {}\nstderr: {}",
+        "`aoe --profile work serve` failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -4443,6 +4468,7 @@ fn remote_serve_with_a_wedged_tailscale_says_to_skip_tailscale_not_to_install_cl
 
     let mut child = h.spawn_cli(&[
         "serve",
+        "--foreground",
         "--remote",
         "--passphrase",
         "wedged-tailscale-check",
@@ -4535,7 +4561,6 @@ exit 0
             "--auth",
             "token",
             "--remote",
-            "--daemon",
             "--port",
             &pick_free_port().to_string(),
             "--passphrase",
@@ -4666,7 +4691,6 @@ exit 0
     h.run_cli_ok(&[
         "serve",
         "--remote",
-        "--daemon",
         "--auth",
         "token",
         "--host",

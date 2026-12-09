@@ -151,6 +151,13 @@ pub struct Item {
     /// Why auto start left the item alone, or that its start failed.
     #[serde(default)]
     pub auto_note: Option<String>,
+    /// How the item was hidden; absent when it is not dismissed.
+    #[serde(default)]
+    pub dismissal: Option<DismissScope>,
+    /// Identifies the published occurrence, echoed on a trigger dismissal so a
+    /// stale client cannot hide a newer one.
+    #[serde(default)]
+    pub trigger: Option<String>,
 }
 
 /// The live Session an item was started as.
@@ -206,6 +213,24 @@ pub struct Prepared {
     pub sandbox: bool,
     #[serde(default)]
     pub yolo: bool,
+}
+
+/// What a dismissal hides: the item until the user restores it, or only the
+/// occurrence published when they dismissed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissScope {
+    Item,
+    Trigger,
+}
+
+impl DismissScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Item => "item",
+            Self::Trigger => "trigger",
+        }
+    }
 }
 
 impl DaemonClient {
@@ -302,24 +327,32 @@ impl DaemonClient {
         .await
     }
 
-    /// `POST /api/suggestions/{dismiss,undismiss}`.
+    /// `POST /api/suggestions/{dismiss,undismiss}`. `scope` is sent only for a
+    /// trigger dismissal: undismiss restores the item whichever way it was hidden,
+    /// and a missing `scope` means a permanent dismissal.
     pub async fn set_suggestion_dismissed(
         &self,
         expected_profile: Option<&str>,
         provider_id: &str,
         id: &str,
         dismissed: bool,
+        scope: DismissScope,
+        trigger: Option<&str>,
     ) -> Result<(), DaemonClientError> {
         let verb = if dismissed { "dismiss" } else { "undismiss" };
-        self.suggestion_post(
-            &format!("suggestions/{verb}"),
-            serde_json::json!({
-                "expected_profile": expected_profile,
-                "provider_id": provider_id,
-                "id": id,
-            }),
-        )
-        .await
+        let mut body = serde_json::json!({
+            "expected_profile": expected_profile,
+            "provider_id": provider_id,
+            "id": id,
+        });
+        // A permanent dismissal is the default, and an older Daemon rejects a
+        // field it does not know, so `scope` travels only when it says something.
+        if dismissed && scope == DismissScope::Trigger {
+            body["scope"] = scope.as_str().into();
+            body["trigger"] = trigger.into();
+        }
+        self.suggestion_post(&format!("suggestions/{verb}"), body)
+            .await
     }
 
     /// `PATCH /api/suggestions/prefs` with a partial prefs object.

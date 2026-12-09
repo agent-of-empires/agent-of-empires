@@ -1,128 +1,76 @@
-// On a phone, the typing bar above the key bar says where typing goes and opens the keyboard (#6433). While the
-// keyboard is open it shows the line being typed. It turns amber while the Agent waits for a reply, and never opens
-// the keyboard by itself. At a password prompt it hides what is typed (#6470).
+// On a phone, the bottom row's Type in terminal button opens the keyboard, and keys go straight into the agent's own
+// prompt: nothing in the row mirrors them (#6561). It reads Reply in terminal while the Agent waits, with no highlight,
+// and never opens the keyboard by itself. Compose isn't offered at a password prompt.
 
 import { devices, type Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { openLiveSession } from "./helpers/liveTerminal";
-import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { mockTerminalApis, type seedSettings } from "./helpers/terminal-mocks";
 
 test.use({ ...devices["iPhone 13"] });
 
 const INPUT = 'textarea[aria-label="Live terminal input"]';
+const TYPE = "Type in terminal. Opens the keyboard; keys go straight to pinch-test";
 
-test("the typing bar sits above the key bar, opens the keyboard on a tap, and closes it", async ({ page }) => {
+test("Type in terminal sits above the key bar, opens the keyboard on a tap, and keys go to the pane unmirrored", async ({
+  page,
+}) => {
   const handle = await mockTerminalApis(page);
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
 
-  const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
-  await expect(bar).toBeVisible();
-  const box = (await bar.boundingBox())!;
+  const button = page.getByRole("button", { name: TYPE, exact: true });
+  await expect(button).toBeVisible();
+  const box = (await button.boundingBox())!;
   const keys = (await page.locator("[data-terminal-toolbar]").boundingBox())!;
-  expect(box.height).toBe(44);
+  expect(box.height).toBe(48);
   expect(box.y + box.height).toBeLessThanOrEqual(keys.y);
 
-  await bar.tap();
+  await button.tap();
   await expect(page.locator(INPUT)).toBeFocused();
-  const close = page.getByRole("button", { name: "Close keyboard" });
-  await close.tap();
-  await expect(page.locator(INPUT)).not.toBeFocused();
-  await expect(close).toHaveCount(0);
-});
-
-test("while the keyboard is open the bar shows the typed line, which Enter clears", async ({ page }) => {
-  const handle = await mockTerminalApis(page);
-  await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
-  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
-
-  const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
-  const line = page.getByTestId("terminal-typing-line");
-  await bar.tap();
-  await expect(page.locator(INPUT)).toBeFocused();
-  await expect(line).toHaveText("");
-
+  const row = page.locator("[data-terminal-typing-bar]");
+  await expect(button, "the button steps aside").toHaveCount(0);
+  await expect(row).toHaveText("Typing in terminalCompose");
   await page.keyboard.type("hello");
-  await expect(line).toHaveText("hello");
-  await expect(bar).not.toContainText("Message pinch-test");
-  // Its name stays put while typing; the focused input reads the keystrokes.
-  await expect(page.getByRole("button", { name: "Message pinch-test", exact: true })).toBeVisible();
-  await page.keyboard.press("Backspace");
-  await expect(line).toHaveText("hell");
-  await page.keyboard.press("Enter");
-  await expect(line).toHaveText("");
+  await expect.poll(() => handle.liveMessages.map((m) => m.toString("utf8")).join("")).toContain("hello");
+  await expect(row, "nothing mirrors the typed keys").toHaveText("Typing in terminalCompose");
 
-  await page.locator(INPUT).evaluate((el) => {
-    const data = new DataTransfer();
-    data.setData("text/plain", "one\ntwo");
-    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
-  });
-  await expect(line).toHaveText("2 lines · two");
-
-  await page.getByRole("button", { name: "Close keyboard" }).tap();
-  await expect(line).toHaveCount(0);
-  await expect(bar).toContainText("Message pinch-test");
+  const hide = page.getByRole("button", { name: "Hide keyboard" });
+  await hide.tap();
+  await expect(page.locator(INPUT)).not.toBeFocused();
+  await expect(hide).toHaveCount(0);
+  await expect(page.getByRole("button", { name: TYPE, exact: true })).toBeVisible();
 });
 
-test("a long line keeps its end in view keystroke after keystroke", async ({ page }) => {
-  const handle = await mockTerminalApis(page);
-  await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
-  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
-
-  await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
-  await expect(page.locator(INPUT)).toBeFocused();
-  const line = page.getByTestId("terminal-typing-line");
-  let typed = "x".repeat(60);
-  await page.keyboard.type(typed);
-  await expect(line).toHaveText(typed);
-  // Each keystroke remeasures; the end (the cursor) must stay inside the line on every one, not every other.
-  for (let i = 0; i < 4; i++) {
-    await page.keyboard.type("y");
-    typed += "y";
-    await expect(line).toHaveText(typed);
-    const [box, cursor] = await line.evaluate((el) => {
-      const r = (e: Element) => e.getBoundingClientRect();
-      const spans = el.querySelectorAll("span");
-      return [r(el).right, r(spans[spans.length - 1]!).right];
-    });
-    expect(cursor, `keystroke ${i + 1} past the width: cursor at ${cursor}, line ends at ${box}`).toBeLessThanOrEqual(
-      box + 0.5,
-    );
-  }
-});
-
-test("a Waiting Session's bar reads Reply to, outlined amber, and leaves the keyboard closed", async ({ page }) => {
+test("a Waiting Session's button reads Reply in terminal, with no highlight, and leaves the keyboard closed", async ({
+  page,
+}) => {
   const handle = await mockTerminalApis(page, { sessionFields: { status: "Waiting" } });
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
 
-  const bar = page.getByRole("button", {
-    name: "Reply to pinch-test. pinch-test is waiting for your reply",
+  const button = page.getByRole("button", {
+    name: "Reply in terminal. Opens the keyboard; keys go straight to pinch-test. pinch-test is waiting for your reply",
     exact: true,
   });
-  await expect(bar).toBeVisible();
-  await expect(bar).toContainText("Reply to pinch-test");
-  const amber = await page.evaluate(() =>
-    getComputedStyle(document.documentElement).getPropertyValue("--color-status-waiting").trim(),
-  );
-  const border = await bar.evaluate((el) => getComputedStyle(el).borderTopColor);
-  const probe = await page.evaluate((color) => {
+  await expect(button).toHaveText("Reply in terminal");
+  const amber = await page.evaluate(() => {
     const el = document.createElement("div");
-    el.style.color = color;
+    el.style.color = getComputedStyle(document.documentElement).getPropertyValue("--color-status-waiting").trim();
     document.body.appendChild(el);
     const rgb = getComputedStyle(el).color;
     el.remove();
     return rgb;
-  }, amber);
-  expect(border).toBe(probe);
+  });
+  expect(await button.evaluate((el) => getComputedStyle(el).borderTopColor)).not.toBe(amber);
   // Mounted and showing Waiting, with no tap: the keyboard stays down.
   await expect(page.locator(INPUT)).not.toBeFocused();
-  await expect(page.getByRole("button", { name: "Close keyboard" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Hide keyboard" })).toHaveCount(0);
 });
 
 // Holds the app's live-ws onopen, as on a slow network: the socket is open, so a resize is still sent, but the view
 // isn't connected until `openLive()` runs.
-async function holdLiveOpen(page: Page) {
+async function holdLiveOpen(page: Page, settings: Parameters<typeof seedSettings>[1] = {}) {
   const handle = await mockTerminalApis(page);
   // After mockTerminalApis: its routeWebSocket replaces window.WebSocket with Playwright's mock, so this wraps that.
   await page.addInitScript(() => {
@@ -140,7 +88,7 @@ async function holdLiveOpen(page: Page) {
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   await openLiveSession(page, handle, {
     mobile: true,
-    settings: { autoOpenKeyboard: false, showArrowJoystick: false },
+    settings: { autoOpenKeyboard: false, showArrowJoystick: false, ...settings },
     waitForLive: false,
   });
   const resizes = () =>
@@ -155,33 +103,30 @@ async function holdLiveOpen(page: Page) {
   };
 }
 
-// Sized before the socket opens, tmux's first size already leaves room for the bar instead of hiding rows above it.
-test("the first resize, sent before the socket opens, counts the typing bar", async ({ page }) => {
+// Sized before the socket opens, tmux's first size already leaves room for both bars instead of hiding rows above them.
+test("the first resize, sent before the socket opens, counts the typing bar and the key bar", async ({ page }) => {
   const { firstResize, openLive } = await holdLiveOpen(page);
-  const typingBar = page.locator("[data-terminal-typing-bar]");
-  const barBefore = (await typingBar.boundingBox())!.height;
-  await openLive();
   const keys = page.locator("[data-terminal-toolbar]");
-  await expect(keys).toBeVisible();
+  await expect(keys, "the key row before the socket opens").toBeVisible();
+  await expect(keys.getByRole("button", { name: "Escape" })).toBeDisabled();
+  await openLive();
+  await expect(keys.getByRole("button", { name: "Escape" })).toBeEnabled();
   await expect(page.locator("[data-live-content] > div:not([aria-hidden])").first()).toBeVisible();
-  // At connect the key bar mounts and the typing bar hands it the bottom gap, so before it the pane was this tall.
   const { paneHeight, lineH } = await page.evaluate(() => {
     const content = document.querySelector<HTMLElement>("[data-live-content]")!;
     const row = content.querySelector<HTMLElement>(":scope > div:not([aria-hidden])")!;
     return { paneHeight: content.parentElement!.clientHeight, lineH: row.getBoundingClientRect().height };
   });
-  const keysHeight = (await keys.boundingBox())!.height;
-  const gapHandedOver = barBefore - (await typingBar.boundingBox())!.height;
-  expect(firstResize.rows).toBe(Math.floor((paneHeight + keysHeight - gapHandedOver) / lineH));
+  expect(firstResize.rows).toBe(Math.floor(paneHeight / lineH));
 });
 
-test("until the socket opens the typing bar holds its place, off the screen edge, but a tap does nothing", async ({
+test("until the socket opens the row holds its place, off the screen edge with no key row, but a tap does nothing", async ({
   page,
 }) => {
-  const { openLive } = await holdLiveOpen(page);
-  const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
+  const { openLive } = await holdLiveOpen(page, { mobileToolbarKeys: [] });
+  const bar = page.getByRole("button", { name: TYPE, exact: true });
   await expect(bar).toHaveAttribute("aria-disabled", "true");
-  // No key row yet, so the bar keeps the row's 0.375rem gap above the bottom edge (Chromium reports no inset to add).
+  // No key row, so the bar keeps the row's 0.375rem gap above the bottom edge (Chromium reports no inset to add).
   const box = (await bar.boundingBox())!;
   expect(page.viewportSize()!.height - (box.y + box.height), "gap between the bar and the screen edge").toBeCloseTo(
     6,
@@ -196,29 +141,29 @@ test("until the socket opens the typing bar holds its place, off the screen edge
   await expect(page.locator(INPUT)).toBeFocused();
 });
 
-test("at a password prompt the bar hides what is typed, and none of it stays once the prompt is gone", async ({
+test("at a password prompt Compose isn't offered, and nothing typed there stays once the prompt is gone", async ({
   page,
 }) => {
   const handle = await mockTerminalApis(page);
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
-  const prompt = "kate@build-01's password: ";
+  const row = page.locator("[data-terminal-typing-bar]");
+  await expect(row.getByRole("button", { name: "Compose" })).toBeVisible();
+  const prompt = "dev@build-01's password: ";
   await handle.pushLiveFrame({
     content: `$ ssh build-01\n${prompt}\n`,
     rows: 24,
     history: 0,
     cursor: { x: prompt.length, y: 1 },
   });
+  await expect(row.getByRole("button", { name: "Compose" })).toHaveCount(0);
 
-  const bar = page.getByRole("button", {
-    name: "Message pinch-test. Typing is hidden at a password prompt",
-    exact: true,
-  });
-  const line = page.getByTestId("terminal-typing-line");
-  await bar.tap();
+  await page.getByRole("button", { name: TYPE, exact: true }).tap();
   await expect(page.locator(INPUT)).toBeFocused();
   await page.keyboard.type("hunter2");
-  await expect(line).toHaveText("Hidden while a password is typed");
+  // Sent, and still held as context, so the check after the prompt shows that leaving it clears the textarea.
+  await expect.poll(() => handle.liveMessages.map((m) => m.toString("utf8")).join("")).toContain("hunter2");
+  await expect(page.locator(INPUT)).toHaveValue(/hunter2/);
   // ?livedebug's input trace, on in mocked tests, logs raw keystrokes for bug reports; nothing else may show them.
   const shown = () =>
     page.evaluate(() => {
@@ -236,12 +181,9 @@ test("at a password prompt the bar hides what is typed, and none of it stays onc
   }
 
   await handle.pushLiveFrame({ content: "$ ssh build-01\n$ \n", rows: 24, history: 0, cursor: { x: 2, y: 1 } });
-  await expect(page.getByRole("button", { name: "Message pinch-test", exact: true })).toBeVisible();
-  await expect(line).toHaveText("");
+  await expect(row.getByRole("button", { name: "Compose" })).toBeVisible();
   const values = await page
     .locator(`${INPUT}, [data-keyboard-proxy]`)
     .evaluateAll((els) => els.map((el) => (el as HTMLTextAreaElement).value));
   expect(values.join("")).not.toContain("hunter2");
-  await page.keyboard.type("ls");
-  await expect(line).toHaveText("ls");
 });

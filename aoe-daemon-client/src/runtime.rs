@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SessionResponse, SidebarView};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 5;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 6;
 pub const RUNTIME_EPOCH_HEADER: &str = "aoe-runtime-epoch";
 pub const RUNTIME_REVISION_HEADER: &str = "aoe-runtime-revision";
 
@@ -33,6 +33,7 @@ pub enum SessionMutation {
     Access,
     Pin(super::UpdatePinBody),
     Group(super::UpdateGroupBody),
+    McpAccess(super::UpdateMcpAccessBody),
     Notifications(super::UpdateNotificationsBody),
     Snooze(super::UpdateSnoozeBody),
     Unread(super::UpdateUnreadBody),
@@ -51,6 +52,7 @@ impl SessionMutation {
             Self::Access => "access",
             Self::Pin(_) => "pin",
             Self::Group(_) => "group",
+            Self::McpAccess(_) => "mcp-access",
             Self::Notifications(_) => "notifications",
             Self::Snooze(_) => "snooze",
             Self::Unread(_) => "unread",

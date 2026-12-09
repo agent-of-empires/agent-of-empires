@@ -12,6 +12,7 @@ pub(crate) fn config() -> Value {
             "status_rules": [{"status": "waiting", "contains": "approve?", "regex": "y/n"}],
         }},
         "environment": ["KEY=value"],
+        "mcp": {"toggles": {"docs": false}},
         "tools": {"lazygit": {"command": "lazygit", "hotkey": "g", "background": true}},
         "keybinds": {"quit": ["q"]},
         "plugins": {"aoe.web": {
@@ -99,6 +100,7 @@ pub(crate) fn app_state() -> Value {
         "archived_section_collapsed": true,
         "project_group_collapsed": ["p"],
         "tips_seen": ["t"],
+        "setup_project_path": "/p",
         "setup_skipped_steps": ["s"],
         "setup_confirmed_steps": ["c"],
         "web_ui_state": {"k": "v"},
