@@ -2570,7 +2570,10 @@ mod tests {
         use crate::session::instance::test_helpers::SIDECAR_TEST_FRESH_UUID;
         let temp = tempdir().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(temp.path());
-        let mut inst = Instance::new("fork", "/tmp/x");
+        let mut inst = Instance::new(
+            "fork",
+            &crate::session::test_support::project_dir(temp.path()),
+        );
         inst.resume_intent = ResumeIntent::Fork {
             from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
         };
@@ -2612,7 +2615,10 @@ mod tests {
         use crate::session::instance::test_helpers::SIDECAR_TEST_FRESH_UUID;
         let temp = tempdir().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(temp.path());
-        let mut inst = Instance::new("fork", "/tmp/x");
+        let mut inst = Instance::new(
+            "fork",
+            &crate::session::test_support::project_dir(temp.path()),
+        );
         inst.resume_intent = ResumeIntent::Fork {
             from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
         };

@@ -4,12 +4,14 @@
 //! - Profile: `<app_dir>/profiles/{profile}/projects.json`, visible only inside that profile.
 
 use anyhow::Result;
+use aoe_daemon_client::McpAccess;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+use super::mcp::mcp_toggle::McpToggles;
 use super::{get_app_dir_path, get_profile_dir_path};
 
 /// Distinct failure modes for registry mutations. The web layer maps these to
@@ -512,11 +514,11 @@ pub fn add_guarded(
 
         let index = existing.len();
         existing.push(project.clone());
-        let change = EffectiveChange {
-            path: project.path.clone(),
+        let change = EffectiveChange::between(
+            project.path.clone(),
             before,
-            after: effective_in(scope, shared, global, scoped, &project.path),
-        };
+            effective_in(scope, shared, global, scoped, &project.path),
+        );
         guard(&change)?;
         Ok((index, Some(change)))
     }).map(ProjectCommit::with_effect)
@@ -617,6 +619,9 @@ pub fn update_guarded(
             if let Some(tool) = patch.default_tool {
                 existing[idx].overrides.default_tool = normalize_default_tool(tool);
             }
+            if let Some(access) = patch.mcp_access {
+                existing[idx].overrides.mcp_access = access;
+            }
             for (plugin, settings) in patch.plugin_settings {
                 for (key, value) in settings {
                     existing[idx]
@@ -624,18 +629,69 @@ pub fn update_guarded(
                         .set_plugin_setting(&plugin, &key, value);
                 }
             }
+            for (key, enabled) in patch.mcp_toggles {
+                let toggles = &mut existing[idx].overrides.mcp_toggles;
+                match enabled {
+                    Some(enabled) => {
+                        toggles.insert(key, enabled);
+                    }
+                    None => {
+                        toggles.remove(&key);
+                    }
+                }
+            }
             let effect = before.map(|(path, before)| {
                 let after = values(existing, other, &path);
-                EffectiveChange {
-                    path,
-                    before,
-                    after,
-                }
+                EffectiveChange::between(path, before, after)
             });
             Ok((idx, effect))
         },
     )
     .map(ProjectCommit::with_effect)
+}
+
+/// Set or clear one MCP toggle on the project at `path` in `scope`, selecting by canonical path
+/// only. Refuses when a profile-local project now shadows the global one, so the write cannot
+/// land in a scope that is no longer the effective one.
+pub fn set_mcp_toggle(
+    profile: &str,
+    scope: ProjectScope,
+    path: &str,
+    key: String,
+    enabled: Option<bool>,
+) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
+    let target = canonical_key(path);
+    locked_update_scope(profile, scope, true, |existing, other, shared| {
+        if scope == ProjectScope::Global
+            && !shared
+            && other
+                .iter()
+                .any(|project| canonical_key(&project.path) == target)
+        {
+            return Err(RegistryError::Conflict(format!(
+                "A profile project at '{path}' now overrides the global one"
+            )));
+        }
+        let idx = existing
+            .iter()
+            .position(|project| canonical_key(&project.path) == target)
+            .ok_or_else(|| {
+                RegistryError::NotFound(format!(
+                    "No project at '{path}' in {} scope",
+                    scope.as_str()
+                ))
+            })?;
+        let toggles = &mut existing[idx].overrides.mcp_toggles;
+        match enabled {
+            Some(enabled) => {
+                toggles.insert(key, enabled);
+            }
+            None => {
+                toggles.remove(&key);
+            }
+        }
+        Ok(idx)
+    })
 }
 
 /// `base_name`, or the first free `"{base_name}-N"` (N >= 2) in `scope`. For auto-derived names
@@ -745,11 +801,11 @@ pub fn remove_guarded(
             ProjectScope::Global => global.remove(idx),
             ProjectScope::Profile => scoped.remove(idx),
         };
-        let change = EffectiveChange {
-            path: entry.path.clone(),
+        let change = EffectiveChange::between(
+            entry.path.clone(),
             before,
-            after: effective_in(scope, shared, global, scoped, &entry.path),
-        };
+            effective_in(scope, shared, global, scoped, &entry.path),
+        );
         guard(&entry, &change)?;
         Ok((entry, Some(change)))
     })
@@ -791,11 +847,8 @@ pub fn update_overrides_with_effect(
         };
         mutate(&mut entry.overrides);
         let entry = entry.clone();
-        let change = EffectiveChange {
-            path,
-            before,
-            after: effective_in(scope, shared, global, scoped, &entry.path),
-        };
+        let after = effective_in(scope, shared, global, scoped, &entry.path);
+        let change = EffectiveChange::between(path, before, after);
         Ok((entry, change))
     })
     .map(|commit| commit.result)
@@ -827,19 +880,39 @@ fn locked_update_both<R>(
 /// Per-project plugin setting values by plugin id, then setting key.
 pub type PluginValues = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
-/// The per-project plugin values in effect at one path before and after a registry edit. A
-/// profile entry shadows a global one, so adding or removing an entry can change them without
-/// touching its own values.
+type EffectiveValues = (PluginValues, McpToggles, McpAccess);
+
+/// The per-project plugin values and MCP toggles in effect at one path before and after a
+/// registry edit. A profile entry shadows a global one, so adding or removing an entry can change
+/// them without touching its own values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectiveChange {
     pub path: String,
     pub before: PluginValues,
     pub after: PluginValues,
+    pub toggles_before: McpToggles,
+    pub toggles_after: McpToggles,
+    pub access_before: McpAccess,
+    pub access_after: McpAccess,
 }
 
 impl EffectiveChange {
+    fn between(path: String, before: EffectiveValues, after: EffectiveValues) -> Self {
+        Self {
+            path,
+            before: before.0,
+            after: after.0,
+            toggles_before: before.1,
+            toggles_after: after.1,
+            access_before: before.2,
+            access_after: after.2,
+        }
+    }
+
     pub fn is_noop(&self) -> bool {
         self.before == self.after
+            && self.toggles_before == self.toggles_after
+            && self.access_before == self.access_after
     }
 
     /// Plugin ids with the setting keys whose effective value differs.
@@ -871,7 +944,7 @@ fn effective_in(
     global: &[Project],
     profile: &[Project],
     path: &str,
-) -> PluginValues {
+) -> EffectiveValues {
     let key = canonical_key(path);
     let selected = if shared {
         match scope {
@@ -893,7 +966,13 @@ fn effective_in(
             })
     };
     selected
-        .map(|project| project.overrides.plugin_settings.clone())
+        .map(|project| {
+            (
+                project.overrides.plugin_settings.clone(),
+                project.overrides.mcp_toggles.clone(),
+                project.overrides.mcp_access,
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -1621,6 +1700,146 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[serial]
+    fn project_patch_sets_and_clears_mcp_toggles_per_key() -> Result<()> {
+        let temp = tempdir()?;
+        let _app_dir = isolate_app_dir_at(temp.path());
+        let repo = temp.path().join("repoM");
+        let _ = git2::Repository::init(&repo);
+        let global = ProjectScope::Global;
+        add(
+            "default",
+            global,
+            Project::new("m", repo.to_string_lossy(), global),
+            false,
+        )?;
+        let patch = |pairs: &[(&str, Option<bool>)]| -> Result<BTreeMap<String, bool>> {
+            let commit = update(
+                "default",
+                global,
+                "m",
+                ProjectPatch {
+                    mcp_toggles: pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+                    ..Default::default()
+                },
+            )?;
+            Ok(commit.projects[commit.result].overrides.mcp_toggles.clone())
+        };
+
+        let set = patch(&[("docs", Some(false)), ("other", Some(true))])?;
+        assert_eq!(
+            set,
+            [("docs".to_string(), false), ("other".to_string(), true)].into()
+        );
+        let cleared = patch(&[("docs", None)])?;
+        assert_eq!(cleared, [("other".to_string(), true)].into());
+        assert_eq!(
+            load_global()?[0].overrides.mcp_toggles,
+            [("other".to_string(), true)].into()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn a_patch_naming_a_path_prefers_the_project_at_that_path_over_one_named_like_it() -> Result<()>
+    {
+        let temp = tempdir()?;
+        let _app_dir = isolate_app_dir_at(temp.path());
+        let repo = temp.path().join("repoV");
+        let other = temp.path().join("repoW");
+        let _ = git2::Repository::init(&repo);
+        let _ = git2::Repository::init(&other);
+        let global = ProjectScope::Global;
+        let repo_path = repo.to_string_lossy().to_string();
+        add(
+            "default",
+            global,
+            Project::new(&repo_path, other.to_string_lossy(), global),
+            false,
+        )?;
+        add(
+            "default",
+            global,
+            Project::new("v", &repo_path, global),
+            false,
+        )?;
+
+        update(
+            "default",
+            global,
+            &repo_path,
+            ProjectPatch {
+                mcp_toggles: [("docs".to_string(), Some(false))].into(),
+                ..Default::default()
+            },
+        )?;
+
+        let stored = load_global()?;
+        let named = stored.iter().find(|p| p.name == repo_path).unwrap();
+        let by_path = stored.iter().find(|p| p.name == "v").unwrap();
+        assert!(named.overrides.mcp_toggles.is_empty());
+        assert_eq!(
+            by_path.overrides.mcp_toggles,
+            [("docs".to_string(), false)].into()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn set_mcp_toggle_selects_by_path_and_refuses_a_shadowed_scope() -> Result<()> {
+        let temp = tempdir()?;
+        let _app_dir = isolate_app_dir_at(temp.path());
+        let repo = temp.path().join("repoT");
+        let other = temp.path().join("repoU");
+        let _ = git2::Repository::init(&repo);
+        let _ = git2::Repository::init(&other);
+        let global = ProjectScope::Global;
+        let repo_path = repo.to_string_lossy().to_string();
+        add(
+            "default",
+            global,
+            Project::new(&repo_path, other.to_string_lossy(), global),
+            false,
+        )?;
+        add(
+            "default",
+            global,
+            Project::new("t", &repo_path, global),
+            false,
+        )?;
+
+        set_mcp_toggle("default", global, &repo_path, "docs".into(), Some(false))?;
+        let stored = load_global()?;
+        let named = stored.iter().find(|p| p.name == repo_path).unwrap();
+        let by_path = stored.iter().find(|p| p.name == "t").unwrap();
+        assert!(named.overrides.mcp_toggles.is_empty());
+        assert_eq!(
+            by_path.overrides.mcp_toggles,
+            [("docs".to_string(), false)].into()
+        );
+
+        add(
+            "default",
+            ProjectScope::Profile,
+            Project::new("t-local", &repo_path, ProjectScope::Profile),
+            true,
+        )?;
+        let refused = set_mcp_toggle("default", global, &repo_path, "docs".into(), None);
+        assert!(matches!(refused, Err(RegistryError::Conflict(_))));
+        assert_eq!(
+            load_global()?
+                .iter()
+                .find(|p| p.name == "t")
+                .unwrap()
+                .overrides
+                .mcp_toggles,
+            [("docs".to_string(), false)].into()
+        );
+        Ok(())
+    }
     #[test]
     #[serial]
     fn plugin_settings_persist_and_profile_entry_shadows_global() -> Result<()> {

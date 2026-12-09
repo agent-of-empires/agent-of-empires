@@ -6,7 +6,7 @@ import { useCallback, useMemo, useState } from "react";
 import { HelpCircle } from "lucide-react";
 import type {
   AnswerValue,
-  Elicitation,
+  FormElicitation,
   ElicitationOption,
   ElicitationQuestion,
   ElicitationResolution,
@@ -28,7 +28,7 @@ import {
 } from "./promptCard";
 
 interface Props {
-  elicitation: Elicitation;
+  elicitation: FormElicitation;
   onResolve: (resolution: ElicitationResolution) => Promise<void>;
 }
 

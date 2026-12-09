@@ -6,6 +6,7 @@ import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
+import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
 
@@ -40,6 +41,7 @@ import {
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
 import { isSessionActive } from "../lib/session";
 import { publishLivePane } from "../lib/liveControl";
+import { SEND_TERMINAL_KEYS_EVENT, type SendTerminalKeysDetail } from "../lib/terminalKeys";
 import { LiveControlStrip } from "./LiveControlStrip";
 import { PromptBlockedNote } from "./PromptBlockedNote";
 
@@ -267,7 +269,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
     blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
-  const { sendData, sendPaste, submitPaste, manualReconnect, reconnectAndClaim } = live;
+  const { sendData, sendPaste, submitPaste, sendKeysNow, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
     clearPipeNoticeDismissal();
@@ -343,10 +345,26 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [sendDataOrReport],
   );
-  // A queued paste is dropped if the Daemon then names another owner, so Compose never queues and keeps the draft.
+  // Keys a menu sends to this Session's agent, such as Cycle mode's Shift+Tab. Never queued: taps during a reconnect
+  // would replay together and step the mode several times unseen.
+  const socketOpen = live.state.connected;
+  useEffect(() => {
+    if (surface !== "agent" || readOnly) return;
+    const onKeys = (e: Event) => {
+      const detail = (e as CustomEvent<SendTerminalKeysDetail>).detail;
+      if (detail.sessionId !== session.id) return;
+      if (sendKeysNow(detail.data)) detail.result = true;
+      else if (!socketOpen) detail.result = "Not sent: the terminal isn't connected";
+      else if (notOwner) detail.result = "Not sent: another window has control";
+      else detail.result = "Not sent: the terminal is still connecting";
+    };
+    window.addEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
+    return () => window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
+  }, [surface, readOnly, session.id, sendKeysNow, socketOpen, notOwner]);
+  // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
-    (text: string, submit: boolean) => {
-      if (!submitPaste(text, submit)) {
+    (text: string) => {
+      if (!submitPaste(text)) {
         noteBlocked();
         return false;
       }
@@ -364,6 +382,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (active) invalidateRetainedImeContextWhenIdle(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
+  const draftKey = composeDraftKey(session.id, surface, terminalIndex);
+  const hasDraft = useComposeDraftSaved(draftKey);
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
@@ -656,9 +676,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           onProxyFocusChange={setProxyFocused}
           inputDescription={coarse ? `Message ${session.title}` : undefined}
         />
-        {!readOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
-          <ArrowJoystick onArrow={sendArrow} />
-        )}
       </div>
 
       <LiveControlStrip
@@ -684,6 +701,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           onOpen={openKeyboard}
           onClose={closeKeyboard}
           onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          joystick={
+            webSettings.showArrowJoystick ? (
+              // Same rule as the key row: a hidden terminal stays mounted, so going inactive ends a drag in progress.
+              <ArrowJoystick onArrow={sendArrow} disabled={!live.state.connected || !active} />
+            ) : undefined
+          }
+          hasDraft={hasDraft}
           bottomEdge={!keyRowShown}
         />
       )}
@@ -697,6 +721,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           sendData={sendDataOrReport}
           sendPaste={sendPasteOrReport}
           onCompose={openCompose}
+          hasDraft={hasDraft}
           secretPrompt={secretPrompt}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
@@ -710,11 +735,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
       {composeOpen && (
         <TerminalComposeSheet
-          draftKey={`${session.id}:${surface}:${terminalIndex}`}
+          draftKey={draftKey}
+          title={session.title}
           bottomInset={keyboardHeight}
           readOnly={readOnly}
           onSubmit={submitCompose}
           notSentReason={blockedReason}
+          canSend={!readOnly && live.state.connected && live.state.ownerKnown && live.state.isOwner}
           onClose={closeCompose}
         />
       )}

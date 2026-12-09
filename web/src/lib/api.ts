@@ -20,6 +20,7 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
   SettingsFieldDescriptor,
@@ -3265,6 +3266,34 @@ export async function updateSessionGroup(id: string, group: string): Promise<Ses
   }
 }
 
+/** A saved level: the daemon's mutation, or the re-read session and snapshot cursor when only a re-read confirmed it. */
+export type McpAccessSave = { mutation: SessionMutation };
+
+/** Set a session's own aoe tools reach (`inherit` clears it). A 403 `elevation_required`
+ *  pops the global passphrase prompt (handled by the fetch interceptor). A 5xx, an unreadable
+ *  success or a lost response may follow a committed write, so the session is re-read before
+ *  the save is called failed; a 4xx rejected it before anything was stored. */
+export async function saveSessionMcpAccess(id: string, mcpAccess: McpAccessChoice): Promise<McpAccessSave | null> {
+  let uncertain: boolean;
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-access`,
+      jsonInit("PATCH", { mcp_access: mcpAccess }),
+    );
+    const mutation = await sessionMutation(res);
+    if (mutation) return { mutation };
+    uncertain = res.ok || res.status >= 500;
+  } catch {
+    uncertain = true;
+  }
+  if (!uncertain) return null;
+  const sessions = await fetchSessions();
+  const row = sessions?.sessions.find((session) => session.id === id);
+  return sessions && row && (row.mcp_access ?? "inherit") === mcpAccess
+    ? { mutation: { session: row, cursor: sessions.cursor } }
+    : null;
+}
+
 /** Three-preset helper for the sidebar context menu:
  *  - "off":     set all three overrides to false (silence this session)
  *  - "default": clear all three overrides (inherit server defaults)
@@ -3598,7 +3627,13 @@ export interface McpServerView {
   headerNames?: string[];
   provenance: string;
   shadowed?: string[];
+  loginId?: string;
+  loginAction?: McpLoginAction;
+  loginSupport?: "required" | "not_required" | "unknown";
+  loginSupportReason?: string;
 }
+
+export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
 export interface McpConflictView {
   name: string;
@@ -3610,14 +3645,21 @@ export interface McpConflictView {
 
 export interface McpServersResponse {
   agent: string;
+  profile?: string | null;
   effective: McpServerView[];
   keptOnRemoval: McpServerView[];
+  disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
 }
 
-export function fetchMcpServers(agent?: string): Promise<McpServersResponse | null> {
-  const q = agent ? `?agent=${encodeURIComponent(agent)}` : "";
+export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
+  const params = [
+    agent ? `agent=${encodeURIComponent(agent)}` : "",
+    refresh ? "refresh=true" : "",
+    typeof refresh === "string" ? `only=${encodeURIComponent(refresh)}` : "",
+  ].filter(Boolean);
+  const q = params.length ? `?${params.join("&")}` : "";
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
@@ -3677,6 +3719,157 @@ export function updateMcpServer(name: string, input: McpServerInput): Promise<Mc
 
 export function deleteMcpServer(name: string): Promise<McpMutationResult> {
   return mcpMutation(`/api/mcp/servers/${encodeURIComponent(name)}`, "DELETE");
+}
+
+export interface McpLoginSummary {
+  id: string;
+  server: string;
+  provenance: string;
+  project: string | null;
+  resource_origin: string;
+  needs_login: boolean;
+  expires_at: number | null;
+}
+
+export interface McpLoginRefusal {
+  ok: false;
+  status: number;
+  code: string | null;
+}
+
+export type McpLoginStartResult =
+  | { ok: true; attemptId: string; authorizationUrl: string; redirectMode: "daemon" | "paste" }
+  | McpLoginRefusal;
+export type McpLoginAttemptResult =
+  | { ok: true; status: "pending" | "logged_in" | "failed" | "expired" | "cancelled"; verified: boolean }
+  | McpLoginRefusal;
+export type McpLoginCompleteResult = { ok: true; verified: boolean } | McpLoginRefusal;
+export type McpLogoutResult = { ok: true; revocationFailed: boolean } | McpLoginRefusal;
+
+export async function fetchMcpLogins(): Promise<McpLoginSummary[] | null> {
+  const list = await fetchJson<{ logins?: unknown } | null>("/api/mcp/auth");
+  return list && Array.isArray(list.logins) ? (list.logins as McpLoginSummary[]) : null;
+}
+
+async function mcpLoginRequest(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: true; payload: Payload } | McpLoginRefusal> {
+  try {
+    const reply = await fetch(url, init);
+    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, payload };
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    return { ok: false, status: reply.status, code };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
+}
+
+export async function startMcpLogin(server: string, provenance?: string): Promise<McpLoginStartResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/start",
+    jsonInit("POST", { server, ...(provenance ? { provenance } : {}) }),
+  );
+  if (!reply.ok) return reply;
+  const attemptId = stringField(reply.payload, "attempt_id");
+  const authorizationUrl = stringField(reply.payload, "authorization_url");
+  if (!attemptId || !authorizationUrl) return { ok: false, status: 200, code: null };
+  const redirectMode = stringField(reply.payload, "redirect_mode") === "daemon" ? "daemon" : "paste";
+  return { ok: true, attemptId, authorizationUrl, redirectMode };
+}
+
+const ATTEMPT_STATES = new Set(["pending", "logged_in", "failed", "expired", "cancelled"]);
+
+export async function cancelMcpLoginAttempt(attemptId: string): Promise<void> {
+  await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "DELETE" });
+}
+
+export async function fetchMcpLoginAttempt(attemptId: string): Promise<McpLoginAttemptResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "GET" });
+  if (!reply.ok) return reply;
+  const status = stringField(reply.payload, "status");
+  if (!status || !ATTEMPT_STATES.has(status)) return { ok: false, status: 200, code: null };
+  return {
+    ok: true,
+    status: status as "pending" | "logged_in" | "failed" | "expired" | "cancelled",
+    verified: reply.payload.verified === true,
+  };
+}
+
+export async function completeMcpLogin(attemptId: string, redirectUrl: string): Promise<McpLoginCompleteResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/complete",
+    jsonInit("POST", { attempt_id: attemptId, redirect_url: redirectUrl }),
+  );
+  return reply.ok ? { ok: true, verified: reply.payload.verified === true } : reply;
+}
+
+export async function deleteMcpLogin(id: string): Promise<McpLogoutResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return reply.ok ? { ok: true, revocationFailed: reply.payload.revocation_failed === true } : reply;
+}
+
+export type McpToggleLayer = "global" | "profile" | "project" | "session";
+
+export type McpPluginListStatus = "offered" | "no_answer" | "not_running";
+
+export interface McpToggleRow {
+  key: string;
+  plugin_id: string | null;
+  builtin?: boolean;
+  enabled: boolean;
+  decided_by: McpToggleLayer | "default";
+  shadowed_by: string | null;
+  unknown: boolean;
+  plugin_status: McpPluginListStatus | null;
+  loses_collision?: boolean;
+  inherited?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+  stored?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+}
+
+export interface McpToggleList {
+  rows: McpToggleRow[];
+  plugins: { plugin_id: string; status: McpPluginListStatus }[];
+  layers_unreadable: boolean;
+}
+
+export interface McpToggleTarget {
+  profile?: string;
+  project?: string;
+  session?: string;
+}
+
+export type McpToggleWriteResult = { ok: true } | { ok: false; code: string | null; message: string };
+
+export async function fetchMcpToggles(target: McpToggleTarget): Promise<McpToggleList | null> {
+  const query = new URLSearchParams(
+    Object.entries(target).filter((entry): entry is [string, string] => !!entry[1]),
+  ).toString();
+  const list = await fetchJson<Partial<McpToggleList> | null>(`/api/mcp/toggles${query ? `?${query}` : ""}`);
+  return list && Array.isArray(list.rows) && Array.isArray(list.plugins)
+    ? { rows: list.rows, plugins: list.plugins, layers_unreadable: list.layers_unreadable === true }
+    : null;
+}
+
+export async function setMcpToggle(
+  layer: McpToggleLayer,
+  key: string,
+  enabled: boolean | null,
+  target: McpToggleTarget,
+): Promise<McpToggleWriteResult> {
+  try {
+    const reply = await fetch(`/api/mcp/toggles/${layer}`, jsonInit("PUT", { key, enabled, ...target }));
+    if (reply.ok) return { ok: true };
+    const payload = (await reply.json().catch(() => null)) as Payload | null;
+    return {
+      ok: false,
+      code: reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null,
+      message: stringField(payload, "message") ?? `Server error (${reply.status})`,
+    };
+  } catch (e) {
+    return { ok: false, code: null, message: networkError(e) };
+  }
 }
 
 // --- Skills (#3050) ---

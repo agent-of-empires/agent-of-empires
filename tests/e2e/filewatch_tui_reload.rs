@@ -43,7 +43,7 @@ fn peer_cli_add_reflects_during_live_send_without_changing_target() {
     // subscription to report readiness before driving panes.
     h.wait_for_runtime_ready();
     h.wait_for("active-live");
-    h.send_keys("Tab");
+    h.send_keys("Enter");
     h.wait_for_timeout("LIVE →  active-live", Duration::from_secs(10));
 
     let peer_project = h.home_path().join("peer-project");
