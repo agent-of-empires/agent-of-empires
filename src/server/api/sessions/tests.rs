@@ -6432,6 +6432,8 @@ async fn create_takes_the_bundled_agent_only_in_structured_view() {
     })
     .unwrap();
     let project = tempfile::tempdir().unwrap();
+    // A probe for `aoe-agent` on PATH would resolve an adapter and outlast this test.
+    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())]);
     let state = crate::server::test_support::build_test_app_state(Vec::new());
     let request = |extra: serde_json::Value| {
         let mut body = serde_json::json!({

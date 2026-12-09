@@ -881,14 +881,14 @@ async fn agent_terminal_plan(
 ) -> anyhow::Result<TerminalPlan> {
     use TerminalSwitchReason::*;
     let mut resolved = None;
-    if instance.terminal_rebind_pending {
-        return Ok(
-            if crate::agents::terminal_tool_for_acp_agent(agent).is_none() {
-                TerminalPlan::Blocked(NoTerminalTool)
-            } else {
-                TerminalPlan::StartsFresh(AgentNotResumable)
-            },
-        );
+    if crate::agents::terminal_tool_for_acp_agent(agent).is_none() {
+        // Nothing to launch: the bundled agent runs only through its adapter, so a row without
+        // a terminal command of its own would only fall back to a bare shell.
+        if instance.terminal_rebind_pending || instance.command.trim().is_empty() {
+            return Ok(TerminalPlan::Blocked(NoTerminalTool));
+        }
+    } else if instance.terminal_rebind_pending {
+        return Ok(TerminalPlan::StartsFresh(AgentNotResumable));
     }
     // A stored conversation the Terminal launch itself would resume.
     let resumes_earlier = instance.conversation_target().is_some()
@@ -4691,6 +4691,7 @@ mod tests {
 
         let mut no_tool = structured_claude_row("acp only", path, None);
         no_tool.agent_name = Some("aoe-agent".into());
+        no_tool.command = "claude".into();
         no_tool.terminal_rebind_pending = true;
         let mut codex = structured_claude_row("codex", path, Some("sid-codex"));
         codex.tool = "codex".into();
@@ -4729,10 +4730,20 @@ mod tests {
         pending.terminal_handoff = Some(Box::new(
             crate::session::test_support::launch_owed_handoff(&pending),
         ));
+        // As the TUI creates it: the bundled agent as the tool, no agent name, no command.
+        let mut bundled = Instance::new("bundled", path);
+        bundled.tool = crate::acp::quickstart::BUNDLED_AGENT.into();
+        bundled.view = View::Structured;
+        bundled.source_profile = "default".into();
         let mut terminal = Instance::new("terminal", path);
         terminal.source_profile = "default".into();
 
-        let cases: [(&Instance, StatusCode, serde_json::Value); 10] = [
+        let cases: [(&Instance, StatusCode, serde_json::Value); 11] = [
+            (
+                &bundled,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "no_terminal_tool"}),
+            ),
             (
                 &no_tool,
                 StatusCode::OK,
