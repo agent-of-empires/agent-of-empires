@@ -18,7 +18,9 @@ use tracing::{debug, warn};
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 
 use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
+use super::session_service::SessionService;
 use super::{AcpBroadcastFrame, AppState};
+use crate::acp::event_store::last_replay_gap_end;
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
 use crate::daemon::RUNTIME_PROTOCOL_VERSION;
@@ -173,8 +175,14 @@ async fn handle(
         seed.clone(),
     );
     drain.report_cursor = since != 0;
-    let Some((replay_count, loss_reported)) =
-        drain_replay_into_socket(&mut socket, drain, projection, &mut folds).await
+    let Some((replay_count, loss_reported)) = drain_replay_into_socket(
+        &mut socket,
+        drain,
+        projection,
+        &mut folds,
+        &state.session_service,
+    )
+    .await
     else {
         let _ = socket
             .send(Message::Close(Some(replay_incomplete_close())))
@@ -333,6 +341,10 @@ async fn handle(
                             break;
                         }
                         let highest = folds.last_applied_seq;
+                        state
+                            .session_service
+                            .confirm_replayed_turn(&session_id, &mut rebuilt, drain.replay_gap_end)
+                            .await;
                         reduced = rebuilt;
                         transcript = rebuilt_transcript;
                         last_applied_seq = highest;
@@ -404,6 +416,7 @@ struct ReplayDrain {
     page_rows: usize,
     after: u64,
     through: Option<u64>,
+    replay_gap_end: Option<u64>,
     restarts: u8,
     done: bool,
     /// Set when retention kept passing the cursor; the folds are partial and must not be published.
@@ -443,6 +456,7 @@ impl ReplayDrain {
             page_rows: REPLAY_PAGE_ROWS,
             after: 0,
             through: None,
+            replay_gap_end: None,
             restarts: 0,
             done: false,
             incomplete: false,
@@ -525,6 +539,7 @@ impl ReplayDrain {
                 self.restarts += 1;
                 self.after = 0;
                 self.through = None;
+                self.replay_gap_end = None;
                 self.pass_floor = None;
                 *folds.reduced = AcpState::new(
                     AcpSessionId(self.session_id.clone()),
@@ -546,6 +561,9 @@ impl ReplayDrain {
             let through = *self.through.get_or_insert(highest);
             let mut events = page.events;
             events.retain(|(seq, _)| *seq <= through);
+            if let Some(gap_end) = last_replay_gap_end(folds.last_applied_seq, &events) {
+                self.replay_gap_end = Some(gap_end);
+            }
             match page.last_scanned_seq {
                 Some(next) if page.has_more && next > self.after && next < through => {
                     self.after = next;
@@ -586,6 +604,7 @@ async fn drain_replay_into_socket(
     mut drain: ReplayDrain,
     projection: SnapshotProjection,
     folds: &mut ConnectionFolds<'_>,
+    service: &SessionService,
 ) -> Option<(usize, bool)> {
     let mut sent = 0usize;
     let session_id = drain.session_id.clone();
@@ -637,6 +656,9 @@ async fn drain_replay_into_socket(
     } else {
         folds.last_applied_seq.max(since)
     };
+    service
+        .confirm_replayed_turn(session_id, folds.reduced, drain.replay_gap_end)
+        .await;
     // Connect snapshot.
     let _ = send_reduced_state(
         socket,
@@ -1610,6 +1632,171 @@ mod tests {
         .expect("expected websocket frame")
     }
 
+    #[tokio::test]
+    async fn cold_control_replay_after_retention_restores_only_a_live_turn_token() {
+        use crate::acp::event_store::EventStore;
+        use crate::acp::state::{test_support::stopped, TurnIdentity};
+
+        #[derive(Debug)]
+        enum History {
+            Running,
+            Ended,
+            Forced,
+            LateStop,
+        }
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "s-1";
+        for (history, live) in [
+            (History::Running, true),
+            (History::Ended, false),
+            (History::Forced, false),
+            (History::LateStop, true),
+        ] {
+            let store = Arc::new(EventStore::temporary_for_test(1).unwrap());
+            let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some(Arc::clone(&store)),
+                |_| {},
+                std::convert::identity,
+            );
+            let identity = if !matches!(history, History::Ended) {
+                let supervisor = &state.acp_supervisor;
+                supervisor.test_insert_worker_prompt_recording(id).await;
+                let generation = supervisor.running_lease(id).unwrap().epoch();
+                let turns = supervisor.test_turns(id).await;
+                turns.set_generation(generation);
+                let identity = turns.begin_for_test();
+                assert_eq!(supervisor.live_turn_identity(id).await, Some(identity));
+                identity
+            } else {
+                TurnIdentity {
+                    generation: 7,
+                    ordinal: 2,
+                }
+            };
+            let start_seq = if matches!(history, History::LateStop) {
+                store
+                    .record(
+                        id,
+                        1,
+                        &Event::TurnStarted {
+                            generation: identity.generation,
+                            ordinal: identity.ordinal.saturating_sub(1),
+                        },
+                    )
+                    .unwrap();
+                2
+            } else {
+                1
+            };
+            store
+                .record(
+                    id,
+                    start_seq,
+                    &Event::TurnStarted {
+                        generation: identity.generation,
+                        ordinal: identity.ordinal,
+                    },
+                )
+                .unwrap();
+            match history {
+                History::Running => store
+                    .record(id, start_seq + 1, &Event::ThinkingStarted)
+                    .unwrap(),
+                History::Ended | History::LateStop => {
+                    store
+                        .record(id, start_seq + 1, &stopped("end_turn"))
+                        .unwrap();
+                }
+                History::Forced => {
+                    state
+                        .acp_supervisor
+                        .hydrate_seqs([(id.to_string(), start_seq)]);
+                    state.acp_supervisor.force_end_turn(id).await;
+                }
+            }
+            let highest = start_seq + 2;
+            store
+                .record(
+                    id,
+                    highest,
+                    &Event::CurrentModeChanged {
+                        current_mode_id: "mode".into(),
+                    },
+                )
+                .unwrap();
+            let retained: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .map(|(seq, _)| seq)
+                .collect();
+            let _diag = crate::test_diag::on_panic("ACP cold replay after retention", || {
+                format!("{history:?}, retained={retained:?}")
+            });
+            assert_eq!(
+                retained,
+                if start_seq == 1 {
+                    vec![1, 3]
+                } else {
+                    vec![1, 2, 4]
+                }
+            );
+            let expected = (live.then_some(start_seq), live.then_some(identity));
+            // The first fold reads the retained log and leaves a checkpoint.
+            for from_checkpoint in [false, true] {
+                assert!(!state.acp_control_cache.is_hydrated(id));
+                let before = store.rows_read();
+                let fold = state.session_service.fold_control_state(id).await;
+                assert_eq!(fold.last_seq, highest);
+                assert_eq!(
+                    (fold.turn_seq, fold.turn_identity),
+                    expected,
+                    "{history:?}, checkpoint: {from_checkpoint}"
+                );
+                if from_checkpoint {
+                    assert_eq!(store.rows_read() - before, 0, "checkpoint has no tail");
+                } else {
+                    assert_eq!(store.load_checkpoint(id).unwrap().last_seq, highest);
+                    state.acp_control_cache.forget(id);
+                }
+            }
+
+            if !live {
+                let response = crate::server::api::acp_cancel_turn(
+                    State(Arc::clone(&state)),
+                    Path((id.to_string(), start_seq)),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "stale_target");
+                assert_eq!(body["highest_seq"], highest);
+                assert_eq!(body.get("turn_seq"), Some(&serde_json::Value::Null));
+            }
+
+            let (mut socket, server) = connect_test_socket(Arc::clone(&state)).await;
+            let snapshot = receive_kind(&mut socket, "reduced_state").await;
+            assert_eq!(snapshot["seq"], highest);
+            assert_eq!(snapshot["state"]["turn_seq"], serde_json::json!(expected.0));
+            assert_eq!(
+                snapshot["state"]["turn_identity"],
+                serde_json::json!(expected.1)
+            );
+            state.shutdown.cancel();
+            drop(socket);
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
     async fn next_text_frame(socket: &mut TestSocket) -> serde_json::Value {
         use futures_util::StreamExt;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -2463,6 +2650,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_replay_after_forwarded_frames_resets_the_cursor_once_before_close() {
         use futures_util::StreamExt;
+        let _home = crate::session::test_support::isolate_app_dir();
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
         for seq in 1..=4 {
             store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
@@ -2470,6 +2658,7 @@ mod tests {
         // A frames=0 client forwarded nothing, so its cursor is intact.
         for (forward_frames, expected_reset) in [(true, 1), (false, 0)] {
             let store = Arc::clone(&store);
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
             if !forward_frames {
                 store.test_set_unavailable(false);
             }
@@ -2506,6 +2695,7 @@ mod tests {
                             drain,
                             SnapshotProjection::default(),
                             &mut folds,
+                            &state.session_service,
                         )
                         .await;
                         assert!(done.is_none());
@@ -2563,10 +2753,13 @@ mod tests {
         make_drain: impl Fn() -> ReplayDrain + Clone + Send + Sync + 'static,
     ) -> Vec<serde_json::Value> {
         use futures_util::StreamExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
         let router = axum::Router::new().route(
             "/",
             axum::routing::get(move |ws: WebSocketUpgrade| {
                 let make_drain = make_drain.clone();
+                let state = Arc::clone(&state);
                 std::future::ready(ws.on_upgrade(move |mut socket| async move {
                     let drain = make_drain();
                     let seed = (AgentName(String::new()), None);
@@ -2584,6 +2777,7 @@ mod tests {
                         drain,
                         SnapshotProjection::default(),
                         &mut folds,
+                        &state.session_service,
                     )
                     .await;
                     if done.is_none() {

@@ -6,6 +6,18 @@ use super::EventStore;
 use crate::acp::state::Event;
 use crate::events::{self, Order, SeqBound};
 
+/// The first event after the last gap in this batch, including a gap after the cursor.
+pub(crate) fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
+    let mut gap_end = None;
+    for &(seq, _) in rows {
+        if seq > previous.saturating_add(1) {
+            gap_end = Some(seq);
+        }
+        previous = seq;
+    }
+    gap_end
+}
+
 /// One page of replayed events plus the cursor metadata for the next page.
 pub struct ReplayPage {
     /// Deserialised events for this page, oldest first.

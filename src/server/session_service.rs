@@ -2625,25 +2625,38 @@ impl SessionService {
         let sid = id.to_string();
         // The hydrate closure runs under the cache's per-session lock and does a locking
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
-        tokio::task::spawn_blocking(move || {
-            let mark = cache.unresolved_mark(&sid);
-            cache.get_or_hydrate(&sid, |gate| {
-                let (state, last_seq, checkpointed, at_mark) =
-                    crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark, gate);
-                if let (Some(seq), Some(status)) = (mark, at_mark) {
-                    cache.resolve_mark(&sid, seq, status);
-                }
-                (state, last_seq, checkpointed)
-            })
+        let hydrated = tokio::task::spawn_blocking(move || {
+            let (fold, replay_boundary) = cache.hydrate_from_store(&store, &sid, agent, model);
+            // Keep the fold off the async stack while checking the worker.
+            (Box::new(fold), replay_boundary)
         })
-        .await
-        .unwrap_or_else(|_| {
+        .await;
+        let Ok((mut fold, replay_boundary)) = hydrated else {
             // The blocking pool panicked or shut down.
             let mut fallback =
                 AcpState::new(AcpSessionId(id.to_string()), AgentName(String::new()), None);
             fallback.turn_active = true;
-            fallback
-        })
+            return fallback;
+        };
+        self.confirm_replayed_turn(id, &mut fold, replay_boundary)
+            .await;
+        *fold
+    }
+
+    pub(super) async fn confirm_replayed_turn(
+        &self,
+        id: &str,
+        fold: &mut crate::acp::state::AcpState,
+        replay_boundary: Option<u64>,
+    ) {
+        let (Some(seq), Some(identity), Some(boundary)) =
+            (fold.turn_seq, fold.turn_identity, replay_boundary)
+        else {
+            return;
+        };
+        if seq < boundary && self.acp_supervisor.live_turn_identity(id).await != Some(identity) {
+            fold.clear_turn_token();
+        }
     }
 
     /// Whether an event that bears a status (`status_policy`, as the live listener filters) has

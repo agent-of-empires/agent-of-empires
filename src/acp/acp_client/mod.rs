@@ -1146,6 +1146,13 @@ impl AcpClient {
         &self.turns
     }
 
+    pub(super) fn live_turn_identity(&self) -> Option<TurnIdentity> {
+        if self.cmd_tx.as_ref()?.is_closed() {
+            return None;
+        }
+        self.turns.current()
+    }
+
     /// Cancel one subagent's work without ending the root turn. False when the
     /// child is unknown or cannot be cancelled.
     pub async fn cancel_child(&self, session_id: &str) -> Result<bool, AcpError> {
@@ -1161,7 +1168,10 @@ impl AcpClient {
     /// Skip the cancel-escalation grace: an in-flight turn ends as
     /// `user_forced`, which kills and respawns the worker (#1727).
     pub async fn force_cancel(&self) -> Result<(), AcpError> {
-        self.send_cmd(ClientCmd::ForceStop).await
+        let owner = self.turns.current();
+        self.send_cmd(ClientCmd::ForceStop).await?;
+        self.turns.end(owner);
+        Ok(())
     }
 
     /// Config-option mode wins over legacy `session/set_mode` when both exist.
