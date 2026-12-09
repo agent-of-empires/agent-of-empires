@@ -147,6 +147,7 @@ describe("highlightsFreeTextOption", () => {
   it.each([
     { case: "an option number below is not the marker", rows: ["2 1. Type something", "  2. Yes"], match: true },
     { case: "the highlighted fixed option still counts", rows: ["  1. Type something", "2 2. Yes"], match: false },
+    { case: "rows that don't line up", rows: ["2  1. Type something", "  2. Yes"], match: true },
   ])("a digit marker: $case", ({ rows, match }) => {
     expect(highlightsFreeTextOption(rows, { selected: "2", labels: ["Type something"] })).toBe(match);
   });
