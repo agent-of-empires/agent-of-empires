@@ -5741,6 +5741,7 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
             new: Status::Waiting,
             at: crate::time::Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
         })
         .expect("the waiter must be subscribed before the transition");
 
