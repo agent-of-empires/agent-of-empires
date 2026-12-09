@@ -882,9 +882,9 @@ async fn agent_terminal_plan(
     use TerminalSwitchReason::*;
     let mut resolved = None;
     if crate::agents::terminal_tool_for_acp_agent(agent).is_none() {
-        // Nothing to launch: the bundled agent runs only through its adapter, so a row without
-        // a terminal command of its own would only fall back to a bare shell.
-        if instance.terminal_rebind_pending || instance.command.trim().is_empty() {
+        // Nothing to launch: the bundled agent runs only through its adapter, so a row that
+        // resolves no terminal command of its own would only fall back to a bare shell.
+        if instance.terminal_rebind_pending || !instance.terminal_launch_resolves_command() {
             return Ok(TerminalPlan::Blocked(NoTerminalTool));
         }
     } else if instance.terminal_rebind_pending {
@@ -4735,14 +4735,23 @@ mod tests {
         bundled.tool = crate::acp::quickstart::BUNDLED_AGENT.into();
         bundled.view = View::Structured;
         bundled.source_profile = "default".into();
+        // As `aoe add -t claude --agent aoe-agent` leaves it: the tool still launches claude.
+        let mut tool_with_agent = structured_claude_row("tool", path, None);
+        tool_with_agent.agent_name = Some("aoe-agent".into());
+        tool_with_agent.command = String::new();
         let mut terminal = Instance::new("terminal", path);
         terminal.source_profile = "default".into();
 
-        let cases: [(&Instance, StatusCode, serde_json::Value); 11] = [
+        let cases: [(&Instance, StatusCode, serde_json::Value); 12] = [
             (
                 &bundled,
                 StatusCode::OK,
                 serde_json::json!({"context": "blocked", "reason": "no_terminal_tool"}),
+            ),
+            (
+                &tool_with_agent,
+                StatusCode::OK,
+                serde_json::json!({"context": "starts_fresh", "reason": "agent_not_resumable"}),
             ),
             (
                 &no_tool,
