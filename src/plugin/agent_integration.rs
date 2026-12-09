@@ -1106,10 +1106,14 @@ pub fn agent_command<'a>(
 }
 
 fn eligible(instance: &Instance) -> bool {
+    eligible_at(instance, instance.status)
+}
+
+fn eligible_at(instance: &Instance, status: crate::session::Status) -> bool {
     !instance.is_structured()
         && !instance.is_archived()
         && !matches!(
-            instance.status,
+            status,
             crate::session::Status::Stopped
                 | crate::session::Status::Deleting
                 | crate::session::Status::Creating
@@ -1118,8 +1122,14 @@ fn eligible(instance: &Instance) -> bool {
 
 /// Whether a plugin owns this session's status the way `owned_status` decides, including
 /// while its configuration or report is unavailable. `alias` is the detection alias.
-pub(crate) fn owns_status(instance: &Instance, alias: &str) -> bool {
-    if !eligible(instance) {
+/// `status` is the one being shown, which the row may have moved past, as when a Stop
+/// follows a notified Idle.
+pub(crate) fn owns_status(
+    instance: &Instance,
+    alias: &str,
+    status: crate::session::Status,
+) -> bool {
+    if !eligible_at(instance, status) {
         return false;
     }
     let registry = super::registry();
@@ -3239,7 +3249,7 @@ oneshot_flag = "-p"
             CustomOwnership::Custom
         );
         assert_eq!(owned_status(&instance, false), None);
-        assert!(!owns_status(&instance, "shadow-agent"));
+        assert!(!owns_status(&instance, "shadow-agent", instance.status));
         assert!(!replies_configured(&instance));
 
         // An ambiguity on the detection alias alone leaves a readable wrapper
@@ -3261,7 +3271,7 @@ oneshot_flag = "-p"
             CustomOwnership::Custom
         );
         assert_eq!(owned_status(&wrapper, false), None);
-        assert!(!owns_status(&wrapper, "shadow-agent"));
+        assert!(!owns_status(&wrapper, "shadow-agent", wrapper.status));
     }
 
     /// Repo config cannot select a custom command, so a malformed one must not

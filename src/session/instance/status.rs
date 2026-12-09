@@ -139,7 +139,7 @@ impl Instance {
             || crate::tmux::status_rules::has_rules(&self.source_profile, &tool)
             || crate::agents::get_agent(&tool).is_some()
             || crate::plugin::bundled_agents::definition(&tool).is_some()
-            || crate::plugin::agent_integration::owns_status(self, &tool);
+            || crate::plugin::agent_integration::owns_status(self, &tool, status);
         !detected
     }
 }
@@ -266,5 +266,12 @@ provider_versions = ["^18"]
             inst.status = Status::Unknown;
             assert_eq!(inst.shown_status(), want, "{detect_as:?}");
         }
+        // An Idle the plugin reported stays Idle for a waiter that reads it after a Stop.
+        let mut stopped = Instance::new("s", "/tmp");
+        stopped.source_profile = "live-without-detection-test".into();
+        stopped.tool = "own-agent".into();
+        stopped.detect_as = "alias-agent".into();
+        stopped.status = Status::Stopped;
+        assert_eq!(stopped.shown_status_of(Status::Idle), Status::Idle);
     }
 }
