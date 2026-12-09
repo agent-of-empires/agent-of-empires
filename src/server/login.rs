@@ -29,7 +29,6 @@ const ELEVATION_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// Maximum concurrent login sessions before evicting the oldest.
 const MAX_SESSIONS: usize = 50;
 
-/// Minimum recommended passphrase length.
 pub const MIN_PASSPHRASE_LENGTH: usize = 8;
 
 /// Length in raw bytes of the client-generated device binding secret.
@@ -1407,7 +1406,8 @@ mod tests {
         assert!(!argon2_verify("hunter3", hash));
 
         assert!(check_passphrase_strength("short").is_some());
-        assert!(check_passphrase_strength("ääää").is_some());
+        assert!(check_passphrase_strength("ääää")
+            .is_some_and(|warning| warning.contains("only 4 characters")));
         assert!(check_passphrase_strength("longenough").is_none());
     }
 

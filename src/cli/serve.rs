@@ -198,8 +198,7 @@ pub struct ServeArgs {
     /// Require a passphrase for login (second-factor auth).
     /// Can also be set via AOE_SERVE_PASSPHRASE environment variable.
     /// --remote needs at least 8 characters. Single-quote a value with shell
-    /// characters such as $, & or |: --passphrase '$X%G&TEST.demo', or use
-    /// --passphrase-stdin.
+    /// characters such as $, & or |: --passphrase '$X%G&TEST.demo'.
     #[arg(long)]
     pub passphrase: Option<String>,
 
@@ -428,8 +427,9 @@ fn validate_remote_passphrase(passphrase: Option<&str>) -> Result<()> {
     if let Some(length) = crate::server::login::short_passphrase_length(passphrase) {
         bail!(
             "Remote exposure (`--remote` or `[serve] remote`) needs a passphrase of at least {} characters, got {length}. \
-             If your shell expanded or split it, single-quote it (`--passphrase '$X%G&TEST.demo'`) \
-             or pass it through --passphrase-stdin or AOE_SERVE_PASSPHRASE. \
+             If your shell expanded or split it, single-quote it \
+             (`--passphrase '$X%G&TEST.demo'` or `AOE_SERVE_PASSPHRASE='...'`), \
+             or read it from a file with --passphrase-stdin. \
              `--restart` and `--rollback` reuse the recorded passphrase: \
              run `aoe serve --stop`, then start again with a longer one.",
             crate::server::login::MIN_PASSPHRASE_LENGTH
@@ -4019,23 +4019,26 @@ mod tests {
 
     #[test]
     fn remote_passphrase_needs_eight_characters_counted_raw() {
+        let err = validate_remote_passphrase(Some("%G"))
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "'$X%G&TEST.demo'",
+            "AOE_SERVE_PASSPHRASE='...'",
+            "--passphrase-stdin",
+            "aoe serve --stop",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?}: {err}");
+        }
+
         for (passphrase, chars) in [("%G", 2), ("abcdefg", 7), ("ääää", 4), ("  ab", 4)] {
             let err = validate_remote_passphrase(Some(passphrase))
                 .expect_err(passphrase)
                 .to_string();
-            for needle in [
-                "at least 8 characters",
-                &format!("got {chars}"),
-                "'$X%G&TEST.demo'",
-                "--passphrase-stdin",
-                "AOE_SERVE_PASSPHRASE",
-                "aoe serve --stop",
-            ] {
-                assert!(
-                    err.contains(needle),
-                    "{passphrase:?} missing {needle:?}: {err}"
-                );
-            }
+            assert!(
+                err.contains(&format!("at least 8 characters, got {chars}")),
+                "{passphrase:?}: {err}"
+            );
         }
 
         for passphrase in [None, Some(""), Some("   "), Some("        ")] {
@@ -5446,7 +5449,8 @@ mod tests {
             .unwrap();
             let remote =
                 serve_args(&["aoe", "serve", "--remote", "--passphrase", "long-enough-pw"]);
-            let local = serve_args(&["aoe", "serve"]);
+            let short_remote = serve_args(&["aoe", "serve", "--remote", "--passphrase", "pw"]);
+            let local = serve_args(&["aoe", "serve", "--passphrase", "pw"]);
 
             install_dev_plugin("acme.dev", true);
             let err = validate_launch_args("default", &remote)
@@ -5456,6 +5460,10 @@ mod tests {
                 err.to_string().contains("dev plugins are active: acme.dev"),
                 "{err}"
             );
+            let err = validate_launch_args("default", &short_remote)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("at least 8 characters"), "{err}");
             validate_launch_args("default", &local).await.unwrap();
 
             install_dev_plugin("acme.dev", false);

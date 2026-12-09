@@ -125,7 +125,7 @@ In `--remote` and `--tailnet` modes the token rotates every four hours. Use `aoe
 | `--port` | 8080 | Port to listen on |
 | `--host` | 127.0.0.1 | Bind address; `0.0.0.0` for LAN/VPN access |
 | `--auth` | `token` | `token` (URL token), `passphrase` (login wall only), `none` (requires `--behind-proxy` or `--tailnet`). `--no-auth` is an alias for `none` |
-| `--passphrase` | | Passphrase for the login wall, also read from `AOE_SERVE_PASSPHRASE`. Valid with `--auth=token` and `--auth=passphrase`; `--remote` needs at least 8 characters. Single-quote values with shell characters: `--passphrase '$X%G&TEST.demo'`. Visible in shell history and process listings; prefer `--passphrase-stdin` |
+| `--passphrase` | | Passphrase for the login wall, also read from `AOE_SERVE_PASSPHRASE`. Valid with `--auth=token` and `--auth=passphrase`. Single-quote values with shell characters: `--passphrase '$X%G&TEST.demo'`. Visible in shell history and process listings; prefer `--passphrase-stdin` |
 | `--passphrase-stdin` | | Read the passphrase from one line of piped stdin; a terminal is refused. Conflicts with `--passphrase` |
 | `--behind-proxy` | off | An external proxy terminates TLS: sets `; Secure` cookies and trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from loopback peers. Spawns no tunnel and requires at least one `--allowed-host` |
 | `--dangerously-allow-plaintext-remote` | off | Accept plain HTTP from non-loopback peers instead of answering `426`; see [Security](#security) |
