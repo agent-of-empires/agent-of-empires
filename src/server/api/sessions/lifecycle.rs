@@ -2653,6 +2653,68 @@ fn admit_restart(
     Ok(())
 }
 
+fn restore_refused_restart(
+    store: &dyn crate::session::SessionStore,
+    before: &Instance,
+    admitted: &Instance,
+    refused_status: Status,
+) -> anyhow::Result<Option<Instance>> {
+    store.update(|rows, _| {
+        let Some(row) = rows.iter_mut().find(|row| row.id == admitted.id) else {
+            return Ok(None);
+        };
+        if row.created_at != admitted.created_at
+            || row.lifecycle_generation != admitted.lifecycle_generation
+            || row.lifecycle_reservation.is_some()
+        {
+            return Ok(None);
+        }
+
+        // A tool and its conversation, account and capture settings belong to one namespace.
+        // Restore that group only if a writer has not changed it since admission.
+        macro_rules! restore_group {
+            ($($field:ident),+ $(,)?) => {
+                if $(row.$field == admitted.$field)&&+ {
+                    $(row.$field.clone_from(&before.$field);)+
+                }
+            };
+        }
+        restore_group!(
+            tool,
+            detect_as,
+            agent_session_id,
+            agent_session_binding,
+            pi_session_path,
+            acp_session_id,
+            prior_tool_session_ids,
+            resume_intent,
+            resume_binding,
+            acp_load_session_capable,
+            resume_probe_failed_sid,
+            active_execution,
+            sandbox_launch,
+            acp_effort,
+            acp_model_config,
+            agent_model,
+            agent_provider,
+            import_pending,
+            fork_pending,
+            agent_name,
+        );
+        restore_group!(command);
+        restore_group!(extra_args);
+        restore_group!(last_accessed_at);
+        restore_group!(archived_at);
+        restore_group!(ignored_at);
+        restore_group!(snoozed_until);
+        if row.status == refused_status {
+            row.status = before.status;
+            restore_group!(idle_entered_at, idle_dormant_since);
+        }
+        Ok(Some(row.clone()))
+    })
+}
+
 /// Whether a restart into `tool` (under `target`, when it moves profile) swaps the account of
 /// the same agent and so keeps the row's conversation and provider, as the restart itself
 /// decides.
@@ -3894,6 +3956,7 @@ async fn prepare_agent_session_inner(
                 outgoing.capture_before_restart_in(&native)?;
             }
         }
+        let mut restart_before = None;
         let mut started = if let (Some(body), Some(target_native)) =
             (&worker_restart, target_native)
         {
@@ -3912,6 +3975,8 @@ async fn prepare_agent_session_inner(
                     ) {
                         return Err(duplicate_session_error(&candidate.title));
                     }
+                    restart_before =
+                        (!candidate.is_structured()).then(|| Box::new(candidate.clone()));
                     admit_restart(candidate, body, account_swap, launched)?;
                     moved = Some(candidate.clone());
                     Ok(())
@@ -3968,6 +4033,7 @@ async fn prepare_agent_session_inner(
                     return Err(LifecycleTargetError::CityHall.into());
                 }
                 if let Some(body) = &worker_restart {
+                    restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(row, body, account_swap, launched)?;
                     return Ok(Some(row.clone()));
@@ -4045,6 +4111,7 @@ async fn prepare_agent_session_inner(
         let Some(mut started) = started.take() else {
             return Ok(None);
         };
+        let restart_admission = restart_before.map(|before| (before, Box::new(started.clone())));
         if let Some(claim) = &worker_claim {
             claim.owned_generation.store(
                 started.lifecycle_generation,
@@ -4071,7 +4138,7 @@ async fn prepare_agent_session_inner(
         if discard_sandbox_container && started.is_structured() {
             started.discard_reserved_restart_container(store, started.lifecycle_generation)?;
         }
-        let reservation = started.prepare_reserved_launch_hooks(
+        let reservation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
             discard_sandbox_container,
@@ -4081,13 +4148,34 @@ async fn prepare_agent_session_inner(
                 title_lock,
                 lifecycle_lock,
             },
-        )?;
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                if error.downcast_ref::<crate::session::LaunchIndeterminateCause>()
+                    == Some(&crate::session::LaunchIndeterminateCause::NonExclusivePane)
+                {
+                    if let Some((before, admitted)) = &restart_admission {
+                        let _title = crate::session::acquire_session_title_lock(&started.id)?;
+                        let _lifecycle = native
+                            .storage()
+                            .acquire_instance_lifecycle_lock(&started.id)?;
+                        restore_refused_restart(store, before, admitted, Status::Error)?;
+                    }
+                }
+                return Err(error);
+            }
+        };
         drop(identity);
         Ok(Some((
             reservation,
             started,
             native,
-            (account_swap, conversation_carry, discard_sandbox_container),
+            (
+                account_swap,
+                conversation_carry,
+                discard_sandbox_container,
+                restart_admission,
+            ),
         )))
     })
     .await;
@@ -4176,6 +4264,17 @@ async fn prepare_agent_session_inner(
                 );
                 let title = crate::session::acquire_session_title_lock(&started.id)?;
                 let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
+                // NonExclusivePane is emitted before the guarded removal, never by cleanup.
+                if matches!(&outcome, Ok(crate::session::StartOutcome::Indeterminate {
+                    cause: crate::session::LaunchIndeterminateCause::NonExclusivePane
+                })) {
+                    if let Some((before, admitted)) = conversation_carry.3 {
+                        if let Some(mut restored) = restore_refused_restart(&native, &before, &admitted, Status::Starting)? {
+                            crate::server::reload::merge_runtime_fields(started, &mut restored);
+                            started = restored;
+                        }
+                    }
+                }
                 let panes = match crate::tmux::batch_pane_metadata() {
                     Ok(panes) => Some(panes),
                     Err(error) => {

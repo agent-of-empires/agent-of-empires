@@ -2156,12 +2156,21 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         "missing_profile",
         "empty_profile",
         "non_exclusive_pane",
+        "late_split",
+        "late_split_with_edit",
     ] {
+        let late_split = matches!(refusal, "late_split" | "late_split_with_edit");
         let _home = crate::session::test_support::isolate_app_dir();
+        if late_split {
+            crate::session::config::update_app_state(|state| {
+                state.has_acknowledged_agent_hooks = true;
+            })?;
+        }
         let project = tempfile::tempdir()?;
+        let split_case = refusal == "non_exclusive_pane" || late_split;
         let mut row = Instance::new(
             "restart refusal",
-            if refusal == "non_exclusive_pane" {
+            if split_case {
                 project.path().to_str().unwrap()
             } else {
                 "/tmp/restart-refusal"
@@ -2183,7 +2192,14 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         }
         let before = row.clone();
         let id = row.id.clone();
-        let _pane_guard = if refusal == "non_exclusive_pane" {
+        let split_pane = |name: &str| -> anyhow::Result<()> {
+            let output = crate::tmux::tmux_command()
+                .args(["split-window", "-d", "-t", name, "exec sleep 60"])
+                .output()?;
+            anyhow::ensure!(output.status.success(), "split failed: {:?}", output);
+            Ok(())
+        };
+        let _pane_guard = if split_case {
             if !crate::tmux::is_tmux_available() {
                 crate::test_require::skip_or_fail("tmux not available");
                 continue;
@@ -2194,18 +2210,16 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 Some("exec sleep 60"),
                 "receipt",
             )?;
-            let mut split = crate::tmux::tmux_command();
-            let output = split
-                .args(["split-window", "-d", "-t", tmux.name(), "exec sleep 60"])
-                .output()?;
-            anyhow::ensure!(output.status.success(), "split failed: {:?}", output);
+            if refusal == "non_exclusive_pane" {
+                split_pane(tmux.name())?;
+            }
             Some(crate::tmux::test_helpers::TmuxTestSession::from_name(
                 tmux.name(),
             ))
         } else {
             None
         };
-        let target = if refusal == "non_exclusive_pane" {
+        let target = if split_case {
             let tmux = row.tmux_session()?;
             let pane = crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}");
             assert!(!pane.is_empty());
@@ -2239,7 +2253,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 profiles: Vec::new(),
             };
         }
-        let response = restart_session(
+        let request = restart_session(
             State(state.clone()),
             Path(id.clone()),
             Ok(Some(Json(crate::daemon::RestartSessionBody {
@@ -2253,15 +2267,42 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 command_override: Some("replacement-wrapper".into()),
                 extra_args: Some("--replacement".into()),
                 unsnooze: true,
+                skip_on_launch: true,
                 ..Default::default()
             }))),
-        )
-        .await
+        );
+        let response = if late_split {
+            let (entered, release) = lifecycle::launch_hook_gate::arm(
+                &id,
+                lifecycle::launch_hook_gate::Stage::BeforeHooks,
+            );
+            let (response, split) = tokio::join!(Box::pin(request), async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+                let admitted = storage.load()?.remove(0);
+                assert!(admitted.lifecycle_reservation.is_some());
+                assert_eq!(admitted.tool, "codex");
+                if refusal == "late_split_with_edit" {
+                    storage.update(|rows, _| {
+                        rows[0].extra_args = "--concurrent".into();
+                        Ok(())
+                    })?;
+                }
+                split_pane(before.tmux_session()?.name())?;
+                release.send(()).expect("restart waits for the split");
+                anyhow::Ok(())
+            });
+            split?;
+            response
+        } else {
+            Box::pin(request).await
+        }
         .into_response();
         assert!(!response.status().is_success(), "{refusal}");
-        assert!(!response
-            .headers()
-            .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+        if !late_split {
+            assert!(!response
+                .headers()
+                .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+        }
         if matches!(refusal, "missing_profile" | "empty_profile") {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(matches!(
@@ -2272,7 +2313,8 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         if let Some(pane) = target {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-            assert!(std::str::from_utf8(&bytes)?.contains("non_exclusive_pane"));
+            let body = std::str::from_utf8(&bytes)?;
+            assert!(body.contains("non_exclusive_pane"), "{refusal}: {body}");
             let tmux = before.tmux_session()?;
             assert_eq!(
                 crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}"),
@@ -2291,11 +2333,20 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         ] {
             assert_eq!(row.tool, before.tool, "{refusal}");
             assert_eq!(row.command, before.command, "{refusal}");
-            assert_eq!(row.extra_args, before.extra_args, "{refusal}");
+            assert_eq!(
+                row.extra_args,
+                if refusal == "late_split_with_edit" {
+                    "--concurrent"
+                } else {
+                    &before.extra_args
+                },
+                "{refusal}"
+            );
             assert_eq!(row.snoozed_until, before.snoozed_until, "{refusal}");
             assert_eq!(row.agent_session_id, before.agent_session_id, "{refusal}");
             assert_eq!(
-                row.lifecycle_generation, before.lifecycle_generation,
+                row.lifecycle_generation,
+                before.lifecycle_generation + u64::from(late_split),
                 "{refusal}"
             );
             assert_eq!(row.status, Status::Running, "{refusal}");
