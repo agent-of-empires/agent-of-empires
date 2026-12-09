@@ -315,7 +315,7 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
     // plugin takes the agent over, with the markers of that binary.
     let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
     if let (Some(launched), Some(native)) = (&launched, native) {
-        if launched == native.binary {
+        if native.matches_binary(launched) {
             return true;
         }
     }
@@ -1326,6 +1326,39 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn cursor_fallback_binary_override_is_recognized_as_agents_own_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        for (command, deliverable) in [("cursor-agent", true), ("custom-cursor", false)] {
+            let args = parse_add(&[
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                "cursor",
+                "--cmd-override",
+                command,
+                "--prompt",
+                "go",
+            ])
+            .unwrap();
+            assert_eq!(
+                super::terminal_prompt_is_deliverable("default", &args),
+                deliverable,
+                "{command}"
+            );
+            let mut inst = crate::session::Instance::new("cursor-test", path);
+            inst.tool = "cursor".into();
+            inst.command = command.into();
+            assert_eq!(inst.launches_agent_itself(), deliverable, "{command}");
+        }
+        assert_eq!(
+            crate::agents::execution_definition("cursor", "cursor-agent").map(|a| a.name),
+            Some("cursor")
+        );
     }
 
     #[test]

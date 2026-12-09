@@ -325,7 +325,7 @@ pub(super) fn seed_disk_for_sidecar_test(profile: &str, inst: &Instance) {
 
 pub(super) const SIDECAR_TEST_FRESH_UUID: &str = "11111111-2222-4333-8444-555555555555";
 
-pub(super) fn test_sandbox(name: &str, workdir: Option<&str>) -> SandboxInfo {
+pub(crate) fn test_sandbox(name: &str, workdir: Option<&str>) -> SandboxInfo {
     SandboxInfo {
         provider: None,
         enabled: true,
