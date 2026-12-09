@@ -268,6 +268,11 @@ fn fires_for(change: &StatusChange) -> bool {
     !change.rearms_error() && !change.boot_seed && is_fire_worthy(change.new)
 }
 
+/// `status` of `inst` as Clients read it, when that is one a callback reports.
+fn fire_worthy_shown(inst: &crate::session::Instance, status: Status) -> Option<Status> {
+    Some(inst.shown_status_of(status)).filter(|shown| is_fire_worthy(*shown))
+}
+
 /// Dispatch debounced callbacks for fire-worthy status transitions.
 pub async fn spawn_consumer(state: Arc<AppState>) {
     let work = state.runtime.work.clone();
@@ -305,6 +310,16 @@ async fn handle_status_change(
     if !fires_for(&change) {
         return;
     }
+    // A live pane without detection reads as Running to Clients, so its raw Idle fires nothing.
+    let old_status = {
+        let instances = state.instances.read().await;
+        match instances.iter().find(|i| i.id == change.instance_id) {
+            Some(inst) if fire_worthy_shown(inst, change.new).is_some() => {
+                inst.shown_status_of(change.old)
+            }
+            _ => return,
+        }
+    };
     let session_id = change.instance_id.clone();
     let generation = bump_debounce(&session_id);
 
@@ -324,7 +339,10 @@ async fn handle_status_change(
         let (callback_url, current_status) = {
             let instances = state.instances.read().await;
             match instances.iter().find(|i| i.id == session_id) {
-                Some(inst) => (inst.callback_url.clone(), inst.status),
+                Some(inst) => (
+                    inst.callback_url.clone(),
+                    fire_worthy_shown(inst, inst.status),
+                ),
                 None => return,
             }
         };
@@ -332,9 +350,9 @@ async fn handle_status_change(
             return;
         };
         // Re-check the CURRENT status (not the event's `new`).
-        if !is_fire_worthy(current_status) {
+        let Some(current_status) = current_status else {
             return;
-        }
+        };
 
         let Ok(url) = reqwest::Url::parse(&callback_url) else {
             return;
@@ -373,7 +391,7 @@ async fn handle_status_change(
             // PascalCase, matching the REST `status` field the same dispatcher
             // reads from `GET /api/sessions`; `as_str()` is the lowercase
             // CLI/hook vocabulary and would not compare equal. See #3187.
-            old_status: change.old.wire_str(),
+            old_status: old_status.wire_str(),
             new_status: current_status.wire_str(),
             at: change.at.to_rfc3339(),
             seq: NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
@@ -480,6 +498,25 @@ mod tests {
         assert!(!addrs.is_empty());
         let host = strip_ipv6_brackets(url.host_str().unwrap());
         assert!(build_pinned_client(host, &addrs).is_ok());
+    }
+
+    /// A callback reports the status GET and MCP show, so a live pane without detection
+    /// that polls as Idle does not tell a dispatcher it finished.
+    #[test]
+    fn a_callback_fires_on_the_status_clients_read() {
+        let cases = [
+            ("my-shell", Status::Idle, None),
+            ("my-shell", Status::Unknown, None),
+            ("my-shell", Status::Error, Some(Status::Error)),
+            ("claude", Status::Idle, Some(Status::Idle)),
+            ("claude", Status::Running, None),
+        ];
+        for (tool, status, want) in cases {
+            let mut inst = crate::session::Instance::new("s", "/tmp");
+            inst.source_profile = "callback-shown-status-test".into();
+            inst.tool = tool.into();
+            assert_eq!(fire_worthy_shown(&inst, status), want, "{tool} {status:?}");
+        }
     }
 
     fn debounce_contains(session_id: &str) -> bool {
