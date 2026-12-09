@@ -757,6 +757,9 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
     state.runtime.request_publish();
     for (id, old) in prior_statuses {
         if let Some(row) = current.iter().find(|row| row.id == id) {
+            // A commit that takes the row out of `Starting`, such as a user Stop, ends its Retry's
+            // claim under the rows lock, so the attempt can no longer publish a startup error.
+            crate::server::acp_events::settle_retry_starting(&state.retry_starting, row, old);
             publish_status_change(&state.status_tx, row, old);
         }
     }
