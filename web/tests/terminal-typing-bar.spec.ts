@@ -2,7 +2,7 @@
 // prompt: nothing in the row mirrors them (#6561). It reads Reply in terminal while the Agent waits, with no highlight,
 // and never opens the keyboard by itself. Compose isn't offered at a password prompt.
 
-import { devices, type Page } from "@playwright/test";
+import { devices, type Locator, type Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { openLiveSession } from "./helpers/liveTerminal";
 import { mockTerminalApis, type seedSettings } from "./helpers/terminal-mocks";
@@ -189,6 +189,13 @@ test("at a password prompt Compose isn't offered, and nothing typed there stays 
 });
 
 // Below 390px the joystick leaves the label too little room beside a worded Compose, so Compose keeps only its icon.
+// The word stays for the accessible name, visually hidden in a 1px box rather than clipped in the square.
+const wordHidden = (button: Locator) =>
+  button.locator("span:not([aria-hidden])").evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return r.width <= 1 && r.height <= 1;
+  });
+
 for (const { width, waiting } of [320, 360, 375, 390].flatMap((width) =>
   [false, true].map((waiting) => ({ width, waiting })),
 )) {
@@ -208,6 +215,7 @@ for (const { width, waiting } of [320, 360, 375, 390].flatMap((width) =>
       expect(fits, `${label} untruncated`).toBe(true);
       expect((await compose.boundingBox())!.width, "Compose's width").toBe(width < 390 ? 48 : 118);
       expect(await compose.evaluate((el) => el.scrollWidth <= el.clientWidth), "Compose's content fits").toBe(true);
+      expect(await wordHidden(compose), "Compose's word hidden").toBe(width < 390);
     };
     await expect(row.locator("[data-arrow-joystick]")).toBeVisible();
     await check(waiting ? "Reply in terminal" : "Type in terminal");
@@ -236,15 +244,17 @@ test("at 320px a Draft keeps Compose a 48px square, with its dot inside, and the
       const r = button.getBoundingClientRect();
       const dot = button.querySelector("span[aria-hidden]")!.getBoundingClientRect();
       const label = bar.querySelector(".truncate") as HTMLElement;
+      const word = button.querySelector("span:not([aria-hidden])")!.getBoundingClientRect();
       return {
         width: r.width,
         dotInside: dot.width > 0 && dot.left >= r.left && dot.right <= r.right,
         labelFits: label.scrollWidth <= label.clientWidth,
+        wordHidden: word.width <= 1 && word.height <= 1,
       };
     });
   await expect(draft).toBeVisible();
-  expect(await layout(), "keyboard closed").toEqual({ width: 48, dotInside: true, labelFits: true });
+  expect(await layout(), "keyboard closed").toEqual({ width: 48, dotInside: true, labelFits: true, wordHidden: true });
   await row.getByRole("button", { name: /^Type in terminal/ }).tap();
   await expect(page.getByRole("button", { name: "Hide keyboard" })).toBeVisible();
-  expect(await layout(), "keyboard up").toEqual({ width: 48, dotInside: true, labelFits: true });
+  expect(await layout(), "keyboard up").toEqual({ width: 48, dotInside: true, labelFits: true, wordHidden: true });
 });
