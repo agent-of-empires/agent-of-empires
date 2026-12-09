@@ -3049,14 +3049,20 @@ describe("SessionWizard create failures", () => {
       expect(polls()).toBe(settled);
     });
 
-    it("stops polling once the Daemon has no progress for the create, even while its request is out", async () => {
+    it("polls through a missed read, and hands the create to the Session's view after a run of misses", async () => {
       await launchAndBackground();
-      await vi.advanceTimersByTimeAsync(2_000);
+      const snapshot = (line: string) => ({ stage: "running_hooks" as const, hook: null, output: [line] });
+      const entry = () => creatingSession(onOpenCreating.mock.calls.at(-1)![0]);
+      vi.mocked(fetchCreateProgress).mockResolvedValueOnce(null).mockResolvedValue(snapshot("after a blip"));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(entry()?.progress?.output).toEqual(["after a blip"]);
+
       vi.mocked(fetchCreateProgress).mockResolvedValue(null);
-      await vi.advanceTimersByTimeAsync(2_000);
-      const gone = polls();
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(polls()).toBe(gone);
+      expect(entry()).toBeUndefined();
+      const handedOff = polls();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(polls()).toBe(handedOff);
     });
 
     it("never polls when closed without a create", async () => {

@@ -41,7 +41,12 @@ import {
 } from "../../lib/acpCapableTools";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { toastBus } from "../../lib/toastBus";
-import { forgetCreatingSession, noteCreatingProgress, noteCreatingSession } from "../../lib/creatingSessions";
+import {
+  creatingSession,
+  forgetCreatingSession,
+  noteCreatingProgress,
+  noteCreatingSession,
+} from "../../lib/creatingSessions";
 import { normalizeProjectPathKey, overridesForPath } from "../../lib/registeredProjects";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import {
@@ -215,6 +220,8 @@ const PROJECT_FETCH_DELAY_MS = 300;
 /** The agent-list project key of a scratch create; NUL can't occur in a path. */
 const SCRATCH_PROJECT = "\0scratch";
 const PROGRESS_POLL_MS = 700;
+/** Misses in a row after which the closed form hands its create to the Session's own view. */
+const BACKGROUND_POLL_MISSES = 5;
 // The progress route 404s until the create registers, just after the request lands.
 const REGISTER_RETRY_MS = 100;
 // Misses past this many are a failure, not a registration race, and retry at the poll rate.
@@ -1221,18 +1228,28 @@ export function SessionWizard({
         // One request at a time, so a stalled Daemon never piles them up.
         const poll: { timer?: ReturnType<typeof setTimeout> } = {};
         backgroundPollRef.current = poll;
+        let misses = 0;
         const next = () => {
           poll.timer = setTimeout(() => {
             void fetchNewerProgress(key).then((p) => {
               if (backgroundPollRef.current !== poll) return;
-              // No answer once the create settled or its entry is gone (a 404 after the row leaves
-              // Creating): stop, or the loop would ask for the life of the tab.
-              if (!p || progressKeyRef.current !== key) {
+              const opened = openedIdRef.current;
+              // The create settled, or the Session's view took it over.
+              if (progressKeyRef.current !== key || (opened && !creatingSession(opened))) {
                 stopBackgroundPoll();
                 return;
               }
-              lastProgressRef.current = p;
-              if (openedIdRef.current) noteCreatingProgress(openedIdRef.current, p);
+              if (p) {
+                misses = 0;
+                lastProgressRef.current = p;
+                if (opened) noteCreatingProgress(opened, p);
+              } else if (++misses >= BACKGROUND_POLL_MISSES) {
+                // A miss may be a blip; a run of them (a 404 once the row left Creating) is not.
+                // The view then asks the Daemon itself, and stops when the row does.
+                stopBackgroundPoll();
+                if (opened) forgetCreatingSession(opened);
+                return;
+              }
               next();
             });
           }, PROGRESS_POLL_MS);
