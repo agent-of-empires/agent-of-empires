@@ -1802,8 +1802,9 @@ function AppContent({
         toastBus.handler?.error(result.error ?? "Failed to register project");
         return;
       }
+      const created = result.project;
       await refreshProjects();
-      setProjectForm({ editProject: result.project, profile });
+      setProjectForm((current) => current ?? { editProject: created, profile });
     },
     [projects, refreshProjects, requireProjectProfile],
   );
