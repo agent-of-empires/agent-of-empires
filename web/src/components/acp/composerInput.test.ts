@@ -17,18 +17,20 @@ const keys = { key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, al
 
 describe("decideEnterAction", () => {
   it.each([
-    // Only desktop mid-turn plain Enter takes the queue path; touch Enter is always a newline.
-    [{}, false, true, "send"],
-    [{}, false, false, "default"],
-    [{}, true, true, "default"],
-    [{}, true, false, "default"],
-    [{ key: "a" }, false, true, "default"],
-    [{ isComposing: true }, false, true, "default"],
-    [{ shiftKey: true }, false, true, "default"],
-    [{ ctrlKey: true }, false, true, "default"],
-    [{ metaKey: true }, false, true, "default"],
-  ])("%o mobile=%s turnActive=%s -> %s", (over, isMobile, turnActive, expected) => {
-    expect(decideEnterAction({ ...keys, ...over }, { isMobile, turnActive })).toBe(expected);
+    // Desktop plain Enter takes the queue path mid-turn or with only attachments; touch Enter is always a newline.
+    [{}, false, true, false, "send"],
+    [{}, false, false, false, "default"],
+    [{}, false, false, true, "send"],
+    [{}, true, true, false, "default"],
+    [{}, true, false, false, "default"],
+    [{}, true, false, true, "default"],
+    [{ key: "a" }, false, true, true, "default"],
+    [{ isComposing: true }, false, true, true, "default"],
+    [{ shiftKey: true }, false, true, true, "default"],
+    [{ ctrlKey: true }, false, true, true, "default"],
+    [{ metaKey: true }, false, true, true, "default"],
+  ])("%o mobile=%s turnActive=%s attachmentOnly=%s -> %s", (over, isMobile, turnActive, attachmentOnly, expected) => {
+    expect(decideEnterAction({ ...keys, ...over }, { isMobile, turnActive, attachmentOnly })).toBe(expected);
   });
 });
 
