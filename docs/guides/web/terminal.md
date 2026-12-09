@@ -16,10 +16,11 @@ Scrolling up into history widens the window the server sends and surfaces a **Ba
 
 ## Copy and scroll
 
-The terminal uses tmux for scrollback and selection, so copy and scroll work with no modifier keys:
+Scroll and selection need no modifier keys, except over a full-screen app that takes the mouse:
 
 - **Scroll** with the mouse wheel (or a one-finger swipe on touch) through tmux scrollback. Touch scrolling follows the finger like any native list: drag down to look back through history, drag up to head back toward the live tail.
-- **Select** by click-dragging across the text. Dragging upward past the top edge scrolls into scrollback and extends the selection. Releasing the drag copies to your system clipboard automatically; no Ctrl/Cmd+C needed.
+- **Select** by click-dragging across the text, then copy with Cmd+C, or Ctrl+Shift+C (Ctrl+C goes to the terminal). Dragging upward past the top edge scrolls into scrollback and extends the selection.
+- **Shift+drag** selects from where you press, even over a full-screen app that takes the mouse, and copies on release, without the blanks that pad each row.
 
 While a selection touches the terminal the pane stops repainting, so the agent cannot rewrite the text under it mid-gesture. Dragging upward still reaches older scrollback: newly captured history loads in above the held rows. The agent keeps running; the **Back to live** button appears for as long as the view is held, and clearing the selection (or clicking that button) catches it back up. A full-screen mouse agent also gives up its grip on touch gestures while a selection is live, so the selection handles can be dragged.
 

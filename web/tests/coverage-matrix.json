@@ -697,6 +697,18 @@
       ]
     },
     {
+      "id": "terminal.shift-drag-copy",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/live-terminal-shift-select.spec.ts"],
+      "components": [
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/components/live-terminal/useShiftSelection.ts",
+        "web/src/components/live-terminal/useTerminalInput.ts"
+      ],
+      "notes": "On the desktop live terminal, Shift+drag selects rendered text from the press point on the normal screen and on a mouse app's screen, sends the app no mouse report, and copies the selection on release with each row's trailing blanks trimmed. A native copy (Cmd+C) while the hidden input has focus takes that selection; a selection outside the terminal keeps the browser's own copy."
+    },
+    {
       "id": "terminal.mobile-ime-word-commit",
       "kind": "vitest",
       "risk": "medium",
