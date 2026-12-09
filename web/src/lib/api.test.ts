@@ -480,6 +480,38 @@ const requestCases: RequestCase[] = [
     { body: { mcp_access: "profile" }, respond: runtimeJson(session), result: { mutation: { session, cursor } } },
   ],
   [
+    "POST /api/sessions/a%2Fb/access-request",
+    () => api.answerAccessRequest("a/b", { request_id: 3, accept: true, level: "tree" }),
+    {
+      body: { request_id: 3, accept: true, level: "tree" },
+      respond: runtimeJson(session),
+      result: { ok: true, mutation: { session, cursor } },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/access-request",
+    () => api.answerAccessRequest("s1", { request_id: 3, accept: false }),
+    {
+      body: { request_id: 3, accept: false },
+      respond: json({ error: "request_changed", message: "Review the new one." }, 409),
+      result: { ok: false, code: "request_changed", message: "Review the new one." },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/access-request",
+    () => api.answerAccessRequest("s1", { request_id: 3, accept: false }),
+    {
+      body: { request_id: 3, accept: false },
+      respond: json({ error: "not_found", message: "That session has no pending request." }, 404),
+      result: { ok: false, code: "not_found", message: "That session has no pending request." },
+    },
+  ],
+  [
+    "DELETE /api/sessions/a%2Fb/mcp-links/c%2Fd",
+    () => api.removeSessionLink("a/b", "c/d"),
+    { body: undefined, respond: runtimeJson(session), result: { session, cursor } },
+  ],
+  [
     "PATCH /api/sessions/s1/diff-base",
     () => api.setSessionDiffBase("s1", "develop"),
     { body: { base_branch: "develop" }, respond: json(session), result: session },

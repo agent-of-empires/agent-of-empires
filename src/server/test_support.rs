@@ -287,6 +287,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        access_requests: Default::default(),
         create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),

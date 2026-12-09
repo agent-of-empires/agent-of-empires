@@ -21,6 +21,9 @@ import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
+import type { AccessRequest, McpAccessChoice } from "../../lib/types";
+import type { SessionMutation } from "../../lib/api";
+import { AccessRequestCard } from "./AccessRequestCard";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { UrlElicitationCard } from "./UrlElicitationCard";
@@ -62,6 +65,14 @@ interface Props {
   rateLimitAutoResume?: boolean;
   /** `SessionResponse.rate_limit_failover_to`: the account the daemon is moving this limited session to. */
   rateLimitFailoverTo?: string;
+  /** `SessionResponse.access_request`: what the session asked its user for. */
+  accessRequest?: AccessRequest;
+  /** Title of the session `accessRequest` links to. */
+  accessPeerTitle?: string;
+  /** The aoe tools reach of the session `accessRequest` links to or adopts. */
+  accessPeerLevel?: McpAccessChoice;
+  /** Applies a session the Daemon returned for an answer given here. */
+  onSessionMutation?: (mutation: SessionMutation) => void;
   /** The profile's Structured view settings; null where Settings can't be edited. */
   settingsHref?: string | null;
   /** The profile's Agent defaults row; null where Settings can't be edited. */
@@ -277,7 +288,7 @@ function AcpChrome({
         {view.selected !== false && (
           <AttentionChime
             sessionId={sessionId}
-            approvals={state.pendingApprovals.length}
+            approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0)}
             elicitations={state.pendingElicitations.length}
           />
         )}
@@ -380,6 +391,17 @@ function AcpChrome({
                   </div>
                 ) : null}
               </ThreadPrimitive.If>
+
+              {view.accessRequest && (
+                <AccessRequestCard
+                  key={view.accessRequest.id}
+                  sessionId={sessionId}
+                  request={view.accessRequest}
+                  peerTitle={view.accessPeerTitle}
+                  peerLevel={view.accessPeerLevel}
+                  onSessionMutation={view.onSessionMutation}
+                />
+              )}
 
               {state.pendingApprovals.map((approval) => (
                 <ApprovalCard

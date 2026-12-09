@@ -3352,6 +3352,43 @@ export async function saveSessionMcpAccess(id: string, mcpAccess: McpAccessChoic
     : null;
 }
 
+/** A refusal carries the Daemon's code and message, e.g. `request_changed` when the Session
+ *  replaced its request or `not_found` when none is pending. */
+export type AccessAnswerResult =
+  | { ok: true; mutation: SessionMutation | null }
+  | { ok: false; code?: string; message?: string };
+
+/** Answer a Session's pending aoe access request; `request_id` is the id of the request shown, so a
+ *  request the Session replaced meanwhile is refused (409) instead of answered. Accepting needs a recent passphrase: a 403
+ *  `elevation_required` pops the global prompt (handled by the fetch interceptor).
+ *  `level` lowers an accepted escalation. */
+export async function answerAccessRequest(
+  id: string,
+  answer: { request_id: number; accept: boolean; level?: Exclude<McpAccessChoice, "inherit"> },
+): Promise<AccessAnswerResult> {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/access-request`, jsonInit("POST", answer));
+    if (res.ok) return { ok: true, mutation: await sessionMutation(res) };
+    const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+    return { ok: false, code: res.headers.get("AoE-Error-Code") ?? body?.error, message: body?.message };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** End a link between two Sessions, from either side. */
+export async function removeSessionLink(id: string, peer: string): Promise<SessionMutation | null> {
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-links/${encodeURIComponent(peer)}`,
+      jsonInit("DELETE"),
+    );
+    return await sessionMutation(res);
+  } catch {
+    return null;
+  }
+}
+
 /** Three-preset helper for the sidebar context menu:
  *  - "off":     set all three overrides to false (silence this session)
  *  - "default": clear all three overrides (inherit server defaults)

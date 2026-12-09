@@ -127,6 +127,17 @@ fn log_frame(frame: &crate::acp::protocol::AcpBroadcastFrame) {
     }
 }
 
+/// Puts back the waiting a pending request holds, which a replayed `Running` may have replaced.
+async fn reassert_held_waiting(state: &AppState) {
+    let mut instances = state.instances.write().await;
+    for inst in instances.iter_mut() {
+        let held = state.access_requests.hold(&inst.id, inst.status);
+        if held != inst.status {
+            apply_status_intent(inst, StatusPolicy::Authoritative, held, &state.status_tx);
+        }
+    }
+}
+
 /// Seed deferred sessions whose logs moved, then replay turn ends the dropped
 /// frames carried.
 async fn recover_after_lag(state: &AppState, skipped: u64) {
@@ -148,6 +159,7 @@ async fn recover_after_lag(state: &AppState, skipped: u64) {
         &state.boot_seeds,
     )
     .await;
+    reassert_held_waiting(state).await;
     if recovered > 0 {
         tracing::info!(
             target: "acp.event_listener",
@@ -579,6 +591,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 live_worker
                     && !retired_before_retry(&state.retry_starting, inst, frame.seq, retired)
             }) {
+                let projected = state.access_requests.hold(&inst.id, projected);
                 apply_status_intent(inst, policy, projected, &state.status_tx);
                 settle_retry_starting(&state.retry_starting, inst, old_status);
             }
