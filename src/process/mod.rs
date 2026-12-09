@@ -2687,6 +2687,7 @@ impl CapturedProcessTree {
 fn terminal_session_census_from_ps(
     output: &[u8],
     session: u32,
+    foreign_collector: Option<u32>,
     mut session_id: impl FnMut(u32) -> anyhow::Result<Option<u32>>,
     mut start_id: impl FnMut(u32) -> anyhow::Result<Option<String>>,
 ) -> anyhow::Result<Option<Vec<PrimeProcessIdentity>>> {
@@ -2701,7 +2702,7 @@ fn terminal_session_census_from_ps(
             .next()
             .context("missing process state")?
             .starts_with('Z');
-        if zombie {
+        if zombie || foreign_collector == Some(pid) {
             continue;
         }
         match session_id(pid)? {
@@ -3292,6 +3293,7 @@ mod tests {
             terminal_session_census_from_ps(
                 snapshot,
                 100,
+                None,
                 |pid| {
                     assert_eq!(pid, reaped);
                     Ok(None)
@@ -3324,6 +3326,7 @@ mod tests {
             terminal_session_census_from_ps(
                 b"101 S\n102 S\n103 S\n104 Z\n",
                 100,
+                None,
                 session_id,
                 start_id,
             )
@@ -3334,13 +3337,35 @@ mod tests {
             }])
         );
         assert_eq!(
-            terminal_session_census_from_ps(b"102 S\n104 Z\n", 100, session_id, start_id).unwrap(),
+            terminal_session_census_from_ps(b"102 S\n104 Z\n", 100, None, session_id, start_id)
+                .unwrap(),
             Some(vec![])
         );
         assert_eq!(
-            terminal_session_census_from_ps(b"103 S\n", 100, session_id, |_| Ok(None)).unwrap(),
+            terminal_session_census_from_ps(b"103 S\n", 100, None, session_id, |_| Ok(None))
+                .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn terminal_census_ignores_only_its_proven_foreign_collector() {
+        let passes: [(&[u8], Option<u32>, bool); 3] = [
+            (b"101 R\n", Some(101), true),
+            (b"101 R\n", None, false),
+            (b"101 R\n102 S\n", Some(101), false),
+        ];
+        for (snapshot, foreign_collector, attested_empty) in passes {
+            let result = terminal_session_census_from_ps(
+                snapshot,
+                100,
+                foreign_collector,
+                |_| Ok(None),
+                |_| panic!("a reaped PID has no birth identity"),
+            )
+            .unwrap();
+            assert_eq!(result, attested_empty.then(Vec::new));
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

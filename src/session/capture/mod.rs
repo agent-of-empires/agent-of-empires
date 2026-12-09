@@ -265,7 +265,7 @@ pub(crate) fn run_with_timeout_limit(
     label: &str,
     max_stdout_bytes: usize,
 ) -> Result<Vec<u8>> {
-    run_bounded_stdout(cmd, timeout, label, max_stdout_bytes, false)
+    run_bounded_stdout(cmd, timeout, label, max_stdout_bytes, false).map(|(_, bytes)| bytes)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -274,7 +274,7 @@ pub(crate) fn run_with_complete_stdout(
     timeout: Duration,
     label: &str,
     max_stdout_bytes: usize,
-) -> Result<Vec<u8>> {
+) -> Result<(u32, Vec<u8>)> {
     run_bounded_stdout(cmd, timeout, label, max_stdout_bytes, true)
 }
 
@@ -284,11 +284,12 @@ fn run_bounded_stdout(
     label: &str,
     max_stdout_bytes: usize,
     require_complete: bool,
-) -> Result<Vec<u8>> {
+) -> Result<(u32, Vec<u8>)> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn '{}'", label))?;
+    let pid = child.id();
 
     let stdout_pipe = child.stdout.take().context("missing capture stdout")?;
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
@@ -337,7 +338,7 @@ fn run_bounded_stdout(
     if !status.success() {
         anyhow::bail!("{} command failed", label);
     }
-    Ok(stdout_bytes)
+    Ok((pid, stdout_bytes))
 }
 
 #[cfg(test)]
@@ -519,6 +520,7 @@ mod tests {
         empty.args(["-c", ":"]);
         assert!(run_with_complete_stdout(empty, timeout, "empty stdout", 32)
             .unwrap()
+            .1
             .is_empty());
 
         let mut inherited = std::process::Command::new("sh");
