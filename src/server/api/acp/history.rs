@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::acp::event_store::ReplaySnapshot;
 use crate::acp::protocol::{
     ContextPrimerQuery, ContextPrimerResponse, FilesResponse, ReplayQuery, ReplayResponse,
 };
@@ -432,7 +433,7 @@ pub async fn acp_replay(
         .unwrap_or(DEFAULT_REPLAY_PAGE)
         .clamp(1, MAX_REPLAY_PAGE);
     let backward = q.before.is_some();
-    let (page, history_identity) = if q.view.as_deref() == Some("retained") {
+    let (snapshot, history_identity) = if q.view.as_deref() == Some("retained") {
         match state.acp_event_store.retained_page(
             &id,
             q.since,
@@ -440,7 +441,7 @@ pub async fn acp_replay(
             limit,
             q.history_identity.as_deref(),
         ) {
-            Ok(Some((page, identity))) => (page, Some(identity)),
+            Ok(Some((snapshot, identity))) => (snapshot, Some(identity)),
             Ok(None) => {
                 return (StatusCode::CONFLICT, "retained history changed during read")
                     .into_response()
@@ -448,14 +449,24 @@ pub async fn acp_replay(
             Err(error) => return blocking_failed("retained history read failed", error),
         }
     } else {
-        let page = match q.before {
-            Some(before) => state
+        let snapshot = match q.before {
+            Some(before) => {
+                let page = state
+                    .acp_event_store
+                    .replay_page_before(&id, before, Some(limit));
+                ReplaySnapshot { page, floor: None }
+            }
+            None => match state
                 .acp_event_store
-                .replay_page_before(&id, before, Some(limit)),
-            None => state.acp_event_store.replay_page(&id, q.since, Some(limit)),
+                .replay_page_with_floor(&id, q.since, Some(limit))
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => return blocking_failed("replay read failed", error),
+            },
         };
-        (page, None)
+        (snapshot, None)
     };
+    let ReplaySnapshot { page, floor } = snapshot;
     let (highest_seq, lowest_seq, next_cursor, has_more) = (
         page.highest_seq,
         page.lowest_seq,
@@ -487,11 +498,7 @@ pub async fn acp_replay(
             .collect();
         (frames, None)
     };
-    // A forward cursor older than the oldest retained event lost history.
-    let lost = match (backward, lowest_seq) {
-        (false, Some(lo)) => q.since < lo.saturating_sub(1),
-        _ => false,
-    };
+    let lost = !backward && crate::acp::event_store::cursor_evicted(q.since, floor);
     Json(ReplayResponse {
         frames,
         lost,
@@ -536,6 +543,12 @@ pub(crate) async fn importable_sessions(
         let listed =
             crate::acp::session_listing::list_agent_sessions(agent, profile, &owned).await?;
         return Ok(retain_importable(listed.sessions, &owned, listed.truncated));
+    }
+    if !crate::session::claude_import::disk_import_allowed(
+        &crate::acp::AgentRegistry::with_defaults(),
+        agent,
+    ) {
+        return Err(ListSessionsError::Unsupported);
     }
     let scanned = tokio::task::spawn_blocking(crate::session::claude_import::scan_sessions)
         .await
@@ -1223,5 +1236,97 @@ done
         assert_eq!(rows_resp.highest_seq, frames_resp.highest_seq);
         assert_eq!(rows_resp.lowest_seq, frames_resp.lowest_seq);
         assert_eq!(rows_resp.lost, frames_resp.lost);
+    }
+
+    #[tokio::test]
+    async fn acp_replay_reports_lost_only_for_an_evicted_cursor() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for seq in 5..=8 {
+            state
+                .acp_event_store
+                .record("s-1", seq, &Event::ThinkingStarted)
+                .unwrap();
+        }
+        // (since, lost): below lowest-1, at the edges; a cursor past the head is not lost.
+        for (since, lost) in [
+            (3, true),
+            (4, false),
+            (8, false),
+            (9, false),
+            (u64::MAX, false),
+        ] {
+            let q = ReplayQuery {
+                since,
+                limit: None,
+                before: None,
+                view: None,
+                history_identity: None,
+            };
+            let resp = acp_replay(
+                State(Arc::clone(&state)),
+                Path("s-1".to_string()),
+                axum::extract::Query(q),
+            )
+            .await
+            .into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = serde_json::from_slice::<ReplayResponse>(&bytes).unwrap();
+            assert_eq!(body.lost, lost, "since {since}");
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_replay_fails_when_the_event_table_cannot_be_read() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        state
+            .acp_event_store
+            .record("s-1", 1, &Event::ThinkingStarted)
+            .unwrap();
+        state.acp_event_store.test_set_unavailable(true);
+        let q = ReplayQuery {
+            since: 0,
+            limit: None,
+            before: None,
+            view: None,
+            history_identity: None,
+        };
+        let resp = acp_replay(
+            State(Arc::clone(&state)),
+            Path("s-1".to_string()),
+            axum::extract::Query(q),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn acp_replay_fails_when_the_replay_floor_cannot_be_read() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        state
+            .acp_event_store
+            .record("s-1", 1, &Event::ThinkingStarted)
+            .unwrap();
+        state.acp_event_store.test_fail_floor_reads();
+        let q = ReplayQuery {
+            since: 0,
+            limit: None,
+            before: None,
+            view: None,
+            history_identity: None,
+        };
+        let resp = acp_replay(
+            State(Arc::clone(&state)),
+            Path("s-1".to_string()),
+            axum::extract::Query(q),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

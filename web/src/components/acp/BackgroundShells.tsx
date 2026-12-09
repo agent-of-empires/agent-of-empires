@@ -5,7 +5,7 @@ import { Maximize2, Terminal } from "lucide-react";
 
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { fetchTaskOutput, type TaskOutput } from "../../lib/api";
-import type { BackgroundShell } from "../../lib/acpTypes";
+import type { BackgroundTask } from "../../lib/acpTypes";
 import { BACKDROP, DIALOG } from "../../lib/surfaces";
 import { BUTTON_GHOST_SM, CAPTION_INLINE, CODE_BLOCK } from "../../lib/surfaces";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
@@ -15,7 +15,8 @@ const OUTPUT_POLL_MS = 2000;
 // Failed reads retried after the shell ended, before the modal gives up.
 const MAX_RETRIES_AFTER_FINISH = 5;
 
-export function ShellRow({ shell, onOpen }: { shell: BackgroundShell; onOpen: (taskId: string) => void }) {
+export function ShellRow({ shell, onOpen }: { shell: BackgroundTask; onOpen: (taskId: string) => void }) {
+  const finished = shell.status !== "running";
   return (
     <button
       type="button"
@@ -24,13 +25,13 @@ export function ShellRow({ shell, onOpen }: { shell: BackgroundShell; onOpen: (t
       className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-surface-800"
     >
       <span
-        className={`h-2 w-2 shrink-0 rounded-full ${shell.finished ? "bg-text-dim/60" : "bg-status-waiting animate-pulse"}`}
+        className={`h-2 w-2 shrink-0 rounded-full ${finished ? "bg-text-dim/60" : "bg-status-waiting animate-pulse"}`}
       />
       <Terminal className="h-3.5 w-3.5 shrink-0 text-text-dim" />
       <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">
         {shell.command || shell.taskId}
       </span>
-      <span className="shrink-0 text-[11px] text-text-dim">{shell.finished ? "done" : "running"}</span>
+      <span className="shrink-0 text-[11px] text-text-dim">{finished ? "done" : "running"}</span>
       <Maximize2 className="h-3.5 w-3.5 shrink-0 text-text-dim" />
     </button>
   );
@@ -42,12 +43,13 @@ export function ShellDetailModal({
   onClose,
 }: {
   sessionId: string;
-  shell: BackgroundShell;
+  shell: BackgroundTask;
   onClose: () => void;
 }) {
   const [out, setOut] = useState<TaskOutput | undefined>(undefined);
   const [failed, setFailed] = useState(false);
   const [wrap, setWrap] = useState(true);
+  const finished = shell.status !== "running";
   const preRef = useRef<HTMLPreElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -74,15 +76,15 @@ export function ShellDetailModal({
       if (cancelled) return;
       if (next) setOut(next);
       setFailed(!next);
-      if (!next && shell.finished && ++retries > MAX_RETRIES_AFTER_FINISH) return;
-      if (!next || !shell.finished) timer = setTimeout(read, OUTPUT_POLL_MS);
+      if (!next && finished && ++retries > MAX_RETRIES_AFTER_FINISH) return;
+      if (!next || !finished) timer = setTimeout(read, OUTPUT_POLL_MS);
     };
     void read();
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [sessionId, shell.taskId, shell.finished]);
+  }, [sessionId, shell.taskId, finished]);
 
   // Follow the end of the output while the reader stays at the bottom.
   const pinned = useRef(true);
@@ -108,7 +110,7 @@ export function ShellDetailModal({
         <div className="flex items-center gap-2 border-b border-surface-700/50 px-4 py-3">
           <Terminal className="h-4 w-4 shrink-0 text-text-dim" />
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-text-bright">Background shell</span>
-          <span className="shrink-0 text-[11px] text-text-dim">{shell.finished ? "done" : "running"}</span>
+          <span className="shrink-0 text-[11px] text-text-dim">{finished ? "done" : "running"}</span>
           <CloseButton onClick={onClose} />
         </div>
         <div className="flex min-h-0 flex-col gap-3 overflow-y-auto px-4 py-3 text-[12px]">

@@ -31,6 +31,7 @@ function renderToolbar(
     compact?: boolean;
     secretPrompt?: boolean;
     disabled?: boolean;
+    hasDraft?: boolean;
   } = {},
 ) {
   const sendData = vi.fn<(data: string) => boolean>(() => true);
@@ -44,6 +45,7 @@ function renderToolbar(
       sendData={sendData}
       sendPaste={sendPaste}
       onCompose={onCompose}
+      hasDraft={opts.hasDraft}
       secretPrompt={opts.secretPrompt}
       inputElRef={{ current: opts.inputEl ?? null }}
       keyboardOpen={opts.keyboardOpen ?? false}
@@ -74,6 +76,15 @@ describe("MobileTerminalToolbar keys", () => {
     expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Enter", "Escape"]);
     cleanup();
     expect(renderToolbar({ keys: [] }).container.firstChild).toBeNull();
+  });
+
+  it.each([
+    { draft: false, name: "Compose" },
+    { draft: true, name: "Compose, draft saved. Tap to continue" },
+  ])("names the Compose key by whether this terminal has a draft: $draft", ({ draft, name }) => {
+    const { onCompose } = renderToolbar({ keys: ["compose"], hasDraft: draft });
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(onCompose).toHaveBeenCalledTimes(1);
   });
 
   it("disables the Compose key at a password prompt", () => {
@@ -113,6 +124,18 @@ describe("MobileTerminalToolbar keys", () => {
     act(() => vi.advanceTimersByTime(10 * HOLD_REPEAT_INTERVAL_MS));
     expect(sendData).toHaveBeenCalledTimes(3);
     expect(new Set(sendData.mock.calls.map(([d]) => d))).toEqual(new Set(["\x7f"]));
+  });
+
+  it("a right or middle button hold repeats nothing", () => {
+    vi.useFakeTimers();
+    const { sendData } = renderToolbar({ keys: ["backspace"] });
+    const back = screen.getByLabelText("Backspace");
+    for (const button of [1, 2]) {
+      fireEvent.pointerDown(back, { button });
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + 2 * HOLD_REPEAT_INTERVAL_MS));
+      fireEvent.pointerUp(back, { button });
+    }
+    expect(sendData).not.toHaveBeenCalled();
   });
 
   it("sends nothing when the browser cancels the touch", () => {

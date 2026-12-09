@@ -13,6 +13,7 @@ pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
 mod mcp;
+mod mcp_auth;
 mod mutation_guard;
 pub(crate) mod plugin_settings;
 pub mod plugins;
@@ -52,7 +53,11 @@ pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
-    keep_mcp_server, resolve_mcp_conflict,
+    get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
+};
+pub use mcp_auth::{
+    cancel_mcp_login_attempt, complete_mcp_login, delete_mcp_login, list_mcp_logins,
+    mcp_login_attempt, mcp_login_callback, start_mcp_login,
 };
 pub use plugin_settings::resolve_options;
 pub use plugins::{
@@ -89,14 +94,15 @@ pub use sessions::{
     set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
     summarize_session, touch_session_access, trash_session, update_session_archive,
     update_session_diff_base, update_session_group, update_session_ignored,
-    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
-    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
+    update_session_mcp_access, update_session_notifications, update_session_pin,
+    update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
+    OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
-pub use setup::{get_setup, get_setup_runtimes, patch_setup};
+pub use setup::{approve_agent_hooks, get_setup, get_setup_runtimes, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
 };
@@ -588,6 +594,7 @@ mod tests {
                 "set_session_diff_base",
                 "update_session_diff_base",
                 "update_session_group",
+                "update_session_mcp_access",
                 "update_session_notifications",
             ],
         ),
@@ -632,7 +639,18 @@ mod tests {
                 "drop_mcp_server",
                 "edit_mcp_server",
                 "keep_mcp_server",
+                "put_mcp_toggle",
                 "resolve_mcp_conflict",
+            ],
+        ),
+        (
+            "mcp_auth.rs",
+            include_str!("mcp_auth.rs"),
+            &[
+                "cancel_mcp_login_attempt",
+                "complete_mcp_login",
+                "delete_mcp_login",
+                "start_mcp_login",
             ],
         ),
         (
@@ -654,7 +672,11 @@ mod tests {
                 "sandbox_image_dismiss",
             ],
         ),
-        ("setup.rs", include_str!("setup.rs"), &["patch_setup"]),
+        (
+            "setup.rs",
+            include_str!("setup.rs"),
+            &["approve_agent_hooks", "patch_setup"],
+        ),
         (
             "sandbox_login.rs",
             include_str!("sandbox_login.rs"),
@@ -966,6 +988,30 @@ mod tests {
             "/mcp/plugins/{plugin}/{server}",
             "super::mcp_plugins::service(state.clone())",
             "Read-only daemons run no plugin host, so the endpoint forwards nothing there.",
+        ),
+        (
+            "POST",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "PUT",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "PATCH",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "DELETE",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
         ),
     ];
 
@@ -2018,6 +2064,7 @@ mod tests {
             ("POST", "/api/mcp/servers/work/resolve"),
             ("POST", "/api/mcp/servers/work/keep"),
             ("POST", "/api/mcp/servers/work/drop"),
+            ("PUT", "/api/mcp/toggles/global"),
             ("PATCH", "/api/sessions/missing/group"),
             ("PUT", "/api/sessions/missing/file"),
             ("POST", "/api/sessions/missing/send"),

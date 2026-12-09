@@ -3,7 +3,6 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
-  useRef,
   useState,
   type CSSProperties,
   type KeyboardEvent,
@@ -15,6 +14,7 @@ import { Check } from "lucide-react";
 import { CloseButton } from "./Dialog";
 import { createPortal } from "react-dom";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import {
   BACKDROP,
   MENU,
@@ -31,8 +31,6 @@ import { moveMenuFocus } from "./menuFocus";
 
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
 const MOBILE_QUERY = "(max-width: 767.98px)";
-// How far the sheet's header must be dragged down to dismiss it.
-const SWIPE_CLOSE_PX = 72;
 /** A phone's floating menu is frosted; a menu docked as a sheet takes SHEET instead. */
 /** MENU_HEADING's type, for a heading row that sets its own padding. */
 
@@ -147,39 +145,6 @@ export function ContextMenu({
     </>,
     document.body,
   );
-}
-
-/** Drags the sheet with a finger on its header and closes it past `SWIPE_CLOSE_PX`. */
-function useSwipeToClose(menuRef: RefObject<HTMLDivElement | null>, onClose: (() => void) | undefined) {
-  const startY = useRef<number | null>(null);
-  const offset = (dy: number, animate: boolean) => {
-    const el = menuRef.current;
-    if (!el) return;
-    el.style.transition = animate ? "transform 150ms ease-out" : "";
-    el.style.transform = dy > 0 ? `translateY(${dy}px)` : "";
-  };
-  if (!onClose) return {};
-  return {
-    onTouchStart: (e: React.TouchEvent) => {
-      startY.current = e.touches[0]?.clientY ?? null;
-    },
-    onTouchMove: (e: React.TouchEvent) => {
-      const y = e.touches[0]?.clientY;
-      if (startY.current == null || y == null) return;
-      offset(y - startY.current, false);
-    },
-    onTouchEnd: (e: React.TouchEvent) => {
-      const y = e.changedTouches[0]?.clientY;
-      const dy = startY.current == null || y == null ? 0 : y - startY.current;
-      startY.current = null;
-      if (dy > SWIPE_CLOSE_PX) onClose();
-      else offset(0, true);
-    },
-    onTouchCancel: () => {
-      startY.current = null;
-      offset(0, true);
-    },
-  };
 }
 
 /** One row of a menu. `role` and `checked` make it a menu item, or one of a set of choices with a check on

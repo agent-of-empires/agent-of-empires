@@ -4611,6 +4611,7 @@ mod tests {
             suggestion: None,
             pending_initial_turn: None,
             parent_session_id: None,
+            mcp_access: None,
             acp_mode_id: None,
             view: crate::session::View::Structured,
             agent_name: Some("claude".to_string()),
@@ -4619,6 +4620,7 @@ mod tests {
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,
+            mcp_toggles: Default::default(),
             session_id: None,
             progress: None,
             cli: None,
@@ -6678,6 +6680,13 @@ mod tests {
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
+        // Each case kills its only session; without this one the server exits mid-case and the
+        // next `new-session` can reach it while it is dying.
+        let _keepalive = start_terminal_pane(
+            &terminal_turn_instance("sess-wait-keepalive", "keepalive", "unused"),
+            "exec cat",
+            false,
+        );
         enum Then {
             KillFirst,
             KillOnDraft,

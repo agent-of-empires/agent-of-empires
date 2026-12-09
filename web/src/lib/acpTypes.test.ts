@@ -464,6 +464,12 @@ describe("applyEvent control state", () => {
     expect(applyReducedState(adopted, reduced()).sessionNotices).toEqual([]);
   });
 
+  it("reads a snapshot elicitation without a mode as a form", () => {
+    const legacy = { nonce: "e-old", message: "Pick", questions: [], resolved: null };
+    const reduced = { pending_approvals: [], pending_elicitations: [legacy] } as unknown as ReducedState;
+    expect(applyReducedState(emptyAcpState(), reduced).pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
+  });
+
   it("adopts integration_lost from the daemon snapshot and clears a stale live loss", () => {
     const reduced = (extra: object = {}) =>
       ({
@@ -818,12 +824,14 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
     });
 
     const running = fold(emptyAcpState(), started("t1"), started("t2"), started("t1"));
-    expect(running.backgroundTasks).toEqual(["t1", "t2"]);
+    expect(running.backgroundTasks.map((t) => t.taskId)).toEqual(["t2", "t1"]);
     expect(isVisiblyBusy(running)).toBe(true);
 
     const oneLeft = fold(running, finished("t1"));
     expect(isVisiblyBusy(oneLeft)).toBe(true);
-    expect(isVisiblyBusy(fold(oneLeft, finished("t2")))).toBe(false);
+    const done = fold(oneLeft, finished("t2"));
+    expect(done.backgroundTasks.map((t) => t.status)).toEqual(["completed", "completed"]);
+    expect(isVisiblyBusy(done)).toBe(false);
   });
 
   describe("workflow runs from _meta.aoe", () => {
@@ -889,10 +897,9 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
 
   it("a generic background task without a description lists a commandless shell until it finishes", () => {
     const started = fold(emptyAcpState(), { BackgroundTaskStarted: { task_id: "g", description: null } });
-    expect(started.backgroundTasks).toEqual(["g"]);
-    expect(started.backgroundShells).toMatchObject([{ taskId: "g", command: "", finished: false }]);
+    expect(started.backgroundTasks).toMatchObject([{ taskId: "g", command: "", status: "running" }]);
     const done = fold(started, { BackgroundTaskFinished: { task_id: "g" } });
-    expect(done.backgroundShells).toMatchObject([{ taskId: "g", finished: true }]);
+    expect(done.backgroundTasks).toMatchObject([{ taskId: "g", status: "completed" }]);
   });
 
   it("a stalled background agent still reads as active, since Progress never sets endedAt (#4001)", () => {

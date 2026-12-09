@@ -856,11 +856,23 @@ fn apply_import_mode(
     }
 }
 
+fn structured_import_refusal(registry: &crate::acp::AgentRegistry) -> Option<&'static str> {
+    (!crate::session::claude_import::disk_import_allowed(registry, "claude")).then_some(
+        "the Claude adapter is provided by a plugin, so Claude's bundled conversation store \
+         does not apply to structured sessions; import without --structured to resume in a terminal",
+    )
+}
+
 async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     use crate::session::claude_import::{scan_sessions, sessions_under_paths};
     use crate::session::import::{worktree_dir_markers, Owned, MAX_SESSIONS};
 
     let structured = args.structured;
+    if structured {
+        if let Some(msg) = structured_import_refusal(&crate::acp::AgentRegistry::with_defaults()) {
+            bail!(msg);
+        }
+    }
 
     let provisioned = Owned::new(&[], worktree_dir_markers());
     let mut discovered = scan_sessions();
@@ -3239,7 +3251,10 @@ mod session_mutation_tests {
             "#!/bin/sh\nexit 0\n",
         );
 
-        let mut inst = Instance::new("marked_session", "/tmp/x");
+        let mut inst = Instance::new(
+            "marked_session",
+            &crate::session::test_support::project_dir(temp.path()),
+        );
         inst.agent_session_id = Some(SID_A.to_string());
         inst.resume_probe_failed_sid = Some(SID_A.to_string());
         let (storage, id) = seed("set-sid-clear-marker", inst);
@@ -3822,5 +3837,29 @@ mod daemon_route_tests {
         let result = row_from_snapshot(client, None, |rows| Ok(rows[0].clone())).await;
         assert!(result.is_err());
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod structured_import_refusal_tests {
+    use super::structured_import_refusal;
+    use crate::acp::resolved_agent::AcpAgentSource;
+    use crate::acp::AgentRegistry;
+
+    #[test]
+    fn structured_import_is_refused_only_for_a_takeover() {
+        let fresh = || {
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
+                Vec::new(),
+            ))
+        };
+        assert!(structured_import_refusal(&fresh()).is_none());
+
+        let mut takeover = fresh();
+        takeover.agents.remove("claude-code");
+        takeover.agents.get_mut("claude").unwrap().source = AcpAgentSource::Plugin {
+            plugin_id: "p".into(),
+        };
+        assert!(structured_import_refusal(&takeover).is_some());
     }
 }

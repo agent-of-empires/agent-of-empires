@@ -1201,6 +1201,87 @@ fn agent_profile_requires_api_35() {
 }
 
 #[test]
+fn agent_profile_free_text_options_need_api_38_and_are_bounded() {
+    let with = |options: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nfree_text_options = {options}\n"),
+        )
+    };
+    let ok = with(r#"{ selected = "❯", labels = ["Type something.", "No, and tell me"] }"#);
+    let m = parse(38, &ok);
+    let options = m.agent_integrations[0].profile.as_ref().unwrap();
+    let options = options.free_text_options.as_ref().unwrap();
+    assert_eq!(options.selected, "❯");
+    assert_eq!(options.labels, ["Type something.", "No, and tell me"]);
+    let errors = invalid(37, &ok);
+    assert!(
+        errors.iter().any(|e| e.contains(
+            "agent_integrations[0].profile.free_text_options requires api_version >= 38"
+        )),
+        "api_version 37 must refuse free_text_options: {errors:?}"
+    );
+
+    let long = "x".repeat(129);
+    let many = (0..9)
+        .map(|n| format!("\"a{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        // A blank label would start every option; a padded one would match none.
+        (
+            r#"{ selected = ">", labels = [" "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = [" a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = "", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (
+            r#"{ selected = "abcde", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (
+            r#"{ selected = "> ", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (r#"{ selected = ">", labels = [] }"#.to_string(), "labels"),
+        (
+            format!(r#"{{ selected = ">", labels = [{many}] }}"#),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a", "a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            format!(r#"{{ selected = ">", labels = ["{long}"] }}"#),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a\u001b"] }"#.to_string(),
+            "labels",
+        ),
+    ];
+    for (options, field) in cases {
+        let errors = invalid(38, &with(&options));
+        let want = format!("agent_integrations[0].profile.free_text_options.{field} must");
+        assert!(
+            errors.iter().any(|e| e.contains(&want)),
+            "{options}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_profile_is_validated() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let with_regex = |regex: &str| {
@@ -1777,5 +1858,123 @@ fn identity_hooks_need_a_bare_executable_name() {
         "PATH_HINT=x example_cli",
     ] {
         parse(28, &body(command, true));
+    }
+}
+
+const ACP_CAP: &str = "capabilities = [\"acp.agent.provide\"]\n";
+const ACP: &str = "[agent_integrations.acp]\n\
+    id = \"example\"\n\
+    aliases = [\"example-cli\"]\n\
+    display_name = \"Example\"\n\
+    failure_policy = \"neutral_boot\"\n\
+    [agent_integrations.acp.proxy]\n\
+    command = \"bin/proxy\"\n\
+    protocol_version = 1\n\
+    primitive_schema_version = 3\n\
+    [agent_integrations.acp.adapter]\n\
+    upstream_package = \"@example/acp\"\n\
+    upstream_pin = \"1.2.3\"\n\
+    package_dir = \"adapter\"\n\
+    [agent_integrations.acp.adapter.binary]\n\
+    digests = \"sha256_asset\"\n\
+    [agent_integrations.acp.adapter.binary.assets]\n\
+    aarch64-apple-darwin = \"example-darwin-arm64.zip\"\n\
+    [agent_integrations.acp.env]\n\
+    allowlist = [\"EXAMPLE_API_KEY\", \"EXAMPLE_HOME\"]\n\
+    host_only = [\"EXAMPLE_HOME\"]\n\
+    [agent_integrations.acp.env.defaults]\n\
+    EXAMPLE_MODE = \"fast\"\n\
+    [agent_integrations.acp.compat]\n\
+    expected_agent_name = \"example\"\n\
+    min_version = \"1.0.0\"\n\
+    [agent_integrations.acp.compat.capability_min_versions]\n\
+    steering = \"1.1.0\"\n\
+    [[agent_integrations.acp.profile.modes]]\n\
+    id = \"plan\"\n\
+    approval_class = \"guarded\"\n";
+
+fn acp_body(acp: &str) -> String {
+    format!("{ACP_CAP}{}", agent(acp))
+}
+
+#[test]
+fn acp_declaration_is_gated_and_round_trips() {
+    let body = acp_body(ACP);
+    let parsed = parse(37, &body);
+    let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(acp.id, "example");
+    assert_eq!(acp.profile.modes.len(), 1);
+    assert_eq!(
+        PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0],
+        parsed.agent_integrations[0]
+    );
+
+    let errors = invalid(29, &body);
+    let want = "agent_integrations[0].acp requires api_version >= 37";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let errors = invalid(37, &agent(ACP));
+    let want = "acp requires the acp.agent.provide capability";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let unknown = ACP.replace("display_name", "unknown_field = 1\ndisplay_name");
+    let err = PluginManifest::from_toml_str(&manifest(37, &acp_body(&unknown))).unwrap_err();
+    assert!(err.to_string().contains("unknown_field"), "{err}");
+}
+
+#[test]
+fn acp_declaration_rejects_bad_fields() {
+    let cases: [(&str, &str, &str); 41] = [
+        ("id = \"example\"", "id = \"Bad Id\"", "acp.id"),
+        ("id = \"example\"", "id = \"\"", "acp.id"),
+        ("[\"example-cli\"]", "[\"example\"]", "aliases"),
+        ("[\"example-cli\"]", "[\"a\", \"a\"]", "aliases"),
+        ("display_name = \"Example\"", "display_name = \"\"", "display_name"),
+        ("command = \"bin/proxy\"", "command = \"/bin/proxy\"", "proxy.command"),
+        ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
+        ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
+        ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
+        ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
+        ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
+        ("package_dir = \"adapter\"", "package_dir = \"/adapter\"", "package_dir"),
+        ("\"example-darwin-arm64.zip\"", "\"\"", "binary.assets"),
+        ("[agent_integrations.acp.adapter.binary.assets]", "[agent_integrations.acp.adapter.binary.assets]\nlinux = \"a/b\"", "binary.assets"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"EXAMPLE_*\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"1BAD\"", "env.allowlist"),
+        ("\"@example/acp\"", "\"@example/\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@/acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/acp@2.1.0\"", "upstream_package"),
+        ("\"@example/acp\"", "\"acp@1\"", "upstream_package"),
+        ("\"@example/acp\"", "\".\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/..\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/example%acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@exa mple/acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@_example/acp\"", "upstream_package"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"NODE_OPTIONS\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"AOE_TOKEN\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"LD_PRELOAD\"", "env.allowlist"),
+        ("EXAMPLE_MODE = \"fast\"", "PYTHONPATH = \"/x\"", "env.defaults"),
+        ("EXAMPLE_MODE = \"fast\"", "DYLD_INSERT_LIBRARIES = \"/x\"", "env.defaults"),
+        ("host_only = [\"EXAMPLE_HOME\"]", "host_only = [\"OTHER\"]", "host_only"),
+        ("EXAMPLE_MODE = \"fast\"", "EXAMPLE_MODE = \"a\\u0000b\"", "env.defaults"),
+        ("EXAMPLE_MODE = \"fast\"", "\"BAD-NAME\" = \"x\"", "env.defaults"),
+        ("min_version = \"1.0.0\"", "min_version = \"one\"", "compat"),
+        ("steering = \"1.1.0\"", "steering = \"latest\"", "compat"),
+        ("steering = \"1.1.0\"", "fork = \"1.1.0\"", "capability_min_versions"),
+        ("id = \"plan\"", "id = \"\"", "profile.modes"),
+        ("approval_class = \"guarded\"\n", "approval_class = \"guarded\"\n[[agent_integrations.acp.profile.modes]]\nid = \"plan\"\napproval_class = \"interactive\"\n", "profile.modes"),
+    ];
+    for (from, to, want) in cases {
+        assert!(ACP.contains(from), "{from}");
+        let errors = invalid(37, &acp_body(&ACP.replace(from, to)));
+        assert!(
+            errors.iter().any(|e| e.contains("acp") && e.contains(want)),
+            "{to}: {errors:?}"
+        );
     }
 }

@@ -7,6 +7,7 @@ import {
   smartRenameSession,
   summarizeSession,
   updateSessionGroup,
+  saveSessionMcpAccess,
   type SessionMutation,
 } from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
@@ -18,18 +19,20 @@ import { requestSwitchAgent } from "../../lib/switchAgentTrigger";
 import { reportError, reportInfo } from "../../lib/toastBus";
 import { ContextMenu } from "../ContextMenu";
 import { SessionGroupModal } from "../SessionGroupModal";
+import { SessionMcpAccessModal } from "../SessionMcpAccessModal";
 import { StatusGlyph } from "../StatusGlyph";
 import type { RowModel } from "./rowModel";
 import { BulkTriageMenuItems, SingleRowMenuItems, type SingleRowActions } from "./SessionRowMenu";
 import type { SessionAction } from "./sessionActionTargets";
 import { RecreateContainerDialog } from "./RecreateContainerDialog";
+import { SessionMcpModal } from "./SessionMcpModal";
 import { SnoozeModal } from "./SnoozeModal";
 import { SwitchToolDialog } from "./SwitchToolDialog";
 import type { RowBulkApi, RowContextScope } from "./types";
 import { WorkdirNameModal } from "./WorkdirNameModal";
 import { useSessionActions } from "./usePendingSetting";
 
-type Modal = "snooze" | "workdir" | "group" | null;
+type Modal = "snooze" | "workdir" | "group" | "mcpAccess" | null;
 
 /** What a session's actions call back into; the sidebar and a plugin page's host menu both supply them. */
 export interface SessionActionHandlers {
@@ -47,6 +50,7 @@ export interface SessionActionHandlers {
   onUnreadToggle: (ws: Workspace, markUnread: boolean) => void;
   onIgnoreToggle: (sessionId: string, ignored: boolean) => void;
   onReclaimOwnership: (sessionId: string) => void;
+  canToggleMcp?: boolean;
 }
 
 export type SessionMenuState = { x: number; y: number; scope: RowContextScope };
@@ -83,6 +87,7 @@ export function SessionActionsMenu({
   const [modal, setModal] = useState<Modal>(null);
   const [recreating, setRecreating] = useState<SessionResponse | null>(null);
   const [switchingTool, setSwitchingTool] = useState<SessionResponse | null>(null);
+  const [mcpSession, setMcpSession] = useState<SessionResponse | null>(null);
   const owner = useSessionActions();
   const unreadEnabled = useUnreadIndicatorEnabled();
   // An installed dashboard on a phone cannot open a second window.
@@ -96,6 +101,7 @@ export function SessionActionsMenu({
     setModal,
     setRecreating,
     setSwitchingTool,
+    setMcpSession,
     () => {
       if (model.firstSession) owner.openAttach(model.firstSession);
     },
@@ -166,6 +172,7 @@ export function SessionActionsMenu({
         modal={modal}
         setModal={setModal}
         model={model}
+        returnFocusTo={returnFocusTo}
         onSessionMutation={handlers.onSessionMutation}
         onSnooze={(minutes) => {
           closeMenu();
@@ -199,6 +206,15 @@ export function SessionActionsMenu({
           />,
           document.body,
         )}
+      {mcpSession &&
+        createPortal(
+          <SessionMcpModal
+            session={workspace.sessions.find((s) => s.id === mcpSession.id) ?? mcpSession}
+            onClose={() => setMcpSession(null)}
+            returnFocusTo={returnFocusTo}
+          />,
+          document.body,
+        )}
     </>
   );
 }
@@ -213,6 +229,7 @@ function buildRowActions(
   setModal: (m: Modal) => void,
   setRecreating: (session: SessionResponse) => void,
   setSwitchingTool: (session: SessionResponse) => void,
+  setMcpSession: (session: SessionResponse) => void,
   openAttach: () => void,
 ): Omit<SingleRowActions, "rename" | "notify"> {
   const after = (fn: () => unknown) => () => {
@@ -237,6 +254,7 @@ function buildRowActions(
     editWorkdir: after(() => setModal("workdir")),
     addProject: after(openAttach),
     editGroup: after(() => setModal("group")),
+    editMcpAccess: after(() => setModal("mcpAccess")),
     switchView: afterTarget("switchView", (s) => props.onSwitchView?.(s.id, s.view !== "structured")),
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {
@@ -282,6 +300,7 @@ function buildRowActions(
     stop: afterTarget("stop", (s) => props.onStop?.(s.id)),
     start: afterTarget("start", (s) => props.onStart?.(s.id)),
     recreateContainer: afterTarget("recreateContainer", setRecreating),
+    mcpServers: props.canToggleMcp ? afterTarget("mcpServers", setMcpSession) : undefined,
     pin: () => props.onPinToggle(workspace, !model.effectivePinned),
     archive: after(() => props.onArchiveToggle(workspace, !model.effectiveArchived)),
     ignore: (sessionId: string) => {
@@ -305,12 +324,14 @@ function RowModals({
   modal,
   setModal,
   model,
+  returnFocusTo,
   onSnooze,
   onSessionMutation,
 }: {
   modal: Modal;
   setModal: (m: Modal) => void;
   model: RowModel;
+  returnFocusTo?: RefObject<HTMLElement | null>;
   onSnooze: (minutes: number) => void;
   onSessionMutation: SessionActionHandlers["onSessionMutation"];
 }) {
@@ -330,6 +351,25 @@ function RowModals({
           const mutation = await updateSessionGroup(sessionId, group);
           if (!mutation) return false;
           onSessionMutation(mutation);
+          return true;
+        }}
+        onClose={close}
+      />,
+      document.body,
+    );
+  }
+  if (modal === "mcpAccess") {
+    return createPortal(
+      <SessionMcpAccessModal
+        key={sessionId}
+        returnFocusTo={returnFocusTo}
+        sessionTitle={model.sessionTitle || label}
+        current={model.firstSession?.mcp_access ?? "inherit"}
+        onSave={async (level) => {
+          if (!sessionId) return false;
+          const saved = await saveSessionMcpAccess(sessionId, level);
+          if (!saved) return false;
+          onSessionMutation(saved.mutation);
           return true;
         }}
         onClose={close}

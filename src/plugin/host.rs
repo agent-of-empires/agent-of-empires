@@ -3548,6 +3548,7 @@ variables = []
                                 manifest.as_bytes(),
                             ),
                             capabilities: vec!["runtime.worker".to_string()],
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
