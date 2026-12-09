@@ -6503,11 +6503,11 @@ mod tests {
             }
             assert!(stored(&held.id)?.terminal_handoff.is_some());
             let switch = || {
-                acp_disable(
+                Box::pin(acp_disable(
                     State(state.clone()),
                     Path(held.id.clone()),
                     axum::body::Bytes::from_static(b""),
-                )
+                ))
             };
             if *tried != Tried::Never {
                 let set_command = |command: &'static str| -> anyhow::Result<()> {
@@ -6805,14 +6805,14 @@ mod tests {
             ),
         ] {
             let _ = std::fs::remove_file(&argv);
-            let response = crate::server::api::restart_session(
+            let response = Box::pin(crate::server::api::restart_session(
                 State(state.clone()),
                 Path(row.id.clone()),
                 Ok(Some(axum::Json(crate::daemon::RestartSessionBody {
                     command_override,
                     ..Default::default()
                 }))),
-            )
+            ))
             .await;
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), 8192).await?;

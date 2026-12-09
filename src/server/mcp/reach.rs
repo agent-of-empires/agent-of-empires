@@ -62,6 +62,22 @@ fn is_sibling(instances: &[Instance], caller: &str, id: &str) -> bool {
     })
 }
 
+/// A live session the user linked to the caller, held by both sides.
+pub(super) fn is_linked(instances: &[Instance], caller: &str, id: &str) -> bool {
+    let (Some(me), Some(other)) = (
+        instances.iter().find(|i| i.id == caller),
+        instances.iter().find(|i| i.id == id),
+    ) else {
+        return false;
+    };
+    id != caller
+        && live(other)
+        && !other.is_sandboxed()
+        && me.source_profile == other.source_profile
+        && me.mcp_links.iter().any(|l| l == id)
+        && other.mcp_links.iter().any(|l| l == caller)
+}
+
 impl Reach {
     /// A caller whose session is gone, trashed or archived, or whose level could not be read, has
     /// no authority.
@@ -82,7 +98,9 @@ impl Reach {
             McpAccess::Profile => live(target) && target.source_profile == self.profile,
             _ => {
                 in_tree(instances, &self.caller, id)
-                    || (!self.sandboxed && is_sibling(instances, &self.caller, id))
+                    || (!self.sandboxed
+                        && (is_sibling(instances, &self.caller, id)
+                            || is_linked(instances, &self.caller, id)))
             }
         }
     }
@@ -265,6 +283,32 @@ mod tests {
         assert!(!grandchild.reaches(&all, "child"));
         assert!(!grandchild.reaches(&all, "me"));
         assert!(grandchild.reaches(&all, "cousin"));
+    }
+
+    #[test]
+    fn a_link_reaches_at_tree_only_while_both_sides_hold_it() {
+        let mut all = fleet();
+        let set = |all: &mut Vec<Instance>, id: &str, links: &[&str]| {
+            all.iter_mut().find(|i| i.id == id).unwrap().mcp_links =
+                links.iter().map(|l| l.to_string()).collect();
+        };
+        set(&mut all, "me", &["stranger", "elsewhere", "trashed"]);
+        assert!(!reach(McpAccess::Tree, false).reaches(&all, "stranger"));
+        set(&mut all, "stranger", &["me"]);
+        set(&mut all, "elsewhere", &["me"]);
+        set(&mut all, "trashed", &["me"]);
+        assert!(reach(McpAccess::Tree, false).reaches(&all, "stranger"));
+        assert!(
+            !reach(McpAccess::Tree, true).reaches(&all, "stranger"),
+            "a sandboxed session is never widened by a link"
+        );
+        assert!(!reach(McpAccess::Tree, false).reaches(&all, "elsewhere"));
+        assert!(!reach(McpAccess::Tree, false).reaches(&all, "trashed"));
+        assert!(
+            !reach(McpAccess::Tree, false).administers(&all, "stranger"),
+            "a link is no authority over approvals"
+        );
+        assert!(!reach(McpAccess::Tree, false).may_parent(&all, "stranger"));
     }
 
     #[test]

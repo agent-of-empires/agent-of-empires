@@ -34,6 +34,8 @@ use crate::session::SessionScope;
 
 mod control;
 mod reach;
+pub(crate) mod relink;
+pub(crate) mod requests;
 mod scope;
 mod wait;
 
@@ -79,7 +81,10 @@ impl McpServer {
     fn new(state: Arc<AppState>) -> Self {
         Self {
             state,
-            tool_router: Self::tool_router() + Self::control_router() + Self::wait_router(),
+            tool_router: Self::tool_router()
+                + Self::control_router()
+                + Self::wait_router()
+                + Self::requests_router(),
         }
     }
 

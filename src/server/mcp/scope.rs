@@ -12,12 +12,16 @@ use super::{tool_error, McpServer};
 use crate::session::Instance;
 
 /// Tools a scoped caller may use. `suggest_session` is left out: it is not tied to a session.
-const SCOPED_TOOLS: [&str; 10] = [
+const SCOPED_TOOLS: [&str; 14] = [
     "whoami",
     "list_sessions",
     "create_session",
     "send",
     "set_mcp_access",
+    "request_access",
+    "request_link",
+    "request_adopt",
+    "find_session",
     "send_to_parent",
     "read_output",
     "wait_for",

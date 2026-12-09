@@ -12,7 +12,11 @@ it("classifyMcp splits mcp__server__verb names and rejects everything else", () 
     [tool("mcp__claude_ai_HubSpot__get_user_details"), { server: "claude_ai_HubSpot", verb: "get_user_details" }],
     [tool("mcp__db-toolbox-preprod__preprod_dbsize"), { server: "db-toolbox-preprod", verb: "preprod_dbsize" }],
     [tool("", { _aoe_title: "mcp__sentry__find_issues" }), { server: "sentry", verb: "find_issues" }],
-    ...["Bash", "", "mcp__sentry", "mcp____foo", "mcp__sentry__"].map((n): [ToolCall, null] => [tool(n), null]),
+    [tool("aoe: send"), { server: "aoe", verb: "send" }],
+    [tool("aoe: request_link"), { server: "aoe", verb: "request_link" }],
+    ...["Bash", "", "aoe: ", "other: send", "aoe: send now", "mcp__sentry", "mcp____foo", "mcp__sentry__"].map(
+      (n): [ToolCall, null] => [tool(n), null],
+    ),
   ];
   for (const [t, expected] of cases) {
     const r = classifyMcp(t);

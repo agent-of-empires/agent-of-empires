@@ -1388,6 +1388,40 @@ pub struct UpdateMcpAccessBody {
     pub mcp_access: crate::McpAccess,
 }
 
+/// What a session asked its user for through `request_access`, `request_link`, `request_adopt` or `find_session`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccessRequestKind {
+    /// Raise the session's own `mcp.access` to `level`.
+    Escalate { level: crate::McpAccess },
+    /// Link the session to `peer` so each reaches the other at `tree`.
+    Link { peer: String },
+    /// Make the session the manager of `child`.
+    Adopt { child: String },
+    /// Show the session the live sessions of its profile whose titles hold any of `keywords`.
+    Find { keywords: Vec<String> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+pub struct AccessRequestInfo {
+    /// Changes with every request, so an answer applies only to the one the user saw.
+    pub id: u64,
+    #[serde(flatten)]
+    pub request: AccessRequestKind,
+    pub reason: String,
+    pub created_at: String,
+}
+
+/// The user's answer to a pending access request. `level` lowers an accepted escalation.
+#[derive(Serialize, Deserialize)]
+pub struct ResolveAccessRequestBody {
+    /// The `id` of the request being answered.
+    pub request_id: u64,
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<crate::McpAccess>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct MoveSessionGroupOutcome {
     pub previous_group: String,
@@ -1839,6 +1873,12 @@ pub struct SessionResponse {
     /// The session's own `mcp.access` layer; `inherit` defers to its project, profile or the global setting.
     #[serde(default, skip_serializing_if = "crate::McpAccess::is_inherit")]
     pub mcp_access: crate::McpAccess,
+    /// Sessions the user linked to this one for `tree` reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_links: Vec<String>,
+    /// The request this session is waiting on the user to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_request: Option<Box<AccessRequestInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_container_name: Option<String>,
     /// Negative so older daemon rows decode as repositories.

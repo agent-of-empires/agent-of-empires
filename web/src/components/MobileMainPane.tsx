@@ -2,6 +2,7 @@ import { StructuredSessionStack } from "./StructuredSessionStack";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
 import { shellLabel } from "../lib/pairedShells";
+import { linkPeerTitle } from "../lib/aoeTools";
 import type { FileRevision } from "../lib/diffSelection";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
@@ -191,6 +192,8 @@ export function MobileMainPane({
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}
                   rateLimitFailoverTo={session.rate_limit_failover_to}
+                  accessRequest={session.access_request}
+                  accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                   settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                   agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
                   onOpenSettings={onOpenSettings}

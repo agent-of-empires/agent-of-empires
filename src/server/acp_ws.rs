@@ -956,6 +956,44 @@ pub async fn trigger_question_clear_push(state: &AppState, session_id: &str, seq
     .await;
 }
 
+/// Tag shared by the access request show and clear pushes for a session.
+fn access_request_tag(session_id: &str) -> String {
+    format!("acp-access-request-{session_id}")
+}
+
+/// Push-notification trigger for "the session asked its user for access" (`request_access`,
+/// `request_link`, `request_adopt` or `find_session`), which waits on the user like a question.
+pub async fn trigger_access_request_push(state: &AppState, session_id: &str, ask: &str, seq: u64) {
+    let title = format!("{} needs approval", session_id);
+    let body = push_body_snippet(ask);
+    let tag = access_request_tag(session_id);
+    send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
+        kind: "notify",
+        title: title.clone(),
+        body: body.clone(),
+        url,
+        tag: tag.clone(),
+        session_id: session_id.to_string(),
+        seq,
+    })
+    .await;
+}
+
+/// Retract the access request notification once the request is settled.
+pub async fn trigger_access_request_clear_push(state: &AppState, session_id: &str, seq: u64) {
+    let tag = access_request_tag(session_id);
+    send_acp_push(state, session_id, true, |url| AcpClearPayload {
+        kind: "clear",
+        title: "Resolved",
+        body: "Handled on another device",
+        url,
+        tag: tag.clone(),
+        session_id: session_id.to_string(),
+        seq,
+    })
+    .await;
+}
+
 /// Payload for a dedicated ACP attention push (approval / question).
 #[derive(Serialize)]
 struct AcpNotifyPayload {

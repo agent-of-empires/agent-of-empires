@@ -476,6 +476,20 @@ const requestCases: RequestCase[] = [
     { body: { mcp_access: "profile" }, respond: runtimeJson(session), result: { mutation: { session, cursor } } },
   ],
   [
+    "POST /api/sessions/a%2Fb/access-request",
+    () => api.answerAccessRequest("a/b", { request_id: 3, accept: true, level: "tree" }),
+    {
+      body: { request_id: 3, accept: true, level: "tree" },
+      respond: runtimeJson(session),
+      result: { session, cursor },
+    },
+  ],
+  [
+    "DELETE /api/sessions/a%2Fb/mcp-links/c%2Fd",
+    () => api.removeSessionLink("a/b", "c/d"),
+    { body: undefined, respond: runtimeJson(session), result: { session, cursor } },
+  ],
+  [
     "PATCH /api/sessions/s1/diff-base",
     () => api.setSessionDiffBase("s1", "develop"),
     { body: { base_branch: "develop" }, respond: json(session), result: session },

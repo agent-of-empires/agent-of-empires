@@ -5,6 +5,7 @@ import { MCP_ACCESS_HINT, MCP_ACCESS_OPTIONS } from "../lib/mcpAccess";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
 import { useDialogFocus } from "./dialogHooks";
+import { SessionLink } from "./SessionLink";
 
 const DIALOG_ID = "session-mcp-access-modal";
 const PROMPT_ID = `${DIALOG_ID}-prompt`;
@@ -12,13 +13,25 @@ const PROMPT_ID = `${DIALOG_ID}-prompt`;
 interface Props {
   sessionTitle: string;
   current: McpAccessChoice;
+  /** Sessions linked to this one; the link is dropped from either side. */
+  links?: string[];
   onSave: (level: McpAccessChoice) => Promise<boolean>;
+  onRemoveLink?: (peer: string) => Promise<boolean>;
   onClose: () => void;
   returnFocusTo?: RefObject<HTMLElement | null>;
 }
 
-export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, returnFocusTo }: Props) {
+export function SessionMcpAccessModal({
+  sessionTitle,
+  current,
+  links = [],
+  onSave,
+  onRemoveLink,
+  onClose,
+  returnFocusTo,
+}: Props) {
   const [value, setValue] = useState<McpAccessChoice>(current);
+  const [unlinking, setUnlinking] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -46,6 +59,16 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [saving, onClose]);
+
+  const unlink = async (peer: string) => {
+    setUnlinking(peer);
+    setError(null);
+    const removed = await onRemoveLink?.(peer);
+    if (!mounted.current) return;
+    setUnlinking(null);
+    if (removed) fieldRef.current?.focus();
+    else setError("Failed to remove the link.");
+  };
 
   const save = async () => {
     if (value === current) return onClose();
@@ -100,6 +123,27 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
         ))}
       </select>
       <p className={FIELD_HINT}>{MCP_ACCESS_HINT}</p>
+      {links.length > 0 && (
+        <div data-testid={`${DIALOG_ID}-links`} className="space-y-1">
+          <p className="text-meta text-text-secondary">Linked sessions: reached at own tree without a shared parent.</p>
+          <ul className="space-y-1">
+            {links.map((peer) => (
+              <li key={peer} className="flex items-center justify-between gap-2 text-meta text-text-secondary">
+                <SessionLink sessionId={peer} />
+                <button
+                  type="button"
+                  disabled={saving || unlinking === peer}
+                  onClick={() => void unlink(peer)}
+                  data-testid={`${DIALOG_ID}-unlink-${peer}`}
+                  className="cursor-pointer text-status-error hover:underline disabled:opacity-50"
+                >
+                  Remove link
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {error && (
         <p role="alert" data-testid={`${DIALOG_ID}-error`} className="text-[13px] md:text-body text-status-error">
           {error}

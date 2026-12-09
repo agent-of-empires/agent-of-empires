@@ -21,6 +21,7 @@ use crate::daemon::{
     UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody, UpdatePinBody,
     UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
 };
+use aoe_daemon_client::ResolveAccessRequestBody;
 
 use crate::git::error::GitError;
 use crate::session::config::SessionConfig;

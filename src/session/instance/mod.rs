@@ -581,6 +581,10 @@ pub struct Instance {
         skip_serializing_if = "aoe_daemon_client::McpAccess::is_inherit"
     )]
     pub mcp_access: aoe_daemon_client::McpAccess,
+    /// Sessions the user linked to this one, so `tree` reach covers them without a shared
+    /// parent. Both sides hold the link; either side dropping it ends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_links: Vec<String>,
     #[serde(default)]
     pub command: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

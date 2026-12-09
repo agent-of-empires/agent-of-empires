@@ -2127,6 +2127,27 @@
       ]
     },
     {
+      "id": "sessions.access-request",
+      "notes": "A Session that asked for a wider aoe tools reach or a link to another Session shows a permission prompt card with the reason: granting sends the asked level or a lower pick, denying sends a refusal, a failed answer shows an error and keeps both buttons, a link names its peer with a link to that Session, and the reach dialog lists linked Sessions with a Remove link action. Granting needs a recent passphrase on the server. Tool calls and \"Sent by session\" lines that name a Session link to it.",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/acp/__tests__/AccessRequestCard.test.tsx",
+        "src/components/acp/__tests__/AoeToolCard.test.tsx",
+        "src/components/__tests__/SessionMcpAccessModal.test.tsx",
+        "src/components/acp/ThreadMessages.test.tsx",
+        "src/lib/__tests__/aoeTools.test.ts",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/AccessRequestCard.tsx",
+        "web/src/components/SessionMcpAccessModal.tsx",
+        "web/src/components/SessionLink.tsx",
+        "web/src/lib/aoeTools.ts",
+        "web/src/lib/api.ts"
+      ]
+    },
+    {
       "id": "wizard.project-agent-override",
       "notes": "A Project's default_tool is the agent the wizard starts on: it outranks the Profile's session.default_tool and a remembered last-used tool, a hand-picked or prefilled agent outranks it, a Project that sets none inherits the Profile's, and leaving for scratch drops it.",
       "kind": "vitest",
