@@ -52,7 +52,7 @@ agent ── ACP notification ──► runner ── ControlBody::Notify ──
    protocol ▸ event frames ▸ reduced_state ▸ transcript_snapshot / transcript_delta ▸ heartbeat
 ```
 
-One ordered stream per Session, folded per connection and once more inside the daemon. The supervisor allocates `seq` under the session's counter before publishing (`src/acp/supervisor/mod.rs:1182`), so a live frame and its replayed copy carry the same `seq`; a store write that fails after the broadcast leaves a `seq` replay cannot return, which is why a reconnect rebuilds from retained rows instead of trusting its cursor. What each projection carries is in [Who owns the state](#who-owns-the-state).
+One ordered stream per Session, folded per connection and once more inside the daemon. The supervisor allocates `seq` under the session's counter before publishing (`src/acp/supervisor/mod.rs:1182`) and the sink records the event at that `seq` before folding the control cache and broadcasting it (`src/acp/supervisor/sink.rs:531-570`), so a live frame and its replayed copy carry the same `seq`. A record that fails is not published as itself: the sink substitutes an `AgentStartupError` at that `seq`, so the gap is visible rather than silent, and a reconnect still rebuilds from retained rows instead of trusting its cursor. What each projection carries is in [Who owns the state](#who-owns-the-state).
 
 ### Write path (worker runtime)
 

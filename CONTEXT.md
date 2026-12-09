@@ -176,7 +176,7 @@ _Avoid_: hook (unqualified), git hook
 
 **Runtime**:
 How a Session's agent process is held: a tmux pane, or a detached ACP runner. One per Session, owned by the Daemon.
-_Avoid_: container runtime (that is Docker), backend, mode
+_Avoid_: container runtime (that is the Sandbox's engine), backend, mode
 
 **Surface**:
 What a Client draws for a Session, its Structured view or its Terminal view. Today a Client reaches one directly. The target is that the Daemon serves the surfaces a Session offers, reports what each can do, and a Client attaches to one (ADR 0009).
@@ -239,7 +239,7 @@ _Avoid_: server, agent daemon
 
 **Client**:
 A program that pilots a Daemon: the TUI, the CLI or the Web dashboard. Target (#2734): reaches the Daemon only through its API, holding no Session runtime state. Today the Web dashboard and both local and remote TUI use the Daemon for canonical Session state; the CLI cutover is incomplete.
-_Avoid_: surface (that is the surface), frontend
+_Avoid_: surface (that is what a Client draws), frontend
 
 **Client-only build**:
 An `aoe` build without the Daemon. It cannot start one, so it only pilots a Daemon that is already running. Target (#4504): what Windows ships.
