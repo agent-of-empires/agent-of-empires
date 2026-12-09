@@ -12,9 +12,10 @@ provider code lives once that hole is closed.
 
 ## Context
 
-- The `agent_integrations` section of a Manifest (API 21 through 40) already
-  declares a tool's launch command, flags, ready markers, resume argv, capture
-  contexts, reply keys, status hooks, trust record and structured-view profile.
+- The `agent_integrations` section of a Manifest (API 19, with these
+  declarations from API 21 through 40) already declares a tool's launch
+  command, flags, ready markers, resume argv, capture contexts, reply keys,
+  status hooks, trust record and structured-view profile.
   Core consumes those declarations through `DeclaredAgent`, with offline
   fallbacks in `assets/agents/` for the tools AoE still bundles.
 - OMP is already out: it is no longer in `AGENTS`, and `plugin-omp` is pinned in
@@ -115,13 +116,15 @@ provider code lives once that hole is closed.
   promised a `launch_method` wrapper is gone.
 - Agents ship on their own cadence, so `api_version` is the compatibility
   boundary. A plugin pinned in `featured.toml` may lag or lead core, and the
-  host keeps failing closed: an unusable declaration leaves the session on pane
-  rules instead of taking it over.
+  host keeps failing closed: a declaration that is present but unusable owns the
+  status as `Unknown` rather than handing the session back to the pane, though a
+  provider reporting a version outside its declared ranges and a sandbox whose
+  report has not arrived keep pane detection.
 - Retiring a provider's core code is a breaking change for anyone who assumed
   the tool worked without its plugin. A release that retires one says so, and
   the bundled fallback stays the only guaranteed offline support.
-- Pane detection stays in core as the fallback for a declaration that is
-  missing, disabled or unusable, so retiring a provider's core path deletes its
+- Pane detection stays in core as the fallback for a tool with no approved,
+  active declaration, so retiring a provider's core path deletes its
   provider-specific launch and capture code and leaves that fallback in place.
 - [`docs/development/adding-agents.md`](../development/adding-agents.md)
   describes the plugin path. Its core checklist is for a bundled fallback, not
