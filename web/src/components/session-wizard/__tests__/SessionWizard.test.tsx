@@ -3049,6 +3049,16 @@ describe("SessionWizard create failures", () => {
       expect(polls()).toBe(settled);
     });
 
+    it("stops polling once the Daemon has no progress for the create, even while its request is out", async () => {
+      await launchAndBackground();
+      await vi.advanceTimersByTimeAsync(2_000);
+      vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+      await vi.advanceTimersByTimeAsync(2_000);
+      const gone = polls();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(polls()).toBe(gone);
+    });
+
     it("never polls when closed without a create", async () => {
       const view = render(
         <SessionWizard

@@ -43,8 +43,12 @@ export function useCreatingSession(id: string): CreatingSession | undefined {
   return useSyncExternalStore(subscribe, () => creating.get(id));
 }
 
+/** How long a handoff waits for the list before opening without the row. */
+export const OPEN_ONCE_LISTED_DEADLINE_MS = 3_000;
+
 /** Opens a Session the wizard handed off by ID once a list read has its row, so the view stacks keep
- *  their kept views. Without the row it opens anyway, on the standalone progress view. */
+ *  their kept views. Without the row, or once the read outlasts `deadlineMs`, it opens anyway, on the
+ *  standalone progress view. */
 export async function openOnceListed(
   id: string,
   {
@@ -52,12 +56,14 @@ export async function openOnceListed(
     inject,
     open,
   }: {
-    readList: () => Promise<{ sessions: SessionResponse[] } | null>;
+    /** Gives up, answering null, when `signal` aborts. */
+    readList: (signal: AbortSignal) => Promise<{ sessions: SessionResponse[] } | null>;
     inject: (session: SessionResponse) => void;
     open: () => void;
   },
+  deadlineMs = OPEN_ONCE_LISTED_DEADLINE_MS,
 ): Promise<void> {
-  const row = (await readList())?.sessions.find((session) => session.id === id);
+  const row = (await readList(AbortSignal.timeout(deadlineMs)))?.sessions.find((session) => session.id === id);
   if (row) inject(row);
   open();
 }

@@ -3356,7 +3356,7 @@ function AppContent({
                     refreshSessions();
                     const from = activeSessionIdRef.current;
                     void openOnceListed(id, {
-                      readList: () => fetchSessions(),
+                      readList: (signal) => fetchSessions(signal),
                       inject: injectSession,
                       // Another Session opened meanwhile keeps the screen.
                       open: () => {

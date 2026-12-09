@@ -1225,10 +1225,14 @@ export function SessionWizard({
           poll.timer = setTimeout(() => {
             void fetchNewerProgress(key).then((p) => {
               if (backgroundPollRef.current !== poll) return;
-              if (p) {
-                lastProgressRef.current = p;
-                if (openedIdRef.current) noteCreatingProgress(openedIdRef.current, p);
+              // No answer once the create settled or its entry is gone (a 404 after the row leaves
+              // Creating): stop, or the loop would ask for the life of the tab.
+              if (!p || progressKeyRef.current !== key) {
+                stopBackgroundPoll();
+                return;
               }
+              lastProgressRef.current = p;
+              if (openedIdRef.current) noteCreatingProgress(openedIdRef.current, p);
               next();
             });
           }, PROGRESS_POLL_MS);

@@ -19,6 +19,23 @@ describe("openOnceListed", () => {
     expect(order).toEqual(["inject new", "open"]);
   });
 
+  it("opens without the row once a stalled list read passes the deadline", async () => {
+    const inject = vi.fn();
+    const open = vi.fn();
+    await openOnceListed(
+      "new",
+      {
+        readList: (signal) =>
+          new Promise((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true })),
+        inject,
+        open,
+      },
+      10,
+    );
+    expect(inject).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledOnce();
+  });
+
   it("still opens when the list read fails or lacks the row", async () => {
     for (const list of [null, { sessions: [makeSession({ id: "kept" })] }]) {
       const inject = vi.fn();
