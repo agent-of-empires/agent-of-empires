@@ -2119,6 +2119,7 @@ impl Drop for BlockedProbeWorker<'_> {
 pub(crate) struct AgentAvailabilityGuard {
     prev: Option<HashMap<String, (bool, std::time::Instant)>>,
     prev_binaries: HashMap<String, String>,
+    prev_binary_paths: HashMap<String, String>,
 }
 
 #[cfg(test)]
@@ -2132,6 +2133,11 @@ impl AgentAvailabilityGuard {
             prev_binaries: DISCOVERED_AGENT_BINARIES
                 .read()
                 .expect("discovered agent binaries lock")
+                .clone()
+                .unwrap_or_default(),
+            prev_binary_paths: DISCOVERED_AGENT_BINARY_PATHS
+                .read()
+                .expect("discovered agent binary paths lock")
                 .clone()
                 .unwrap_or_default(),
         }
@@ -2168,6 +2174,9 @@ impl AgentAvailabilityGuard {
         if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
             *binaries = None;
         }
+        if let Ok(mut paths) = DISCOVERED_AGENT_BINARY_PATHS.write() {
+            *paths = None;
+        }
     }
 
     /// Whether the memo currently holds any answer.
@@ -2191,6 +2200,13 @@ impl Drop for AgentAvailabilityGuard {
                 None
             } else {
                 Some(std::mem::take(&mut self.prev_binaries))
+            };
+        }
+        if let Ok(mut paths) = DISCOVERED_AGENT_BINARY_PATHS.write() {
+            *paths = if self.prev_binary_paths.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut self.prev_binary_paths))
             };
         }
     }
@@ -3322,22 +3338,13 @@ fn login_shell_probe_script(agents: &[&crate::agents::AgentDef<'_>]) -> String {
         let quoted_name = shell_words::quote(agent.name);
         match &agent.detection {
             DetectionMethod::Which(binary) => {
-                if agent.fallback_binaries.is_empty() {
+                for candidate in
+                    std::iter::once(*binary).chain(agent.fallback_binaries.iter().copied())
+                {
+                    let quoted_candidate = shell_words::quote(candidate);
                     probes.push(format!(
-                        "which {} >/dev/null 2>&1 && echo {} {}",
-                        shell_words::quote(binary),
-                        LOGIN_PROBE_MARKER,
-                        quoted_name
+                        "p=$(which {quoted_candidate} 2>/dev/null) && printf '%s %s %s %s\\n' {LOGIN_PROBE_MARKER} {quoted_name} {quoted_candidate} \"$p\""
                     ));
-                } else {
-                    for candidate in
-                        std::iter::once(*binary).chain(agent.fallback_binaries.iter().copied())
-                    {
-                        let quoted_candidate = shell_words::quote(candidate);
-                        probes.push(format!(
-                            "which {quoted_candidate} >/dev/null 2>&1 && echo {LOGIN_PROBE_MARKER} {quoted_name} {quoted_candidate}"
-                        ));
-                    }
                 }
             }
             DetectionMethod::RunWithArg(binary, arg) => {
@@ -3382,6 +3389,32 @@ fn parse_login_shell_probe_binaries(stdout: &str) -> HashMap<String, HashSet<Str
     matched
 }
 
+fn parse_login_shell_probe_binary_paths(stdout: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut matched: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix(LOGIN_PROBE_MARKER) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((name, after_name)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let after_name = after_name.trim_start();
+        let Some((binary, after_binary)) = after_name.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let path = after_binary.trim();
+        if path.is_empty() {
+            continue;
+        }
+        matched
+            .entry(name.to_string())
+            .or_default()
+            .insert(binary.to_string(), path.to_string());
+    }
+    matched
+}
+
 /// One login shell for all agents, since profile startup is slow.
 fn login_shell_probe(
     agents: &[&crate::agents::AgentDef<'_>],
@@ -3400,6 +3433,7 @@ fn login_shell_probe(
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let matched_binaries = parse_login_shell_probe_binaries(&stdout);
+    let matched_paths = parse_login_shell_probe_binary_paths(&stdout);
     if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
         let map = binaries.get_or_insert_with(HashMap::new);
         for agent in agents {
@@ -3418,6 +3452,26 @@ fn login_shell_probe(
             }
         }
     }
+    if let Ok(mut paths) = DISCOVERED_AGENT_BINARY_PATHS.write() {
+        let map = paths.get_or_insert_with(HashMap::new);
+        for agent in agents {
+            if !matches!(agent.detection, crate::agents::DetectionMethod::Which(_)) {
+                continue;
+            }
+            if let Some(found_paths) = matched_paths.get(agent.name) {
+                if let Some(path) = agent
+                    .candidate_binaries()
+                    .find_map(|candidate| found_paths.get(candidate))
+                {
+                    map.insert(agent.name.to_string(), path.clone());
+                } else {
+                    map.remove(agent.name);
+                }
+            } else {
+                map.remove(agent.name);
+            }
+        }
+    }
     parse_login_shell_probe(&stdout)
 }
 
@@ -3429,8 +3483,18 @@ static AGENT_AVAILABILITY: RwLock<Option<HashMap<String, (bool, std::time::Insta
 /// Executable names discovered via login-shell probe for agents with fallback binaries.
 static DISCOVERED_AGENT_BINARIES: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
 
+/// Full executable paths discovered via login-shell probe.
+static DISCOVERED_AGENT_BINARY_PATHS: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+
 pub(crate) fn discovered_agent_binary(agent_name: &str) -> Option<String> {
     DISCOVERED_AGENT_BINARIES
+        .read()
+        .ok()
+        .and_then(|cache| cache.as_ref()?.get(agent_name).cloned())
+}
+
+pub(crate) fn discovered_agent_binary_path(agent_name: &str) -> Option<String> {
+    DISCOVERED_AGENT_BINARY_PATHS
         .read()
         .ok()
         .and_then(|cache| cache.as_ref()?.get(agent_name).cloned())
@@ -3474,6 +3538,9 @@ pub(crate) fn invalidate_agent_availability() {
     }
     if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
         *binaries = None;
+    }
+    if let Ok(mut paths) = DISCOVERED_AGENT_BINARY_PATHS.write() {
+        *paths = None;
     }
 }
 
@@ -3605,6 +3672,9 @@ fn probe_agents_available_inner(
             .write()
             .unwrap_or_else(|error| error.into_inner()) = None;
         *DISCOVERED_AGENT_BINARIES
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        *DISCOVERED_AGENT_BINARY_PATHS
             .write()
             .unwrap_or_else(|error| error.into_inner()) = None;
     }
@@ -6343,9 +6413,9 @@ AOE_AGENT_OK\n";
         let script = login_shell_probe_script(&[claude, cursor]);
         assert_eq!(
             script,
-            "which claude >/dev/null 2>&1 && echo AOE_AGENT_OK claude; \
-             which agent >/dev/null 2>&1 && echo AOE_AGENT_OK cursor agent; \
-             which cursor-agent >/dev/null 2>&1 && echo AOE_AGENT_OK cursor cursor-agent"
+            "p=$(which claude 2>/dev/null) && printf '%s %s %s %s\\n' AOE_AGENT_OK claude claude \"$p\"; \
+             p=$(which agent 2>/dev/null) && printf '%s %s %s %s\\n' AOE_AGENT_OK cursor agent \"$p\"; \
+             p=$(which cursor-agent 2>/dev/null) && printf '%s %s %s %s\\n' AOE_AGENT_OK cursor cursor-agent \"$p\""
         );
     }
 

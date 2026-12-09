@@ -751,4 +751,53 @@ mod tests {
             "re-acquisition after drop should succeed"
         );
     }
+
+    #[test]
+    fn sandboxed_fallback_agent_orphan_needles_omit_executable_without_explicit_command() {
+        let mut inst = Instance::new("cursor-sandbox", "/tmp/work");
+        inst.tool = "cursor".to_string();
+        inst.sandbox_info = Some(crate::session::instance::test_helpers::test_sandbox(
+            "cursor-orphan",
+            Some("/workspace"),
+        ));
+
+        let expected_env = format!("{}={}", crate::tmux::env::AOE_INSTANCE_ID_KEY, inst.id);
+        assert_eq!(orphan_needles(&inst), (expected_env.clone(), None, None));
+
+        inst.command = "cursor-agent".to_string();
+        assert_eq!(
+            orphan_needles(&inst),
+            (expected_env, None, Some("cursor-agent".to_string()))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxed_cursor_orphan_scan_matches_cursor_agent_by_instance_id() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let script = temp.path().join("cursor-agent");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut inst = Instance::new("cursor-sandbox-live", "/tmp/work");
+        inst.tool = "cursor".to_string();
+        inst.sandbox_info = Some(crate::session::instance::test_helpers::test_sandbox(
+            "cursor-orphan-live",
+            Some("/workspace"),
+        ));
+
+        let mut child = std::process::Command::new(&script)
+            .env(crate::tmux::env::AOE_INSTANCE_ID_KEY, &inst.id)
+            .spawn()
+            .unwrap();
+        let alive = orphaned_agent_process_alive(&inst);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            alive,
+            "sandboxed cursor orphan scan should detect a live cursor-agent process via AOE_INSTANCE_ID"
+        );
+    }
 }

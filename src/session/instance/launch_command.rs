@@ -836,6 +836,24 @@ fn resolve_unpinned_sandbox_binary(
     environment: &crate::session::environment::DockerExecEnv,
     cwd: &str,
 ) -> Option<String> {
+    resolve_unpinned_sandbox_binary_with_timeout(
+        agent,
+        runtime,
+        container,
+        environment,
+        cwd,
+        std::time::Duration::from_secs(5),
+    )
+}
+
+fn resolve_unpinned_sandbox_binary_with_timeout(
+    agent: &crate::agents::AgentDef<'_>,
+    runtime: &crate::containers::RuntimeExecutionSnapshot,
+    container: &str,
+    environment: &crate::session::environment::DockerExecEnv,
+    cwd: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
     if agent.fallback_binaries.is_empty() {
         return None;
     }
@@ -855,9 +873,29 @@ fn resolve_unpinned_sandbox_binary(
     args.extend(agent.candidate_binaries().map(str::to_owned));
     let mut command = runtime.exec_with_env_file(container, cwd, &args, env_file.path());
     command.stdin(std::process::Stdio::null());
-    let output = crate::process::run_with_timeout(&mut command, std::time::Duration::from_secs(5))
-        .ok()
-        .flatten()?;
+    let output = match crate::process::run_with_timeout(&mut command, timeout) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            tracing::warn!(
+                target: "session.store",
+                tool = agent.name,
+                container,
+                timeout_ms = timeout.as_millis() as u64,
+                "timed out resolving sandbox fallback binary; falling back to primary binary"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "session.store",
+                tool = agent.name,
+                container,
+                %error,
+                "failed to probe sandbox fallback binary; falling back to primary binary"
+            );
+            return None;
+        }
+    };
     if !output.status.success() {
         return None;
     }
@@ -5899,6 +5937,49 @@ sandbox = "unsupported"
         assert!(
             command.contains("custom-cursor --flag") && !command.contains("cursor-agent"),
             "expected explicit command preserved verbatim: {command}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_unpinned_sandbox_binary_logs_warning_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let slow_runtime = temp.path().join("slow-container");
+        std::fs::write(&slow_runtime, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow_runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = crate::containers::RuntimeExecutionSnapshot {
+            kind: crate::session::ContainerRuntimeName::AppleContainer,
+            program: slow_runtime,
+            cwd: temp.path().to_path_buf(),
+            endpoint: String::new(),
+            local_mounts: true,
+            routing: Vec::new(),
+            global_arguments: Vec::new(),
+        };
+        let environment = crate::session::environment::DockerExecEnv {
+            docker_args: String::new(),
+            env: Vec::new(),
+        };
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+        let capture = crate::session::test_support::LogCapture::start();
+
+        let resolved = resolve_unpinned_sandbox_binary_with_timeout(
+            cursor,
+            &runtime,
+            "slow-cursor",
+            &environment,
+            "/workspace",
+            std::time::Duration::from_millis(50),
+        );
+        assert!(resolved.is_none());
+
+        let logs = capture.contents();
+        assert!(
+            logs.contains("WARN session.store:")
+                && logs.contains("timed out resolving sandbox fallback binary"),
+            "expected timeout warning in logs, got: {logs}"
         );
     }
 }

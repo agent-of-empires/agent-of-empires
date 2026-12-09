@@ -578,6 +578,17 @@ impl Instance {
     /// `AOE_INSTANCE_ID` because [`status_hook_env_prefix`] injects the marker
     /// on hook presence alone.
     pub(crate) fn launch_executable_token(&self) -> Option<String> {
+        if self.is_sandboxed()
+            && self.command.is_empty()
+            && self.declared_agent().is_none()
+            && crate::agents::get_agent(&self.tool)
+                .or_else(|| {
+                    crate::plugin::bundled_agents::definitions().find(|a| a.name == self.tool)
+                })
+                .is_some_and(|a| !a.fallback_binaries.is_empty())
+        {
+            return None;
+        }
         let words = parse_launch_command(&self.get_tool_command())?.words;
         Path::new(words.first()?)
             .file_name()?
