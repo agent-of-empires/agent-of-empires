@@ -113,9 +113,22 @@ _Avoid_: Docker (as the generic word)
 A named, isolated set of Sessions, Projects and setting overrides. One Profile is the default.
 _Avoid_: workspace, separate workspace
 
+**MCP access level**:
+How far a Session's own `aoe` tools reach over `/mcp`: `tree` (itself, the Sessions it started and its siblings), `profile` (every live Session in its Profile) or `full`. Set by the `mcp.access` setting at global, Profile, Project and Session level, `inherit` deferring upward.
+_Avoid_: permission level, scope (for the setting), role
+
 **Substrate**:
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
 _Avoid_: substrate for tmux vs acp (that axis is Terminal view vs Structured view)
+
+### MCP servers
+
+**MCP toggle**:
+A per-key on or off switch for an AoE-owned MCP server: one from the global or Profile `mcp.json`, one a plugin serves, or the built-in `aoe` server. Toggles are stored sparsely at four layers, and the first layer that has an entry for a key decides: Session, then Project, then Profile, then global, else on. A same-name server from the agent's own config or a repository `.mcp.json` is not AoE-owned and is not switched. A layer that cannot be read leaves undecided servers off.
+_Avoid_: disable list, MCP enabled (that is the `mcp.enabled` setting, which turns the daemon's `/mcp` endpoint on)
+
+**Unknown server**:
+A stored MCP toggle whose key matches no current server. It is kept, never pruned, and offers a remove action.
 
 ### Agents
 
@@ -202,7 +215,7 @@ A pending permission request from the Agent for one tool call, settled once.
 _Avoid_: permission request, approval card
 
 **Elicitation**:
-A form-style request from the Agent asking the user for structured input. Not an Approval.
+A request from the Agent for the user, either structured input (form mode) or to open a link (URL mode). Opening the link of a URL-mode Elicitation (an explicit `open` resolution; a generic accept is rejected) records consent to open the link, not completion of what the link does. Not an Approval.
 
 **Wakeup**:
 A scheduled re-invocation of an Agent, started by the Agent itself rather than by a user Prompt.

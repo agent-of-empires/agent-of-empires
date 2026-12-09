@@ -22,6 +22,7 @@ export function buildCreateRequest(
     title: d.title || undefined,
     group: d.group || undefined,
     yolo_mode: d.yoloMode,
+    mcp_access: d.mcpAccess === "inherit" ? undefined : d.mcpAccess,
     worktree_enabled: worktree,
     worktree_branch: worktree && d.worktreeBranchDirty && d.worktreeBranch.trim() ? d.worktreeBranch.trim() : undefined,
     create_new_branch: newBranch,

@@ -16,6 +16,7 @@ vi.mock("../../lib/api", async (importOriginal) => ({
   fetchAgents: vi.fn(),
   fetchMachineSettings: vi.fn(),
   resolvePluginOptions: vi.fn(),
+  fetchMcpToggles: vi.fn(),
 }));
 
 function Form({
@@ -41,6 +42,7 @@ import {
   createProject,
   fetchAgents,
   fetchMachineSettings,
+  fetchMcpToggles,
   getSettingsSchema,
   resolvePluginOptions,
   updateProject,
@@ -64,6 +66,7 @@ beforeEach(() => {
   mockSettings.mockResolvedValue(null);
   mockResolve.mockResolvedValue([]);
   mockAgents.mockResolvedValue([]);
+  vi.mocked(fetchMcpToggles).mockResolvedValue({ rows: [], plugins: [] });
 });
 
 afterEach(() => {
@@ -73,6 +76,16 @@ afterEach(() => {
 });
 
 describe("ProjectFormModal", () => {
+  it("toggles MCP servers for an existing project only", async () => {
+    render(<Form />);
+    expect(await screen.findByTestId("mcp-toggles-project")).toBeTruthy();
+    expect(fetchMcpToggles).toHaveBeenCalledWith({ project: "/repo/extra", profile: "alpha" });
+    cleanup();
+
+    render(<ProjectFormModal profile="alpha" onClose={() => {}} onSaved={() => {}} />);
+    expect(screen.queryByTestId("mcp-toggles-project")).toBeNull();
+  });
+
   it("keeps the edited value and form open when persistence fails", async () => {
     vi.mocked(updateProject).mockResolvedValue({ ok: false, error: "Registry is read-only" });
     render(<Form />);
@@ -171,6 +184,48 @@ describe("ProjectFormModal", () => {
         "/repo/extra",
         { scope: "profile", profile: "served" },
         { overrides: { sandbox_enabled: expected } },
+      ),
+    );
+  });
+
+  it.each([
+    ["full", "full"],
+    ["profile", "profile"],
+    ["inherit", null],
+  ])("patches the aoe tools reach %s choice and sends nothing for an unchanged one", async (choice, expected) => {
+    vi.mocked(updateProject).mockResolvedValue({ ok: true });
+    const initial: ProjectInfo = {
+      name: "friendly",
+      path: "/repo/extra",
+      scope: "profile",
+      pinned: false,
+      overrides: choice === "inherit" ? { mcp_access: "tree" } : {},
+    };
+    render(<ProjectFormModal profile="served" initial={initial} onClose={() => {}} onSaved={() => {}} />);
+    fireEvent.change(screen.getByText("How far a Session's aoe tools reach").nextElementSibling!, {
+      target: { value: choice },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(updateProject).toHaveBeenCalledWith(
+        "/repo/extra",
+        { scope: "profile", profile: "served" },
+        { overrides: { mcp_access: expected } },
+      ),
+    );
+  });
+
+  it("creates a project with the chosen aoe tools reach", async () => {
+    vi.mocked(createProject).mockResolvedValue({ ok: true });
+    render(<ProjectFormModal profile="served" onClose={() => {}} onSaved={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText("/path/to/repo"), { target: { value: "/repo/extra" } });
+    fireEvent.change(screen.getByText("How far a Session's aoe tools reach").nextElementSibling!, {
+      target: { value: "profile" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() =>
+      expect(createProject).toHaveBeenCalledWith(
+        expect.objectContaining({ overrides: expect.objectContaining({ mcp_access: "profile" }) }),
       ),
     );
   });

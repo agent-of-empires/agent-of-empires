@@ -1,4 +1,11 @@
-import type { AgentInfo, CreateFailure, GroupInfo, ProfileInfo, ProjectOverrides } from "../../lib/types";
+import type {
+  AgentInfo,
+  CreateFailure,
+  GroupInfo,
+  McpAccessChoice,
+  ProfileInfo,
+  ProjectOverrides,
+} from "../../lib/types";
 import { normalizeProjectPathKey } from "../../lib/registeredProjects";
 import { failureFields } from "./createFailureView";
 import { slugifyBranch } from "./sessionNames";
@@ -42,6 +49,7 @@ export interface WizardData {
   tool: string;
   profile: string;
   yoloMode: boolean;
+  mcpAccess: McpAccessChoice;
   sandboxEnabled: boolean;
   sandboxImage: string;
   /** "Pull latest image first"; null until the user chooses, so the offer's default applies. */
@@ -168,6 +176,7 @@ export const initialData: WizardData = {
   tool: "claude",
   profile: "",
   yoloMode: false,
+  mcpAccess: "inherit",
   sandboxEnabled: false,
   sandboxImage: "",
   pullLatestImage: null,

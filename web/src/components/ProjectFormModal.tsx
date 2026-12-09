@@ -1,7 +1,9 @@
 import { useEffect, useId, useState } from "react";
-import type { AgentInfo, ProjectInfo } from "../lib/types";
+import type { AgentInfo, McpAccessChoice, ProjectInfo } from "../lib/types";
 import { createProject, fetchAgents, projectTarget, updateProject } from "../lib/api";
+import { MCP_ACCESS_HINT } from "../lib/mcpAccess";
 import { DirectoryBrowser } from "./DirectoryBrowser";
+import { McpToggles } from "./McpToggles";
 import { type PluginSettingsDraft, ProjectPluginSettings } from "./ProjectPluginSettings";
 import { hasFinePointer } from "../lib/platform";
 import { BUTTON_SECONDARY, INPUT } from "../lib/surfaces";
@@ -41,6 +43,8 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   const [worktreeOverride, setWorktreeOverride] = useState<OverrideChoice>(initialWorktreeChoice);
   const [smartRenameOverride, setSmartRenameOverride] = useState<OverrideChoice>(initialSmartRenameChoice);
   const [sandboxOverride, setSandboxOverride] = useState<OverrideChoice>(initialSandboxChoice);
+  const initialAccess: McpAccessChoice = initial?.overrides?.mcp_access ?? "inherit";
+  const [accessOverride, setAccessOverride] = useState<McpAccessChoice>(initialAccess);
   const [pluginDraft, setPluginDraft] = useState<PluginSettingsDraft>({});
   const initialDefaultTool = initial?.overrides?.default_tool ?? "";
   const [defaultTool, setDefaultTool] = useState(initialDefaultTool);
@@ -73,6 +77,9 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
           : {}),
         ...(sandboxOverride !== initialSandboxChoice ? { sandbox_enabled: toPatchValue(sandboxOverride) } : {}),
         ...(defaultToolChanged ? { default_tool: defaultTool || null } : {}),
+        ...(accessOverride !== initialAccess
+          ? { mcp_access: accessOverride === "inherit" ? null : accessOverride }
+          : {}),
         ...(Object.keys(pluginDraft).length > 0 ? { plugin_settings: pluginDraft } : {}),
       };
       const trimmedBaseBranch = baseBranch.trim();
@@ -115,6 +122,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         smart_rename: smartRenameOverride === "inherit" ? undefined : smartRenameOverride === "on",
         sandbox_enabled: sandboxOverride === "inherit" ? undefined : sandboxOverride === "on",
         default_tool: defaultTool || undefined,
+        mcp_access: accessOverride === "inherit" ? undefined : accessOverride,
         plugin_settings: Object.keys(pluginDraft).length > 0 ? pluginDraft : undefined,
       },
     });
@@ -266,11 +274,33 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         )}
       </select>
 
+      <label htmlFor="project-mcp-access" className={labelClass}>
+        How far a Session's aoe tools reach
+      </label>
+      <select
+        id="project-mcp-access"
+        value={accessOverride}
+        onChange={(e) => setAccessOverride(e.target.value as McpAccessChoice)}
+        className={`${INPUT} mb-1`}
+      >
+        <option value="inherit">Use the profile or global setting</option>
+        <option value="tree">Own tree</option>
+        <option value="profile">Whole profile</option>
+        <option value="full">Everything</option>
+      </select>
+      <p className={`${FIELD_HINT} mb-4`}>{MCP_ACCESS_HINT}</p>
+
       <ProjectPluginSettings
         stored={initial?.overrides?.plugin_settings}
         draft={pluginDraft}
         onChange={setPluginDraft}
       />
+
+      {isEdit && (
+        <div className="mb-4">
+          <McpToggles scope={{ layer: "project", project: initial.path, profile }} />
+        </div>
+      )}
 
       <label className={labelClass}>Scope</label>
       {isEdit ? (

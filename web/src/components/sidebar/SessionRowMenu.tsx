@@ -12,11 +12,13 @@ import {
   FolderPlus,
   Focus,
   Folders,
+  ShieldCheck,
   GitFork,
   Moon,
   Pencil,
   Pin,
   Play,
+  Plug,
   Plus,
   ScrollText,
   SquareTerminal,
@@ -94,6 +96,7 @@ export interface SingleRowActions {
   editWorkdir: () => void;
   addProject: () => void;
   editGroup: () => void;
+  editMcpAccess: () => void;
   switchView: (sessionId: string) => void;
   switchAgent: (sessionId: string) => void;
   switchAccount: (sessionId: string) => void;
@@ -107,6 +110,7 @@ export interface SingleRowActions {
   stop: (sessionId: string) => void;
   start: (sessionId: string) => void;
   recreateContainer: (sessionId: string) => void;
+  mcpServers?: (sessionId: string) => void;
   notify: (preset: NotifyPreset) => void;
   pin: () => void;
   archive: () => void;
@@ -260,6 +264,12 @@ export function SingleRowMenuItems({
         glyph: icon(UserRoundCog),
         indent: true,
       }),
+      item("mcpServers", {
+        label: "MCP servers",
+        testId: "sidebar-context-menu-mcp-servers",
+        glyph: icon(Plug),
+        indent: true,
+      }),
     ],
     [
       write && (
@@ -271,6 +281,17 @@ export function SingleRowMenuItems({
           indent
         >
           Move to another group
+        </MenuItem>
+      ),
+      write && !!model.sessionId && (
+        <MenuItem
+          key="edit-mcp-access"
+          onClick={a.editMcpAccess}
+          testId="sidebar-context-menu-edit-mcp-access"
+          icon={icon(ShieldCheck)}
+          indent
+        >
+          aoe tools reach
         </MenuItem>
       ),
       write && !!model.sessionId && model.canAddProject && (

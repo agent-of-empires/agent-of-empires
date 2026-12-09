@@ -102,6 +102,10 @@ pub(crate) fn supervisor() -> Option<&'static str> {
     supervised_by(&signals)
 }
 
+/// The inherited env [`supervisor`] reads, for a child the user started by hand that
+/// must not stay in the foreground on its account.
+pub(crate) const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
+
 fn supervised_by(signals: &SupervisorSignals) -> Option<&'static str> {
     let launchd_job = signals.xpc_service_name.as_deref().is_some_and(|name| {
         let name = name.to_string_lossy();

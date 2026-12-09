@@ -166,6 +166,33 @@ pub enum HttpError {
     Daemon(#[from] crate::daemon::DaemonClientError),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum CodedError {
+    #[error("daemon returned HTTP {status}")]
+    Api {
+        status: StatusCode,
+        code: Option<crate::daemon::ApiErrorCode>,
+        text: String,
+    },
+    #[error(transparent)]
+    Http(#[from] HttpError),
+}
+
+impl CodedError {
+    pub fn into_http(self) -> HttpError {
+        match self {
+            Self::Http(error) => error,
+            Self::Api { status, code, text } => match classify_code(status, code, None, false) {
+                HttpError::Server { status, body } => HttpError::Server {
+                    status,
+                    body: brief_body(status, body, &text),
+                },
+                other => other,
+            },
+        }
+    }
+}
+
 impl From<reqwest::Error> for HttpError {
     fn from(_: reqwest::Error) -> Self {
         Self::Transport
@@ -657,18 +684,65 @@ impl HttpClient {
         path: &str,
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<serde_json::Value, HttpError> {
+        self.mutate_coded_with(method, path, shape)
+            .await
+            .map_err(CodedError::into_http)
+    }
+
+    pub async fn mutate_coded(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, CodedError> {
+        self.mutate_coded_with(method, path, |request| match &body {
+            Some(body) => request.json(body),
+            None => request,
+        })
+        .await
+    }
+
+    pub async fn mutate_coded_within(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, CodedError> {
+        self.mutate_coded_with(method, path, |request| {
+            let request = request.timeout(timeout);
+            match &body {
+                Some(body) => request.json(body),
+                None => request,
+            }
+        })
+        .await
+    }
+
+    async fn mutate_coded_with(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<serde_json::Value, CodedError> {
         let url = format!("{}{path}", self.endpoint.base_url);
         let res = self
             .execute_elevated(|| shape(self.http.request(method.clone(), &url)))
             .await?;
         if !res.status().is_success() {
-            return Err(brief_server_error(status_error(&res, None, false), res).await);
+            let status = res.status();
+            let code = crate::daemon::ApiErrorCode::from_headers(status, res.headers(), false);
+            let text = match classify_code(status, code, None, false) {
+                HttpError::Server { .. } => res.text().await.unwrap_or_default(),
+                _ => String::new(),
+            };
+            return Err(CodedError::Api { status, code, text });
         }
-        let text = res.text().await?;
+        let text = res.text().await.map_err(HttpError::from)?;
         if text.trim().is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        serde_json::from_str(&text).map_err(|_| HttpError::Transport)
+        serde_json::from_str(&text).map_err(|_| CodedError::Http(HttpError::Transport))
     }
 
     /// `POST /api/sessions/{id}/acp/cancel`. With `if_turn_seq` the cancel
@@ -1425,7 +1499,14 @@ async fn brief_server_error(error: HttpError, res: reqwest::Response) -> HttpErr
         return error;
     };
     let text = res.text().await.unwrap_or_default();
-    let body = match serde_json::from_str::<serde_json::Value>(&text)
+    HttpError::Server {
+        status,
+        body: brief_body(status, body, &text),
+    }
+}
+
+fn brief_body(status: StatusCode, code_body: String, text: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(text)
         .ok()
         .and_then(|v| v.get("message")?.as_str().map(str::to_string))
     {
@@ -1434,10 +1515,9 @@ async fn brief_server_error(error: HttpError, res: reqwest::Response) -> HttpErr
             "the running daemon does not support this command; restart it with `aoe serve --restart`"
                 .to_string()
         }
-        None if !text.trim().is_empty() => text,
-        None => body,
-    };
-    HttpError::Server { status, body }
+        None if !text.trim().is_empty() => text.to_string(),
+        None => code_body,
+    }
 }
 
 fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {
@@ -1913,7 +1993,9 @@ mod tests {
                     title: None,
                     description: None,
                     tool_call_id: Some("question".into()),
-                    questions: Vec::new(),
+                    kind: crate::acp::elicitations::ElicitationKind::Form {
+                        questions: Vec::new(),
+                    },
                     requested_at: at,
                     resolved: None,
                 },
@@ -2583,6 +2665,36 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(1), client.health_check()).await;
         server.abort();
         assert!(matches!(result.unwrap(), Err(HttpError::ReadOnly)));
+    }
+
+    #[tokio::test]
+    async fn a_coded_mutation_refusal_does_not_read_a_stalled_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).await.unwrap();
+            assert!(read > 0, "the client must send its request");
+            stream.write_all(b"HTTP/1.1 403 Forbidden\r\nAoE-Error-Code: read_only\r\nContent-Length: 100\r\n\r\n").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client =
+            HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.mutate_coded(reqwest::Method::POST, "/api/x", None),
+        )
+        .await;
+        server.abort();
+        assert!(matches!(
+            result.unwrap(),
+            Err(CodedError::Api {
+                code: Some(crate::daemon::ApiErrorCode::ReadOnly),
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

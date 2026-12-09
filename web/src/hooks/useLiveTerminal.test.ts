@@ -374,13 +374,13 @@ describe("read-only policy", () => {
   it("sends a Compose paste only to a confirmed owner, never queueing it while ownership is pending", () => {
     const { result, ws } = mount();
     expect(result.current.state.connected).toBe(true);
-    act(() => expect(result.current.submitPaste("pending", true)).toBe(false));
+    act(() => expect(result.current.submitPaste("pending")).toBe(false));
     ws.deliver({ type: "size_owner", is_owner: false });
-    act(() => expect(result.current.submitPaste("observer", true)).toBe(false));
+    act(() => expect(result.current.submitPaste("observer")).toBe(false));
     expect(ws.json().filter(({ type }) => type === "paste")).toEqual([]);
     ws.deliver({ type: "size_owner", is_owner: true });
-    act(() => expect(result.current.submitPaste("owner", false)).toBe(true));
-    expect(ws.json().filter(({ type }) => type === "paste")).toEqual([{ type: "paste", text: "owner", submit: false }]);
+    act(() => expect(result.current.submitPaste("owner")).toBe(true));
+    expect(ws.json().filter(({ type }) => type === "paste")).toEqual([{ type: "paste", text: "owner", submit: true }]);
   });
 
   it("sends never-queued keys only to a confirmed owner, and replays none tapped while the socket was down", () => {

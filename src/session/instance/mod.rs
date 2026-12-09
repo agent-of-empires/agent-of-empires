@@ -573,6 +573,13 @@ pub struct Instance {
     pub group_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// This session's own `mcp.access` level; `inherit` asks its project, profile and
+    /// the global setting.
+    #[serde(
+        default,
+        skip_serializing_if = "aoe_daemon_client::McpAccess::is_inherit"
+    )]
+    pub mcp_access: aoe_daemon_client::McpAccess,
     #[serde(default)]
     pub command: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -918,6 +925,9 @@ pub struct Instance {
     pub notify_on_idle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_on_error: Option<bool>,
+
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
 
     /// External work-queue dispatcher completion callback: an HTTP POST
     /// fires here when this session transitions to Idle, Waiting, or Error.

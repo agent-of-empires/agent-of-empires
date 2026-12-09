@@ -6,6 +6,7 @@ import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
+import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
 
@@ -360,10 +361,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     window.addEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
     return () => window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
   }, [surface, readOnly, session.id, sendKeysNow, socketOpen, notOwner]);
-  // A queued paste is dropped if the Daemon then names another owner, so Compose never queues and keeps the draft.
+  // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
-    (text: string, submit: boolean) => {
-      if (!submitPaste(text, submit)) {
+    (text: string) => {
+      if (!submitPaste(text)) {
         noteBlocked();
         return false;
       }
@@ -381,6 +382,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (active) invalidateRetainedImeContextWhenIdle(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
+  const draftKey = composeDraftKey(session.id, surface, terminalIndex);
+  const hasDraft = useComposeDraftSaved(draftKey);
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
@@ -704,6 +707,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
               <ArrowJoystick onArrow={sendArrow} disabled={!live.state.connected || !active} />
             ) : undefined
           }
+          hasDraft={hasDraft}
           bottomEdge={!keyRowShown}
         />
       )}
@@ -717,6 +721,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           sendData={sendDataOrReport}
           sendPaste={sendPasteOrReport}
           onCompose={openCompose}
+          hasDraft={hasDraft}
           secretPrompt={secretPrompt}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
@@ -730,11 +735,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
       {composeOpen && (
         <TerminalComposeSheet
-          draftKey={`${session.id}:${surface}:${terminalIndex}`}
+          draftKey={draftKey}
+          title={session.title}
           bottomInset={keyboardHeight}
           readOnly={readOnly}
           onSubmit={submitCompose}
           notSentReason={blockedReason}
+          canSend={!readOnly && live.state.connected && live.state.ownerKnown && live.state.isOwner}
           onClose={closeCompose}
         />
       )}

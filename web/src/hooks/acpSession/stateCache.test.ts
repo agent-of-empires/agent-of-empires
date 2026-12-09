@@ -73,8 +73,14 @@ describe("loadPersistedState", () => {
     }
   });
 
+  it("tags a cached elicitation without a mode as a form", () => {
+    const { mode: _mode, ...legacy } = { mode: "form", nonce: "e-old", message: "Pick", questions: [], resolved: null };
+    writeEntry("legacy-mode", { ...emptyAcpState(), pendingElicitations: [legacy] });
+    expect(loadPersistedState("legacy-mode")?.pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
+  });
+
   it("preserves stored values", () => {
-    const elicitation = { nonce: "e-1", message: "Pick", questions: [], resolved: null };
+    const elicitation = { mode: "form", nonce: "e-1", message: "Pick", questions: [], resolved: null };
     const activity = [{ id: "u", kind: "user_prompt", text: "u", at: "t" }];
     writeEntry("seq", { ...emptyAcpState(), oldestSeq: 42, activity, pendingElicitations: [elicitation] });
     const loaded = loadPersistedState("seq");
@@ -501,8 +507,8 @@ describe("persistState (#1833)", () => {
       optimisticRows: [row],
       inflightPromptIds: ["o1"],
       restartInFlight: true,
-      restartStoppedSent: true,
       restartFailure: "Server returned 500.",
+      restartFailedStart: true,
       retriedError: "boom",
     });
     const { state } = JSON.parse(localStorage.getItem(key("overlay"))!) as { state: AcpState };
@@ -510,10 +516,10 @@ describe("persistState (#1833)", () => {
       state.optimisticRows,
       state.inflightPromptIds,
       state.restartInFlight,
-      state.restartStoppedSent,
       state.restartFailure,
+      state.restartFailedStart,
       state.retriedError,
-    ]).toEqual([[], [], false, false, null, null]);
+    ]).toEqual([[], [], false, null, false, null]);
   });
 
   it("drops what a failed Retry retried, so a reload reads as a first failure", () => {
