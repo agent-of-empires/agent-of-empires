@@ -3325,7 +3325,9 @@ function AppContent({
                     onToggleRepo={sidebar.toggleRepoCollapsed}
                     onToggleGroup={sidebar.toggleGroupCollapsed}
                     onNew={(prefill) => {
-                      setWizardPrefill(prefill?.group ? { group: prefill.group } : undefined);
+                      setWizardPrefill(
+                        prefill?.scratch ? { scratch: true } : prefill?.group ? { group: prefill.group } : undefined,
+                      );
                       setShowSessionWizard(true);
                     }}
                     onGroupCreated={refreshSessions}
