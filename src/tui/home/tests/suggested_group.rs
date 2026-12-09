@@ -340,6 +340,72 @@ fn s_selects_the_row_and_focuses_the_pane() {
     }
 }
 
+/// With the row hidden, `S` opens the pane over whatever the cursor was on, which
+/// can be an expanded group. A held Left arrives as repeated presses, so none of
+/// them may reach Home and collapse that group; a Left after Esc still does.
+#[test]
+#[serial]
+fn left_repeats_in_the_pane_leave_the_group_under_a_hidden_row_expanded() {
+    use crate::session::config::GroupByMode;
+    let mut env = create_test_env_with_sessions(2);
+    let mut snap = snapshot(2, &[]);
+    snap["prefs"]["sidebar"] = false.into();
+    env.view.suggestions_feed.set_snapshot_for_test(snap);
+    // Project groups keep their collapsed state locally, so no daemon round trip.
+    env.view.group_by = GroupByMode::Project;
+    env.view.rebuild_flat_items();
+
+    let group = env
+        .view
+        .flat_items
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                Item::Group {
+                    collapsed: false,
+                    ..
+                }
+            )
+        })
+        .expect("an expanded group");
+    env.view.cursor = group;
+    env.view.update_selected();
+    let collapsed = |env: &TestEnv| {
+        matches!(
+            env.view.flat_items[group],
+            Item::Group {
+                collapsed: true,
+                ..
+            }
+        )
+    };
+
+    env.view.handle_key(key(KeyCode::Char('S')), None);
+    assert!(env.view.suggestions_focused, "S opens the pane");
+    assert!(env.view.suggestions_pane_shown());
+
+    for _ in 0..3 {
+        env.view.handle_key(key(KeyCode::Left), None);
+    }
+    assert!(
+        env.view.suggestions_focused,
+        "Left stays inside the pane, so its repeats never reach Home"
+    );
+    assert_eq!(env.view.cursor, group);
+    assert!(
+        !collapsed(&env),
+        "the group under the cursor stays expanded"
+    );
+
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert!(!env.view.suggestions_focused);
+    assert!(!collapsed(&env), "Esc alone collapses nothing");
+
+    env.view.handle_key(key(KeyCode::Left), None);
+    assert!(collapsed(&env), "a separate Left still collapses the group");
+}
+
 /// A click on the shown pane focuses it; a click in the list gives the list
 /// the keys back.
 #[test]
