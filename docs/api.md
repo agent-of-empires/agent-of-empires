@@ -1314,7 +1314,8 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
 input box to clear, then refuses with `input_line_busy`. A box showing only
-Claude Code's dimmed suggestion counts as empty. Typing replaces the suggestion,
+Claude Code's dimmed suggestion counts as empty, including when the cursor
+highlights its first letter. Typing replaces the suggestion,
 so even one typed character is a draft. Other agents, text in a
 colour the check cannot place, and a box not drawn in Claude Code's usual
 layout are typed into as before. The light theme's
