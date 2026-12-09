@@ -3839,6 +3839,7 @@ mod tests {
             "later-retry-before-allocation",
             "later-retry-during-allocation",
             "settled-before-allocation",
+            "stopped-before-allocation",
         ] {
             let mut inst = stopped_structured_instance();
             inst.status = Status::Idle;
@@ -3952,6 +3953,45 @@ mod tests {
                     drained(&state).await;
                     later
                 }
+                "stopped-before-allocation" => {
+                    let (gate, entered) = BlockingGate::arm(&format!("{id}#claim"));
+                    begin(RetryOrigin::ResumedStop)
+                        .await
+                        .expect("a resumed stop starts")
+                        .fail("codex", &spawn_error());
+                    parks(entered, "B's failed attempt waits to publish its error").await;
+                    // A user Stop commits Stopped as the store does, through adoption, while the
+                    // failed attempt still holds its claim.
+                    let mut rows = state.instances.read().await.clone();
+                    rows[0].status = Status::Stopped;
+                    let profile = rows[0].source_profile.clone();
+                    state.canonical_metadata.write().await.profiles =
+                        vec![crate::daemon::ProfileSnapshot {
+                            name: profile.clone(),
+                            description: None,
+                            groups: Vec::new(),
+                            projects: Vec::new(),
+                        }];
+                    {
+                        let reload = state.session_service.disk_reload_guard().await;
+                        let publication = state.publication.write().await;
+                        crate::server::reload::adopt_committed_profiles(
+                            &state,
+                            [(profile.as_str(), rows, Vec::new())],
+                            |committed| {
+                                (committed == id.as_str())
+                                    .then_some(crate::server::reload::StatusCommit::Lifecycle)
+                            },
+                            &reload,
+                            &publication,
+                        )
+                        .await
+                        .expect("the stop commits");
+                    }
+                    gate.release();
+                    drained(&state).await;
+                    None
+                }
                 "later-retry-during-allocation" => {
                     let (gate, entered) = BlockingGate::arm(&format!("{id}#allocate"));
                     begin(RetryOrigin::ResumedStop)
@@ -4005,6 +4045,8 @@ mod tests {
                 "two-retries-full-queue" => (vec![6, 7], Status::Error),
                 "later-retry-before-allocation" => (vec![], Status::Starting),
                 "later-retry-during-allocation" => (vec![6], Status::Starting),
+                // A Stop that won before the error was allocated cancels the launch: no error.
+                "stopped-before-allocation" => (vec![], Status::Stopped),
                 _ => (vec![], Status::Idle),
             };
             if case == "later-retry-during-allocation" {
