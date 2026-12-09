@@ -58,7 +58,7 @@ The rich form is web-first. The TUI answers the common case natively: when every
 
 When an approval lands and you are away from the dashboard, two channels fire:
 
-- **Web push**, tagged `acp-approval-<session>`, deep-linking back to the session. Unlike status pushes, approval pushes are not suppressed when the dashboard or TUI is active; focused clients get an in-app toast. Supporting browsers show **Allow** and **Deny** on the notification itself, with the command or path in the body, except for destructive approvals, plan approvals and answer lists. See [Push notifications](../push-notifications.md).
+- **Web push**, tagged `acp-approval-<session>`, deep-linking back to the session. Unlike status pushes, approval pushes are not suppressed when the dashboard or TUI is active; focused clients get an in-app toast. Supporting browsers show **Allow once** and **Deny** on the notification itself, with the command or path in the body. A command with more than one line, or one too long for the body, gets only **Deny** so approving it means reading it in the session, and destructive approvals, plan approvals, answer lists and CityHall sessions show no buttons at all. See [Push notifications](../push-notifications.md).
 - **Browser sound**: the dashboard plays the built-in approval chime whenever pending approvals go from zero to non-zero (`[sound] browser_approval_enabled`). It plays client-side because `aoe serve` often runs on a remote box. See [Sound effects](../sounds.md).
 
 ## Model and reasoning effort

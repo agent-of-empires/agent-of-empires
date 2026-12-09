@@ -434,16 +434,16 @@ impl LoginManager {
         removed
     }
 
-    /// Sign out every device.
-    pub async fn logout_all(&self) -> usize {
-        let count = {
+    /// Sign out every device, returning the ids it cleared.
+    pub async fn logout_all(&self) -> Vec<String> {
+        let cleared = {
             let mut sessions = self.sessions.write().await;
-            let n = sessions.len();
+            let cleared: Vec<String> = sessions.keys().cloned().collect();
             sessions.clear();
-            n
+            cleared
         };
         self.persist().await;
-        count
+        cleared
     }
 
     /// Snapshot of the current sessions for the connected-devices view.
@@ -1085,7 +1085,7 @@ pub async fn logout_handler(
 ) -> axum::response::Response {
     if let Some(session_id) = extract_login_session(&request) {
         state.login_manager.invalidate_session(&session_id).await;
-        drop_push_subscriptions(&state, Some(&session_id)).await;
+        drop_push_subscriptions(&state, std::slice::from_ref(&session_id)).await;
         // Read off the request, not an extractor: a missing peer stamp must
         // not fail the logout before the session is invalidated.
         let addr = match request
@@ -1141,13 +1141,13 @@ pub async fn devices_handler(
     )
 }
 
-/// Drop the push subscriptions a signed-out or revoked device registered, so it stops
-/// receiving pushes and the action tokens it already holds stop resolving.
-async fn drop_push_subscriptions(state: &AppState, session: Option<&str>) {
+/// Drop the push subscriptions the named login sessions registered, so those devices stop
+/// receiving pushes and the action tokens they already hold stop resolving.
+async fn drop_push_subscriptions(state: &AppState, sessions: &[String]) {
     let Some(push) = state.push.as_ref() else {
         return;
     };
-    let dropped = push.store.drop_login_session(session).await;
+    let dropped = push.store.drop_login_sessions(sessions).await;
     if dropped > 0 {
         tracing::info!(target: "auth.passphrase", dropped, "dropped push subscriptions for signed-out devices");
     }
@@ -1155,9 +1155,12 @@ async fn drop_push_subscriptions(state: &AppState, session: Option<&str>) {
 
 /// POST /api/login/logout-all
 pub async fn logout_all_handler(State(state): State<Arc<AppState>>) -> axum::response::Response {
-    let count = state.login_manager.logout_all().await;
+    let cleared = state.login_manager.logout_all().await;
+    let count = cleared.len();
     tracing::info!(target: "auth.passphrase", count, "signed out all devices");
-    drop_push_subscriptions(&state, None).await;
+    // Only the sessions this call cleared: a login that arrives while it persists keeps its
+    // own subscription.
+    drop_push_subscriptions(&state, &cleared).await;
 
     let mut response = Json(serde_json::json!({ "ok": true, "count": count })).into_response();
     response.headers_mut().insert(
@@ -1179,7 +1182,7 @@ pub async fn revoke_session_handler(
     let revoked = state.login_manager.revoke_session(&id).await;
     tracing::info!(target: "auth.passphrase", revoked, is_self, "revoked device session");
     if revoked {
-        drop_push_subscriptions(&state, Some(&id)).await;
+        drop_push_subscriptions(&state, std::slice::from_ref(&id)).await;
     }
 
     let mut response = Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response();
@@ -1677,7 +1680,7 @@ mod tests {
         let id = {
             let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
             let id = session(&mgr, &secret).await;
-            assert_eq!(mgr.logout_all().await, 1);
+            assert_eq!(mgr.logout_all().await, vec![id.clone()]);
             assert!(!mgr.validate_session(&id, &secret).await);
             id
         };

@@ -160,6 +160,21 @@ pub(crate) fn tool_target<'a>(
     }
 }
 
+/// Whether `summarize_target` keeps the whole target. It takes only the first line of an
+/// `execute` command, so a script's later lines are not in the summary.
+pub fn target_summary_is_complete(kind: &str, args_preview: &str) -> bool {
+    let Ok(serde_json::Value::Object(args)) = serde_json::from_str(args_preview) else {
+        return false;
+    };
+    if kind != "execute" {
+        return true;
+    }
+    CMD_KEYS
+        .iter()
+        .find_map(|key| args.get(*key)?.as_str())
+        .is_some_and(|command| command.lines().count() <= 1)
+}
+
 /// Raw path or first command line for the home approval projection.
 pub fn summarize_target(kind: &str, args_preview: &str) -> String {
     let Ok(serde_json::Value::Object(args)) = serde_json::from_str(args_preview) else {

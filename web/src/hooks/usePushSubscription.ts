@@ -58,6 +58,8 @@ async function currentSubscription(): Promise<PushSubscription | null> {
 interface PushStatus {
   enabled: boolean;
   public_key?: string;
+  /** Whether the daemon has a passphrase login, and so needs each row bound to one. */
+  login_required?: boolean;
   subscription?: ServerSubscriptionStatus;
 }
 
@@ -178,8 +180,15 @@ async function refresh() {
       keyMatches: sub && status.public_key ? keyMatches(sub, status.public_key) : null,
       server: status.subscription ?? null,
     });
-    // Re-binds the sub to the current token (#3386) or restores one the server dropped.
-    if (sub && perm === "granted" && (next === "server-forgot" || (next === "healthy" && !status.subscription))) {
+    // Re-binds the sub to the current token (#3386), restores one the server dropped, or
+    // binds a row stored before subscriptions recorded their login session: a passphrase
+    // daemon gives those no notification buttons until they re-register.
+    const unbound = status.login_required === true && status.subscription?.session_bound === false;
+    if (
+      sub &&
+      perm === "granted" &&
+      (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound)
+    ) {
       const post = postPush("subscribe", subscribeBody(sub)).catch(() => null);
       registration = Promise.all([registration, post]);
       if ((await post)?.ok) next = "healthy";

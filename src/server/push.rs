@@ -300,6 +300,9 @@ pub struct Subscription {
 pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
+    /// Held from the snapshot through the rename, so a save that read the map before another
+    /// writer's change cannot land after that writer's save.
+    persist_lock: tokio::sync::Mutex<()>,
     /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
     /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
@@ -333,6 +336,7 @@ impl SubscriptionStore {
         Self {
             path,
             subs: RwLock::new(subs),
+            persist_lock: Default::default(),
             delivery: Default::default(),
         }
     }
@@ -382,16 +386,16 @@ impl SubscriptionStore {
             .cloned()
     }
 
-    /// Drop the subscriptions of one revoked login session, or every session-bound
-    /// subscription when `session` is `None` (sign out everywhere).
-    pub async fn drop_login_session(&self, session: Option<&str>) -> usize {
+    /// Drop the subscriptions of the login sessions in `sessions`.
+    pub async fn drop_login_sessions(&self, sessions: &[String]) -> usize {
         let dropped = {
             let mut guard = self.subs.write().await;
             let dropped: Vec<String> = guard
                 .values()
-                .filter(|s| match session {
-                    Some(id) => s.login_session.as_deref() == Some(id),
-                    None => s.login_session.is_some(),
+                .filter(|s| {
+                    s.login_session
+                        .as_deref()
+                        .is_some_and(|id| sessions.iter().any(|gone| gone == id))
                 })
                 .map(|s| s.endpoint.clone())
                 .collect();
@@ -502,6 +506,7 @@ impl SubscriptionStore {
     }
 
     async fn persist(&self) -> anyhow::Result<()> {
+        let _writing = self.persist_lock.lock().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
         let tmp = self.path.with_extension("json.tmp");
@@ -1485,6 +1490,9 @@ pub async fn get_status(
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
         "public_key": push.vapid.public_b64url,
+        // A passphrase daemon only accepts notification buttons from a device bound to the
+        // login that registered it, so the dashboard re-registers a row that is not.
+        "login_required": state.login_manager.is_enabled(),
     });
     if let Some(endpoint) = query.endpoint.filter(|e| !e.is_empty()) {
         body["subscription"] = subscription_status(push, &endpoint, auth.map(|a| a.0 .0)).await;
@@ -1501,6 +1509,7 @@ async fn subscription_status(
     let delivery = push.store.delivery(endpoint).unwrap_or_default();
     serde_json::json!({
         "registered": sub.is_some(),
+        "session_bound": sub.as_ref().is_some_and(|s| s.login_session.is_some()),
         "owned": sub.is_some_and(|s| Some(s.owner_token_hash) == owner),
         "last_success_at": delivery.last_success_at,
         "last_failure_at": delivery.last_failure_at,
@@ -1774,10 +1783,14 @@ pub async fn action(
     let Some(subscription) = push.store.for_device(payload.device()).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if let Some(subscribed_by) = subscription.login_session.as_deref() {
-        if !state.login_manager.session_live(subscribed_by).await {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
+    // A passphrase daemon accepts a button only from a device bound to a live login. A row
+    // stored before that binding existed is unbound, not exempt, until it re-registers.
+    let may_act = match subscription.login_session.as_deref() {
+        Some(subscribed_by) => state.login_manager.session_live(subscribed_by).await,
+        None => !state.login_manager.is_enabled(),
+    };
+    if !may_act {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let session = payload.session().to_string();
     let outcome = match payload.into_request() {
@@ -1977,7 +1990,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_a_login_session_drops_only_its_subscriptions() {
+    async fn dropping_login_sessions_drops_only_their_subscriptions() {
         let (_dir, state) = push_state();
         state
             .store
@@ -1995,7 +2008,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(state.store.drop_login_session(Some("s-a")).await, 1);
+        assert_eq!(state.store.drop_login_sessions(&["s-a".into()]).await, 1);
         let left: Vec<String> = state
             .store
             .snapshot()
@@ -2015,8 +2028,9 @@ mod tests {
             .await
             .is_some());
 
-        // Sign out everywhere keeps a subscription that names no session.
-        assert_eq!(state.store.drop_login_session(None).await, 1);
+        // Sign out everywhere names the sessions it cleared, and keeps an unbound row: a
+        // login that registered while it ran must not lose its subscription.
+        assert_eq!(state.store.drop_login_sessions(&["s-b".into()]).await, 1);
         let left = state.store.snapshot().await;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].endpoint, "https://p/c");
@@ -2136,6 +2150,27 @@ mod tests {
         let push = state.push.clone().unwrap();
         push.store
             .upsert(subscription("https://p/a", Some("gone-session")))
+            .await
+            .unwrap();
+        let token = push
+            .sign_action(&approval_payload(&device_id("https://p/a")))
+            .unwrap();
+        assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn action_refuses_a_subscription_with_no_login_binding() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_state(dir.path(), |state| {
+            state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        });
+        let push = state.push.clone().unwrap();
+        // Every row stored before subscriptions recorded their login session looks like this.
+        push.store
+            .upsert(subscription("https://p/a", None))
             .await
             .unwrap();
         let token = push
