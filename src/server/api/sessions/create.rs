@@ -1768,15 +1768,23 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
+
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
     //
     // Such a view is a default rather than a request, so the adapter fallback below treats
     // it as a preference.
-    // The bundled agent is an ACP registry entry with no terminal UI, so its view is never
-    // a fallback-eligible default.
-    let bundled = body.tool == crate::acp::quickstart::BUNDLED_AGENT;
+    //
+    // The TUI sends the bundled agent as the tool, and it is an ACP registry entry with no
+    // terminal UI of its own; a configured agent of that name keeps its own identity and
+    // commands, so the name alone does not make the create bundled.
+    let tool_is_configured = validate_session_tool_identity(
+        &body.tool,
+        validation_profile,
+        std::path::Path::new(&body.path),
+    );
+    let bundled = body.tool == crate::acp::quickstart::BUNDLED_AGENT && !tool_is_configured;
     let implicit_view = body.view.is_none() && !bundled;
     if body.view.is_none() {
         body.view = Some(if bundled {
@@ -1792,13 +1800,7 @@ pub(crate) async fn create_session_with(
             format!("{} runs only in Structured view", body.tool),
         );
     }
-    if !bundled
-        && !validate_session_tool_identity(
-            &body.tool,
-            validation_profile,
-            std::path::Path::new(&body.path),
-        )
-    {
+    if !tool_is_configured && !bundled {
         return api_error(
             StatusCode::BAD_REQUEST,
             "validation_failed",
