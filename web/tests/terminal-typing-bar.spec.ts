@@ -187,3 +187,64 @@ test("at a password prompt Compose isn't offered, and nothing typed there stays 
     .evaluateAll((els) => els.map((el) => (el as HTMLTextAreaElement).value));
   expect(values.join("")).not.toContain("hunter2");
 });
+
+// Below 390px the joystick leaves the label too little room beside a worded Compose, so Compose keeps only its icon.
+for (const { width, waiting } of [320, 360, 375, 390].flatMap((width) =>
+  [false, true].map((waiting) => ({ width, waiting })),
+)) {
+  test(`at ${width}px the ${waiting ? "Reply" : "Type"} and Typing labels fit beside Compose and the joystick`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const handle = await mockTerminalApis(page, waiting ? { sessionFields: { status: "Waiting" } } : {});
+    await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+    await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
+
+    const row = page.locator("[data-terminal-typing-bar]");
+    const compose = row.getByRole("button", { name: "Compose", exact: true });
+    const check = async (label: string) => {
+      await expect(row.locator(".truncate")).toHaveText(label);
+      const fits = await row.locator(".truncate").evaluate((el) => el.scrollWidth <= el.clientWidth);
+      expect(fits, `${label} untruncated`).toBe(true);
+      expect((await compose.boundingBox())!.width, "Compose's width").toBe(width < 390 ? 48 : 118);
+      expect(await compose.evaluate((el) => el.scrollWidth <= el.clientWidth), "Compose's content fits").toBe(true);
+    };
+    await expect(row.locator("[data-arrow-joystick]")).toBeVisible();
+    await check(waiting ? "Reply in terminal" : "Type in terminal");
+    await row.getByRole("button", { name: /^(Type|Reply) in terminal/ }).tap();
+    await expect(page.getByRole("button", { name: "Hide keyboard" })).toBeVisible();
+    await check("Typing in terminal");
+  });
+}
+
+test("at 320px a Draft keeps Compose a 48px square, with its dot inside, and the labels still fit", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 844 });
+  const handle = await mockTerminalApis(page);
+  await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
+  await page.getByRole("button", { name: "Compose", exact: true }).tap();
+  await page.keyboard.type("keep this");
+  await page.getByRole("button", { name: "Minimize. Your draft is kept" }).tap();
+
+  const row = page.locator("[data-terminal-typing-bar]");
+  const draft = row.getByRole("button", { name: "Compose, draft saved. Tap to continue", exact: true });
+  const layout = () =>
+    row.evaluate((bar) => {
+      const button = bar.querySelector('[aria-label="Compose, draft saved. Tap to continue"]')!;
+      const r = button.getBoundingClientRect();
+      const dot = button.querySelector("span[aria-hidden]")!.getBoundingClientRect();
+      const label = bar.querySelector(".truncate") as HTMLElement;
+      return {
+        width: r.width,
+        dotInside: dot.width > 0 && dot.left >= r.left && dot.right <= r.right,
+        labelFits: label.scrollWidth <= label.clientWidth,
+      };
+    });
+  await expect(draft).toBeVisible();
+  expect(await layout(), "keyboard closed").toEqual({ width: 48, dotInside: true, labelFits: true });
+  await row.getByRole("button", { name: /^Type in terminal/ }).tap();
+  await expect(page.getByRole("button", { name: "Hide keyboard" })).toBeVisible();
+  expect(await layout(), "keyboard up").toEqual({ width: 48, dotInside: true, labelFits: true });
+});
