@@ -2088,8 +2088,7 @@ fn discard_superseded_handoff_in(
     };
     let reason = if intent.generation != current.lifecycle_generation {
         "a newer change to the Session replaced the switch".to_owned()
-    } else if let Some(blocked) = (intent.stage == HandoffStage::TerminalLaunchOwed
-        && current.view == View::Terminal)
+    } else if let Some(blocked) = (intent.stage == HandoffStage::TerminalLaunchOwed)
         .then(|| current.ensure_startable().err())
         .flatten()
     {
@@ -6354,6 +6353,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn handoff_backoff_forgets_intents_that_are_no_longer_pending() {
         let (kept, deleted) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let now = std::time::Instant::now();
@@ -6370,6 +6370,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn handoff_backoff_defers_only_the_failing_intent_until_it_clears() {
         let id = uuid::Uuid::new_v4();
         let next_id = uuid::Uuid::new_v4();
