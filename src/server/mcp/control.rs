@@ -9,7 +9,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::scope::in_tree;
 use super::{caller_session_id, read_only_refusal, scoped_caller_id, tool_error, McpServer};
 use crate::acp::dispatch::PromptDispatch;
 use crate::daemon::{CreateSessionBody, SessionResponse};
@@ -47,7 +46,7 @@ const AGENT_BLOCKED: &str = "agent_blocked";
 /// Why a `create_session` prompt did not reach a session another one manages.
 const IGNORED_PROMPT: &str =
     "The session is ignored because another session manages it, so nothing was typed. Take \
-     ownership back, then `send` the prompt.";
+     ownership back, then send the prompt.";
 
 /// The create fields a model may set. Hook trust, callbacks, command and environment
 /// overrides, fork and import sources and UI-only fields stay with the dashboard and CLI.
@@ -65,7 +64,7 @@ pub(super) struct CreateSessionParams {
     agent_name: Option<String>,
     agent_model: Option<String>,
     agent_effort: Option<String>,
-    /// Group path. A parent's group replaces it.
+    /// Group path. Defaults to the parent's group.
     #[serde(default)]
     group: String,
     /// Work in a git worktree instead of `path` itself.
@@ -85,10 +84,13 @@ pub(super) struct CreateSessionParams {
     profile: Option<String>,
     /// First prompt for the new session.
     prompt: Option<String>,
-    /// Make the session a sub-session of this top-level session, in the same profile.
-    /// Defaults to the calling session when it is top-level, in that profile, and no `group`
-    /// is given.
+    /// Make the session a sub-session of this session, in the same profile.
+    /// Defaults to the calling session when it is in that profile.
     parent_session_id: Option<String>,
+    /// How far the new session's own `aoe` tools reach: `tree`, `profile` or `full`. Defaults to
+    /// the calling session's level and cannot exceed it. A caller that is not a session
+    /// credential leaves it unset to inherit.
+    mcp_access: Option<aoe_daemon_client::McpAccess>,
     /// Retry key: a repeated create with the same key answers with the first one's session, and
     /// does nothing else (the prompt is not delivered again).
     idempotency_key: Option<String>,
@@ -107,7 +109,7 @@ enum PromptDelivery {
     /// The terminal session was not running, so nothing was typed.
     NotRunning,
     /// The terminal agent is waiting on a dialog (such as Claude's folder-trust question), so
-    /// nothing was typed; a person answers it in the terminal, then `send` the prompt.
+    /// nothing was typed; a person answers it in the terminal, then send the prompt.
     BlockedWaiting,
     /// The terminal agent did not reach its input prompt in time, so nothing was typed.
     NotReady,
@@ -136,6 +138,20 @@ pub(super) struct CreatedSession {
     /// draft, as `send` names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_error_code: Option<&'static str>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct SetMcpAccessParams {
+    session_id: String,
+    /// `tree`, `profile` or `full`; `inherit` defers to the session's project, profile or the
+    /// global setting. A session credential can set only what its own level covers.
+    mcp_access: aoe_daemon_client::McpAccess,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct McpAccessOutcome {
+    session_id: String,
+    mcp_access: aoe_daemon_client::McpAccess,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -230,7 +246,7 @@ impl McpServer {
         description = "Create a session, optionally with a first prompt. A structured session \
             stores the prompt and delivers it once its worker runs; a terminal session types it \
             once its agent is at its input prompt, and never into a dialog (`blocked_waiting`: \
-            a person answers the dialog, then `send` the prompt). Repository hooks that need trust are refused with \
+            a person answers the dialog, then send the prompt). Repository hooks that need trust are refused with \
             `hooks_need_trust`: a human must approve them in the AoE dashboard."
     )]
     async fn create_session(
@@ -241,7 +257,20 @@ impl McpServer {
         if let Some(refusal) = read_only_refusal(&self.state) {
             return Err(refusal);
         }
-        if params.parent_session_id.is_none() && params.group.is_empty() {
+        let level_elevated = self.level_elevated(&context).await;
+        let level_check: Option<crate::server::api::sessions::LevelCheck> =
+            scoped_caller_id(&context).map(|caller| {
+                let server = self.clone();
+                Box::new(move |level, parent: Option<String>| {
+                    Box::pin(async move {
+                        server
+                            .may_create_at(&caller, level, parent.as_deref())
+                            .await
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                }) as crate::server::api::sessions::LevelCheck
+            });
+        if params.parent_session_id.is_none() {
             params.parent_session_id = self
                 .caller_as_parent(&context, params.profile.as_deref())
                 .await;
@@ -279,6 +308,8 @@ impl McpServer {
             body,
             CreateOrigin {
                 initial_turn,
+                level_elevated,
+                level_check,
                 ..CreateOrigin::wizard(crate::daemon::PromptOrigin::Mcp)
             },
         )
@@ -288,7 +319,8 @@ impl McpServer {
         // still be in its tree; the check before the create cannot see a concurrent create.
         if !fresh {
             if let Some(caller) = scoped_caller_id(&context) {
-                if !in_tree(&self.state.instances.read().await, &caller, &session.id) {
+                let reach = self.reach_of(&caller).await;
+                if !reach.reaches(&self.state.instances.read().await, &session.id) {
                     return Err(tool_error(
                         "out_of_scope",
                         "`idempotency_key` belongs to a session outside this tree.",
@@ -350,7 +382,9 @@ impl McpServer {
     #[rmcp::tool(
         description = "Send a prompt to a session. A structured session starts a turn, joins \
             the running one, or queues it, and reports which, with the prompt's event seq. A \
-            terminal session gets it typed into its pane."
+            terminal session gets it typed into its pane. A session credential reaches the \
+            sessions its `mcp.access` level names: at `tree` itself, the sessions it started \
+            and its siblings; at `profile` every live session in its profile; at `full` any."
     )]
     async fn send(
         &self,
@@ -364,6 +398,46 @@ impl McpServer {
             .await
             .map(Json)
             .map_err(|e| *e)
+    }
+
+    #[rmcp::tool(
+        description = "Set a session's own `mcp.access` level: how far that session's `aoe` \
+            tools reach (`tree`, `profile` or `full`; `inherit` defers to its project, profile \
+            or the global setting). A session credential can set only a session its own level \
+            reaches, and only to a level its own covers."
+    )]
+    async fn set_mcp_access(
+        &self,
+        Parameters(params): Parameters<SetMcpAccessParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<McpAccessOutcome>, CallToolResult> {
+        if let Some(refusal) = read_only_refusal(&self.state) {
+            return Err(refusal);
+        }
+        if let Some(refusal) = self.level_write_refusal(&context).await {
+            return Err(refusal);
+        }
+        let known = self
+            .state
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|i| i.id == params.session_id);
+        if !known {
+            return Err(tool_error("session_not_found", "No such session."));
+        }
+        let server = self.clone();
+        let scoped = scoped_caller_id(&context);
+        let (id, level) = (params.session_id.clone(), params.mcp_access);
+        tokio::spawn(async move { server.write_level(scoped, id, level).await })
+            .await
+            .map_err(|_| tool_error("internal", "The level write did not finish."))?
+            .map_err(|refusal| *refusal)?;
+        Ok(Json(McpAccessOutcome {
+            session_id: params.session_id,
+            mcp_access: params.mcp_access,
+        }))
     }
 
     #[rmcp::tool(
@@ -514,6 +588,79 @@ fn sender_of(context: &RequestContext<RoleServer>) -> SessionCaller {
 }
 
 impl McpServer {
+    /// A caller without a scoped credential that sets a session's level needs the same recent
+    /// passphrase the HTTP routes ask of a login session; a scoped credential is held to its
+    /// own level by `scope_refusal` instead.
+    async fn level_elevated(&self, context: &RequestContext<RoleServer>) -> bool {
+        if scoped_caller_id(context).is_some() {
+            return true;
+        }
+        let Some(parts) = context.extensions.get::<axum::http::request::Parts>() else {
+            return true;
+        };
+        crate::server::auth::handler_elevated(
+            &self.state,
+            parts
+                .extensions
+                .get::<crate::server::auth::AuthenticatedBrowserSession>(),
+            crate::server::principal::authorize(
+                parts
+                    .extensions
+                    .get::<crate::server::principal::Principal>(),
+                crate::server::principal::Capability::SkipElevation,
+            ),
+        )
+        .await
+    }
+
+    async fn level_write_refusal(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Option<CallToolResult> {
+        (!self.level_elevated(context).await).then(|| {
+            tool_error(
+                "elevation_required",
+                "Setting a session's aoe tools reach needs a recent passphrase.",
+            )
+        })
+    }
+
+    /// Runs to completion even if the request is dropped, so an in-flight write cannot land
+    /// after a later one that took the released locks.
+    async fn write_level(
+        &self,
+        scoped: Option<String>,
+        id: String,
+        level: aoe_daemon_client::McpAccess,
+    ) -> Result<(), Box<CallToolResult>> {
+        let mut locked = vec![id.as_str()];
+        locked.extend(scoped.as_deref());
+        let _held =
+            crate::server::api::sessions::lock_sessions_for_write(&self.state, &locked).await;
+        if let Some(caller) = &scoped {
+            if !self.may_set_access(caller, &id, level).await {
+                return Err(Box::new(tool_error(
+                    "out_of_scope",
+                    "The caller's access level changed and no longer allows this.",
+                )));
+            }
+        }
+        crate::server::api::sessions::commit_session_mcp_access_locked(&self.state, &id, level)
+            .await
+            .map_err(|response| {
+                if response.headers().get(crate::daemon::ERROR_CODE_HEADER)
+                    == Some(&axum::http::HeaderValue::from_static("outcome_unconfirmed"))
+                {
+                    Box::new(tool_error(
+                        "outcome_unconfirmed",
+                        "The level may have been saved. Check the session before retrying.",
+                    ))
+                } else {
+                    Box::new(tool_error("update_failed", "The level could not be saved."))
+                }
+            })
+    }
+
     async fn send_to(
         &self,
         id: String,
@@ -619,12 +766,7 @@ impl McpServer {
         let instances = self.state.instances.read().await;
         instances
             .iter()
-            .find(|i| {
-                i.id == caller
-                    && i.source_profile == profile
-                    && !i.is_trashed()
-                    && i.ensure_can_parent().is_ok()
-            })
+            .find(|i| i.id == caller && i.source_profile == profile && !i.is_trashed())
             .map(|i| i.id.clone())
     }
 
@@ -706,7 +848,7 @@ impl McpServer {
                 PromptDelivery::BlockedWaiting,
                 Some(
                     "The agent is waiting on a dialog in its terminal, such as a folder-trust \
-                     question. Nothing was typed: a person answers it there, then `send` the \
+                     question. Nothing was typed: a person answers it there, then send the \
                      prompt."
                         .to_string(),
                 ),
@@ -723,7 +865,7 @@ impl McpServer {
                 PromptDelivery::NotReady,
                 Some(format!(
                     "The agent did not reach its input prompt within {} s, so nothing was \
-                     typed. `send` the prompt once it is ready.",
+                     typed. send the prompt once it is ready.",
                     PROMPT_READY_TIMEOUT.as_secs()
                 )),
                 None,
@@ -739,7 +881,7 @@ impl McpServer {
                 PromptDelivery::NotReady,
                 Some(
                     "This agent has no status rules that show its input prompt, so nothing \
-                     was typed. `send` the prompt instead."
+                     was typed. send the prompt instead."
                         .to_string(),
                 ),
                 None,
@@ -867,6 +1009,7 @@ fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String
         "yolo_mode": params.yolo_mode,
         "profile": params.profile,
         "parent_session_id": params.parent_session_id,
+        "mcp_access": params.mcp_access,
         "idempotency_key": params.idempotency_key,
     }))
     .map_err(|e| e.to_string())
@@ -1115,9 +1258,10 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
                 "on_destroy": v["on_destroy"],
             }))
         }
-        Some(code @ ("parent_not_found" | "parent_is_sub_session" | "read_only")) => {
-            tool_error(code, message)
-        }
+        Some(
+            code @ ("parent_not_found" | "parent_sandboxed" | "read_only" | "elevation_required"
+            | "out_of_scope"),
+        ) => tool_error(code, message),
         _ => {
             let code = match status {
                 StatusCode::NOT_FOUND => "not_found",
@@ -1780,6 +1924,12 @@ blocked_markers = ["reached the concurrent session limit"]
                 json!({"error": "parent_not_found", "message": "No session x"}).to_string(),
                 "parent_not_found",
                 "No session x",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error": "out_of_scope", "message": "level changed"}).to_string(),
+                "out_of_scope",
+                "level changed",
             ),
             (
                 StatusCode::BAD_REQUEST,

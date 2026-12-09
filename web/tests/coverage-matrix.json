@@ -2056,6 +2056,33 @@
       ]
     },
     {
+      "id": "settings.project-mcp-access",
+      "notes": "The project form offers how far a Session's aoe tools reach (inherit, own tree, whole profile, everything): creating sends the chosen level, editing patches only a changed choice and sends null to inherit again, and saving a change needs a recent passphrase on the server.",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/__tests__/ProjectFormModal.test.tsx"],
+      "components": ["web/src/components/ProjectFormModal.tsx", "web/src/lib/types.ts"]
+    },
+    {
+      "id": "sessions.mcp-access",
+      "notes": "A Session's own aoe tools reach (inherit, own tree, whole profile, everything): the sidebar menu opens a dialog that patches it and keeps the dialog open with an error on failure, the create wizard sends a level only when one is picked, and any change needs a recent passphrase on the server.",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/__tests__/SessionMcpAccessModal.test.tsx",
+        "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
+        "src/components/session-wizard/createRequest.test.ts",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/SessionMcpAccessModal.tsx",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/lib/mcpAccess.ts"
+      ]
+    },
+    {
       "id": "wizard.project-agent-override",
       "notes": "A Project's default_tool is the agent the wizard starts on: it outranks the Profile's session.default_tool and a remembered last-used tool, a hand-picked or prefilled agent outranks it, a Project that sets none inherits the Profile's, and leaving for scratch drops it.",
       "kind": "vitest",
@@ -3921,7 +3948,9 @@
         "src/components/__tests__/BannerStack.test.tsx",
         "src/components/__tests__/DisconnectBanner.test.tsx",
         "src/components/__tests__/UpdateBanner.test.tsx",
-        "src/components/__tests__/DashboardUpdateBanner.test.tsx"
+        "src/components/__tests__/DashboardUpdateBanner.test.tsx",
+        "src/hooks/__tests__/useConnectionRetry.test.ts",
+        "src/hooks/__tests__/useSessionsPolling.test.tsx"
       ],
       "components": [
         "web/src/components/BannerStack.tsx",
@@ -3931,9 +3960,11 @@
         "web/src/components/PushHealthBanner.tsx",
         "web/src/hooks/useConnectionBanner.ts",
         "web/src/hooks/useUpdateBanner.ts",
-        "web/src/components/SandboxImageBanner.tsx"
+        "web/src/components/SandboxImageBanner.tsx",
+        "web/src/hooks/useOnline.ts",
+        "web/src/hooks/useConnectionRetry.ts"
       ],
-      "notes": "#5932: a hung update-status poll is aborted after 15s, the offer stays visible and the next hourly poll runs; pinned in UpdateBanner.test.tsx."
+      "notes": "#5932: a hung update-status poll is aborted after 15s, the offer stays visible and the next hourly poll runs; pinned in UpdateBanner.test.tsx. #6431: the Disconnected banner's Try again redials the status stream and reads the list at once, dropping a read that hangs (its late answer and its deadline never land), without reloading the page. Offline or Daemon unreachable follows the online and offline events while it shows. A returning network drops a hanging read and reads the list at once from useSessions itself, so it also works before the banner shows (a read hung across the drop), and the banner adds no second trigger."
     },
     {
       "id": "connectivity.sandbox-image-banner",
@@ -5019,7 +5050,7 @@
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/ComposerControls.tsx"
       ],
-      "notes": "A new Session shows one startup line naming the Agent with an elapsed count, switching to a neutral line at 15s with no duration or delivery promise; the queued strip and Send button say what they wait for. Reduced motion holds one breathe frame. First-dial backoff keeps the startup line; exhausted retries stop it and expose Reconnect even before the first successful connection. The disconnected new-Session Send and Queue follow-up labels and titles use Pending until the Agent is ready; connected Send and resumed-Session copy remain unchanged. A Session that already has an acp_session_id (an older one) never shows the startup line, including before its replay loads; an import still pending its history does show it. A running Worker never shows it while the first connection or replay loads; its disconnected Send, follow-up and queue strip copy say \"while disconnected\" instead of \"until session resumes\", and its queue strip says \"Queued\" unless a row is unconfirmed. A running Worker whose session/new hasn't answered (no AcpSessionAssigned yet, even past initialize's events) keeps the line; one assigned only before the 1,000-frame replay tail (no stored id) shows no line and keeps Stop and run. Past the 30s handshake bound the line offers Restart <Agent>, which posts {} to /acp/restart and starts the count again; a failure while the line is up keeps the button and says why, and one after the restart's stop unmounted the line, or any server error, shows the reason and any stopped message on the stopped-worker banner until the next restart, assignment or prompt. While a prompt is sent, a caption under Restart says restarting stops it; while prompts are queued, it says they are sent once the Agent is ready. After Restart the line stays (the restart's own stop doesn't read as a stopped Worker) and offers Restart again if the replacement stalls too; its caption says the sent message was stopped until it is sent again, also when the restart's stop arrives before the restart answers and unmounts the line. A restart acknowledged after its replacement was assigned or failed to start doesn't hide a later Stop. Read-only and CityHall dashboards keep the elapsed line without Restart or the caption. Restart after a stalled start, and again after a stalled replacement; a prompt sent during the stall is stopped, and a resend is delivered once, counted after its turn completes."
+      "notes": "A new Session shows one startup line naming the Agent with an elapsed count, switching to a neutral line at 15s with no duration or delivery promise; the queued strip and Send button say what they wait for. Reduced motion holds one breathe frame. First-dial backoff keeps the startup line; exhausted retries stop it and expose Reconnect even before the first successful connection. The disconnected new-Session Send and Queue follow-up labels and titles use Pending until the Agent is ready; connected Send and resumed-Session copy remain unchanged. A Session that already has an acp_session_id (an older one) never shows the startup line, including before its replay loads; an import still pending its history does show it. A running Worker never shows it while the first connection or replay loads; its disconnected Send, follow-up and queue strip copy say \"while disconnected\" instead of \"until session resumes\", and its queue strip says \"Queued\" unless a row is unconfirmed. A running Worker whose session/new hasn't answered (no AcpSessionAssigned yet, even past initialize's events) keeps the line; one assigned only before the 1,000-frame replay tail (no stored id) shows no line and keeps Stop and run. Past the 30s handshake bound the line offers Restart <Agent>, which posts {} to /acp/restart and starts the count again; a failure while the line is up keeps the button and says why, and one after the restart's stop unmounted the line, or any server error, shows the reason on the stopped-worker banner until the next restart, assignment or prompt; both banners tell you to send a message again, since a failed replacement stops what the restart carried. While prompts are queued, a caption under Restart says they are sent once the Agent is ready. After Restart the line stays (the restart's own stop doesn't read as a stopped Worker) and offers Restart again if the replacement stalls too. A restart acknowledged after its replacement was assigned or failed to start doesn't hide a later Stop. Read-only and CityHall dashboards keep the elapsed line without Restart or the caption. Restart after a stalled start, and again after a stalled replacement; a prompt sent during the stall is delivered once after Restart with no resend, counted after its turn completes."
     },
     {
       "id": "acp.queued-strip-reason",

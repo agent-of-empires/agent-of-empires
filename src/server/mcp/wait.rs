@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::control::{not_found, transcript_page};
-use super::{read_only_refusal, tool_error, McpServer};
+use super::{caller_session_id, read_only_refusal, scoped_caller_id, tool_error, McpServer};
 use crate::acp::acp_client::AcpError;
 use crate::acp::approvals::{ApprovalDecision, ApprovalOption, Nonce};
 use crate::acp::supervisor::SupervisorError;
 use crate::server::api::sessions::settleable_approvals;
 use crate::server::push::StatusChange;
 use crate::session::{Status, View};
+use rmcp::service::{RequestContext, RoleServer};
 
 const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_WAIT_SECS: u64 = 300;
@@ -162,8 +163,11 @@ impl McpServer {
     async fn wait_for(
         &self,
         Parameters(params): Parameters<WaitForParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<WaitResult>, CallToolResult> {
         let id = params.session_id;
+        let own = caller_session_id(&context).as_deref() == Some(id.as_str());
+        let scoped = scoped_caller_id(&context);
         let deadline = tokio::time::Instant::now() + wait_timeout(params.timeout_s);
         // Subscribe before the first read so no change between the two is missed.
         let mut changes = self.state.status_tx.subscribe();
@@ -193,13 +197,26 @@ impl McpServer {
             }
         }
         let page = after_seq.map(|since| transcript_page(&self.state, &id, since));
+        let hide_approvals = own
+            || match &scoped {
+                Some(caller) => {
+                    let reach = self.reach_of(caller).await;
+                    let instances = self.state.instances.read().await;
+                    !reach.administers(&instances, &id)
+                }
+                None => false,
+            };
         Ok(Json(WaitResult {
             status: current.into(),
             timed_out,
             next_since: page.as_ref().map(|(_, next, _)| *next),
             has_more: page.as_ref().map(|(_, _, more)| *more),
             messages: page.map(|(text, _, _)| text),
-            pending_approvals: self.pending_approvals(&id, view).await,
+            pending_approvals: if hide_approvals {
+                Vec::new()
+            } else {
+                self.pending_approvals(&id, view).await
+            },
         }))
     }
 
