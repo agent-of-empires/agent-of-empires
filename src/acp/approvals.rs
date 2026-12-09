@@ -169,25 +169,23 @@ pub fn target_summary_is_complete(kind: &str, args_preview: &str) -> bool {
     let Ok(serde_json::Value::Object(args)) = serde_json::from_str(args_preview) else {
         return false;
     };
-    let only = |keys: &[&str]| args.keys().all(|key| keys.contains(&key.as_str()));
     match kind {
-        "read" => only(PATH_KEYS),
-        "execute" => {
-            if !only(CMD_KEYS) {
-                return false;
-            }
-            let commands: Vec<&str> = args
-                .iter()
-                .filter(|(key, _)| CMD_KEYS.contains(&key.as_str()))
-                .filter_map(|(_, value)| value.as_str())
-                .collect();
-            match commands.as_slice() {
-                [command] => !command.trim().is_empty() && command.lines().count() <= 1,
-                _ => false,
-            }
-        }
+        "read" => names_one_target(&args, PATH_KEYS),
+        "execute" => names_one_target(&args, CMD_KEYS),
         _ => false,
     }
+}
+
+/// The whole request is one entry from `keys`, whose value is a non-empty single-line
+/// string. A second path, or an argument the summary drops, would be approved unseen.
+fn names_one_target(args: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> bool {
+    args.len() == 1
+        && args.iter().all(|(key, value)| {
+            keys.contains(&key.as_str())
+                && value
+                    .as_str()
+                    .is_some_and(|target| !target.trim().is_empty() && !target.contains('\n'))
+        })
 }
 
 /// Raw path or first command line for the home approval projection.
@@ -204,6 +202,35 @@ pub fn summarize_target(kind: &str, args_preview: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_summary_is_complete_only_when_it_names_the_whole_request() {
+        let cases = [
+            ("read", r#"{"path":"/safe"}"#, true),
+            // A second path entry is approved unseen behind the one the body shows.
+            ("read", r#"{"path":"/safe","file_path":"/secret"}"#, false),
+            ("read", r#"{"path":"  "}"#, false),
+            ("execute", r#"{"command":"ls"}"#, true),
+            ("execute", r#"{"command":"ls","args":["/secret"]}"#, false),
+            ("execute", r#"{"command":"ls\nrm -rf ~"}"#, false),
+            (
+                "execute",
+                r#"{"command":"ls","dangerouslyDisableSandbox":true}"#,
+                false,
+            ),
+            // The body names a path, never the content or the destination.
+            ("edit", r#"{"path":"/safe"}"#, false),
+            ("move", r#"{"path":"/safe"}"#, false),
+            ("execute", "not json", false),
+        ];
+        for (kind, args, complete) in cases {
+            assert_eq!(
+                target_summary_is_complete(kind, args),
+                complete,
+                "{kind} {args}"
+            );
+        }
+    }
 
     #[test]
     fn choice_list_needs_every_option_to_share_one_kind() {
