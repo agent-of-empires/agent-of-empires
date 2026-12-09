@@ -3,7 +3,8 @@
 //! that a refused tool call reaches the model with its reason.
 //!
 //! Skipped when Node cannot run the TypeScript sources or the adapter's
-//! dependencies are not installed, unless `AOE_REQUIRE_AOE_AGENT_TESTS` is set.
+//! dependencies are not installed; `AOE_REQUIRE_TOOLS=1` fails instead, and the
+//! core-rest CI leg installs the deps so the skip cannot hide a regression.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -269,14 +270,6 @@ async fn collect_until_stopped(client: &mut AcpClient) -> Vec<Event> {
     events
 }
 
-fn skip_if_unavailable(reason: String) {
-    assert!(
-        std::env::var_os("AOE_REQUIRE_AOE_AGENT_TESTS").is_none(),
-        "aoe-agent coverage required but unavailable: {reason}"
-    );
-    eprintln!("skipping: {reason}");
-}
-
 fn assert_stopped_with_reply(events: &[Event]) {
     assert!(
         events.iter().any(
@@ -294,7 +287,7 @@ fn assert_stopped_with_reply(events: &[Event]) {
 #[serial_test::parallel]
 async fn aoe_agent_streams_stub_reply_and_stops() {
     if let Err(reason) = ready() {
-        skip_if_unavailable(reason);
+        agent_of_empires::test_require::skip_or_fail(&reason);
         return;
     }
 
@@ -325,7 +318,7 @@ async fn aoe_agent_streams_stub_reply_and_stops() {
 #[serial_test::parallel]
 async fn aoe_agent_tells_the_model_why_a_tool_call_failed() {
     if let Err(reason) = ready() {
-        skip_if_unavailable(reason);
+        agent_of_empires::test_require::skip_or_fail(&reason);
         return;
     }
 
