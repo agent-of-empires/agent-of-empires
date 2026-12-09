@@ -78,10 +78,6 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
                 "src/shell.ts",
                 include_bytes!("../../acp-worker/aoe-agent/src/shell.ts"),
             ),
-            (
-                "src/aoeMeta.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/aoeMeta.ts"),
-            ),
         ],
         entry: Some("src/index.ts"),
     },
