@@ -418,7 +418,20 @@ fn resolve_auth_mode(auth: Option<AuthMode>, no_auth: bool) -> AuthMode {
     }
 }
 
-fn validate_remote_passphrase(_passphrase: Option<&str>) -> Result<()> {
+fn validate_remote_passphrase(passphrase: Option<&str>) -> Result<()> {
+    let Some(passphrase) = passphrase.filter(|p| !p.trim().is_empty()) else {
+        bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase, --passphrase-stdin, or AOE_SERVE_PASSPHRASE");
+    };
+    if let Some(length) = crate::server::login::short_passphrase_length(passphrase) {
+        bail!(
+            "Remote exposure (`--remote` or `[serve] remote`) needs a passphrase of at least {} characters, got {length}. \
+             If your shell expanded or split it, single-quote it (`--passphrase '$X%G&TEST.demo'`) \
+             or pass it through --passphrase-stdin or AOE_SERVE_PASSPHRASE. \
+             `--restart` and `--rollback` reuse the recorded passphrase: \
+             run `aoe serve --stop`, then start again with a longer one.",
+            crate::server::login::MIN_PASSPHRASE_LENGTH
+        );
+    }
     Ok(())
 }
 
@@ -1777,13 +1790,7 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
         bail!("--tunnel-url (`[serve] tunnel_url`) requires --tunnel-name (`[serve] tunnel_name`)");
     }
     if args.remote {
-        if args
-            .passphrase
-            .as_deref()
-            .is_none_or(|p| p.trim().is_empty())
-        {
-            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase, --passphrase-stdin, or AOE_SERVE_PASSPHRASE");
-        }
+        validate_remote_passphrase(args.passphrase.as_deref())?;
         let dev_plugins: Vec<String> = crate::plugin::registry()
             .active()
             .filter(|p| p.validation == crate::plugin::registry::ValidationState::Dev)
