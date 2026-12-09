@@ -59,6 +59,8 @@ pub struct ProjectsDialog {
     add_focused: AddField,
     /// More options unfolded; remembered in `state.toml` across dialogs.
     more_open: bool,
+    /// First add-form row drawn when the form is taller than the dialog; follows focus.
+    add_scroll: usize,
     /// `None` when the profile's config can't be read: the rows then say "global default" alone.
     globals: Option<GlobalDefaults>,
     error: Option<String>,
@@ -107,6 +109,7 @@ impl ProjectsDialog {
             close_on_add_cancel: false,
             row_rects: Vec::new(),
             field_rects: Vec::new(),
+            add_scroll: 0,
             hover: HoverState::default(),
             footer: HintButtons::default(),
         };
@@ -130,6 +133,7 @@ impl ProjectsDialog {
         self.add_smart_rename_override = None;
         self.add_sandbox_override = None;
         self.add_focused = AddField::Path;
+        self.add_scroll = 0;
         self.error = None;
         self.close_on_add_cancel = close_on_cancel;
     }
@@ -431,10 +435,36 @@ impl ProjectsDialog {
     }
 
     /// Folded More options' one line: what is set, in the rows' order, then what follows the
-    /// global defaults. The web Edit project dialog writes the same line (#6736).
+    /// global defaults. The web Edit project dialog writes the same line.
     fn more_summary(&self) -> String {
-        let mut parts = Vec::new();
+        self.summary_with_base(self.add_base_branch.value().trim())
+    }
+
+    /// The summary within `width` columns: only the base branch name gives way, ending in "…",
+    /// so the parts after it (": global" last) stay readable.
+    fn more_summary_within(&self, width: usize) -> String {
+        use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+        let full = self.more_summary();
         let base = self.add_base_branch.value().trim();
+        if full.width() <= width || base.is_empty() {
+            return full;
+        }
+        let room = width.saturating_sub(full.width() - base.width() + 1);
+        let mut short = String::new();
+        let mut used = 0;
+        for c in base.chars() {
+            used += c.width().unwrap_or(0);
+            if used > room {
+                break;
+            }
+            short.push(c);
+        }
+        short.push('\u{2026}');
+        self.summary_with_base(&short)
+    }
+
+    fn summary_with_base(&self, base: &str) -> String {
+        let mut parts = Vec::new();
         if !base.is_empty() {
             parts.push(format!("base {base}"));
         }
@@ -582,11 +612,6 @@ impl ProjectsDialog {
             chunks[1],
         );
 
-        frame.render_widget(
-            Paragraph::new("\u{2500}".repeat(inner.width as usize))
-                .style(Style::default().fg(theme.dimmed)),
-            chunks[1],
-        );
         let mut spans = vec![];
         if let Some(err) = &self.error {
             spans.push(Span::styled(err.clone(), Style::default().fg(theme.error)));
@@ -621,6 +646,9 @@ impl ProjectsDialog {
         let dim = Style::default().fg(theme.dimmed);
         let cycler = |text: &str| Span::styled(format!("< {text} >"), value);
         let focused = self.add_focused;
+        let dialog_width: u16 = 76;
+        // borders (2) and margins (2)
+        let inner_width = usize::from(dialog_width.min(area.width).saturating_sub(4));
 
         // (row, its field when it takes focus), a blank line between rows.
         let mut rows: Vec<(Line, Option<AddField>)> = Vec::new();
@@ -676,10 +704,14 @@ impl ProjectsDialog {
                 Span::styled(" \u{25be}", value),
             ])
         } else {
+            let lead = "More options \u{25b8}  ";
+            let summary = self.more_summary_within(
+                inner_width.saturating_sub(unicode_width::UnicodeWidthStr::width(lead)),
+            );
             Line::from(vec![
                 Span::styled("More options", label(focused == AddField::More)),
                 Span::styled(" \u{25b8}", value),
-                Span::styled(format!("  {}", self.more_summary()), dim),
+                Span::styled(format!("  {summary}"), dim),
             ])
         };
         row(&mut rows, more, Some(AddField::More));
@@ -734,16 +766,8 @@ impl ProjectsDialog {
                 );
             }
         }
-        if let Some(err) = &self.error {
-            row(
-                &mut rows,
-                Line::from(Span::styled(err.clone(), Style::default().fg(theme.error))),
-                None,
-            );
-        }
 
-        let dialog_width: u16 = 76;
-        // rows, a blank line, the hints, margins (2) and borders (2)
+        // rows, the gap line (an error, when there is one), the hints, margins (2) and borders (2)
         let dialog_height = rows.len() as u16 + 6;
         let block = super::dialog_block(" Add project ", theme);
         let (_, inner) =
@@ -758,15 +782,29 @@ impl ProjectsDialog {
             ])
             .split(inner);
         let body = chunks[0];
+        // A form taller than the dialog scrolls just enough to keep the focused row drawn.
+        let shown = usize::from(body.height);
+        if let Some(i) = rows.iter().position(|(_, field)| *field == Some(focused)) {
+            if i < self.add_scroll {
+                self.add_scroll = i;
+            } else if i >= self.add_scroll + shown {
+                self.add_scroll = i + 1 - shown;
+            }
+        }
+        self.add_scroll = self.add_scroll.min(rows.len().saturating_sub(shown));
+        let scroll = self.add_scroll;
         let at = |i: usize| Rect {
-            y: body.y.saturating_add(i as u16),
+            y: body.y.saturating_add((i - scroll) as u16),
             height: 1,
             ..body
         };
         self.row_rects.clear();
+        // Only drawn rows take clicks, so a clipped row never covers the hints.
         self.field_rects = rows
             .iter()
             .enumerate()
+            .skip(scroll)
+            .take(shown)
             .filter_map(|(i, (_, field))| field.map(|f| (f, at(i))))
             .collect();
         let cursor = |field: AddField| {
@@ -778,9 +816,16 @@ impl ProjectsDialog {
         let path_rect = cursor(AddField::Path);
         let base_rect = cursor(AddField::BaseBranch);
         frame.render_widget(
-            Paragraph::new(rows.into_iter().map(|(line, _)| line).collect::<Vec<_>>()),
+            Paragraph::new(rows.into_iter().map(|(line, _)| line).collect::<Vec<_>>())
+                .scroll((scroll as u16, 0)),
             body,
         );
+        if let Some(err) = &self.error {
+            frame.render_widget(
+                Paragraph::new(Span::styled(err.clone(), Style::default().fg(theme.error))),
+                chunks[1],
+            );
+        }
         match (focused, path_rect, base_rect) {
             (AddField::Path, Some(rect), _) => {
                 set_prefixed_input_cursor_position(frame, rect, "Path: ", &self.add_input)
@@ -1173,6 +1218,95 @@ mod tests {
         assert_eq!(d.add_focused, AddField::Path);
         let (x, y) = find(&buf, "Esc cancel");
         assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Esc));
+    }
+
+    /// Each add-form field's label as drawn.
+    fn label_of(field: AddField) -> &'static str {
+        match field {
+            AddField::Path => "Path:",
+            AddField::Scope => "Scope:",
+            AddField::Override => "Override:",
+            AddField::More => "New sessions in this project",
+            AddField::BaseBranch => "Base branch:",
+            AddField::Worktree => "Worktree:",
+            AddField::Sandbox => "Start in container:",
+            AddField::SmartRename => "Smart rename:",
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_short_terminal_scrolls_to_the_focused_row_and_only_drawn_rows_take_clicks() {
+        use crate::tui::dialogs::test_render::{draw, find, text};
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let mut d = ProjectsDialog::new("test");
+        d.handle_key(key(KeyCode::Char('a')), None);
+        tab_to(&mut d, AddField::More);
+        d.handle_key(key(KeyCode::Right), None);
+        // At 80x20 the opened form has more rows than the dialog can draw.
+        let buf = draw(80, 20, |f, theme| d.render(f, f.area(), theme));
+        let screen = text(&buf);
+        assert!(!screen.contains("Smart rename:"), "{screen}");
+        // Clicks on the hints reach the hints, and change no clipped row.
+        let (x, y) = find(&buf, "Esc cancel");
+        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Esc));
+        let (x, y) = find(&buf, "Enter save");
+        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Enter));
+        assert_eq!(d.add_smart_rename_override, None, "{screen}");
+
+        // Every field Tab reaches is drawn once focused, and each click target is its own row.
+        for field in d.add_fields() {
+            tab_to(&mut d, field);
+            let buf = draw(80, 20, |f, theme| d.render(f, f.area(), theme));
+            let screen = text(&buf);
+            let lines: Vec<&str> = screen.lines().collect();
+            find(&buf, label_of(field));
+            let hints = find(&buf, "Esc cancel").1;
+            for (target, rect) in &d.field_rects {
+                assert!(rect.y < hints, "{target:?} overlaps the hints:\n{screen}");
+                assert!(
+                    lines[usize::from(rect.y)].contains(label_of(*target)),
+                    "{target:?} targets another row while {field:?} has focus:\n{screen}"
+                );
+            }
+            assert!(
+                d.field_rects.iter().any(|(target, _)| *target == field),
+                "{field:?}:\n{screen}"
+            );
+        }
+
+        // A failed save shows its error with the bottom row focused.
+        d.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(d.add_focused, AddField::SmartRename);
+        let buf = draw(80, 20, |f, theme| d.render(f, f.area(), theme));
+        find(&buf, "Path required");
+        find(&buf, "Smart rename:");
+    }
+
+    #[test]
+    #[serial]
+    fn a_long_base_branch_shortens_so_the_summary_keeps_its_global_part() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let mut d = ProjectsDialog::new("test");
+        d.handle_key(key(KeyCode::Char('a')), None);
+        let branch = "feature/a-very-long-branch-name-that-would-push-the-rest-out-of-view";
+        d.add_base_branch = Input::new(branch.into());
+        let rows = rows_of(&mut d);
+        let row = &rows[row_of(&rows, "More options")].1;
+        assert!(
+            row.trim_end()
+                .trim_end_matches('\u{2502}')
+                .trim_end()
+                .ends_with("\u{b7} worktree, container and rename: global"),
+            "{row}"
+        );
+        assert!(row.contains("base feature/"), "{row}");
+        assert!(
+            row.contains("\u{2026} \u{b7}") && !row.contains(branch),
+            "{row}"
+        );
     }
 
     #[test]
