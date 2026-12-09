@@ -1386,7 +1386,7 @@ pub struct ThemePatch {
 ///
 /// The theme is a global preference (see `config::resolve_theme_name`): it
 /// lives in the global config, never a profile, so one theme paints every
-/// surface. This is a dedicated, non-elevated write (like the web-tour flag)
+/// surface. This is a dedicated, non-elevated write (like the tip-seen flag)
 /// rather than routing through `PATCH /api/settings`: a cosmetic theme change
 /// must not trip the passphrase wall that guards the general settings surface
 /// (`requires_elevation` keeps profile-settings preference writes off that wall
@@ -1500,52 +1500,6 @@ pub async fn update_theme(
     }
 }
 
-/// Marks the web dashboard's first-run tour as seen for this server.
-///
-/// Single-purpose write so the cosmetic flag never widens the
-/// `PATCH /api/settings` surface (which carries security-sensitive
-/// sections like `sandbox`/`worktree`). Deliberately exempt from the
-/// elevation/passphrase wall: it flips one cosmetic bool, grants no
-/// capability, and `read_only` still blocks it. Persisted via
-/// `update_app_state` into `state.toml`, entirely separate from
-/// `config.toml`, so a corrupt global config can never block this flag.
-pub async fn mark_web_tour_seen(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.read_only {
-        return super::read_only_response();
-    }
-
-    let result = tokio::task::spawn_blocking(|| {
-        crate::session::update_app_state(|state| {
-            state.has_seen_web_tour = true;
-        })
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"has_seen_web_tour": true})),
-        )
-            .into_response(),
-        Ok(Err(e)) => {
-            tracing::warn!(target: "http.api.system", "Marking web tour seen failed: {}", e);
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "save_failed",
-                "Failed to persist tour state",
-            )
-        }
-        Err(e) => {
-            tracing::error!(target: "http.api.system", "Marking web tour seen panicked: {}", e);
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "Internal server error",
-            )
-        }
-    }
-}
-
 #[derive(Serialize)]
 pub struct TipDto {
     pub id: String,
@@ -1565,6 +1519,8 @@ pub struct TipsResponse {
     /// seen. The frontend derives the badge count from the unseen ones and can
     /// still show seen tips in a collapsed section.
     pub tips: Vec<TipDto>,
+    /// `app_state.sessions_created`, so the dashboard holds the auto-pop until the user has settled in.
+    pub sessions_created: u64,
 }
 
 /// Returns the web-surface tips and whether tips are enabled, composed from the
@@ -1608,6 +1564,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Ok::<_, anyhow::Error>(TipsResponse {
             enabled: config.session.show_tips,
             tips,
+            sessions_created: config.app_state.sessions_created,
         })
     })
     .await;
@@ -1621,6 +1578,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             Json(TipsResponse {
                 enabled: false,
                 tips: Vec::new(),
+                sessions_created: 0,
             }),
         )
             .into_response(),
@@ -1634,10 +1592,10 @@ pub struct MarkTipSeenBody {
 
 /// Marks one tip seen by appending its id to the shared `app_state.tips_seen`
 /// in `state.toml`, so the dashboard's mark-seen-on-view sticks across devices
-/// and matches the TUI. Single-purpose write mirroring [`mark_web_tour_seen`]:
-/// exempt from the elevation wall, still blocked by `read_only`. Rejects an id
-/// that is not in the catalog so junk can't accumulate in the persisted seen
-/// list.
+/// and matches the TUI. Single-purpose write mirroring
+/// [`mark_volume_ignores_globs_acknowledged`]: exempt from the elevation wall,
+/// still blocked by `read_only`. Rejects an id that is not in the catalog so
+/// junk can't accumulate in the persisted seen list.
 pub async fn mark_tip_seen(
     State(state): State<Arc<AppState>>,
     body: Result<Json<MarkTipSeenBody>, axum::extract::rejection::JsonRejection>,
@@ -1696,9 +1654,10 @@ pub struct SetShowTipsBody {
 /// the-day modal. A dedicated single-purpose write rather than `PATCH
 /// /api/settings`, which the auth middleware elevation-gates: this is a cosmetic
 /// preference and must not trip the passphrase wall on a remote server. Mirrors
-/// [`mark_web_tour_seen`]: exempt from elevation, still blocked by `read_only`,
-/// and uses `Config::load()` so a corrupt config is not silently replaced. The
-/// same preference is also editable from the settings Interaction tab.
+/// [`mark_volume_ignores_globs_acknowledged`]: exempt from elevation, still
+/// blocked by `read_only`. Uses `Config::load()` so a corrupt config is not
+/// silently replaced. The same preference is also editable from the settings
+/// Interaction tab.
 pub async fn set_show_tips(
     State(state): State<Arc<AppState>>,
     body: Result<Json<SetShowTipsBody>, axum::extract::rejection::JsonRejection>,
@@ -1752,8 +1711,8 @@ pub struct DismissUpdateBody {
 /// persisting to the shared `app_state.dismissed_update_version` in
 /// `state.toml` so the dismissal sticks across devices (and matches the
 /// TUI's snooze) rather than living in per-browser localStorage.
-/// Single-purpose write mirroring [`mark_web_tour_seen`]: exempt from the
-/// elevation wall, still blocked by `read_only`.
+/// Single-purpose write mirroring [`mark_volume_ignores_globs_acknowledged`]:
+/// exempt from the elevation wall, still blocked by `read_only`.
 pub async fn dismiss_update(
     State(state): State<Arc<AppState>>,
     body: Result<Json<DismissUpdateBody>, axum::extract::rejection::JsonRejection>,
@@ -1821,10 +1780,10 @@ pub async fn get_web_ui_state(State(_state): State<Arc<AppState>>) -> impl IntoR
 
 /// Merge a partial update into `app_state.web_ui_state`. The body is a flat JSON
 /// object keyed by the frontend's localStorage keys: a string value sets the
-/// key, `null` deletes it. Mirrors [`mark_web_tour_seen`]'s exemptions (off the
-/// elevation wall, still blocked by `read_only`, `Config::load()` to avoid
-/// clobbering a corrupt config). Non-string, non-null values are ignored since
-/// localStorage values are always strings.
+/// key, `null` deletes it. Mirrors [`mark_volume_ignores_globs_acknowledged`]'s
+/// exemptions (off the elevation wall, still blocked by `read_only`), and uses
+/// `Config::load()` to avoid clobbering a corrupt config. Non-string, non-null
+/// values are ignored since localStorage values are always strings.
 pub async fn patch_web_ui_state(
     State(state): State<Arc<AppState>>,
     body: Result<
@@ -1900,9 +1859,10 @@ pub async fn patch_web_ui_state(
 
 /// Records that the user has acknowledged glob `volume_ignores` snapshot
 /// expansion (#2045), so the new-session wizard's confirm modal is shown once
-/// and never again. Single-purpose write mirroring [`mark_web_tour_seen`]: it
-/// flips one bool, grants no capability, stays exempt from the elevation wall,
-/// and `read_only` still blocks it.
+/// and never again. A single-purpose write, so the flag never widens
+/// `PATCH /api/settings`: it flips one bool in `state.toml`, grants no
+/// capability, stays exempt from the elevation wall, and `read_only` still
+/// blocks it.
 pub async fn mark_volume_ignores_globs_acknowledged(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {

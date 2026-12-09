@@ -392,6 +392,31 @@
       "components": ["web/src/components/Dashboard.tsx"]
     },
     {
+      "id": "dashboard.calm-first-screen",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/DashboardStats.test.tsx",
+        "src/components/__tests__/DashboardSuggestions.test.tsx",
+        "src/components/__tests__/ProjectsSection.test.tsx",
+        "src/lib/__tests__/sidebarGroups.test.ts",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx",
+        "src/components/__tests__/SidebarGroupHeader.test.tsx",
+        "src/components/__tests__/SidebarSuggestions.test.tsx"
+      ],
+      "components": [
+        "web/src/components/Dashboard.tsx",
+        "web/src/components/DashboardSuggestions.tsx",
+        "web/src/components/ProjectsSection.tsx",
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/SidebarGroupHeader.tsx",
+        "web/src/components/sidebar/SidebarSuggestions.tsx",
+        "web/src/lib/sidebarGroups.ts"
+      ],
+      "notes": "A new install's Home is one line with a New session button and no Clone URL card; the Suggested sessions section waits for a first suggestion. The sidebar hides the Projects section while it lists no Project, as when every registered one has a Session above, and a lone Ungrouped's header, and group and section headers show a count only while folded."
+    },
+    {
       "id": "mobile.session-stack",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -1340,7 +1365,7 @@
         "web/src/components/SuggestionsSetupSheet.tsx",
         "web/src/components/SuggestionsAgentGuide.tsx"
       ],
-      "notes": "With only the built-in Agent provider, the Home section and /suggestions explain that any session can suggest work and offer a prompt to paste (DashboardSuggestions.test.tsx)."
+      "notes": "With only the built-in Agent provider, /suggestions explains that any session can suggest work and offers a prompt to paste; the Home section stays hidden until a first suggestion exists, and once shown stays when the list empties so focus on View all is kept (DashboardSuggestions.test.tsx)."
     },
     {
       "id": "suggestions.live-persistence",
@@ -1520,7 +1545,6 @@
       "risk": "medium",
       "specs": [
         "tests/live/install-banner.spec.ts",
-        "tests/tour-install-hint.spec.ts",
         "src/components/__tests__/InstallBanner.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
         "src/components/__tests__/NotificationSettings.test.tsx",
@@ -1531,9 +1555,9 @@
         "web/src/components/BannerStack.tsx",
         "web/src/components/NotificationSettings.tsx",
         "web/src/lib/platform.ts",
-        "web/src/lib/tourSteps.ts"
+        "web/src/lib/installSteps.ts"
       ],
-      "notes": "#4595: a phone or tablet browser tab gets iOS Home Screen steps (any iPad, including desktop mode), a Settings › Notifications link where the tab can push (feature-detected), or the generic install line. It hides once installed, when push is on, denied or off on the server, while Disconnected or the tour runs, and for good after ×; Settings › Notifications shows each platform's own step. Live: an iPhone with the tour seen and never opened, and × across a reload."
+      "notes": "#4595: a phone or tablet browser tab gets iOS Home Screen steps (any iPad, including desktop mode), a Settings › Notifications link where the tab can push (feature-detected), or the generic install line. It hides once installed, when push is on, denied or off on the server, while Disconnected, and for good after ×; Settings › Notifications shows each platform's own step. Live: an iPhone tab finds the steps, and × across a reload."
     },
     {
       "id": "notifications.push-health-banner",
@@ -1752,8 +1776,9 @@
       "id": "tips.persistence",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/onboarding.spec.ts"],
-      "components": ["web/src/components/TipsModal.tsx", "web/src/hooks/useTips.ts", "web/src/lib/api.ts"]
+      "specs": ["tests/live/onboarding.spec.ts", "src/hooks/__tests__/useTips.test.ts"],
+      "components": ["web/src/components/TipsModal.tsx", "web/src/hooks/useTips.ts", "web/src/lib/api.ts"],
+      "notes": "Tips auto-pop once per load on a settled dashboard, only once /api/tips reports five Sessions ever created, so a new user's first visits get none (useTips.test.ts)."
     },
     {
       "id": "app-shell.routing",
@@ -2605,8 +2630,14 @@
       "id": "sidebar.context-resume",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-context-menu.spec.ts"],
-      "components": ["web/src/lib/types.ts", "web/src/components/WorkspaceSidebar.tsx", "web/src/App.tsx"]
+      "specs": ["tests/sidebar-context-menu.spec.ts", "src/components/sidebar/contextResume.test.ts"],
+      "components": [
+        "web/src/lib/types.ts",
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/App.tsx",
+        "web/src/components/sidebar/contextResume.ts"
+      ],
+      "notes": "The ctx:no badge shows only when an agent that resumes cannot now; agent_unsupported and no_target stay quiet."
     },
     {
       "id": "sessions.fork",
@@ -5505,7 +5536,11 @@
       "id": "story.sidebar-keyboard-row-navigation",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-keyboard-navigation.spec.ts", "src/components/__tests__/SidebarGroupHeader.test.tsx"],
+      "specs": [
+        "tests/sidebar-keyboard-navigation.spec.ts",
+        "src/components/__tests__/SidebarGroupHeader.test.tsx",
+        "src/components/sidebar/keyboardNav.test.ts"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/SessionRow.tsx",
@@ -5513,7 +5548,7 @@
         "web/src/components/sidebar/GroupLists.tsx",
         "web/src/components/sidebar/keyboardNav.ts"
       ],
-      "notes": "Arrow keys over headers and rows under both groupings, including Repository's nested Groups, and j/k as Down/Up between session rows; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, never the toggle, and not after focus moved elsewhere. Arrowing up a scrolled list keeps the focused row clear of the pinned title row."
+      "notes": "Arrow keys over headers and rows under both groupings, including Repository's nested Groups, and j/k as Down/Up between session rows; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, or to the first live row when none is left, never the toggle, and not after focus moved elsewhere. Arrowing up a scrolled list keeps the focused row clear of the pinned title row."
     },
     {
       "id": "story.sidebar-plan-progress",
@@ -6458,7 +6493,8 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"],
+      "notes": "A Structured view row whose worker is coming up reads Starting on its first start (acp_worker_start.kind first_start) and Resuming otherwise."
     },
     {
       "id": "sidebar.created-without-setup-chip",
@@ -6559,66 +6595,19 @@
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/SessionBanners.tsx"]
     },
     {
-      "id": "onboarding.first-run-tutorial",
-      "kind": "live-playwright",
-      "risk": "medium",
-      "specs": [
-        "tests/live/onboarding.spec.ts",
-        "tests/tour-install-hint.spec.ts",
-        "src/lib/__tests__/platform.test.ts",
-        "src/components/tour/TourRunner.installHint.test.tsx"
-      ],
-      "components": [
-        "web/src/components/tour/TourRunner.tsx",
-        "web/src/lib/platform.ts",
-        "web/src/lib/tourSteps.ts",
-        "web/src/components/TopBar.tsx",
-        "web/src/components/OverflowMenu.tsx",
-        "web/src/components/Dashboard.tsx",
-        "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/components/Dock.tsx",
-        "web/src/components/acp/Composer.tsx",
-        "web/src/components/SettingsView.tsx",
-        "web/src/components/settings/SettingsIntro.tsx"
-      ],
-      "notes": "#4595: the last step adds the iOS Home Screen steps, a turn-them-on-in-Settings line where the tab can push, or the generic install line, only in a phone or tablet browser tab over a secure origin. Any iPad gets the iOS steps, with a trackpad or in desktop mode; installed apps, desktops and plain HTTP get none."
-    },
-    {
       "id": "onboarding.settings-tab-intros",
       "kind": "vitest",
       "risk": "low",
       "specs": [
         "src/components/__tests__/SettingsView.intros.test.tsx",
         "src/components/settings/__tests__/SettingsIntro.test.tsx",
-        "src/hooks/useTour.test.tsx",
         "src/lib/__tests__/webUiSync.test.ts"
       ],
       "components": [
         "web/src/components/settings/SettingsIntro.tsx",
         "web/src/components/SettingsView.tsx",
         "web/src/lib/settingsIntros.ts",
-        "web/src/lib/webUiSync.ts",
-        "web/src/hooks/useTour.tsx"
-      ]
-    },
-    {
-      "id": "onboarding.tour-drift-guard",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": [
-        "src/lib/__tests__/tourSteps.test.ts",
-        "src/components/__tests__/Dashboard.tour.test.tsx",
-        "src/components/tour/TourRunner.transition.test.tsx",
-        "src/hooks/useTour.test.tsx"
-      ],
-      "components": [
-        "web/src/components/Dashboard.tsx",
-        "web/src/components/DashboardSuggestions.tsx",
-        "web/src/components/tour/TourRunner.tsx",
-        "web/src/components/tour/tourRunnerStyles.ts",
-        "web/src/lib/brandMark.ts",
-        "web/src/lib/tourSteps.ts",
-        "web/src/hooks/useTour.tsx"
+        "web/src/lib/webUiSync.ts"
       ]
     },
     {
@@ -6657,10 +6646,8 @@
       "specs": ["src/lib/__tests__/shortcuts.test.ts", "src/hooks/useKeyboardShortcuts.test.ts"],
       "components": [
         "web/src/components/HelpOverlay.tsx",
-        "web/src/components/tour/TourRunner.tsx",
         "web/src/lib/shortcuts.ts",
-        "web/src/hooks/useKeyboardShortcuts.ts",
-        "web/src/lib/tourSteps.ts"
+        "web/src/hooks/useKeyboardShortcuts.ts"
       ]
     },
     {

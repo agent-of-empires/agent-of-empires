@@ -4,12 +4,13 @@ import { sessionResponse } from "./helpers/sessions";
 const NEW_SESSION_PANE_NAME = /New session Pick a project, then launch a new session/i;
 
 test.describe("Dashboard layout", () => {
-  test("shows branded home screen with action panes", async ({ page }) => {
+  test("a new install's home screen is one line with a New session button", async ({ page }) => {
     await page.goto("/");
     await expect(page.getByText("empires", { exact: false })).toBeVisible();
-    await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
-    await expect(page.getByText("Clone URL")).toBeVisible();
-    await expect(page.getByText("Docs")).toBeVisible();
+    await expect(page.getByText("No sessions yet.")).toBeVisible();
+    await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
+    await expect(page.getByText("Clone URL")).toHaveCount(0);
+    await expect(page.getByText("Docs")).toHaveCount(0);
   });
 });
 
@@ -51,16 +52,6 @@ test.describe("Sidebar", () => {
 });
 
 test.describe("Create session from home screen", () => {
-  test("'Clone URL' pane opens wizard on Clone tab", async ({ page }) => {
-    await page.route("**/api/profiles", (r) => r.fulfill({ json: [{ name: "default", is_default: true }] }));
-    await page.route("**/api/projects*", (r) => r.fulfill({ json: [] }));
-    await page.goto("/");
-    await page.getByText("Clone URL").click();
-    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
-    // Should be on the Clone tab, showing the URL input
-    await expect(page.getByPlaceholder("https://github.com/user/repo.git")).toBeVisible();
-  });
-
   test("opens with keyboard shortcut n", async ({ page }) => {
     await page.route("**/api/about", (r) => r.fulfill({ json: { profile: "default" } }));
     // Answer the session poll, or its failure marks the server unreachable and disables New session before `n`.
@@ -78,7 +69,7 @@ test.describe("Create session from home screen", () => {
 
   test("wizard closes on escape", async ({ page }) => {
     await page.goto("/");
-    await page.getByRole("button", { name: NEW_SESSION_PANE_NAME }).click();
+    await page.getByTestId("dashboard-new-session").click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("heading", { name: "New session" })).not.toBeVisible();
@@ -106,7 +97,7 @@ test.describe("Create session from home screen", () => {
 
   test("wizard closes on backdrop click", async ({ page }) => {
     await page.goto("/");
-    await page.getByRole("button", { name: NEW_SESSION_PANE_NAME }).click();
+    await page.getByTestId("dashboard-new-session").click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     // Click the backdrop (top-left corner, outside the modal)
     await page.mouse.click(10, 10);
@@ -209,7 +200,6 @@ test.describe("Phone session stack", () => {
       "Move to Trash",
       "Help",
       "Symbol legend",
-      "Show tutorial",
       "Tips",
       "About",
     ]);
