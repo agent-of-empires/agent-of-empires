@@ -127,13 +127,16 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       if (timer !== undefined) redial();
     };
 
+    let hiddenAt = 0;
+    // Set while a hide long enough to suspend the page has not been answered by a resume yet.
+    let suspended = false;
     // A socket the browser still reports open can be dead after a suspend, so a resume redials it.
     const resume = () => {
       if (document.visibilityState !== "visible") return;
+      suspended = false;
       if (Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
       redial();
     };
-    let hiddenAt = 0;
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
         hiddenAt = Date.now();
@@ -141,12 +144,17 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       }
       if (document.visibilityState !== "visible") return;
       // Only a hide long enough to suspend the page can have left the stream dead.
-      const suspended = hiddenAt !== 0 && Date.now() - hiddenAt >= RESUME_HIDDEN_MIN_MS;
+      suspended = hiddenAt !== 0 && Date.now() - hiddenAt >= RESUME_HIDDEN_MIN_MS;
       hiddenAt = 0;
       if (suspended) resume();
     };
+    const onNetwork = () => {
+      // The events of one wake arrive together; a network flap on a page that never hid leaves a live
+      // stream alone, and its onclose redials a dead one.
+      if (suspended) resume();
+    };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
-    const stopNetwork = listen(resume, [window, "pageshow"], [window, "online"]);
+    const stopNetwork = listen(onNetwork, [window, "pageshow"], [window, "online"]);
 
     connect();
     return () => {

@@ -188,6 +188,20 @@ describe("useSessionStatusStream", () => {
     Reflect.deleteProperty(document, "visibilityState");
   });
 
+  it("leaves a live stream alone when the network returns without a suspend", () => {
+    const { handlers } = mount();
+    const ws = FakeSocket.all[0]!;
+    act(() => ws.onopen?.());
+
+    // A Wi-Fi flap on a page that never hid says nothing about the stream, and a redial refetches the list.
+    act(() => window.dispatchEvent(new Event("online")));
+    act(() => window.dispatchEvent(new Event("pageshow")));
+
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(handlers.onResync).not.toHaveBeenCalled();
+  });
+
   it("redials at once when the Daemon answers again instead of waiting out the backoff", () => {
     const loaded = Date.now();
     const { result } = mount();
