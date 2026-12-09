@@ -25,23 +25,20 @@ export function SettingRow({
   descriptor: d,
   placement,
   group = false,
-  compact = false,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
   placement: ControlPlacement;
   /** A composite control with no one element to focus: the row names it as a group instead of labelling it. */
   group?: boolean;
-  /** The setup wizard shows only the label and control: no tags, summary or config key. */
-  compact?: boolean;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
-  const tags = compact ? [] : settingTags(d);
+  const tags = settingTags(d);
   const locked = d.web_write.policy === "requires_elevation";
   const metaId = `${id}-meta`;
   const summaryId = `${id}-summary`;
-  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary && !compact ? summaryId : null]
+  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary ? summaryId : null]
     .filter(Boolean)
     .join(" ");
   const row: RowLabel = {
@@ -74,28 +71,26 @@ export function SettingRow({
             )}
           </span>
         </span>
-        {d.summary && !compact && (
+        {d.summary && (
           <span id={summaryId} className="mt-0.5 block text-[13px] leading-normal text-text-secondary">
             {d.summary}
           </span>
         )}
       </Text>
-      {!compact && (
-        <div className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] text-text-dim ${KEY_REVEAL}`}>
-          <span className="truncate">{key}</span>
-          <button
-            type="button"
-            aria-label="Copy config key"
-            onClick={() => void copy(key)}
-            className={COMPACT_COPY_BUTTON_CLASS}
-          >
-            {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
-          </button>
-          <span aria-live="polite" className="sr-only">
-            {copied ? "Copied" : ""}
-          </span>
-        </div>
-      )}
+      <div className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] text-text-dim ${KEY_REVEAL}`}>
+        <span className="truncate">{key}</span>
+        <button
+          type="button"
+          aria-label="Copy config key"
+          onClick={() => void copy(key)}
+          className={COMPACT_COPY_BUTTON_CLASS}
+        >
+          {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
+        </button>
+        <span aria-live="polite" className="sr-only">
+          {copied ? "Copied" : ""}
+        </span>
+      </div>
       <div className={CONTROL_CLASS[placement]}>{children(row)}</div>
     </div>
   );

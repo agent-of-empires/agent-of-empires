@@ -26,16 +26,9 @@
       ],
       "sessions_created": "number",
       "sessions_created_seeded": "boolean",
-      "setup_banner_dismissed": "boolean",
-      "setup_confirmed_steps": [
-        "string"
-      ],
       "setup_deferred": "boolean",
       "setup_finished": "boolean",
       "setup_project_path": "string",
-      "setup_skipped_steps": [
-        "string"
-      ],
       "show_preview_info": "boolean",
       "sidebar_view_changed_by": "string",
       "sort_order": "string",

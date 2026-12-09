@@ -5,6 +5,7 @@ import * as api from "./api";
 import type { ServerAbout } from "./api";
 import { reportError } from "./logger";
 import { onSettingsChanged } from "./settingsEvents";
+import { onTelemetryConsent } from "./telemetryConsentEvents";
 import type { CreateSessionRequest, SettingsFieldDescriptor } from "./types";
 
 vi.mock("./logger", async (importOriginal) => ({
@@ -1022,6 +1023,39 @@ describe("approveAgentHooks", () => {
   ])("reports %s", async (_name, response, error) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.approveAgentHooks()).toBe(error);
+  });
+});
+
+describe("setTelemetryConsent", () => {
+  // The order of overlapping saves is covered in telemetryConsentSync.test.tsx.
+  it("waits for each write's own answer: a client timeout would release the next while it can still commit", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ enabled: true, responded: true, do_not_track: false }));
+    await api.setTelemetryConsent(true);
+    expect(lastCall()).toMatchObject({ url: "/api/telemetry/consent", init: { method: "POST" } });
+    expect(lastCall().init?.signal).toBeUndefined();
+  });
+
+  it("when the newest save fails, shows what the Daemon holds after the earlier save", async () => {
+    let held = false;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input).includes("/api/telemetry/status"))
+        return Promise.resolve(json({ enabled: held, responded: true, do_not_track: false }));
+      const { enabled } = JSON.parse(String(init?.body)) as { enabled: boolean };
+      if (!enabled) return Promise.resolve(json({ error: "boom" }, 500));
+      held = true;
+      return Promise.resolve(json({ enabled: true, responded: true, do_not_track: false }));
+    });
+    const announced: boolean[] = [];
+    const unsubscribe = onTelemetryConsent((s) => announced.push(s.enabled));
+    try {
+      // Settings turns it on, then the banner's later "off" fails.
+      const settings = api.setTelemetryConsent(true);
+      expect(await api.setTelemetryConsent(false)).toBeNull();
+      expect((await settings)?.enabled).toBe(true);
+      await vi.waitFor(() => expect(announced).toEqual([true, true]));
+    } finally {
+      unsubscribe();
+    }
   });
 });
 
@@ -2076,14 +2110,12 @@ describe("profile settings write guard", () => {
       const schemaRead = api.getSettingsSchema();
       const machineRead = api.fetchMachineSettings();
       const telemetryRead = api.fetchTelemetryStatus();
-      const save = api.updateMachineSettingsInline({ worktree: { enabled: true } });
       const setupRead = api.fetchSetup();
       const setupSave = api.updateSetup({ deferred: true });
       stalls.abort();
       expect(await schemaRead).toBeNull();
       expect(await machineRead).toBeNull();
       expect(await telemetryRead).toBeNull();
-      expect(await save).toBe("uncertain");
       expect(await setupRead).toBeNull();
       expect(await setupSave).toEqual({ ok: false });
     } finally {

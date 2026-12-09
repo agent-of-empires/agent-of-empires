@@ -34,7 +34,7 @@ import {
   rememberFileEditLocation,
 } from "./lib/fileEditGuard";
 import type { NavigateOptions, To } from "react-router-dom";
-import { Navigate, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
@@ -227,10 +227,6 @@ const SessionWizard = withOpener(
     ),
   ),
 );
-const SetupWizardPage = lazyView(
-  () => import("./components/setup/SetupWizardPage").then((m) => m.SetupWizardPage),
-  <LazyFallback label="Loading setup…" />,
-);
 const PluginPageView = lazyView(
   () => import("./components/plugin/PluginPageView").then((m) => m.PluginPageView),
   <LazyFallback label="Loading page…" />,
@@ -335,9 +331,8 @@ import { MobileMainPane } from "./components/MobileMainPane";
 import { ProjectFormModal } from "./components/ProjectFormModal";
 import { ScratchOverridesModal } from "./components/ScratchOverridesModal";
 import { useTour } from "./hooks/useTour";
-import { useSetupStatus } from "./hooks/useSetupStatus";
-import { bannerSteps, shouldRedirectToSetup } from "./lib/setup";
-import { SetupBanner } from "./components/setup/SetupBanner";
+import { useFirstSessionOpen, useSetupStatus } from "./hooks/useSetupStatus";
+import { shouldOpenFirstSession } from "./lib/setup";
 import type { TourScope } from "./lib/tourSteps";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import { DialogLoading } from "./components/DialogLoading";
@@ -566,7 +561,6 @@ function AppContent({
   const settingsTabMatch = useMatch("/settings/:tab");
   const profilesMatch = useMatch("/profiles");
   const pluginPageMatch = useMatch("/plugins/:pluginId/:pageId");
-  const setupMatch = useMatch("/setup");
   // A focus-mode window shows one session only: no sidebar, no switching, and notifications for that session alone.
   const { focusSessionId, enterFocusMode, exitFocusMode } = useFocusMode(sessionMatch?.params.sessionId ?? null);
   const focusMode = focusSessionId !== null;
@@ -1372,8 +1366,21 @@ function AppContent({
     }),
   );
   const refreshServerAbout = aboutRequests.refresh;
-  // The setup wizard applies to writable, non-CityHall dashboards; unknown until /api/about settles.
+  // First run applies to writable, non-CityHall dashboards; unknown until /api/about settles.
   const setup = useSetupStatus(serverAboutLoaded ? !caps.readOnly && !caps.cityhall : null);
+  const opensFirstSession = shouldOpenFirstSession({
+    status: setup.status ?? null,
+    readOnly: caps.readOnly,
+    cityhall: caps.cityhall,
+    automated: isAutomatedSession(),
+    pathname: location.pathname,
+  });
+  const firstRunPath = setup.status?.project_path;
+  const openFirstSession = useCallback(() => {
+    setWizardPrefill(firstRunPath ? { path: firstRunPath } : undefined);
+    setShowSessionWizard(true);
+  }, [firstRunPath]);
+  const firstSessionPending = useFirstSessionOpen(opensFirstSession, openFirstSession, setup.refresh);
   const recoverServerAbout = aboutRequests.recover;
 
   // Kick off the initial server-about fetch on mount. The effect body only
@@ -2861,7 +2868,6 @@ function AppContent({
           onCloneFromUrl={handleCloneFromUrl}
           readOnly={caps.readOnly}
           canManageProjects={caps.canManageProjects}
-          banner={setupBanner}
           canLinkSuggestions={!caps.nameOnlyWizard}
           canManageSuggestions={caps.canManageSuggestions}
           onEditSuggestionPreset={
@@ -3029,20 +3035,11 @@ function AppContent({
 
   // Only auto-launch on a settled, unobstructed dashboard. Any open overlay or
   // an in-flight session route defers it (the flag stays unset until then).
-  const onSetup =
-    !!setupMatch ||
-    shouldRedirectToSetup({
-      status: setup.status ?? null,
-      readOnly: caps.readOnly,
-      cityhall: caps.cityhall,
-      automated: isAutomatedSession(),
-      pathname: location.pathname,
-    });
   const tourAutoLaunchReady =
     serverAboutLoaded &&
-    // The shell stays behind a placeholder until setup status answers, and the tour needs the dashboard.
+    // The shell stays behind a placeholder until setup status answers, and first run opens the form first.
     setup.status !== undefined &&
-    !onSetup &&
+    !firstSessionPending &&
     sessionsLoaded &&
     !activeSessionId &&
     !fullPageView &&
@@ -3130,49 +3127,10 @@ function AppContent({
   // CityHall-gated affordances (Clone URL, advanced sidebar) never flash in
   // before caps.cityhall settles. Early return (matching the other loading
   // gates) rather than a wrapper so the shell markup stays unindented. See #7.
-  const setupViewer = {
-    status: setup.status ?? null,
-    readOnly: caps.readOnly,
-    cityhall: caps.cityhall,
-    automated: isAutomatedSession(),
-  };
-  const setupBannerSteps = bannerSteps(setupViewer);
-  const setupBanner =
-    setupBannerSteps.length > 0 && setup.status ? (
-      <SetupBanner
-        steps={setup.status.steps}
-        open={setupBannerSteps}
-        onDismiss={() => void setup.update({ banner_dismissed: true })}
-      />
-    ) : null;
-
-  // On / and /setup, also hold it until setup status answers, so a fresh install never sees the dashboard
-  // flash before /setup. Deep links render without it, so a stalled /api/setup can't blank them.
-  if (!serverAboutLoaded || (setup.status === undefined && (location.pathname === "/" || setupMatch))) {
+  // On /, also hold it until setup status answers, so first run's form opens over a settled dashboard. Deep links
+  // render without it, so a stalled /api/setup can't blank them.
+  if (!serverAboutLoaded || (setup.status === undefined && location.pathname === "/")) {
     return <div className="h-(--app-height) bg-surface-900 safe-area-inset" />;
-  }
-  if (setupMatch) {
-    if (!setup.status) return <Navigate to="/" replace />;
-    return (
-      <SetupWizardPage
-        status={setup.status}
-        about={serverAbout}
-        profile={serverAbout?.profile ?? ""}
-        refresh={setup.refresh}
-        onLeave={(firstSession) => {
-          navigate("/");
-          if (firstSession) {
-            // A leftover failed-create restore would outrank this prefill.
-            clearRestore();
-            setWizardPrefill(firstSession);
-            setShowSessionWizard(true);
-          }
-        }}
-      />
-    );
-  }
-  if (shouldRedirectToSetup({ ...setupViewer, pathname: location.pathname })) {
-    return <Navigate to="/setup" replace />;
   }
 
   // A phone shows one page at a time, the landing page or a Session, with the session list in a drawer that pushes
@@ -3187,6 +3145,7 @@ function AppContent({
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
       onRetryConnection={retryConnection}
       tourActive={tour.isTourActive}
+      askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
     />
   );
   const topBar = (

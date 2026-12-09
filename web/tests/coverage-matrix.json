@@ -1027,8 +1027,16 @@
       "id": "settings.telemetry-consent",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/TelemetrySettings.test.tsx"],
-      "components": ["web/src/components/settings/TelemetrySettings.tsx"]
+      "specs": [
+        "src/components/settings/__tests__/TelemetrySettings.test.tsx",
+        "src/components/__tests__/telemetryConsentSync.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/TelemetrySettings.tsx",
+        "web/src/components/UsageCountsBanner.tsx",
+        "web/src/lib/telemetryConsentEvents.ts"
+      ],
+      "notes": "A consent saved in Settings > Telemetry ends the usage-counts banner's question, and one saved from the banner updates an open Settings toggle."
     },
     {
       "id": "settings.logs-tab",
@@ -1891,7 +1899,7 @@
         "web/src/components/Toasts.tsx",
         "web/src/hooks/app/useWizardReopen.ts"
       ],
-      "notes": "The View row is a Structured view | Terminal view radio group: arrow keys move the selection, Structured view is disabled for an agent that can't run it, with a sentence under the row naming the Agent and the cause (not on the machine's allowed Agents list, a custom Agent with no Structured view command, no ACP adapter, or an adapter not installed where the Daemon runs) that also describes the disabled radio; outside read-only and CityHall dashboards it offers the fix: Change in Settings opens the allowed Agents field, a custom Agent is pointed to the terminal app's Settings, and Show install command reveals acp_install_command with Copy; the sentence and its fix wrap inside the dialog at 1280px and 375px (#5999). The adapter counts as not installed when the /api/agents row for the selected Profile and project (path, or scratch) has acp_create_ready false, Sandbox is off and there is no command override, so a project whose repository hook installs the adapter stays Structured; a list fetched for another project leaves Structured available until the new project's answer arrives, except for an agent that only the repository's agent_detect_as makes ACP-capable, and the create's acp_adapter_missing refusal shows its message in the error box; acp_create_ready true counts as ACP-capable unless acp_allowed is false; at 375px the summary wraps under the label and segments, and Launch without Sandbox with no host adapter focuses Terminal view in view without sending. The Yolo mode row says what each value does and is locked on for an Agent whose /api/agents?profile= row for the selected Profile has always_yolo (Terminal view) or acp_always_yolo (Structured view), so a custom agent with its own adapter and an always-Yolo base locks only in Terminal view; the create sends the user's value and the server forces it; until /api/agents answers for that Profile (retried on failure) the row promises neither value and Launch waits, and a list loaded for another Profile is not used; a 404 profile_not_found is not retried and the footer asks for another Profile, with the Profile row shown even when only one is left; the unavailable Sandbox names the configured Container runtime from /api/docker/status. A refused create shows a box with its title, failed step, one recovery action per code and its reference, outlines the row it blames, and takes focus; an unapproved agent hooks refusal is a calm question instead, with Allow and launch and no reference, which holds the box while it approves and then relaunches only the open, unchanged form; Retry re-reads /api/docker/status, and every relaunch, Launch without Sandbox included, uses a new idempotency key. A failed on_create hook also offers Create without setup, which resends that once with skip_on_create under a new key, and closes the wizard on a 201. A background refusal toasts with Reopen, which stays until used or dismissed, stays in view when the toasts overflow the column, and restores the form as sent and the box, with the hook output the create printed after the wizard closed; while another wizard is open, Reopen asks to close it first and the toast stays. A backgrounded create polls its progress only until it settles. An adopted create toasts plainly. A reopened wizard sends its own form, never another wizard's unresolved create, shows an agent-list error beside the box, and applies only the newest runtime check. The wizard is a modal dialog named by its heading; Tab and Shift+Tab wrap inside it, Tab from focus left behind it enters it, closing returns focus to the opener, and a touch device starts focus on Close. A preset's sandbox choice (Start with changes) wins over the Project's override and the profile default on load, and changing Profile resets it."
+      "notes": "The View row is a Structured view | Terminal view radio group: arrow keys move the selection, Terminal view is disabled for the bundled aoe-agent (structured_only), which launches Structured whatever was chosen, Structured view is disabled for an agent that can't run it, with a sentence under the row naming the Agent and the cause (not on the machine's allowed Agents list, a custom Agent with no Structured view command, no ACP adapter, or an adapter not installed where the Daemon runs) that also describes the disabled radio; outside read-only and CityHall dashboards it offers the fix: Change in Settings opens the allowed Agents field, a custom Agent is pointed to the terminal app's Settings, and Show install command reveals acp_install_command with Copy; the sentence and its fix wrap inside the dialog at 1280px and 375px (#5999). The adapter counts as not installed when the /api/agents row for the selected Profile and project (path, or scratch) has acp_create_ready false, Sandbox is off and there is no command override, so a project whose repository hook installs the adapter stays Structured; a list fetched for another project leaves Structured available until the new project's answer arrives, except for an agent that only the repository's agent_detect_as makes ACP-capable, and the create's acp_adapter_missing refusal shows its message in the error box; acp_create_ready true counts as ACP-capable unless acp_allowed is false; at 375px the summary wraps under the label and segments, and Launch without Sandbox with no host adapter focuses Terminal view in view without sending. The Yolo mode row says what each value does and is locked on for an Agent whose /api/agents?profile= row for the selected Profile has always_yolo (Terminal view) or acp_always_yolo (Structured view), so a custom agent with its own adapter and an always-Yolo base locks only in Terminal view; the create sends the user's value and the server forces it; until /api/agents answers for that Profile (retried on failure) the row promises neither value and Launch waits, and a list loaded for another Profile is not used; a 404 profile_not_found is not retried and the footer asks for another Profile, with the Profile row shown even when only one is left; the unavailable Sandbox names the configured Container runtime from /api/docker/status. A refused create shows a box with its title, failed step, one recovery action per code and its reference, outlines the row it blames, and takes focus; an unapproved agent hooks refusal is a calm question instead, with Allow and launch and no reference, which holds the box while it approves and then relaunches only the open, unchanged form; Retry re-reads /api/docker/status, and every relaunch, Launch without Sandbox included, uses a new idempotency key. A failed on_create hook also offers Create without setup, which resends that once with skip_on_create under a new key, and closes the wizard on a 201. A background refusal toasts with Reopen, which stays until used or dismissed, stays in view when the toasts overflow the column, and restores the form as sent and the box, with the hook output the create printed after the wizard closed; while another wizard is open, Reopen asks to close it first and the toast stays. A backgrounded create polls its progress only until it settles. An adopted create toasts plainly. A reopened wizard sends its own form, never another wizard's unresolved create, shows an agent-list error beside the box, and applies only the newest runtime check. The wizard is a modal dialog named by its heading; Tab and Shift+Tab wrap inside it, Tab from focus left behind it enters it, closing returns focus to the opener, and a touch device starts focus on Close. A preset's sandbox choice (Start with changes) wins over the Project's override and the profile default on load, and changing Profile resets it."
     },
     {
       "id": "wizard.structured-view-exposure",
@@ -6614,50 +6622,31 @@
       ]
     },
     {
-      "id": "onboarding.setup-wizard",
+      "id": "onboarding.first-run",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/setup-wizard.spec.ts"],
+      "specs": ["tests/first-run.spec.ts"],
       "components": [
         "web/src/App.tsx",
-        "web/src/components/Dashboard.tsx",
-        "web/src/components/setup/SetupWizardPage.tsx",
-        "web/src/components/setup/SetupRail.tsx",
-        "web/src/components/setup/SetupBanner.tsx",
-        "web/src/components/setup/ui.tsx",
-        "web/src/components/setup/steps/ThemeTelemetryStep.tsx",
-        "web/src/components/setup/steps/AgentsStep.tsx",
-        "web/src/components/setup/steps/FirstSessionStep.tsx",
+        "web/src/components/BannerStack.tsx",
+        "web/src/components/UsageCountsBanner.tsx",
         "web/src/hooks/useSetupStatus.ts",
-        "web/src/hooks/useThemeMutation.ts",
         "web/src/lib/setup.ts",
         "web/src/lib/api.ts"
       ]
     },
     {
-      "id": "onboarding.setup-unit",
+      "id": "onboarding.first-run-unit",
       "kind": "vitest",
       "risk": "medium",
       "specs": [
         "src/lib/__tests__/setup.test.ts",
-        "src/components/setup/__tests__/SetupBanner.test.tsx",
-        "src/components/setup/__tests__/SetupWizardPage.test.tsx",
-        "src/components/setup/__tests__/SandboxStep.test.tsx",
-        "src/components/setup/__tests__/AgentsStep.test.tsx",
-        "src/components/setup/__tests__/ThemeTelemetryStep.test.tsx",
-        "src/hooks/__tests__/useInlineMachineSave.test.ts",
-        "src/hooks/__tests__/useSetupStatus.test.ts"
+        "src/hooks/__tests__/useSetupStatus.test.ts",
+        "src/components/__tests__/UsageCountsBanner.test.tsx"
       ],
       "components": [
-        "web/src/components/setup/SetupWizardPage.tsx",
-        "web/src/components/setup/SetupBanner.tsx",
-        "web/src/components/setup/SetupElevationBar.tsx",
-        "web/src/components/setup/steps/ProjectStep.tsx",
-        "web/src/components/setup/steps/WorktreesStep.tsx",
-        "web/src/components/setup/steps/SandboxStep.tsx",
-        "web/src/components/setup/steps/AccessStep.tsx",
-        "web/src/hooks/useInlineMachineSave.ts",
-        "web/src/lib/fetchInterceptor.ts",
+        "web/src/components/UsageCountsBanner.tsx",
+        "web/src/hooks/useSetupStatus.ts",
         "web/src/lib/setup.ts"
       ]
     },
@@ -6979,19 +6968,14 @@
       "id": "settings-restart-web-only-flags",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/lib/settingRow.test.ts",
-        "src/components/settings/__tests__/SettingRow.test.tsx",
-        "src/components/setup/__tests__/SandboxStep.test.tsx"
-      ],
+      "specs": ["src/lib/settingRow.test.ts", "src/components/settings/__tests__/SettingRow.test.tsx"],
       "components": [
         "web/src/lib/settingRow.ts",
         "web/src/components/settings/SettingRow.tsx",
         "web/src/components/settings/SchemaSection.tsx",
-        "web/src/components/settings/FormFields.tsx",
-        "web/src/components/setup/steps/SandboxStep.tsx"
+        "web/src/components/settings/FormFields.tsx"
       ],
-      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. The setup wizard hides the key. Every control is named by its row label and described by its tags, lock and summary; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
+      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. Every control is named by its row label and described by its tags, lock and summary; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
     },
     {
       "id": "settings.row-key-reveal",
