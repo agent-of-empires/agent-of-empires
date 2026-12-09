@@ -1460,6 +1460,31 @@ pub mod structured {
         if choice.sandboxed {
             return Ok(());
         }
+        let command = launched_adapter(choice, agent, config)?;
+        if adapter_reachable_with(
+            &command,
+            choice.project_path,
+            config,
+            host_environment,
+            inherited_path,
+        ) || (choice.preparation_hooks)()
+        {
+            return Ok(());
+        }
+        let hint = crate::acp::install_hints::install_hint_for(&command)
+            .unwrap_or("install via your package manager and retry");
+        Err(StructuredChoiceError::AdapterMissing(format!(
+            "ACP adapter `{command}` is not installed or not on $PATH. Install: {hint}. \
+             Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session."
+        )))
+    }
+
+    /// The adapter command a create of `choice` launches on the host.
+    fn launched_adapter(
+        choice: &StructuredChoice<'_>,
+        agent: &str,
+        config: &crate::session::Config,
+    ) -> Result<String, StructuredChoiceError> {
         // Check the adapter a spawn runs: the picker's key, which `agent_acp_cmd` and
         // `agent_detect_as` can resolve to a different row than the tool's own name.
         let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
@@ -1500,23 +1525,24 @@ pub mod structured {
                 StructuredChoiceError::NotCapable(format!("invalid command for `{agent}`: {e}"))
             })?;
         }
-        if adapter_reachable_with(
-            &spec.command,
-            choice.project_path,
-            config,
-            host_environment,
-            inherited_path,
-        ) || (choice.preparation_hooks)()
-        {
-            return Ok(());
-        }
-        let hint = crate::acp::install_hints::install_hint_for(&spec.command)
-            .unwrap_or("install via your package manager and retry");
-        Err(StructuredChoiceError::AdapterMissing(format!(
-            "ACP adapter `{}` is not installed or not on $PATH. Install: {hint}. \
-             Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session.",
-            spec.command
-        )))
+        Ok(spec.command)
+    }
+
+    /// The adapter command a create with `agent` and no command override launches, for an
+    /// install offer that must fix the same binary the create checks.
+    pub fn launched_adapter_command(
+        agent: &str,
+        config: &crate::session::Config,
+    ) -> Option<String> {
+        let choice = StructuredChoice {
+            tool: agent,
+            agent_name: None,
+            command_override: "",
+            sandboxed: false,
+            project_path: None,
+            preparation_hooks: &|| false,
+        };
+        launched_adapter(&choice, agent, config).ok()
     }
 
     /// Whether `agent` is ACP-capable and its adapter passes the create check, for the agent

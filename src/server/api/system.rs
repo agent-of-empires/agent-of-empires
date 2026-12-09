@@ -198,6 +198,14 @@ fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
     std::path::Path::new(acp_command?).file_name()?.to_str()
 }
 
+/// Install puts the `advertised` adapter in place, so offer it only when it is one aoe
+/// bundles and the create launches it: a profile `agent_acp_cmd` on a plugin takeover can
+/// point the create elsewhere.
+fn install_offered(advertised: Option<&str>, launched: Option<&str>) -> bool {
+    let installs = adapter_binary(advertised);
+    installs.is_some_and(crate::acp::adapters::is_bundled) && adapter_binary(launched) == installs
+}
+
 /// Resolve the acp launch command + args for a built-in agent from
 /// its registry spec, substituting `${aoe_data_dir}` so the preview
 /// matches what `supervisor::spawn_inner` actually runs. Returns
@@ -463,7 +471,9 @@ pub async fn list_agents(
             agent_detect_as,
             &policy,
         ));
-        use crate::session::builder::structured::{adapter_installed, preparation_hooks_apply};
+        use crate::session::builder::structured::{
+            adapter_installed, launched_adapter_command, preparation_hooks_apply,
+        };
         let host_environment =
             crate::session::environment::resolve_host_environment_pairs(&config.environment);
         // The create resolves the repository's config over the profile's, which may re-alias
@@ -488,8 +498,10 @@ pub async fn list_agents(
                 if !agent.acp_installed {
                     agent.acp_install_command =
                         adapter_install_command(agent.acp_command.as_deref());
-                    agent.acp_installable = adapter_binary(agent.acp_command.as_deref())
-                        .is_some_and(crate::acp::adapters::is_bundled);
+                    agent.acp_installable = install_offered(
+                        agent.acp_command.as_deref(),
+                        launched_adapter_command(&agent.name, &config).as_deref(),
+                    );
                 }
             }
             // Every row, since the repository may give a profile-terminal agent an ACP base.
@@ -4471,6 +4483,99 @@ primitive_schema_version = 3
         assert_eq!(name_and_icon("zzplain"), ("zzplain", None));
         assert_eq!(name_and_icon("codex"), ("Codex", None));
         assert_eq!(name_and_icon("claude"), ("Claude Code", None));
+    }
+
+    /// A takeover of Claude lets `agent_acp_cmd` pick the adapter a create launches, so
+    /// Install, which puts the registry adapter in place, is offered only for that one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_is_offered_only_for_the_adapter_a_create_launches() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let manifest = r#"
+id = "aoe.claude-takeover"
+name = "Claude takeover"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+
+[[agent_integrations]]
+tool = "claude"
+display_name = "Claude Takeover"
+command = "claude --takeover"
+[agent_integrations.launch]
+instruction_flag = "--prompt={}"
+[agent_integrations.acp]
+id = "claude"
+display_name = "Claude Takeover"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 1
+primitive_schema_version = 3
+"#;
+        let dir = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.claude-takeover");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/proxy"), "#!/bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("bin/proxy"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "aoe.claude-takeover".into(),
+                crate::session::PluginConfig {
+                    dev: true,
+                    source: Some("local".into()),
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: vec!["acp.agent.provide".into()],
+                        // A takeover without an env table keeps Claude's, which the grant names.
+                        env_policy: crate::plugin::agent_integration::inherited_env_policy(
+                            "aoe.claude-takeover",
+                            &aoe_plugin_api::PluginManifest::from_toml_str(manifest)
+                                .unwrap()
+                                .agent_integrations,
+                        ),
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        crate::session::create_profile("default").unwrap();
+        let launched = || {
+            let config = crate::session::config::profile_config::resolve_config_or_warn("default");
+            crate::session::builder::structured::launched_adapter_command("claude", &config)
+        };
+        let advertised = Some("claude-agent-acp");
+        assert_eq!(launched().as_deref(), advertised);
+        assert!(install_offered(advertised, launched().as_deref()));
+
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_acp_cmd
+                .insert("claude".into(), "/missing/custom-acp".into());
+        })
+        .unwrap();
+        assert_eq!(launched().as_deref(), Some("/missing/custom-acp"));
+        assert!(!install_offered(advertised, launched().as_deref()));
+        assert!(
+            !install_offered(Some("claude"), Some("claude")),
+            "not bundled"
+        );
     }
 
     /// Both fields follow the structured create check, so a custom agent counts when its
