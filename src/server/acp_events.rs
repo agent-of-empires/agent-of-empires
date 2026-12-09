@@ -1223,7 +1223,7 @@ fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sen
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetryOrigin {
     Error,
-    /// A `Stopped` row that `resume_structured_stop` saved `Idle` (#5977).
+    /// A `Stopped` row that `resume_structured_stop` saved `Idle`.
     ResumedStop,
 }
 
@@ -3499,7 +3499,7 @@ mod tests {
         assert_eq!(published_status(&state, &id).await, Some(Status::Error));
     }
 
-    /// #5977: a resumed stop's Agent failing to start publishes its startup error. A refusal the
+    /// A resumed stop's Agent failing to start publishes its startup error. A refusal the
     /// response answers, or a failure the supervisor already reported, publishes nothing and puts
     /// back the `Idle` the resume saved, as a rollback.
     #[tokio::test]
@@ -3805,7 +3805,7 @@ mod tests {
         }
     }
 
-    /// #6208: a failed Retry's rollback releases `instances` before it waits on the session's
+    /// A failed Retry's rollback releases `instances` before it waits on the session's
     /// seq counter, and allocates its startup error under the owner lock only while it still
     /// owns an unsettled row. So a later Retry's watermark, read under that lock, is at or above
     /// the error, or the error is never published.

@@ -120,9 +120,7 @@ impl StatusChange {
     }
 
     /// An Idle entered from Stopped (a resume) or Starting (a launch reaching its prompt, or a
-    /// cancelled Retry's rollback) ended no turn, so it is no idle cue (#5977). The dashboard's
-    /// list-based tracker (web/src/lib/statusSounds.ts) still sounds one until #6183 skips it
-    /// there too.
+    /// cancelled Retry's rollback) ended no turn, so it is no idle cue.
     pub fn resumes_a_stop(&self) -> bool {
         self.new == Status::Idle && matches!(self.old, Status::Stopped | Status::Starting)
     }
@@ -2059,7 +2057,7 @@ mod tests {
         assert!(dwell.get(&id).unwrap().waiting_since.is_none());
     }
 
-    /// #5977: an Idle entered from Stopped or Starting never pushes, however long a Retry's
+    /// An Idle entered from Stopped or Starting never pushes, however long a Retry's
     /// launch prepares; a turn that ends Idle does.
     #[test]
     fn a_resumed_stop_is_no_idle_push() {

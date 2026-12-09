@@ -693,7 +693,7 @@ mod tests {
         }
     }
 
-    /// #5977: a Retry from a Stopped row shows `Starting` through either handler, and its failed
+    /// A Retry from a Stopped row shows `Starting` through either handler, and its failed
     /// launch lands in the log as the Agent's startup error: the row ends `Error`, boot's fold
     /// says so, and it notifies once. A dormant `Idle` row's Retry shows no `Starting`.
     #[tokio::test]
@@ -795,7 +795,7 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// #6085: a Retry from a Stopped row whose launch is refused for an unknown agent answers 400 and
+    /// A Retry from a Stopped row whose launch is refused for an unknown agent answers 400 and
     /// rolls back to `Idle`, with no startup error: no Agent was started.
     #[tokio::test]
     #[serial_test::serial]
@@ -845,7 +845,7 @@ mod tests {
         );
     }
 
-    /// #5977: a Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the
+    /// A Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the
     /// resume's `Idle`. A failed preparation is the Agent's startup error; a cancelled one, a
     /// refusal the response answers, or a failure after a stop puts the `Idle` back as a
     /// rollback, which cues nothing.
@@ -1153,7 +1153,7 @@ mod tests {
         }
     }
 
-    /// #6085: a sandboxed Retry from a Stopped row keeps `Starting` through the sandbox commit its
+    /// A sandboxed Retry from a Stopped row keeps `Starting` through the sandbox commit its
     /// preparation makes, so the launch that fails after it is the Agent's startup error.
     #[cfg(unix)]
     #[tokio::test]

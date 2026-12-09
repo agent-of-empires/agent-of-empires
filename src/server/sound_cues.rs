@@ -192,7 +192,7 @@ mod tests {
         }
     }
 
-    /// #5977: an Idle entered from Stopped or Starting is no cue, however long a Retry's launch
+    /// An Idle entered from Stopped or Starting is no cue, however long a Retry's launch
     /// prepares; a turn that ends Idle cues.
     #[test]
     fn a_resumed_stop_cues_nothing() {
@@ -406,7 +406,7 @@ mod tests {
         player.await.unwrap();
     }
 
-    /// #5977: the host player shares the dwells, so an Idle entered from Stopped plays nothing
+    /// The host player shares the dwells, so an Idle entered from Stopped plays nothing
     /// on the host, while a turn that ends Idle beside it still plays after its dwell.
     #[tokio::test(start_paused = true)]
     async fn host_player_plays_no_idle_for_a_resumed_stop() {
