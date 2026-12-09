@@ -2828,41 +2828,34 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   }
 }
 
-/** Progress of an in-flight create sent with `key`; null once it has finished. */
-export async function fetchCreateProgress(key: string): Promise<CreateProgress | null> {
+/** The Daemon's answer for a `Creating` row with no create behind it, as a restart leaves one. */
+export const CREATE_OUTCOME_UNKNOWN = "create_outcome_unknown";
+
+/** Progress of an in-flight create sent with `key`; null once it has finished, or before it
+ *  is registered. `untilNamed` holds the answer until the Daemon names the Session, for at
+ *  most 10s: an answer without `session_id` means ask again. */
+export async function fetchCreateProgress(
+  key: string,
+  untilNamed = false,
+): Promise<CreateProgress | typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
-    const res = await fetch(`/api/sessions/create-progress/${encodeURIComponent(key)}`);
-    return res.ok ? ((await res.json()) as CreateProgress) : null;
+    const res = await fetch(
+      `/api/sessions/create-progress/${encodeURIComponent(key)}${untilNamed ? "?wait=session_id" : ""}`,
+    );
+    if (res.ok) return (await res.json()) as CreateProgress;
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
   } catch {
     return null;
   }
 }
 
-// --- Clone ---
-
-export async function cloneRepo(
-  url: string,
-  opts?: { destination?: string; shallow?: boolean; bare?: boolean },
-): Promise<{ ok: boolean; path?: string; error?: string }> {
+/** Whether a Creating row has a create behind it, for a row with no `idempotency_key` to poll. */
+export async function fetchCreationOutcome(sessionId: string): Promise<typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
-    const body: Record<string, unknown> = { url };
-    if (opts?.destination) body.destination = opts.destination;
-    if (opts?.shallow) body.shallow = true;
-    if (opts?.bare) body.bare = true;
-    const res = await fetch("/api/git/clone", jsonInit("POST", body));
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        ok: false,
-        error: data.message || `Clone failed (${res.status})`,
-      };
-    }
-    return { ok: true, path: data.path };
-  } catch (e) {
-    return {
-      ok: false,
-      error: `Network error: ${e instanceof Error ? e.message : "connection failed"}`,
-    };
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/creation`);
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
+  } catch {
+    return null;
   }
 }
 

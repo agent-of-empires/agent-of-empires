@@ -1892,6 +1892,8 @@
         "tests/wizard.spec.ts",
         "tests/wizard-project.spec.ts",
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
+        "src/components/session-wizard/__tests__/ProjectStep.test.tsx",
+        "src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx",
         "src/lib/__tests__/acpEligibility.test.ts",
         "src/components/session-wizard/__tests__/SandboxPanel.test.tsx",
         "src/components/session-wizard/wizardReducer.test.ts",
@@ -1924,7 +1926,7 @@
         "web/src/components/Toasts.tsx",
         "web/src/hooks/app/useWizardReopen.ts"
       ],
-      "notes": "The View row is a Structured view | Terminal view radio group: arrow keys move the selection, Terminal view is disabled for the bundled aoe-agent (structured_only), which launches Structured whatever was chosen, Structured view is disabled for an agent that can't run it, with a sentence under the row naming the Agent and the cause (not on the machine's allowed Agents list, a custom Agent with no Structured view command, no ACP adapter, or an adapter not installed where the Daemon runs) that also describes the disabled radio; outside read-only and CityHall dashboards it offers the fix: Change in Settings opens the allowed Agents field, a custom Agent is pointed to the terminal app's Settings, and Show install command reveals acp_install_command with Copy; the sentence and its fix wrap inside the dialog at 1280px and 375px (#5999). The adapter counts as not installed when the /api/agents row for the selected Profile and project (path, or scratch) has acp_create_ready false, Sandbox is off and there is no command override, so a project whose repository hook installs the adapter stays Structured; a list fetched for another project leaves Structured available until the new project's answer arrives, except for an agent that only the repository's agent_detect_as makes ACP-capable, and the create's acp_adapter_missing refusal shows its message in the error box; acp_create_ready true counts as ACP-capable unless acp_allowed is false; at 375px the summary wraps under the label and segments, and Launch without Sandbox with no host adapter focuses Terminal view in view without sending. The Yolo mode row says what each value does and is locked on for an Agent whose /api/agents?profile= row for the selected Profile has always_yolo (Terminal view) or acp_always_yolo (Structured view), so a custom agent with its own adapter and an always-Yolo base locks only in Terminal view; the create sends the user's value and the server forces it; until /api/agents answers for that Profile (retried on failure) the row promises neither value and Launch waits, and a list loaded for another Profile is not used; a 404 profile_not_found is not retried and the footer asks for another Profile, with the Profile row shown even when only one is left; the unavailable Sandbox names the configured Container runtime from /api/docker/status. A refused create shows a box with its title, failed step, one recovery action per code and its reference, outlines the row it blames, and takes focus; an unapproved agent hooks refusal is a calm question instead, with Allow and launch and no reference, which holds the box while it approves and then relaunches only the open, unchanged form; Retry re-reads /api/docker/status, and every relaunch, Launch without Sandbox included, uses a new idempotency key. A failed on_create hook also offers Create without setup, which resends that once with skip_on_create under a new key, and closes the wizard on a 201. A background refusal toasts with Reopen, which stays until used or dismissed, stays in view when the toasts overflow the column, and restores the form as sent and the box, with the hook output the create printed after the wizard closed; while another wizard is open, Reopen asks to close it first and the toast stays. A backgrounded create polls its progress only until it settles. An adopted create toasts plainly. A reopened wizard sends its own form, never another wizard's unresolved create, shows an agent-list error beside the box, and applies only the newest runtime check. The wizard is a modal dialog named by its heading; Tab and Shift+Tab wrap inside it, Tab from focus left behind it enters it, closing returns focus to the opener, and a touch device starts focus on Close. A preset's sandbox choice (Start with changes) wins over the Project's override and the profile default on load, and changing Profile resets it."
+      "notes": "The form leads with two stacked rows, each with a visible Project or Agent label, its value and a chevron, named \"Project: <name>\" and \"Agent: <tool>\", that open the same panels. A plain form that will open in Structured view adds an optional four-row First message under the rows, sent as initial_prompt only when non-empty; Terminal view, or an Agent that can't run Structured view, hides it and sends no initial_prompt, keeping the typed text for a return to Structured view. On a fine pointer the First message takes focus once it appears with a project chosen and focus still on the Project row; otherwise the Project row keeps it (Title does in a name-only form). A suggestion's prefill, or a reopened create from such a form, fills the same First message in either view and focuses it, with a warning in Terminal view when a custom Agent or a command override cannot receive it or the Issue text switched on; a reopened plain form keeps its First message to Structured view. The wizard never opens on the Project panel. A plain open preselects the project or Scratch last launched from this browser; with nothing remembered a lone registered Project is picked; otherwise the Project row reads Choose a project and is outlined, and Launch or Cmd/Ctrl+Enter opens the Project panel instead of sending. Profile, Extra repos, Title, View, Yolo mode, Worktree, Sandbox, Group and the pull-latest choice sit under More options, folded until the user opens it once (then remembered per browser), and still sent in the create while folded, with the folded settings that are on summarized beside the toggle. More options unfolds by itself for a create failure that blames the Sandbox, a Sandbox or Worktree left on that can't launch, a deleted Profile, or a prefill that turns on Yolo mode, Sandbox, Worktree, Terminal view or a Group; a title alone does not. The Project panel has no Clone tab, and Scratch picks a scratch folder in one click and returns to the form; clicking Recent from Scratch focuses the search field. The View row is a Structured view | Terminal view radio group: arrow keys move the selection, Terminal view is disabled for the bundled aoe-agent (structured_only), which launches Structured whatever was chosen, shows the First message and is not summarized as terminal view while More options is folded, Structured view is disabled for an agent that can't run it, with a sentence under the row naming the Agent and the cause (not on the machine's allowed Agents list, a custom Agent with no Structured view command, no ACP adapter, or an adapter not installed where the Daemon runs) that also describes the disabled radio; outside read-only and CityHall dashboards it offers the fix: Change in Settings opens the allowed Agents field, a custom Agent is pointed to the terminal app's Settings, and Show install command reveals acp_install_command with Copy; the sentence and its fix wrap inside the dialog at 1280px and 375px (#5999). The adapter counts as not installed when the /api/agents row for the selected Profile and project (path, or scratch) has acp_create_ready false, Sandbox is off and there is no command override, so a project whose repository hook installs the adapter stays Structured; a list fetched for another project leaves Structured available until the new project's answer arrives, except for an agent that only the repository's agent_detect_as makes ACP-capable, and the create's acp_adapter_missing refusal shows its message in the error box; acp_create_ready true counts as ACP-capable unless acp_allowed is false; at 375px the summary wraps under the label and segments, and Launch without Sandbox with no host adapter focuses Terminal view in view without sending. The Yolo mode row says what each value does and is locked on for an Agent whose /api/agents?profile= row for the selected Profile has always_yolo (Terminal view) or acp_always_yolo (Structured view), so a custom agent with its own adapter and an always-Yolo base locks only in Terminal view; the create sends the user's value and the server forces it; until /api/agents answers for that Profile (retried on failure) the row promises neither value and Launch waits, and a list loaded for another Profile is not used; a 404 profile_not_found is not retried and the footer asks for another Profile, with the Profile row shown even when only one is left; the unavailable Sandbox names the configured Container runtime from /api/docker/status. A refused create shows a box with its title, failed step, one recovery action per code and its reference, outlines the row it blames, and takes focus; an unapproved agent hooks refusal is a calm question instead, with Allow and launch and no reference, which holds the box while it approves and then relaunches only the open, unchanged form; Retry re-reads /api/docker/status, and every relaunch, Launch without Sandbox included, uses a new idempotency key. A failed on_create hook also offers Create without setup, which resends that once with skip_on_create under a new key, and closes the wizard on a 201. A background refusal toasts with Reopen, which stays until used or dismissed, stays in view when the toasts overflow the column, and restores the form as sent and the box, with the hook output the create printed after the wizard closed; while another wizard is open, Reopen asks to close it first and the toast stays. A backgrounded create polls its progress only until it settles. An adopted create toasts plainly. A reopened wizard sends its own form, never another wizard's unresolved create, shows an agent-list error beside the box, and applies only the newest runtime check. The wizard is a modal dialog named by its heading; Tab and Shift+Tab wrap inside it, Tab from focus left behind it enters it, closing returns focus to the opener, and a touch device starts focus on Close. A preset's sandbox choice (Start with changes) wins over the Project's override and the profile default on load, and changing Profile resets it."
     },
     {
       "id": "wizard.structured-view-exposure",
@@ -1972,16 +1974,21 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/lib/api.test.ts",
         "src/components/session-wizard/__tests__/CreateProgressView.test.tsx",
+        "src/components/__tests__/CreatingSessionView.test.tsx",
         "src/lib/pendingCreates.test.ts",
-        "src/lib/__tests__/createRecovery.test.ts"
+        "src/lib/__tests__/createRecovery.test.ts",
+        "src/lib/__tests__/creatingSessions.test.ts"
       ],
       "components": [
         "web/src/components/session-wizard/CreateProgressView.tsx",
+        "web/src/components/CreatingSessionView.tsx",
         "web/src/components/session-wizard/SessionWizard.tsx",
         "web/src/components/session-wizard/LaunchFooter.tsx",
         "web/src/lib/api.ts",
-        "web/src/lib/pendingCreates.ts"
-      ]
+        "web/src/lib/pendingCreates.ts",
+        "web/src/lib/creatingSessions.ts"
+      ],
+      "notes": "Launch keeps the form, with Creating session... on its button, until the create's progress (long-polled by its idempotency key with wait=session_id, retried every 100ms while it 404s before the create registers, then at the 700ms poll rate if it keeps failing) names the Session, which the Daemon does as soon as it accepts the create; then the form closes and the app opens the Session once a list read has its row, so kept views stay mounted (without the row, or after a 3s deadline, it opens anyway), which shows the create's stage, running on_create hook and its output until it leaves Creating. After the form closes, its background poll is the create's only poller, one request at a time, and records progress for the Session's view until the create settles; a missed read is retried, and after a run of them the view polls for itself. A create sent from another tab, or one whose wizard gave up past the replay window, is polled by the view under the row's key one request at a time; a row with no key (a plugin or MCP create) is asked by its Session id only whether a create is behind it. One with no create behind it (a Daemon restart mid-create) says its outcome is unknown and offers Delete, which the Daemon runs without waiting out the dead create's reservation. A refusal before that, an unapproved status hooks one included (the Daemon refuses it before the row, so the wait answer ends unnamed), stays in the form's failure box; one after it toasts with Reopen, which shows a status hooks refusal as the same question, and a success toasts only when another Session is open. A naming answer that lands after the create settled opens nothing."
     },
     {
       "id": "wizard.attach-existing-worktree",
@@ -2360,7 +2367,6 @@
       "components": [
         "web/src/components/DirectoryBrowser.tsx",
         "web/src/components/session-wizard/steps/AgentPickerEssentials.tsx",
-        "web/src/components/session-wizard/steps/CloneRepoForm.tsx",
         "web/src/components/session-wizard/steps/ExtraReposPicker.tsx",
         "web/src/components/session-wizard/steps/ImportSessionPicker.tsx",
         "web/src/components/session-wizard/steps/LaunchFields.tsx",
@@ -2369,7 +2375,7 @@
         "web/src/components/session-wizard/steps/SandboxPanel.tsx",
         "web/src/components/session-wizard/steps/WorktreePanel.tsx"
       ],
-      "notes": "On a fine-pointer device each wizard sub-panel focuses its first editable control on open: the Project and Extra repos search, the Browse filter, the Clone URL, the Import agent select, the Worktree branch name, the Sandbox image, and the selected agent. Fields that appear when projects finish loading keep any focus the user chose meanwhile. A touch device focuses nothing."
+      "notes": "On a fine-pointer device each wizard sub-panel focuses its first editable control on open: the Project and Extra repos search, the Browse filter, the Import agent select, the Worktree branch name, the Sandbox image, and the selected agent. Fields that appear when projects finish loading keep any focus the user chose meanwhile. A touch device focuses nothing."
     },
     {
       "id": "modals.first-field-autofocus",
@@ -2501,8 +2507,16 @@
       "id": "wizard.remember-last-project",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx"],
-      "components": ["web/src/components/session-wizard/SessionWizard.tsx"]
+      "specs": [
+        "src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx",
+        "src/components/session-wizard/sessionDraft.test.ts"
+      ],
+      "components": [
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/LaunchFooter.tsx",
+        "web/src/components/session-wizard/sessionDraft.ts"
+      ],
+      "notes": "A plain or group-only open preselects the last launched project, remembered once the Daemon names its Session, or Scratch when the last session was a scratch one; a project prefill or a prefill that asks for a project overrides it, and a name-only form never seeds it. With nothing remembered the Project row asks for one and Launch opens the picker. A remembered project wins over a lone registered one, and a lone project found for a profile switched away from is dropped. With a project chosen, a Structured view form's First message takes initial focus once it appears, a suggestion's always does, and otherwise the Project row does whether or not More options is open; a name-only form focuses Title. Until /api/agents answers, the view is unknown: the First message holds its place, disabled, and neither the folded summary nor the View row names a view, so a Structured Agent's form never shows terminal view first. Closing a plain form (no suggestion, reopened failure or name-only form) keeps a per-browser draft of the fields the user edited, First message, project, agent and More options values, which the next plain open restores over the profile defaults, field by field, and a launch clears, except for edits made while the create ran, which stay as the draft, and which a restored form closed untouched leaves as stored; a refused launch keeps it, a create finishing after its form closed, by hand or as it opened the Session, leaves a newer form's draft, environment values, extra args and a command override are never drafted, an agent is restored before its model and effort, a drafted sandbox image outranks the profile's, and a suggestion's form neither restores nor replaces it. A late project agent without a Structured view that removes a focused First message moves focus to the Agent row."
     },
     {
       "id": "wizard.scratch-shortcut",
@@ -4078,16 +4092,6 @@
       "components": ["web/src/lib/fetchInterceptor.ts"]
     },
     {
-      "id": "git-clone",
-      "kind": "live-playwright",
-      "risk": "medium",
-      "specs": ["tests/live/repositories.spec.ts"],
-      "components": [
-        "web/src/components/session-wizard/steps/ProjectStep.tsx",
-        "web/src/components/session-wizard/steps/CloneRepoForm.tsx"
-      ]
-    },
-    {
       "id": "acp.spawn-prompt",
       "kind": "live-playwright",
       "risk": "high",
@@ -5184,7 +5188,7 @@
         "web/src/components/MobileMainPane.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "#5729: the banner line, the read-only line and the composer's reason come from one remedy over recreateContainerBlock, the predicate behind the Session menu's Recreate container. Recreate is offered only when that predicate allows it; an archived Session says to unarchive it from the sidebar, a trashed one to restore it from Trash (with a Restore button where the view has one), and one being created or deleted to wait, with the composer saying the same where it's shown. Archived and trashed Sessions have no composer."
+      "notes": "#5729: the banner line, the read-only line and the composer's reason come from one remedy over recreateContainerBlock, the predicate behind the Session menu's Recreate container. Recreate is offered only when that predicate allows it; an archived Session says to unarchive it from the sidebar, a trashed one to restore it from Trash (with a Restore button where the view has one), and one being deleted to wait, with the composer saying the same where it's shown; one being created shows its creation view instead. Archived and trashed Sessions have no composer."
     },
     {
       "id": "acp.startup-error-banner-actions",
@@ -6174,13 +6178,6 @@
     },
     {
       "id": "story.wizard-tabs-visible",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/wizard-project.spec.ts"],
-      "components": ["web/src/components/session-wizard/steps/ProjectStep.tsx"]
-    },
-    {
-      "id": "story.wizard-clone-url-input",
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/wizard-project.spec.ts"],

@@ -944,6 +944,7 @@ pub async fn trash_session(
             if body.expected_generation.is_some_and(|generation| generation != row.lifecycle_generation) {
                 return Err(crate::session::LifecycleReservationError::Superseded.into());
             }
+            super::delete::release_orphaned_launch(&worker_state, row);
             let retrying = row.is_trashed();
             if retrying {
                 if row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {

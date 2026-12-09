@@ -47,6 +47,7 @@ import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
 import { useConnectionRetry } from "./hooks/useConnectionRetry";
 import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
+import { useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
 import { createToasts, focusNavigation, noticedSessions, withFocusMode } from "./lib/focusMode";
@@ -132,6 +133,7 @@ import {
   trashSession,
   retryTrashSession,
   fetchPlugins,
+  fetchSessions,
 } from "./lib/api";
 import type { DeleteSessionOptions, RuntimeCursor, ServerAbout, SettingsResponse } from "./lib/api";
 import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
@@ -183,6 +185,8 @@ import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
 import { StopSessionDialog } from "./components/StopSessionDialog";
 import { SwitchViewDialog } from "./components/SwitchViewDialog";
 import { AppShellSkeleton, MainPaneSkeleton } from "./components/AppShellSkeleton";
+import { CreatingSessionView } from "./components/CreatingSessionView";
+import { openOnceListed, useCreatingSession } from "./lib/creatingSessions";
 import { TrashReadFailed } from "./components/TrashReadFailed";
 import { ContentSplit } from "./components/ContentSplit";
 import { StructuredSessionStack } from "./components/StructuredSessionStack";
@@ -567,6 +571,8 @@ function AppContent({
   const suggestionsMatch = useMatch("/suggestions");
   // A plugin page's split pane shows `?session=` as the routed session, docks and all.
   const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? searchParams.get("session") : null);
+  // Subscribed, so a create that ends before the list has its row re-renders the main pane.
+  const activeCreating = useCreatingSession(activeSessionId ?? "");
   const selectPluginPageSession = useCallback(
     (id: string | null) => {
       if (!confirmFileEditNavigation()) return;
@@ -1007,6 +1013,8 @@ function AppContent({
     return workspaces.find((w) => w.sessions.some((s) => s.id === activeSessionId));
   }, [workspaces, activeSessionId]);
   const activeSession = activeWorkspace?.sessions.find((s) => s.id === activeSessionId);
+  // Read when a create that outlived the wizard finishes.
+  const activeSessionIdRef = useLatestRef(activeSessionId);
   const focusSession = useFocusSession(focusSessionId, activeSession, openedSessionSettled);
   const view = activeSession?.view;
   // The panes beside the agent: the right dock's review panes in its tab order, then plugin panes. The mobile
@@ -2563,6 +2571,7 @@ function AppContent({
                 >
                   {activeSession?.view === "structured" ? (
                     <StructuredSessionStack
+                      onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       active={!fileShown}
                       activeSessionId={activeSessionId!}
                       sessions={sessions.filter((session) => session.view === "structured")}
@@ -2614,6 +2623,7 @@ function AppContent({
                   ) : (
                     <TerminalSessionStack
                       readOnly={caps.readOnly}
+                      onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       activeSessionId={activeSessionId!}
                       sessions={sessions.filter((session) => session.view !== "structured")}
                       persistent={webSettings.persistentTerminals}
@@ -2823,6 +2833,8 @@ function AppContent({
       );
     }
 
+    // A create this tab just opened, before the session list has its row.
+    if (!activeSession && activeSessionId && activeCreating) return <CreatingSessionView sessionId={activeSessionId} />;
     // Refresh on `/session/<id>` paints once with `sessions === []` before
     // the first poll resolves. Without this guard the lookup misses, the
     // dashboard fallback renders, and the acp/terminal view only
@@ -2890,6 +2902,7 @@ function AppContent({
       return (
         <MobileMainPane
           onStartSession={(id) => void handleStartSession(id)}
+          onDeleteSession={caps.readOnly ? undefined : handleDeleteSession}
           onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
           readOnly={caps.readOnly}
           view={rightPanelView}
@@ -3335,10 +3348,28 @@ function AppContent({
                     setWizardPrefill(undefined);
                     clearRestore();
                   }}
+                  onOpenCreating={(id) => {
+                    setShowSessionWizard(false);
+                    setWizardPrefill(undefined);
+                    clearRestore();
+                    if (window.innerWidth < 768) setSidebarOpen(false);
+                    refreshSessions();
+                    const from = activeSessionIdRef.current;
+                    void openOnceListed(id, {
+                      readList: (signal) => fetchSessions(signal),
+                      inject: injectSession,
+                      // Another Session opened meanwhile keeps the screen.
+                      open: () => {
+                        if (activeSessionIdRef.current === from) navigate(`/session/${encodeURIComponent(id)}`);
+                      },
+                    });
+                  }}
                   onCreatedInBackground={(session?: SessionResponse) => {
                     if (!session) return;
                     injectSession(session);
-                    toastBus.handler?.info(`"${session.title}" is ready`);
+                    // The open Session shows its own start.
+                    if (session.id !== activeSessionIdRef.current)
+                      toastBus.handler?.info(`"${session.title}" is ready`);
                   }}
                   prefill={wizardPrefill}
                   nameOnly={caps.nameOnlyWizard}

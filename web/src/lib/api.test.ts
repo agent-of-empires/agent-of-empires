@@ -233,16 +233,6 @@ const requestCases: RequestCase[] = [
     () => api.fetchIsGitRepo("/r"),
     { respond: json({ is_git_repo: false }), result: false },
   ],
-  [
-    "POST /api/git/clone",
-    () => api.cloneRepo("u"),
-    { body: { url: "u" }, respond: json({ path: "/c" }), result: { ok: true, path: "/c" } },
-  ],
-  [
-    "POST /api/git/clone",
-    () => api.cloneRepo("u", { destination: "/d", shallow: true, bare: true }),
-    { body: { url: "u", destination: "/d", shallow: true, bare: true } },
-  ],
   ["GET /api/sessions/weird%2Fid/acp/context-primer?before_seq=42", () => api.fetchContextPrimer("weird/id", 42)],
   [
     "GET /api/acp/agents",
@@ -1762,16 +1752,24 @@ describe("createSession errors", () => {
     expect(lastCall().url).toBe("/api/sessions/create-progress/k%2F1");
     fetchSpy.mockResolvedValueOnce(empty(404));
     expect(await api.fetchCreateProgress("k")).toBeNull();
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+    );
+    expect(await api.fetchCreateProgress("k")).toBe(api.CREATE_OUTCOME_UNKNOWN);
+    fetchSpy.mockResolvedValueOnce(json(progress));
+    await api.fetchCreateProgress("k", true);
+    expect(lastCall().url).toBe("/api/sessions/create-progress/k?wait=session_id");
   });
-});
 
-it("cloneRepo maps server and network errors", async () => {
-  fetchSpy.mockResolvedValueOnce(json({ message: "no repo" }, 404));
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "no repo" });
-  fetchSpy.mockResolvedValueOnce(empty(500));
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "Clone failed (500)" });
-  offline();
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "Network error: offline" });
+  it("fetchCreationOutcome names only an orphaned create", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+    );
+    expect(await api.fetchCreationOutcome("s/1")).toBe(api.CREATE_OUTCOME_UNKNOWN);
+    expect(lastCall().url).toBe("/api/sessions/s%2F1/creation");
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.fetchCreationOutcome("s1")).toBeNull();
+  });
 });
 
 describe("passkey ceremonies", () => {

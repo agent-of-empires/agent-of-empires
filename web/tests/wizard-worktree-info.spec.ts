@@ -2,7 +2,10 @@
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { startWizard, wizard } from "./helpers/wizard";
+import { keepMoreOptionsOpen, startWizard, wizard } from "./helpers/wizard";
+
+// The Worktree row sits under More options.
+test.beforeEach(({ page }) => keepMoreOptionsOpen(page));
 
 const WORKTREE_ON = { settings: { worktree: { enabled: true } } };
 const icon = (page: Page) => wizard(page).getByRole("button", { name: "What's a worktree?" });

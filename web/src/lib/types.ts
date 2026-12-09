@@ -515,6 +515,8 @@ export interface CreateProgress {
   /** The `on_create` command currently running. */
   hook: string | null;
   output: string[];
+  /** Set once the Session exists, so it can be opened while the create runs. */
+  session_id?: string;
 }
 
 /** A create the server refused, in the credential-free terms it sends to any client. */

@@ -1,15 +1,19 @@
 // @vitest-environment jsdom
 
 import { useEffect } from "react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { StructuredSessionStack } from "../StructuredSessionStack";
 import { makeSession as baseSession } from "./fixtures";
 
+vi.mock("../CreatingSessionView", () => ({
+  CreatingSessionView: ({ sessionId }: { sessionId: string }) => <div data-testid={`creating-${sessionId}`} />,
+}));
+
 afterEach(cleanup);
 
 const makeSession = (id: string) => baseSession({ id, title: id, view: "structured" });
-const sessions = ["s1", "s2", "s3"].map(makeSession);
+const sessions = [...["s1", "s2", "s3"].map(makeSession), { ...makeSession("s4"), status: "Creating" as const }];
 
 function setup(initial: { id: string; persistent: boolean; limit: number; stackActive?: boolean }) {
   const mounts: Record<string, number> = {};
@@ -47,6 +51,19 @@ function setup(initial: { id: string; persistent: boolean; limit: number; stackA
 }
 
 describe("StructuredSessionStack", () => {
+  it("opening a Session still being created keeps the kept views mounted", async () => {
+    const { show, mounts } = setup({ id: "s1", persistent: true, limit: 3 });
+    await show({ id: "s4", persistent: true, limit: 3 });
+    await waitFor(() => expect(screen.getByTestId("creating-s4")).toBeDefined());
+    expect(screen.getByTestId("view-s1").dataset.active).toBe("false");
+
+    await show({ id: "s1", persistent: true, limit: 3 });
+    await waitFor(() => expect(screen.getByTestId("view-s1").dataset.active).toBe("true"));
+    expect(mounts).toEqual({ s1: 1 });
+    // Hidden, it shows nothing and polls nothing.
+    expect(screen.queryByTestId("creating-s4")).toBeNull();
+  });
+
   it("mounts only the active session when persistence is off", async () => {
     const { show } = setup({ id: "s1", persistent: false, limit: 3 });
     await show({ id: "s2", persistent: false, limit: 3 });
