@@ -2608,6 +2608,30 @@ struct ReplacedArgument {
     previous: String,
 }
 
+/// Which of a restart's supplied fields carry a startup turn its conversation has not
+/// received, as `(extra_args, command)`.
+///
+/// The two launches are compared whole, so moving the same turn between the command and the
+/// extra arguments is not a replacement, and an option one half leaves pending still owns the
+/// first word of the other. `outgoing.0` is the effective command, so a row that stores none
+/// is read as the agent's default one rather than as unreadable text.
+fn replaced_launch_fields(
+    outgoing: (&str, &str),
+    body: &crate::daemon::RestartSessionBody,
+) -> (bool, bool) {
+    if body.command_override.is_none() && body.extra_args.is_none() {
+        return (false, false);
+    }
+    let candidate = (
+        body.command_override.as_deref().unwrap_or(outgoing.0),
+        body.extra_args.as_deref().unwrap_or(outgoing.1),
+    );
+    if !crate::session::capture::replaces_startup_turn(outgoing, candidate) {
+        return (false, false);
+    }
+    (body.extra_args.is_some(), body.command_override.is_some())
+}
+
 /// Record that a launch substitutes a startup turn its row had not delivered, so
 /// `launch_extra_args` and `launch_base_command` keep it, and remember the superseded values
 /// for a launch that stops before it creates its pane.
@@ -3981,20 +4005,19 @@ async fn prepare_agent_session_inner(
         // A restart that substitutes a startup turn supplies one the conversation has not
         // received, so this launch must still deliver it. An edit that keeps the same turn
         // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
-        // supplies nothing new: the relaunch still drops the turn it already delivered.
-        let launch = (outgoing.command.as_str(), outgoing.extra_args.as_str());
-        let replaced_extra_args = worker_restart
+        // supplies nothing new: the relaunch still drops the turn it already delivered. The
+        // launches are compared whole, so moving that turn between the two fields is not a
+        // replacement either.
+        let outgoing_command = outgoing.get_tool_command();
+        let (replaced_extra_args, replaced_command) = worker_restart
             .as_ref()
-            .and_then(|body| body.extra_args.as_ref())
-            .is_some_and(|args| {
-                crate::session::capture::replaces_startup_turn(launch, (launch.0, args))
-            });
-        let replaced_command = worker_restart
-            .as_ref()
-            .and_then(|body| body.command_override.as_ref())
-            .is_some_and(|command| {
-                crate::session::capture::replaces_startup_turn(launch, (command, launch.1))
-            });
+            .map(|body| {
+                replaced_launch_fields(
+                    (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
+                    body,
+                )
+            })
+            .unwrap_or_default();
         let mut started = if let (Some(body), Some(target_native)) =
             (&worker_restart, target_native)
         {
@@ -5887,5 +5910,70 @@ mod restore_replaced_tests {
         let stored = store.load()?;
         assert_eq!(stored[0].extra_args, "--model haiku");
         Ok(())
+    }
+}
+
+/// Only a turn the conversation has not received makes a restart a replacement, whatever field
+/// the restart carries it in.
+#[cfg(test)]
+mod replaced_launch_tests {
+    use super::*;
+
+    fn restart(
+        command_override: Option<&str>,
+        extra_args: Option<&str>,
+    ) -> crate::daemon::RestartSessionBody {
+        crate::daemon::RestartSessionBody {
+            command_override: command_override.map(Into::into),
+            extra_args: extra_args.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_a_changed_startup_turn_is_a_replacement() {
+        let outgoing = ("omp --model haiku", "'fix the parser'");
+        for (body, expected, label) in [
+            (
+                restart(Some("omp --model haiku 'fix the parser'"), Some("")),
+                (false, false),
+                "the same turn moved into the command",
+            ),
+            (
+                restart(None, Some("--model sonnet 'fix the parser'")),
+                (false, false),
+                "a flag-only edit",
+            ),
+            (
+                restart(Some("omp --model haiku 'fix the lexer'"), None),
+                (false, true),
+                "a new turn in the command",
+            ),
+            (
+                restart(None, Some("--model haiku 'fix the lexer'")),
+                (true, false),
+                "a new turn in the arguments",
+            ),
+        ] {
+            assert_eq!(replaced_launch_fields(outgoing, &body), expected, "{label}");
+        }
+        // A row that stores no command launches the agent's default one, so its turn still
+        // reads as a turn rather than as unreadable text.
+        assert_eq!(
+            replaced_launch_fields(
+                ("omp", "--model haiku 'fix it'"),
+                &restart(None, Some("--model haiku 'fix it'")),
+            ),
+            (false, false),
+            "a flag-only edit on the default command"
+        );
+        assert_eq!(
+            replaced_launch_fields(
+                ("omp", "--model haiku 'fix it'"),
+                &restart(Some("omp 'fix it'"), Some("")),
+            ),
+            (false, false),
+            "the default command's turn moved into the command"
+        );
     }
 }
