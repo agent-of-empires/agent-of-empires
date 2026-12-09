@@ -74,7 +74,8 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
   useEffect(() => {
     let live = true;
     void fetchAgents().then((list) => {
-      if (live && list) setAgents(list.filter((a) => a.installed || a.name === stored?.agent));
+      // A preset can't start a structured-only agent yet.
+      if (live && list) setAgents(list.filter((a) => !a.structured_only && (a.installed || a.name === stored?.agent)));
     });
     return () => {
       live = false;

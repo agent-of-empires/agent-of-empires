@@ -448,11 +448,7 @@ async fn deferred_enable_request(
         .acp_supervisor
         .reserve_spawn(
             session_id,
-            if seed.stored_acp_session_id.is_some() {
-                crate::acp::supervisor::ResumeKind::Spawn
-            } else {
-                crate::acp::supervisor::ResumeKind::SpawnFirst
-            },
+            crate::acp::supervisor::ResumeKind::spawn(seed.stored_acp_session_id.is_some()),
             crate::process::worker_registry::ResumeAuthority::Explicit,
         )
         .await

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { fetchProfileAgents } from "../../../lib/api";
-import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
 import { agent } from "./fixtures";
 
 async function clickLaunch(getByText: (m: RegExp) => HTMLElement) {
@@ -36,7 +36,6 @@ vi.mock("../../../lib/api", () => ({
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   getHomePath: vi.fn().mockResolvedValue(null),
   browseFilesystem: vi.fn().mockResolvedValue({ entries: [], has_more: false, ok: false }),
-  cloneRepo: vi.fn(),
   listImportableSessions: vi.fn().mockResolvedValue({ ok: true, sessions: [], truncated: false }),
   fetchProjects: (...args: unknown[]) => fetchProjects(...args),
   createSession: (...args: unknown[]) => createSession(...args),
@@ -66,9 +65,14 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchProjects.mockResolvedValue([]);
-    fetchDockerStatus.mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
+    fetchDockerStatus.mockResolvedValue({
+      available: false,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     fetchProfiles.mockResolvedValue([]);
     fetchRecentProjects.mockResolvedValue({ projects: [] });
   });
@@ -84,7 +88,10 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", worktree_enabled: false });
+    expect(createSession.mock.calls[0][0]).toMatchObject({
+      path: "/repo/alpha",
+      worktree_enabled: false,
+    });
   });
 
   it.each([
@@ -99,7 +106,13 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
     const { getByText } = renderWizard();
 
     const projects = [
-      { name: "alpha", path: "/repo/alpha", scope: "global", pinned: false, overrides: { worktree_enabled: false } },
+      {
+        name: "alpha",
+        path: "/repo/alpha",
+        scope: "global",
+        pinned: false,
+        overrides: { worktree_enabled: false },
+      },
     ];
     await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
     await waitFor(() => expect(fetchProjects).toHaveBeenCalled());
@@ -109,21 +122,35 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", worktree_enabled: false });
+    expect(createSession.mock.calls[0][0]).toMatchObject({
+      path: "/repo/alpha",
+      worktree_enabled: false,
+    });
   });
 });
 
 describe("project agent on the remembered last-used path", () => {
   const project = (overrides?: Record<string, unknown>) => [
-    { name: "alpha", path: "/repo/alpha", scope: "global", pinned: false, ...(overrides && { overrides }) },
+    {
+      name: "alpha",
+      path: "/repo/alpha",
+      scope: "global",
+      pinned: false,
+      ...(overrides && { overrides }),
+    },
   ];
 
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
-    fetchDockerStatus.mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
+    fetchDockerStatus.mockResolvedValue({
+      available: false,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     fetchProfiles.mockResolvedValue([]);
     fetchRecentProjects.mockResolvedValue({ projects: [] });
   });
@@ -155,12 +182,19 @@ describe("project agent on the remembered last-used path", () => {
 
 describe("project sandbox override on the remembered last-used path", () => {
   const alpha = [
-    { name: "alpha", path: "/repo/alpha", scope: "global", pinned: false, overrides: { sandbox_enabled: true } },
+    {
+      name: "alpha",
+      path: "/repo/alpha",
+      scope: "global",
+      pinned: false,
+      overrides: { sandbox_enabled: true },
+    },
   ];
 
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({ sandbox: { enabled_by_default: false } });
@@ -202,7 +236,7 @@ describe("project sandbox override on the remembered last-used path", () => {
       const launchButton = () => getByText(/Launch session/).closest("button") as HTMLButtonElement;
       await waitFor(() => expect(launchButton().disabled).toBe(false));
 
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       await waitFor(() => expect(fetchProjects).toHaveBeenCalledTimes(2));
       fireEvent.click((await findByText("/repo/alpha")).closest("button")!);
       await clickLaunch(getByText);
@@ -219,7 +253,7 @@ describe("project sandbox override on the remembered last-used path", () => {
       expect((getByText(/Launch session/).closest("button") as HTMLButtonElement).disabled).toBe(true);
       expect(createSession).not.toHaveBeenCalled();
 
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       fireEvent.click((await findByText("/repo/alpha")).closest("button")!);
       await clickLaunch(getByText);
 
@@ -236,11 +270,14 @@ describe("project sandbox override on the remembered last-used path", () => {
         fetchRecentProjects.mockResolvedValue(recent("/repo/alpha"));
         const view = renderWizard();
         await waitFor(() => expect(fetchProjects).toHaveBeenCalledTimes(1));
-        fireEvent.click(await view.findByText("Project"));
+        fireEvent.click(await view.findByTestId("wizard-project-row"));
         await waitFor(() => expect(fetchProjects).toHaveBeenCalledTimes(2));
         fireEvent.click((await view.findByText("/repo/alpha")).closest("button")!);
         await view.findByText(UNRESOLVED);
-        return { ...view, settleInitial: (value: unknown) => act(async () => settleInitial(value)) };
+        return {
+          ...view,
+          settleInitial: (value: unknown) => act(async () => settleInitial(value)),
+        };
       };
 
       it("nothing was ever resolved, so the project stays unresolved when the initial lookup fails too", async () => {
@@ -257,7 +294,10 @@ describe("project sandbox override on the remembered last-used path", () => {
         await clickLaunch(getByText);
 
         await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-        expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", sandbox: true });
+        expect(createSession.mock.calls[0][0]).toMatchObject({
+          path: "/repo/alpha",
+          sandbox: true,
+        });
       });
 
       it("applies the late seed when the remembered path only differs by a trailing slash", async () => {
@@ -267,14 +307,23 @@ describe("project sandbox override on the remembered last-used path", () => {
         await clickLaunch(getByText);
 
         await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-        expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", sandbox: true });
+        expect(createSession.mock.calls[0][0]).toMatchObject({
+          path: "/repo/alpha",
+          sandbox: true,
+        });
       });
     });
 
     it("does not let a late failed mount lookup unresolve a project selected successfully since", async () => {
       let failInitial!: (value: unknown) => void;
       const beta = [
-        { name: "beta", path: "/repo/beta", scope: "global", pinned: false, overrides: { sandbox_enabled: true } },
+        {
+          name: "beta",
+          path: "/repo/beta",
+          scope: "global",
+          pinned: false,
+          overrides: { sandbox_enabled: true },
+        },
       ];
       fetchProjects
         .mockImplementationOnce(() => new Promise((resolve) => (failInitial = resolve)))
@@ -282,7 +331,7 @@ describe("project sandbox override on the remembered last-used path", () => {
       const { getByText, findByText } = renderWizard();
       await waitFor(() => expect(fetchProjects).toHaveBeenCalledTimes(1));
 
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       fireEvent.click((await findByText("/repo/beta")).closest("button")!);
       await act(async () => failInitial(null));
       await clickLaunch(getByText);
@@ -299,7 +348,7 @@ describe("project sandbox override on the remembered last-used path", () => {
       const launchButton = () => getByText(/Launch session/).closest("button") as HTMLButtonElement;
       await waitFor(() => expect(launchButton().disabled).toBe(false));
 
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       fireEvent.click((await findByText("/repo/beta")).closest("button")!);
 
       await findByText(UNRESOLVED);
@@ -309,7 +358,11 @@ describe("project sandbox override on the remembered last-used path", () => {
   });
 
   it("refuses to submit a seeded sandbox while Docker is unavailable", async () => {
-    fetchDockerStatus.mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
+    fetchDockerStatus.mockResolvedValue({
+      available: false,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
     const { getByText, findByText } = renderWizard();
     await waitFor(() => expect(fetchProjects).toHaveBeenCalled());
     await clickLaunch(getByText);
@@ -362,12 +415,22 @@ describe("project sandbox override on the remembered last-used path", () => {
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", profile: "b", sandbox: true });
+    expect(createSession.mock.calls[0][0]).toMatchObject({
+      path: "/repo/alpha",
+      profile: "b",
+      sandbox: true,
+    });
   });
 
   describe("switching profile in the wizard", () => {
     const registry = (sandbox: boolean) => [
-      { name: "alpha", path: "/repo/alpha", scope: "profile", pinned: false, overrides: { sandbox_enabled: sandbox } },
+      {
+        name: "alpha",
+        path: "/repo/alpha",
+        scope: "profile",
+        pinned: false,
+        overrides: { sandbox_enabled: sandbox },
+      },
     ];
     const deferred = () => {
       let resolve!: (value: unknown) => void;
@@ -513,13 +576,16 @@ describe("project sandbox override on the remembered last-used path", () => {
       fireEvent.click(getByRole("switch", { name: "Yolo mode" }));
       await act(async () => initialSettings.resolve({ sandbox: { enabled_by_default: false } }));
 
-      fireEvent.click(getByText("Project"));
+      fireEvent.click(screen.getByTestId("wizard-project-row"));
       fireEvent.click(await findByText("Scratch"));
-      fireEvent.click(await findByText("Use a scratch folder"));
       await clickLaunch(getByText);
 
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-      expect(createSession.mock.calls[0][0]).toMatchObject({ profile: "b", scratch: true, sandbox: true });
+      expect(createSession.mock.calls[0][0]).toMatchObject({
+        profile: "b",
+        scratch: true,
+        sandbox: true,
+      });
     });
 
     describe("back to the server default profile", () => {
@@ -632,13 +698,17 @@ describe("project sandbox override on the remembered last-used path", () => {
 
       await pickProfile(findByText, /^b/);
       await waitFor(() => expect(fetchProjects).toHaveBeenCalledWith({ profile: "b" }));
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       fireEvent.click((await findByText("/repo/beta")).closest("button")!);
       await act(async () => b.resolve(both(true)));
       await clickLaunch(getByText);
 
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-      expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/beta", profile: "b", sandbox: true });
+      expect(createSession.mock.calls[0][0]).toMatchObject({
+        path: "/repo/beta",
+        profile: "b",
+        sandbox: true,
+      });
     });
 
     it("rolls back to the last committed profile when a switch fails while an earlier one is still pending", async () => {

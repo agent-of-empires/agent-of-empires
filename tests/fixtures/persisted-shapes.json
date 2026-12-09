@@ -1,5 +1,5 @@
 {
-  "current_version": 75,
+  "current_version": 76,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -12,7 +12,6 @@
       "has_responded_to_telemetry": "boolean",
       "has_seen_custom_instruction_warning": "boolean",
       "has_seen_non_git_project_warning": "boolean",
-      "has_seen_web_tour": "boolean",
       "has_seen_welcome": "boolean",
       "home_list_height": "number",
       "home_list_width": "number",
@@ -26,16 +25,9 @@
       ],
       "sessions_created": "number",
       "sessions_created_seeded": "boolean",
-      "setup_banner_dismissed": "boolean",
-      "setup_confirmed_steps": [
-        "string"
-      ],
       "setup_deferred": "boolean",
       "setup_finished": "boolean",
       "setup_project_path": "string",
-      "setup_skipped_steps": [
-        "string"
-      ],
       "show_preview_info": "boolean",
       "sidebar_view_changed_by": "string",
       "sort_order": "string",
