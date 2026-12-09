@@ -1011,7 +1011,7 @@ impl SuggestionsView {
         }
         match code {
             KeyCode::Char('?') => self.help = true,
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left => return SuggestionsAction::Unfocus,
+            KeyCode::Esc | KeyCode::Char('q') => return SuggestionsAction::Unfocus,
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1),
             KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(8),

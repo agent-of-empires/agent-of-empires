@@ -671,8 +671,6 @@ pub struct HomeView {
     pub(super) trashed_section_collapsed: bool,
     /// The keys go to the suggestions list in the preview pane.
     pub(super) suggestions_focused: bool,
-    /// Drop the Left repeats of a held key after it gave the keys back from the pane.
-    pub(super) swallow_left_repeat: bool,
     /// Sessions whose undelivered first prompt was already announced.
     pub(super) prompt_failures_announced: std::collections::HashSet<String>,
     /// False until the first snapshot: failures it already carries are not announced.

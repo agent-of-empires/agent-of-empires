@@ -6,14 +6,6 @@ use crate::tui::suggestions::{StartAnswer, SuggestionsFeed};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-fn held(code: KeyCode) -> KeyEvent {
-    KeyEvent::new_with_kind(
-        code,
-        KeyModifiers::NONE,
-        crossterm::event::KeyEventKind::Repeat,
-    )
-}
-
 fn snapshot(count: usize, dismissed: &[usize]) -> serde_json::Value {
     let items: Vec<_> = (0..count)
         .map(|i| {
@@ -259,27 +251,16 @@ fn enter_tab_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
         env.view.handle_key(key(KeyCode::Char('k')), None);
         assert_ne!(env.view.cursor, row, "Home's list has the keys again");
 
-        // Vim `l` stays out of the pane, so `h` next to it is never a way out; the
-        // arrow keys pair up instead.
+        // Vim `l` stays out of the pane, so `h` next to it is never mistaken for the
+        // way out; Right and Tab still enter.
         env.view.cursor = row;
         env.view.update_selected();
         env.view.handle_key(key(KeyCode::Char('l')), None);
         assert!(!env.view.suggestions_focused, "vim `l` stays out");
         env.view.handle_key(key(KeyCode::Right), None);
         assert!(env.view.suggestions_focused);
-        env.view.handle_key(key(KeyCode::Left), None);
-        assert!(!env.view.suggestions_focused, "← leaves the pane");
-        assert!(
-            env.view.swallow_left_repeat,
-            "the ← that left the pane guards its own repeats"
-        );
-        env.view.handle_key(held(KeyCode::Left), None);
-        assert!(
-            env.view.swallow_left_repeat,
-            "a held ← cannot then collapse the group under the cursor"
-        );
-        env.view.handle_key(key(KeyCode::Left), None);
-        assert!(!env.view.swallow_left_repeat, "a new press ends the guard");
+        env.view.handle_key(key(KeyCode::Esc), None);
+        assert!(!env.view.suggestions_focused, "Esc leaves the pane");
         assert_eq!(env.view.cursor, row);
     }
 }
