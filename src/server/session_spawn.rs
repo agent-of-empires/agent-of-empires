@@ -839,6 +839,13 @@ pub(crate) async fn spawn_structured_session(
                 .check()
                 .map_err(anyhow::Error::from)
                 .and_then(|()| {
+                    // A CLI Terminal create defers its launch, which asks then.
+                    if cli.is_none() || instance.is_structured() {
+                        instance.ensure_host_hooks_approved()?;
+                    }
+                    Ok(())
+                })
+                .and_then(|()| {
                     creation_guard.phase(CreationPhase::CreateHooks);
                     if let Some(sandbox) = instance.sandbox_info.as_ref().filter(|_| pull_latest_image) {
                         pull_latest(&sandbox.image, progress.as_deref(), &creation_guard.cancellation())?;

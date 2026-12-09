@@ -900,8 +900,9 @@ shell-quoted. `cli` expresses selection intent, not authenticated origin.
 Requests without `cli` retain their existing input validation.
 
 Host launches and structured creations that need agent-hook approval return `409`
-with `aoe-error-code: agent_hooks_not_approved`. Run `aoe hooks approve` on the Daemon
-host; repository creation trust does not grant this approval. The Daemon caches
+with `aoe-error-code: agent_hooks_not_approved`. Approve with `aoe hooks approve` on the
+Daemon host or `POST /api/hooks/approve` (`204`; needs an elevated session when a
+passphrase is set); repository creation trust does not grant this approval. The Daemon caches
 failed creations. Use a new key after approval; replaying a cached refusal does
 not repeat creation hooks.
 

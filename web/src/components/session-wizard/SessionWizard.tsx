@@ -17,6 +17,7 @@ import {
   fetchProjects,
   fetchSettings,
   createSession,
+  approveAgentHooks,
   reviewCreationTrust,
   fetchCreateBootId,
   fetchCreateProgress,
@@ -266,6 +267,8 @@ export interface WizardRestore {
   suggestion?: WizardPrefill["suggestion"];
   /** The source text the Issue text switch offers; the reopened wizard has no prefill to read it from. */
   issueText?: string;
+  /** The failed create was a Create without setup, which Allow and launch resends. */
+  skipOnCreate?: boolean;
 }
 
 interface Props {
@@ -417,6 +420,7 @@ export function SessionWizard({
   // Set once the user leaves a create running, so its outcome is reported, not navigated to.
   const backgroundRef = useRef(false);
   const unmountedRef = useRef(false);
+  const approvingRef = useRef(false);
   const { keyboardHeight } = useMobileKeyboard();
 
   // Launch-command preview maps, derived from the settings already fetched.
@@ -775,6 +779,7 @@ export function SessionWizard({
     // The last snapshot outlives the request: a failed hook's output tail comes from it.
     setProgress(null);
     lastProgressRef.current = null;
+    resumedRef.current = sent ? null : { body, tool };
     try {
       await sendCreate(body, tool, resume, sent);
     } finally {
@@ -864,6 +869,7 @@ export function SessionWizard({
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
             issueText,
+            skipOnCreate: !!body.skip_on_create,
           };
           const { title } = failureView(failure, { sandboxEnabled: restored.data.sandboxEnabled, runtimeDown: false });
           const reference = failure.reference ? ` Reference ${failure.reference.slice(0, 8)}… · in debug.log` : "";
@@ -898,6 +904,10 @@ export function SessionWizard({
 
   // `overrides` and `runtimeUp` were dispatched in the same event, which `state` doesn't hold yet.
   // `skipOnCreate` stays out of the form, so a reopened or later Launch runs setup again.
+  // The ref holds the last send's choice for Allow and launch, which resends that request.
+  const sentSkipOnCreateRef = useRef(restore?.skipOnCreate ?? false);
+  // A create with no `sent` form was not built from this one, so Allow and launch resends its body.
+  const resumedRef = useRef<{ body: CreateSessionRequest; tool: string } | null>(null);
   const handleSubmit = async (
     overrides: Partial<WizardData> = {},
     runtimeUp = false,
@@ -909,6 +919,7 @@ export function SessionWizard({
       await runCreate(unknownOutcome.body, unknownOutcome.tool, unknownOutcome);
       return;
     }
+    sentSkipOnCreateRef.current = skipOnCreate;
     const d = { ...state.data, ...overrides };
     // A seeded default can leave the sandbox on while it is unavailable; the server would reject it.
     const blocked = runtimeUp ? (isHostOnly ? hostOnlyReason : null) : sandboxBlocked;
@@ -1063,6 +1074,37 @@ export function SessionWizard({
       case "try_again":
         await handleSubmit();
         return;
+      case "allow_hooks": {
+        // A ref, since a second click can land before `rechecking` disables the box.
+        if (approvingRef.current) return;
+        approvingRef.current = true;
+        setRechecking(true);
+        let error: string | null;
+        try {
+          error = await approveAgentHooks();
+        } finally {
+          approvingRef.current = false;
+        }
+        // Closed during the request: the user dismissed this create.
+        if (unmountedRef.current) return;
+        setRechecking(false);
+        // The box stays for a retry, such as after the passphrase prompt.
+        if (error !== null) {
+          toastBus.handler?.error(error);
+          return;
+        }
+        const resumed = resumedRef.current;
+        if (resumed) {
+          // A new key: the server answers a reused key with the refusal's stored result.
+          dispatch({ type: "SUBMIT_START" });
+          await runCreate({ ...resumed.body, idempotency_key: newRandomId() }, resumed.tool);
+          return;
+        }
+        // Launch may be blocked now, or an edit made this closure's form stale.
+        if (!canResendRef.current || dataRef.current !== state.data) return;
+        await handleSubmit({}, false, { skipOnCreate: sentSkipOnCreateRef.current });
+        return;
+      }
       case "create_without_setup":
         // A new key: the server answers a reused key with the failed create's stored result.
         await handleSubmit({}, false, { skipOnCreate: true });
@@ -1091,7 +1133,7 @@ export function SessionWizard({
   const resendBlocked = (action: FailureAction) => {
     if (action === "change_image" || action === "choose_project") return false;
     // Retry checks the runtime itself, and Launch without Sandbox doesn't need it.
-    const resendsSandbox = action === "try_again" || action === "create_without_setup";
+    const resendsSandbox = action === "try_again" || action === "create_without_setup" || action === "allow_hooks";
     return !canResend || (resendsSandbox && d.sandboxEnabled && !state.dockerChecked);
   };
   const selectedAgent = agents.find((a) => a.name === d.tool);
