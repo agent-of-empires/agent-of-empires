@@ -2473,27 +2473,12 @@ pub(super) fn terminal_session_identities(
         "terminal session identities",
         1024 * 1024,
     )?;
-    let mut identities = Vec::new();
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut fields = line.split_whitespace();
-        let pid = fields.next().context("missing process PID")?.parse()?;
-        let zombie = fields
-            .next()
-            .context("missing process state")?
-            .starts_with('Z');
-        if !zombie && super::process_session_id(pid)? == Some(session) {
-            let Some(start_id) = process_start_id(pid)? else {
-                return Ok(None);
-            };
-            if super::process_session_id(pid)? != Some(session)
-                || process_start_id(pid)?.as_ref() != Some(&start_id)
-            {
-                return Ok(None);
-            }
-            identities.push(super::PrimeProcessIdentity { pid, start_id });
-        }
-    }
-    Ok(Some(identities))
+    super::terminal_session_census_from_ps(
+        &output,
+        session,
+        super::process_session_id,
+        process_start_id,
+    )
 }
 
 pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {

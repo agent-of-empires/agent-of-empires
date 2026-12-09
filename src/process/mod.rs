@@ -2683,6 +2683,53 @@ impl CapturedProcessTree {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn terminal_session_census_from_ps(
+    output: &[u8],
+    session: u32,
+    mut session_id: impl FnMut(u32) -> anyhow::Result<Option<u32>>,
+    mut start_id: impl FnMut(u32) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<Option<Vec<PrimeProcessIdentity>>> {
+    use anyhow::Context;
+
+    let mut identities = Vec::new();
+    let mut unclassified_exit = false;
+    for line in std::str::from_utf8(output)?.lines() {
+        let mut fields = line.split_whitespace();
+        let pid = fields.next().context("missing process PID")?.parse()?;
+        let zombie = fields
+            .next()
+            .context("missing process state")?
+            .starts_with('Z');
+        if zombie {
+            continue;
+        }
+        match session_id(pid)? {
+            Some(sid) if sid == session => {}
+            Some(_) => continue,
+            None => {
+                unclassified_exit = true;
+                continue;
+            }
+        }
+        let Some(birth) = start_id(pid)? else {
+            return Ok(None);
+        };
+        if session_id(pid)? != Some(session) || start_id(pid)?.as_ref() != Some(&birth) {
+            return Ok(None);
+        }
+        identities.push(PrimeProcessIdentity {
+            pid,
+            start_id: birth,
+        });
+    }
+    // An unclassified process may have forked after the snapshot.
+    if unclassified_exit && identities.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(identities))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_session_id(pid: u32) -> anyhow::Result<Option<u32>> {
     match nix::unistd::getsid(Some(Pid::from_raw(i32::try_from(pid)?))) {
@@ -3237,6 +3284,130 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_census_cannot_attest_two_empty_passes_when_pids_disappear() {
+        // Each listed member forks its successor after ps, then gets reaped before getsid.
+        let attested = [(b"101 S\n", 101), (b"102 S\n", 102)].map(|(snapshot, reaped)| {
+            terminal_session_census_from_ps(
+                snapshot,
+                100,
+                |pid| {
+                    assert_eq!(pid, reaped);
+                    Ok(None)
+                },
+                |_| panic!("a reaped PID has no birth identity"),
+            )
+            .unwrap()
+            .is_some_and(|members| members.is_empty())
+        });
+        assert_eq!(
+            attested,
+            [false, false],
+            "two false empty Terminal censuses"
+        );
+    }
+
+    #[test]
+    fn terminal_census_preserves_verified_members_and_stable_absence() {
+        let session_id = |pid| match pid {
+            101 => Ok(None),
+            102 => Ok(Some(90)),
+            103 => Ok(Some(100)),
+            _ => panic!("a zombie must not be probed"),
+        };
+        let start_id = |pid| {
+            assert_eq!(pid, 103);
+            Ok(Some("birth".to_string()))
+        };
+        assert_eq!(
+            terminal_session_census_from_ps(
+                b"101 S\n102 S\n103 S\n104 Z\n",
+                100,
+                session_id,
+                start_id,
+            )
+            .unwrap(),
+            Some(vec![PrimeProcessIdentity {
+                pid: 103,
+                start_id: "birth".into(),
+            }])
+        );
+        assert_eq!(
+            terminal_session_census_from_ps(b"102 S\n104 Z\n", 100, session_id, start_id).unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            terminal_session_census_from_ps(b"103 S\n", 100, session_id, |_| Ok(None)).unwrap(),
+            None
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn terminal_stop_refuses_unrecorded_survivor_without_anchor() {
+        use std::io::{BufRead, BufReader, Write};
+
+        struct RetireChild(platform::ProcessHandle);
+        impl Drop for RetireChild {
+            fn drop(&mut self) {
+                let _ = self
+                    .0
+                    .signal_owned(libc::SIGKILL, Instant::now() + Duration::from_secs(2));
+            }
+        }
+
+        let mut leader = Command::new("python3")
+            .args([
+                "-u",
+                "-c",
+                r#"import os, signal, sys
+signal.alarm(20)
+os.setsid()
+print("ready")
+if not sys.stdin.readline():
+    sys.exit(0)
+if os.fork() == 0:
+    signal.alarm(20)
+    os.setpgid(0, 0)
+    print(os.getpid())
+    signal.pause()
+    os._exit(0)
+sys.stdin.readline()
+"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(leader.stdout.take().unwrap()).lines();
+        let mut input = leader.stdin.take().unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        let sid = leader.id();
+        let tree = CapturedProcessTree::capture(sid).unwrap();
+        assert!(tree.is_terminal_leader().unwrap());
+        writeln!(input, "spawn").unwrap();
+        let pid = lines.next().unwrap().unwrap().parse::<u32>().unwrap();
+        let child = RetireChild(
+            platform::ProcessHandle::capture_descendant(
+                pid,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        drop(input);
+        assert!(leader.wait().unwrap().success());
+        assert_eq!(process_session_id(pid).unwrap(), Some(sid));
+        assert_eq!(platform::process_group_id(pid).unwrap(), Some(pid));
+        let mut tree = CapturedProcessTree::resume(tree.receipt().clone(), sid).unwrap();
+        let result = tree.settle_terminal(true, |_| panic!("must not adopt on SID alone"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("retirement is unconfirmed"));
+        assert!(!child.0.physically_exited().unwrap());
+    }
 
     /// Settles a runner whose Agent started a perl child in a session of its own, and says
     /// whether that child is still executing afterwards. The child runs `setup`, prints
