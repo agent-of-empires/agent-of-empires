@@ -2527,6 +2527,7 @@ mod tests {
             Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
             None,
             None,
+            None,
             axum::http::HeaderMap::new(),
             Ok(Json(serde_json::from_value(body.clone()).unwrap())),
         )
@@ -2543,6 +2544,7 @@ mod tests {
         let second = crate::server::api::sessions::create_session(
             State(state.clone()),
             Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),
@@ -2688,6 +2690,7 @@ mod tests {
             crate::server::api::sessions::create_session(
                 State(create_state),
                 Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
+                None,
                 None,
                 None,
                 axum::http::HeaderMap::new(),
@@ -2889,6 +2892,7 @@ mod tests {
         let second = crate::server::api::sessions::create_session(
             State(state.clone()),
             Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),
