@@ -918,7 +918,10 @@ export function MobileLiveTerminal({
         onCopy={(e) => {
           const ta = e.currentTarget;
           const selection = document.getSelection();
-          if (ta.selectionStart !== ta.selectionEnd || !scrollerRef.current?.contains(selection?.anchorNode ?? null))
+          const scroller = scrollerRef.current;
+          // Only a selection wholly inside the terminal; one reaching into the page keeps the browser's copy.
+          const inside = (node: Node | null | undefined) => !!node && !!scroller?.contains(node);
+          if (ta.selectionStart !== ta.selectionEnd || !inside(selection?.anchorNode) || !inside(selection?.focusNode))
             return;
           const text = selectedTerminalText(selection);
           if (!text.trim()) return;

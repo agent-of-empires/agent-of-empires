@@ -1,6 +1,5 @@
 import { useCallback, useRef } from "react";
 import type { RefObject } from "react";
-import { writeClipboard } from "../../lib/clipboard";
 
 /** The selected terminal text without the trailing blanks that pad each row to the grid. */
 export function selectedTerminalText(selection: Selection | null): string {
@@ -8,6 +7,28 @@ export function selectedTerminalText(selection: Selection | null): string {
     .split("\n")
     .map((line) => line.trimEnd())
     .join("\n");
+}
+
+/**
+ * Copies `text` over the selection it came from, during the press's activation. Unlike the shared fallback, neither
+ * path selects a scratch element, so the selection and the input's focus stay as they are.
+ */
+function copySelected(text: string) {
+  const viaEvent = () => {
+    const put = (e: ClipboardEvent) => {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      e.clipboardData?.setData("text/plain", text);
+    };
+    document.addEventListener("copy", put, true);
+    try {
+      document.execCommand("copy");
+    } finally {
+      document.removeEventListener("copy", put, true);
+    }
+  };
+  if (window.isSecureContext && navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(viaEvent);
+  else viaEvent();
 }
 
 function caretAt(x: number, y: number): { node: Node; offset: number } | null {
@@ -24,7 +45,8 @@ function caretAt(x: number, y: number): { node: Node; offset: number } | null {
  * mouse app's. The browser's own Shift+press would extend whatever selection already exists instead.
  */
 export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
-  const selectingRef = useRef(false);
+  // The mouse pointer that started the selection; another pointer can't move or end it.
+  const pointerRef = useRef<number | null>(null);
   const caretInContent = useCallback(
     (x: number, y: number) => {
       const content = scrollerRef.current?.querySelector("[data-live-content]");
@@ -45,7 +67,7 @@ export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
       if (!caret || !selection) return false;
       e.preventDefault();
       selection.collapse(caret.node, caret.offset);
-      selectingRef.current = true;
+      pointerRef.current = e.pointerId;
       try {
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       } catch {
@@ -58,7 +80,8 @@ export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
 
   const onPointerMove = useCallback(
     (e: React.PointerEvent) => {
-      if (!selectingRef.current) return false;
+      if (pointerRef.current === null) return false;
+      if (e.pointerId !== pointerRef.current) return true;
       e.preventDefault();
       const caret = caretInContent(e.clientX, e.clientY);
       if (caret) document.getSelection()?.extend(caret.node, caret.offset);
@@ -68,26 +91,16 @@ export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
   );
 
   const onPointerUp = useCallback((e: React.PointerEvent) => {
-    if (!selectingRef.current) return false;
-    selectingRef.current = false;
+    if (pointerRef.current === null) return false;
+    if (e.pointerId !== pointerRef.current) return true;
+    pointerRef.current = null;
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {
       // Capture may never have been taken.
     }
-    const selection = document.getSelection();
-    const text = selectedTerminalText(selection);
-    if (!text.trim() || !selection || selection.rangeCount === 0) return true;
-    // The press's activation still covers this write. The plain-HTTP fallback selects a scratch textarea, so put
-    // the selection back afterwards.
-    const range = selection.getRangeAt(0).cloneRange();
-    void writeClipboard(text).then(() => {
-      const now = document.getSelection();
-      if (now && (now.isCollapsed || now.rangeCount === 0)) {
-        now.removeAllRanges();
-        now.addRange(range);
-      }
-    });
+    const text = selectedTerminalText(document.getSelection());
+    if (text.trim()) copySelected(text);
     return true;
   }, []);
 
