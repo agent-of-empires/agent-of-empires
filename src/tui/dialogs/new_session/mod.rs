@@ -78,6 +78,11 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Add the GitHub issue to the prompt. Not checked by AoE.",
     },
     FieldHelp {
+        name: "AoE tools",
+        description:
+            "How far the session's aoe tools reach: inherit, own tree, whole profile or everything (Left/Right to cycle)",
+    },
+    FieldHelp {
         name: "Worktree",
         description:
             "Create a git worktree (Ctrl+P to configure name, branch mode, extra repos, and workspace)",
@@ -136,6 +141,7 @@ pub struct NewSessionData {
     pub sandbox: bool,
     pub sandbox_image: String,
     pub yolo_mode: bool,
+    pub mcp_access: aoe_daemon_client::McpAccess,
     /// Container env: `KEY` passes through from the host, `KEY=VALUE` sets.
     pub extra_env: Vec<String>,
     /// Env for the host `before_start` hook only; never enters the container.
@@ -236,6 +242,7 @@ pub struct NewSessionDialog {
     pub(super) yolo_mode_default: bool,
     /// The Yolo the person set on its row, kept when the form picks the agent for them.
     pub(super) yolo_choice: Option<bool>,
+    pub(super) mcp_access: aoe_daemon_client::McpAccess,
     /// Append `prompt_origin.source_text` to the first turn at launch; off by default.
     pub(super) issue_text_enabled: bool,
     pub(super) structured_enabled: bool,
@@ -511,6 +518,7 @@ pub(super) struct FieldIndices {
     pub structured: usize,
     pub yolo: usize,
     pub issue_text: usize,
+    pub mcp_access: usize,
     pub worktree: usize,
     pub sandbox: usize,
     pub group: usize,
@@ -532,6 +540,7 @@ impl FieldIndices {
             (before.structured, self.structured),
             (before.yolo, self.yolo),
             (before.issue_text, self.issue_text),
+            (before.mcp_access, self.mcp_access),
             (before.worktree, self.worktree),
             (before.sandbox, self.sandbox),
             (before.group, self.group),
@@ -674,6 +683,7 @@ impl NewSessionDialog {
             yolo_mode,
             yolo_mode_default: yolo_mode,
             yolo_choice: None,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             issue_text_enabled: false,
             structured_enabled: structured_capable && structured_default,
             structured_default,
@@ -853,6 +863,17 @@ impl NewSessionDialog {
         self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default)
             || (self.selected_tool_always_yolo()
                 && (self.structured_enabled || self.selected_declared_agent().is_none()));
+    }
+
+    fn step_mcp_access(&mut self, forward: bool) {
+        use aoe_daemon_client::McpAccess::{Full, Inherit, Profile, Tree};
+        self.mcp_access = match (self.mcp_access, forward) {
+            (Inherit, true) | (Profile, false) => Tree,
+            (Tree, true) | (Full, false) => Profile,
+            (Profile, true) => Full,
+            (Full, true) | (Tree, false) => Inherit,
+            (Inherit, false) => Full,
+        };
     }
 
     fn toggle_yolo(&mut self) {
@@ -1258,6 +1279,7 @@ impl NewSessionDialog {
             structured: take(self.structured_capable),
             yolo: take(!self.selected_tool_always_yolo()),
             issue_text: take(self.has_issue_text()),
+            mcp_access: take(true),
             worktree: take(!is_host_only),
             sandbox: take(self.docker_available && !is_host_only),
             group: take(true),
@@ -1418,6 +1440,7 @@ impl NewSessionDialog {
             yolo_mode: false,
             yolo_mode_default: false,
             yolo_choice: None,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             issue_text_enabled: false,
             structured_enabled: false,
             structured_default: false,
@@ -1509,6 +1532,7 @@ impl NewSessionDialog {
             yolo_mode: false,
             yolo_mode_default: false,
             yolo_choice: None,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             issue_text_enabled: false,
             structured_enabled: false,
             structured_default: false,
@@ -1735,6 +1759,8 @@ impl NewSessionDialog {
             self.toggle_yolo();
         } else if self.focused_field == fields.issue_text {
             self.issue_text_enabled = !self.issue_text_enabled;
+        } else if self.focused_field == fields.mcp_access {
+            self.step_mcp_access(true);
         } else if self.focused_field == fields.worktree {
             // Worktree and scratch are mutually exclusive, so this surfaces
             // an inline hint rather than silently toggling.
@@ -2049,6 +2075,12 @@ impl NewSessionDialog {
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.focused_field == fields.mcp_access =>
+            {
+                self.step_mcp_access(key.code != KeyCode::Left);
+                DialogResult::Continue
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.focused_field == fields.structured =>
             {
                 self.set_structured(!self.structured_enabled);
@@ -2061,6 +2093,7 @@ impl NewSessionDialog {
                     && self.focused_field != fields.sandbox
                     && self.focused_field != fields.yolo
                     && self.focused_field != fields.issue_text
+                    && self.focused_field != fields.mcp_access
                     && self.focused_field != fields.structured
                 {
                     self.current_input_mut()
@@ -2700,6 +2733,7 @@ impl NewSessionDialog {
             yolo_mode: self.yolo_mode
                 || (self.selected_tool_always_yolo()
                     && (self.structured_enabled || self.selected_declared_agent().is_none())),
+            mcp_access: self.mcp_access,
             extra_env: if self.sandbox_enabled && self.extra_env_overridden {
                 self.extra_env.clone()
             } else {

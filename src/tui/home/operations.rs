@@ -668,6 +668,22 @@ impl HomeView {
         Ok(())
     }
 
+    /// Queue the level the menu row named for the session the menu was opened on; only
+    /// canonical snapshots update the row.
+    pub(super) fn set_mcp_access_for(
+        &mut self,
+        id: String,
+        level: aoe_daemon_client::McpAccess,
+    ) -> anyhow::Result<()> {
+        self.session_feed.submit(
+            id,
+            crate::daemon::SessionMutation::McpAccess(crate::daemon::UpdateMcpAccessBody {
+                mcp_access: level,
+            }),
+        )?;
+        Ok(())
+    }
+
     /// The session the cursor should land on after the cursor's row is
     /// archived away: the nearest non-archived session below the cursor,
     /// else the nearest one above. `None` when no other active session is

@@ -4,6 +4,7 @@
 //! - Profile: `<app_dir>/profiles/{profile}/projects.json`, visible only inside that profile.
 
 use anyhow::Result;
+use aoe_daemon_client::McpAccess;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -602,6 +603,9 @@ pub fn update(
             if let Some(tool) = patch.default_tool {
                 existing[idx].overrides.default_tool = normalize_default_tool(tool);
             }
+            if let Some(access) = patch.mcp_access {
+                existing[idx].overrides.mcp_access = access;
+            }
             for (plugin, settings) in patch.plugin_settings {
                 for (key, value) in settings {
                     existing[idx]
@@ -860,7 +864,7 @@ fn locked_update_both<R>(
 /// Per-project plugin setting values by plugin id, then setting key.
 pub type PluginValues = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
-type EffectiveValues = (PluginValues, McpToggles);
+type EffectiveValues = (PluginValues, McpToggles, McpAccess);
 
 /// The per-project plugin values and MCP toggles in effect at one path before and after a
 /// registry edit. A profile entry shadows a global one, so adding or removing an entry can change
@@ -872,6 +876,8 @@ pub struct EffectiveChange {
     pub after: PluginValues,
     pub toggles_before: McpToggles,
     pub toggles_after: McpToggles,
+    pub access_before: McpAccess,
+    pub access_after: McpAccess,
 }
 
 impl EffectiveChange {
@@ -882,11 +888,15 @@ impl EffectiveChange {
             after: after.0,
             toggles_before: before.1,
             toggles_after: after.1,
+            access_before: before.2,
+            access_after: after.2,
         }
     }
 
     pub fn is_noop(&self) -> bool {
-        self.before == self.after && self.toggles_before == self.toggles_after
+        self.before == self.after
+            && self.toggles_before == self.toggles_after
+            && self.access_before == self.access_after
     }
 
     /// Plugin ids with the setting keys whose effective value differs.
@@ -944,6 +954,7 @@ fn effective_in(
             (
                 project.overrides.plugin_settings.clone(),
                 project.overrides.mcp_toggles.clone(),
+                project.overrides.mcp_access,
             )
         })
         .unwrap_or_default()

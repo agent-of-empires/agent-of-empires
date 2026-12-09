@@ -57,9 +57,10 @@ without a token. To connect an agent, see
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `list_sessions` | `state` (`live`, default, or `all`), `group` (exact path and descendants), `children_of` (direct parent id) | The `{sessions, workspace_ordering}` envelope from the published canonical snapshot. |
-| `whoami` | none | `{session}`: the calling session (same row shape as `GET /api/sessions`) when the request carries its own session credential, `null` otherwise. |
-| `create_session` | `path`, `tool`, and optionally `title`, `view` (`terminal` or `structured`; omitted opens the Agent's configured default view, terminal for an Agent that cannot run structured view), `agent_name`, `agent_model`, `agent_effort`, `group`, `worktree_enabled`, `worktree_branch`, `create_new_branch`, `base_branch`, `sandbox`, `sandbox_image`, `yolo_mode`, `profile`, `prompt`, `parent_session_id`, `idempotency_key` | `{session, fresh, prompt_sent, prompt_delivery, prompt_error?, prompt_error_code?}`. `fresh` is false when `idempotency_key` matched an earlier create, whose session it returns. `prompt_delivery` is one of: `none` (no `prompt`); `pending_initial_turn` (a structured session kept it for delivery, stored as the create's first turn or queued for its worker); `sent` (submitted to a structured session, or typed into a terminal session once its agent's status rules show an empty or live input box); `blocked_waiting` (the terminal agent is waiting on a dialog, such as Claude's folder-trust question, so nothing was typed: a person answers it in the terminal, then `send` the prompt); `not_ready` (the terminal agent did not reach its input prompt within 30 s, or its input box held a person's unsent text, so nothing was typed; an agent without a status manifest has no input-prompt rule to read, so it gets `not_ready` at once. `send` can deliver the prompt, but it has no dialog check for such an agent either, so check the pane first (`read_output`)); `ignored` (the session was ignored, because another session manages it, before the prompt could be typed, so nothing was typed: take ownership back, then `send` the prompt); `not_running` (the terminal session did not start); `replayed` (a retry of an earlier create with the same key; the prompt is not delivered again, and the first create's outcome is not reported, so read it with `read_output`); `failed` (submitting or typing it failed). `prompt_error` explains `failed`, `blocked_waiting`, `not_ready` and `ignored`. `prompt_error_code` is `input_line_busy` when the input box held a person's draft, the code `send` returns for one, or `agent_blocked` when a plugin agent integration's declared blocked marker matched the screen; it is absent otherwise. With `input_line_busy`, nothing was typed, whether `prompt_delivery` is `not_ready` or `failed`: once the draft clears, `send` the prompt to the returned session, since a retried create with the same key is `replayed` and doesn't deliver it. A `prompt` that strips to nothing is refused with `invalid_request`. An omitted `parent_session_id` defaults to the calling session when that session is top-level, in the profile being created in, and no `group` is given; otherwise the new session is top-level. |
-| `send` | `session_id`, `message` | `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. It is refused with `input_line_busy`, without waiting, when Claude Code's input box holds text a person typed and has not sent. A plugin agent integration can also declare blocked markers, plain captions of the dialogs it draws: a match refuses the message with `agent_blocked` and nothing is typed, whether or not the agent has a status manifest. Beyond those declarations, this check is only as good as the rules: a dialog they don't recognise, or any pane of an agent without a status manifest, is typed into, so `send` is not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` still types into such a pane. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`; `read_output` shows it, so don't resend it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
+| `whoami` | none | `{session, mcp_access}`: the calling session (same row shape as `GET /api/sessions`) and the `mcp.access` level its tools reach (`full` for a plain session credential), when the request carries its own session credential; both `null` otherwise. |
+| `create_session` | `path`, `tool`, and optionally `title`, `view` (`terminal` or `structured`; omitted opens the Agent's configured default view, terminal for an Agent that cannot run structured view), `agent_name`, `agent_model`, `agent_effort`, `group`, `worktree_enabled`, `worktree_branch`, `create_new_branch`, `base_branch`, `sandbox`, `sandbox_image`, `yolo_mode`, `profile`, `prompt`, `parent_session_id`, `mcp_access`, `idempotency_key` | `{session, fresh, prompt_sent, prompt_delivery, prompt_error?, prompt_error_code?}`. `fresh` is false when `idempotency_key` matched an earlier create, whose session it returns. `prompt_delivery` is one of: `none` (no `prompt`); `pending_initial_turn` (a structured session kept it for delivery, stored as the create's first turn or queued for its worker); `sent` (submitted to a structured session, or typed into a terminal session once its agent's status rules show an empty or live input box); `blocked_waiting` (the terminal agent is waiting on a dialog, such as Claude's folder-trust question, so nothing was typed: a person answers it in the terminal, then `send` the prompt); `not_ready` (the terminal agent did not reach its input prompt within 30 s, or its input box held a person's unsent text, so nothing was typed; an agent without a status manifest has no input-prompt rule to read, so it gets `not_ready` at once. `send` can deliver the prompt, but it has no dialog check for such an agent either, so check the pane first (`read_output`)); `ignored` (the session was ignored, because another session manages it, before the prompt could be typed, so nothing was typed: take ownership back, then `send` the prompt); `not_running` (the terminal session did not start); `replayed` (a retry of an earlier create with the same key; the prompt is not delivered again, and the first create's outcome is not reported, so read it with `read_output`); `failed` (submitting or typing it failed). `prompt_error` explains `failed`, `blocked_waiting`, `not_ready` and `ignored`. `prompt_error_code` is `input_line_busy` when the input box held a person's draft, the code `send` returns for one, or `agent_blocked` when a plugin agent integration's declared blocked marker matched the screen; it is absent otherwise. With `input_line_busy`, nothing was typed, whether `prompt_delivery` is `not_ready` or `failed`: once the draft clears, `send` the prompt to the returned session, since a retried create with the same key is `replayed` and doesn't deliver it. A `prompt` that strips to nothing is refused with `invalid_request`. An omitted `parent_session_id` defaults to the calling session when it is in the profile being created in, otherwise the new session is top-level; `group` defaults to the parent's group. `mcp_access` (`tree`, `profile` or `full`) sets the new session's own level; a session credential cannot exceed its own, and a login session needs a recent passphrase to set one (`elevation_required`). |
+| `send` | `session_id`, `message` | Reaches the Sessions the caller's `mcp.access` level names (see the session credential below); any caller without a session credential reaches any Session. Returns `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. It is refused with `input_line_busy`, without waiting, when Claude Code's input box holds text a person typed and has not sent. A plugin agent integration can also declare blocked markers, plain captions of the dialogs it draws: a match refuses the message with `agent_blocked` and nothing is typed, whether or not the agent has a status manifest. Beyond those declarations, this check is only as good as the rules: a dialog they don't recognise, or any pane of an agent without a status manifest, is typed into, so `send` is not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` still types into such a pane. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`; `read_output` shows it, so don't resend it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
+| `set_mcp_access` | `session_id`, `mcp_access` (`tree`, `profile`, `full` or `inherit`) | `{session_id, mcp_access}`. Sets the session's own `mcp.access` level. Any caller without a scoped session credential may set any value, but a login session on a login-gated server needs a recent passphrase first (`elevation_required`); a scoped session credential may set only a session its own level reaches, and only to a level its own covers (`inherit` is refused for it, since it could resolve to a wider one). |
 | `send_to_parent` | `message` | What `send` returns, for a prompt sent to the calling session's parent. Listed in `tools/list` only when the caller has a parent in its own profile that is neither archived nor trashed; otherwise refused with `no_parent`. |
 | `suggest_session` | `title`, `prompt`, and optionally `reason`, `project`, `id` | `{id}`. Adds a suggestion under Suggested sessions (the built-in Agent provider, [guide](guides/suggested-sessions.md#without-a-plugin)); the same `id` replaces it. The item's source reads as the calling session's title. |
 | `read_output` | `session_id`, `since` and `raw` (structured), `lines` (terminal, 1 to 2000, default 200) | A structured session's transcript after `since` as text, or its raw events, with `next_since` and `has_more`; a terminal session's pane capture. A text page holds whole events up to 48 KB, so following `next_since` reads every event once; one event that alone renders past 48 KB comes back whole as the only event on its page. |
@@ -88,26 +89,55 @@ the one above it works only while the session is neither archived nor trashed.
 Unlike it, this one passes the passphrase login, from any source, on exactly
 `/mcp`, so a Session works under `--auth=passphrase` and `--behind-proxy`. Anyone
 holding the value can use it that way, including through a tunnel, which is why
-the tools confine it to its own tree:
+the tools confine it to what its Session's `mcp.access` level reaches:
 
-- It lists `whoami`, `list_sessions`, `create_session`, `send`, `send_to_parent`,
-  `read_output`, `wait_for`, `list_approvals` and `approve`. `suggest_session` is
-  refused with `out_of_scope`.
-- `send`, `read_output`, `wait_for`, `list_approvals` and `approve` accept only a
-  `session_id` that is the caller or a Session it started, directly or through
-  others; any other id, whether or not it exists, is `out_of_scope`.
-- `send_to_parent` is the one tool that reaches outside the caller's own tree: it
-  puts a prompt into the caller's parent session, so a leaked scoped credential can
-  prompt that parent.
-- `list_sessions` defaults `children_of` to the caller and refuses a value
-  outside its tree (`out_of_scope`).
-- `create_session` always creates a child: an omitted `parent_session_id` becomes
-  the caller, and one outside its tree is `out_of_scope`. A child can still run
-  code on the host, so the credential is as strong as the Sessions in its tree.
-  A caller that is itself a sub-session cannot create sessions, since sessions nest
-  one level deep: it gets `parent_is_sub_session`, with the parent omitted or named.
-  A sandboxed caller cannot create sessions at all (`out_of_scope`), since the new
-  session could run outside the sandbox.
+- The level is the first of the Session's own setting, its project's, its profile's and
+  the global `[mcp] access` that is not `inherit`, read on every request, so an edit
+  applies at once. The global default is `tree`, a sandboxed Session never exceeds
+  `tree`, and a repo's own config cannot set it. Writing it from the dashboard needs a
+  recent passphrase.
+- It lists `whoami`, `list_sessions`, `create_session`, `send`, `set_mcp_access`,
+  `send_to_parent`, `read_output`, `wait_for`, `list_approvals` and `approve`.
+  `suggest_session` is refused with `out_of_scope`.
+- `set_mcp_access` takes the same Sessions as `send`, and only a level the caller's own
+  covers (`tree`, `profile` or `full`, never `inherit`), so a Session can lower or hand
+  on its level but never raise one above its own.
+- At `tree`, `send`, `read_output` and `wait_for` take the caller, a Session it started
+  (directly or through others) or a sibling, meaning a live Session in its profile with
+  the same parent; a sandboxed Session gets no siblings. At `profile` they take any live
+  Session in the caller's profile, and at `full` any Session. Any other id, whether or
+  not it exists, is `out_of_scope`.
+- `list_approvals` and `approve` take only Sessions the caller started at `tree`, any
+  live Session in its profile at `profile` and any Session at `full`. A Session never
+  lists or answers its own approvals, at any level and with any credential, and a scoped
+  credential never those of a Session it descends from. That stops direct self-approval and
+  a child answering for its parent. It is not a boundary at `profile` or `full`: any other
+  Session in reach, such as a peer the caller prompts or a Session it creates under a peer,
+  can answer. `wait_for` returns `pending_approvals` to a scoped credential
+  only for a Session it may administer, and to no credential for the caller's own.
+- `send_to_parent` puts a prompt into the caller's parent, so a leaked scoped credential
+  can prompt that parent at every level.
+- `list_sessions` lists the Sessions the caller reaches: at `tree` itself, its descendants and
+  its siblings, at `profile` the live Sessions of its profile, at `full` every Session. A
+  `children_of` filter may name any Session in reach or the caller's own parent (which lists
+  its siblings); any other value is `out_of_scope`.
+- `create_session` makes the caller the parent unless `parent_session_id` names a Session
+  inside the level's reach (the caller's tree at `tree`, any live Session in its profile at
+  `profile`, any Session at `full`, and in every case a Session of the profile the new one
+  is created in); anything
+  else is `out_of_scope`. `group` places the new Session and defaults to its parent's
+  group. `mcp_access` (`tree`, `profile` or `full`) sets the new Session's own level; it
+  defaults to the caller's effective level, is written to the new Session explicitly, and
+  is refused with `out_of_scope` above the caller's level. Because the level is stored on
+  the new Session, lowering a project, profile or global `mcp.access` later does not lower
+  it: revoke a Session's reach with `set_mcp_access` or its session menu. A sandboxed caller cannot
+  create sessions at all (`out_of_scope`), since the new session could run outside the
+  sandbox.
+- A prompt runs code in the Session that gets it, and most Sessions run in yolo mode, so a
+  leaked scoped credential is as strong as every Session its level reaches: the Session
+  and its descendants and siblings at `tree`, everything in its profile at `profile` and
+  everything at `full`. `full` also skips the passphrase login, like the rest of this
+  credential.
 
 It reaches `/mcp` only: the REST API, the plugin endpoints, and a trashed or
 archived session's `/mcp` all answer `401`. A sandboxed session gets the `aoe` entry
@@ -118,7 +148,7 @@ reachable, because that forwarder serves plugin endpoints only.
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_is_sub_session`, `out_of_scope` (a scoped credential reached outside its tree) or
+`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
@@ -810,7 +840,7 @@ The optional `cli` object carries CLI selection intent: `parent`, `projects`,
 `command`, `fork_source`, `generated_name`, `no_submodules`, and `worktree_path_id`.
 Selectors, project registries, configuration and paths are resolved on the Daemon host.
 A `cli.parent` follows `parent_session_id`'s rules and codes: a missing or trashed parent is
-`400 parent_not_found` and a sub-session is `400 parent_is_sub_session`. The parent is checked
+`400 parent_not_found`. The parent is checked
 before anything is provisioned, so a refusal leaves no worktree, branch or workspace behind.
 CLI agent selection also resolves approved plugin agents on the Daemon host.
 Nonblank configured custom commands take precedence over plugin commands; blank
@@ -870,8 +900,9 @@ shell-quoted. `cli` expresses selection intent, not authenticated origin.
 Requests without `cli` retain their existing input validation.
 
 Host launches and structured creations that need agent-hook approval return `409`
-with `aoe-error-code: agent_hooks_not_approved`. Run `aoe hooks approve` on the Daemon
-host; repository creation trust does not grant this approval. The Daemon caches
+with `aoe-error-code: agent_hooks_not_approved`. Approve with `aoe hooks approve` on the
+Daemon host or `POST /api/hooks/approve` (`204`; needs an elevated session when a
+passphrase is set); repository creation trust does not grant this approval. The Daemon caches
 failed creations. Use a new key after approval; replaying a cached refusal does
 not repeat creation hooks.
 
@@ -1028,7 +1059,8 @@ rollback.
 | Field | Notes |
 | --- | --- |
 | `callback_url` | An HTTP POST fires here when the session transitions to `Waiting`, `Idle`, or `Error`, so a dispatcher can react to completion without polling. Must be `http`/`https` and must not resolve to a loopback, private, or link-local address (rejected at create time, and re-resolved and re-checked before every dispatch; the approved address is then pinned for the request, so a DNS answer that changes in between cannot redirect it). Delivery is fire-and-forget: failures are logged server-side, not retried. The POST body is `{"session_id", "old_status", "new_status", "at", "seq"}`; `seq` is a per-process monotonic counter (resets on daemon restart) a dispatcher can use to discard an out-of-order delivery. |
-| `parent_session_id` | Make the new session a sub-session of this one. The parent must be a live (not trashed) top-level session in the profile the new session is created in, as `aoe add --parent` resolves it. The new session joins the parent's group, which replaces any `group` in the request. Otherwise the request is refused with `400 parent_not_found` (no such session, another profile's, or a trashed one) or `400 parent_is_sub_session` (sessions nest one level deep). In CityHall mode a Terminal view parent is answered with `parent_not_found` too, so the mode doesn't reveal which ids exist. These checks apply to a new creation; a replay of a known `idempotency_key` returns its session as before. |
+| `parent_session_id` | Make the new session a sub-session of this one. The parent must be a live (not trashed) session in the profile the new session is created in, as `aoe add --parent` resolves it; it may itself be a sub-session. A sandboxed parent takes only sandboxed children (`400 parent_sandboxed`), so no host session runs under a sandboxed one. The new session joins the parent's group unless the request names a `group`. Otherwise the request is refused with `400 parent_not_found` (no such session, another profile's, or a trashed one). In CityHall mode a Terminal view parent is answered with `parent_not_found` too, so the mode doesn't reveal which ids exist. These checks apply to a new creation; a replay of a known `idempotency_key` returns its session as before. |
+| `mcp_access` | The new session's own `mcp.access` level: `tree`, `profile` or `full`. Absent means `inherit`, so its project, profile and the global setting decide. A non-`inherit` value needs a recent passphrase on a login-gated server (`403 elevation_required`). |
 | `idempotency_key` | A retry using the same key (even across a daemon restart, since the key is persisted on the created session) returns the existing session as `200` instead of creating a duplicate. Max 200 characters. If the originally-created session was later hard-deleted (not just trashed), the key is no longer found and a fresh session is created. |
 
 `callback_url` is persisted with the session in the session store on disk, so
@@ -1483,6 +1515,16 @@ unverified checkout stays visible in Trash until those checks can settle it.
 UI requests capture their original profile, generation, and runtime epoch;
 replacement state requires fresh consent.
 
+
+## PATCH /api/sessions/{id}/mcp-access
+
+Set the session's own `mcp.access` layer, which decides how far its `aoe` tools reach (see the [session credential](#mcp-server) scope). JSON field:
+
+| Field | Meaning |
+| --- | --- |
+| `mcp_access` | `inherit`, `tree`, `profile` or `full`. `inherit` defers to the session's project, profile and the global setting. |
+
+The session response carries the stored value as `mcp_access`, omitted while it is `inherit`. On a login-gated server the write needs a recent passphrase, like every other write of that setting (`403 elevation_required`); the TUI and CLI reach the daemon with owner authority and need none. The same change is the MCP tool `set_mcp_access`, limited for a session credential to what its own level reaches and covers.
 
 ## PATCH /api/sessions/{id}/diff-base
 

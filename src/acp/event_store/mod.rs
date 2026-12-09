@@ -255,6 +255,18 @@ impl EventStore {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Make every append fail while reads keep working, or restore appends.
+    #[cfg(test)]
+    pub(crate) fn test_set_writes_failing(&self, failing: bool) {
+        let sql = if failing {
+            "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        } else {
+            "DROP TRIGGER fail_writes"
+        };
+        self.conn().execute_batch(sql).unwrap();
+    }
+
     /// Append one event (a duplicate seq is ignored), then prune past the retention cap.
     pub fn record(&self, session_id: &str, seq: u64, event: &Event) -> Result<()> {
         let json = serde_json::to_string(event)

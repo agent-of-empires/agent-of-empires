@@ -7,7 +7,8 @@ export type FailureAction =
   | "choose_project"
   | "try_again"
   | "create_without_setup"
-  | "launch_with_current_image";
+  | "launch_with_current_image"
+  | "allow_hooks";
 
 export const FAILURE_ACTION_LABEL: Record<FailureAction, string> = {
   retry_runtime: "Retry",
@@ -17,6 +18,7 @@ export const FAILURE_ACTION_LABEL: Record<FailureAction, string> = {
   try_again: "Try again",
   create_without_setup: "Create without setup",
   launch_with_current_image: "Launch with current image",
+  allow_hooks: "Allow and launch",
 };
 
 export interface FailureView {
@@ -32,6 +34,8 @@ export interface FailureView {
   cue: string | null;
   /** The last create-progress output lines belong in the box. */
   showOutput: boolean;
+  /** A routine question rather than a failure: calm styling and no debug.log reference. */
+  question?: true;
 }
 
 const STEP: Record<CreateStage, string> = {
@@ -128,6 +132,18 @@ export function failureView(
         row: null,
         cue: null,
         showOutput: true,
+      };
+    case "agent_hooks_not_approved":
+      return {
+        ...base,
+        title: "Allow agent hooks to launch",
+        step: "aoe adds hooks to your agent's settings so it can tell when a session needs you.",
+        detail: null,
+        primary: "allow_hooks",
+        secondary: null,
+        row: null,
+        cue: null,
+        question: true,
       };
     case "working_dir_missing":
       return {

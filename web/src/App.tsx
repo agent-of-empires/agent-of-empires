@@ -44,6 +44,7 @@ import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
 import { onSoundBlocked } from "./lib/soundPlayer";
 import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
+import { useConnectionRetry } from "./hooks/useConnectionRetry";
 import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
@@ -627,6 +628,7 @@ function AppContent({
     observedById,
     runtimeEpoch,
     refresh: refreshSessions,
+    retry: retrySessions,
     applyPushedStatus,
   } = useSessions();
   const workspaces = useWorkspaces(sessions);
@@ -684,6 +686,7 @@ function AppContent({
   );
   const statusStream = useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
   const liveUpdates = useLiveUpdatesStatus(statusStream.outage);
+  const retryConnection = useConnectionRetry(statusStream.reconnect, retrySessions);
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
   useEffect(() => onSoundBlocked(() => toastBus.handler?.info("Click anywhere on this page to turn on sounds.")), []);
 
@@ -3182,6 +3185,7 @@ function AppContent({
   const bannerStack = (
     <BannerStack
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
+      onRetryConnection={retryConnection}
       tourActive={tour.isTourActive}
     />
   );

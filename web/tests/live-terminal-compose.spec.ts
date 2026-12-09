@@ -43,6 +43,42 @@ test.describe("Live terminal mobile controls", () => {
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
+  test("a swipe down minimizes the sheet and keeps the draft, which survives a reload with the caret at the end", async ({
+    page,
+  }) => {
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    const message = page.getByRole("textbox", { name: "Message" });
+    await page.keyboard.type("keep this");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("for later");
+
+    // The drag starts on the header's title, which belongs to the swipe area.
+    const box = (await page.getByRole("dialog").getByText("Compose", { exact: true }).boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type: string, y: number) =>
+      cdp.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width / 2, y }],
+      } as never);
+    const y = box.y + box.height / 2;
+    await touch("touchStart", y);
+    for (const dy of [30, 60, 100]) await touch("touchMove", y + dy);
+    await touch("touchEnd", y + 100);
+    await expect(page.getByRole("dialog", { name: /^Compose a message/ })).toHaveCount(0);
+
+    const draft = page.getByRole("button", { name: "Compose, draft saved. Tap to continue" });
+    await expect(draft).toHaveText("Draft");
+    await page.reload();
+    await draft.tap();
+    const kept = "keep this\nfor later";
+    await expect(message).toHaveValue(kept);
+    expect(await message.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([
+      kept.length,
+      kept.length,
+    ]);
+  });
+
   test("with the keyboard up, the bar's Compose moves typing into the sheet", async ({ page }) => {
     await openLiveTerminal(page, { mobile: true });
     await page
@@ -223,6 +259,41 @@ test.describe("Live terminal mobile controls", () => {
     const before = handle.liveInput.length;
     await page.keyboard.press("Enter");
     await expect.poll(() => sent(before)).toEqual(["\x1b[A"]);
+  });
+
+  test("at 375px the Draft button, its dot and the joystick share the bottom row without overlapping, keyboard closed or up", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    await page.keyboard.type("keep this");
+    await page.getByRole("button", { name: "Minimize. Your draft is kept" }).tap();
+    const draft = page.getByRole("button", { name: "Compose, draft saved. Tap to continue" });
+    await expect(draft).toHaveText("Draft");
+
+    const row = page.locator("[data-terminal-typing-bar]");
+    const layout = () =>
+      row.evaluate((bar) => {
+        const r = (el: Element) => el.getBoundingClientRect();
+        const draft = bar.querySelector('[aria-label="Compose, draft saved. Tap to continue"]')!;
+        const dot = r(draft.querySelector("span[aria-hidden]")!);
+        const pad = r(bar.querySelector("[data-arrow-joystick]")!);
+        const items = [...bar.children].map(r).filter((b) => b.width > 0);
+        const apart = items.every((a, i) => items.slice(i + 1).every((b) => a.right <= b.left || b.right <= a.left));
+        return {
+          apart,
+          inside: items.every((b) => b.left >= 0 && b.right <= innerWidth),
+          dotInDraft: dot.left >= r(draft).left && dot.right <= r(draft).right,
+          dotClearOfPad: dot.right <= pad.left,
+          draftUntruncated: draft.scrollWidth <= draft.clientWidth,
+        };
+      });
+    const ok = { apart: true, inside: true, dotInDraft: true, dotClearOfPad: true, draftUntruncated: true };
+    expect(await layout(), "keyboard closed").toEqual(ok);
+    await page.getByRole("button", { name: /^Type in terminal/ }).tap();
+    await expect(page.getByRole("button", { name: "Hide keyboard" })).toBeVisible();
+    expect(await layout(), "keyboard up").toEqual(ok);
   });
 
   test("dragging the joystick sends arrows and never opens the sidebar", async ({ page }) => {

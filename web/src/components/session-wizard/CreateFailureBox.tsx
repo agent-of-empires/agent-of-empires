@@ -7,7 +7,8 @@ import { FAILURE_ACTION_LABEL, type FailureAction, type FailureView } from "./cr
 const OUTPUT_LINES = 8;
 
 /** A failed create: what failed, where, one way forward, and the reference to look it up by.
- *  Keyed by its reference, so "Copied" never outlives the failure it copied. */
+ *  A question view renders calm, without the reference. Keyed by its reference, so "Copied"
+ *  never outlives the failure it copied. */
 export function CreateFailureBox({
   failure,
   view,
@@ -31,6 +32,7 @@ export function CreateFailureBox({
     boxRef.current?.focus();
   }, [failure]);
 
+  const reference = view.question ? null : failure.reference;
   const tail = view.showOutput ? output.slice(-OUTPUT_LINES) : [];
   const button = (action: FailureAction, primary: boolean) => (
     <button
@@ -47,12 +49,17 @@ export function CreateFailureBox({
   return (
     <div
       ref={boxRef}
-      role="alert"
+      role={view.question ? "group" : "alert"}
+      aria-label={view.question ? view.title : undefined}
       tabIndex={-1}
       data-testid="create-failure"
-      className="mb-3 rounded-xl border border-status-error/40 bg-status-error/10 p-3 text-[15px] md:text-sm outline-none focus-visible:ring-2 focus-visible:ring-status-error/60"
+      className={`mb-3 rounded-xl border p-3 text-[15px] md:text-sm outline-none focus-visible:ring-2 ${
+        view.question
+          ? "border-surface-700/60 bg-surface-800 focus-visible:ring-brand-600/60"
+          : "border-status-error/40 bg-status-error/10 focus-visible:ring-status-error/60"
+      }`}
     >
-      <p className="font-semibold text-status-error">{view.title}</p>
+      <p className={`font-semibold ${view.question ? "text-text-primary" : "text-status-error"}`}>{view.title}</p>
       {view.step && <p className="mt-1 text-text-secondary">{view.step}</p>}
       {view.detail && <p className="mt-1 break-words text-text-primary">{view.detail}</p>}
       {tail.length > 0 && (
@@ -67,14 +74,14 @@ export function CreateFailureBox({
         {button(view.primary, true)}
         {view.secondary && button(view.secondary, false)}
       </div>
-      {failure.reference && (
+      {reference && (
         <p className="mt-2 flex flex-wrap items-center gap-x-2 text-xs text-text-subtle">
           <span data-testid="create-failure-reference">
-            Reference <span className="font-mono">{failure.reference.slice(0, 8)}…</span> · in debug.log
+            Reference <span className="font-mono">{reference.slice(0, 8)}…</span> · in debug.log
           </span>
           <button
             type="button"
-            onClick={() => void writeClipboard(failure.reference!).then(setCopied)}
+            onClick={() => void writeClipboard(reference).then(setCopied)}
             className={BUTTON_INLINE}
           >
             {copied ? "Copied" : "Copy"}

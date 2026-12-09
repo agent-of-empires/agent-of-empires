@@ -217,38 +217,81 @@ pub(crate) fn nest_order<'a, T>(
     id: impl Fn(&'a T) -> &'a str,
     parent: impl Fn(&'a T) -> Option<&'a str>,
 ) -> Vec<(usize, usize)> {
-    fn place<'a, T>(
-        index: usize,
-        depth: usize,
-        rows: &'a [T],
-        id: &impl Fn(&'a T) -> &'a str,
-        parent: &impl Fn(&'a T) -> Option<&'a str>,
-        placed: &mut std::collections::HashSet<usize>,
-        ordered: &mut Vec<(usize, usize)>,
-    ) {
-        if !placed.insert(index) {
-            return;
-        }
-        ordered.push((index, depth));
-        let name = id(&rows[index]);
-        for (candidate, row) in rows.iter().enumerate() {
-            if parent(row) == Some(name) {
-                place(candidate, depth + 1, rows, id, parent, placed, ordered);
-            }
+    let mut children: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(parent) = parent(row) {
+            children.entry(parent).or_default().push(index);
         }
     }
-
-    let listed: std::collections::HashSet<&str> = rows.iter().map(&id).collect();
     let mut placed = std::collections::HashSet::new();
     let mut ordered = Vec::with_capacity(rows.len());
+    let mut place = |start: usize| {
+        let mut stack = vec![(start, 0)];
+        while let Some((index, depth)) = stack.pop() {
+            if !placed.insert(index) {
+                continue;
+            }
+            ordered.push((index, depth));
+            if let Some(kids) = children.get(id(&rows[index])) {
+                stack.extend(kids.iter().rev().map(|kid| (*kid, depth + 1)));
+            }
+        }
+    };
+
+    let listed: std::collections::HashSet<&str> = rows.iter().map(&id).collect();
     for (index, row) in rows.iter().enumerate() {
         let under_listed_parent = parent(row).is_some_and(|p| p != id(row) && listed.contains(p));
         if !under_listed_parent {
-            place(index, 0, rows, &id, &parent, &mut placed, &mut ordered);
+            place(index);
         }
     }
     for index in 0..rows.len() {
-        place(index, 0, rows, &id, &parent, &mut placed, &mut ordered);
+        place(index);
     }
     ordered
+}
+
+#[cfg(test)]
+mod nest_order_tests {
+    use super::nest_order;
+
+    fn order(rows: &[(&str, Option<&str>)]) -> Vec<(usize, usize)> {
+        nest_order(rows, |row| row.0, |row| row.1)
+    }
+
+    #[test]
+    fn children_follow_their_parent_in_row_order_at_any_depth() {
+        let rows = [
+            ("a", None),
+            ("b", Some("a")),
+            ("c", Some("a")),
+            ("d", Some("b")),
+            ("e", None),
+        ];
+        assert_eq!(order(&rows), [(0, 0), (1, 1), (3, 2), (2, 1), (4, 0)]);
+    }
+
+    #[test]
+    fn a_cycle_and_a_missing_parent_are_still_listed_once() {
+        let rows = [("x", Some("y")), ("y", Some("x")), ("z", Some("gone"))];
+        let ordered = order(&rows);
+        assert_eq!(ordered.len(), 3);
+        assert!(ordered
+            .iter()
+            .any(|(index, depth)| *index == 2 && *depth == 0));
+    }
+
+    #[test]
+    fn a_very_deep_chain_neither_overflows_nor_crawls() {
+        let ids: Vec<String> = (0..20_000).map(|n| format!("s{n}")).collect();
+        let rows: Vec<(&str, Option<&str>)> = ids
+            .iter()
+            .enumerate()
+            .map(|(n, id)| (id.as_str(), n.checked_sub(1).map(|p| ids[p].as_str())))
+            .collect();
+        let ordered = order(&rows);
+        assert_eq!(ordered.len(), rows.len());
+        assert_eq!(ordered.last(), Some(&(19_999, 19_999)));
+    }
 }

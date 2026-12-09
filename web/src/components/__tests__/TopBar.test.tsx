@@ -213,7 +213,7 @@ describe("polling connectivity consumer", () => {
     function Header() {
       useSessions();
       const connection = useConnectionBanner();
-      return connection === "down" ? <DisconnectBanner state="down" /> : null;
+      return connection === "down" ? <DisconnectBanner state="down" onRetry={() => {}} /> : null;
     }
     const view = render(
       <MemoryRouter>
