@@ -33,6 +33,7 @@ import type {
   SuggestionsSnapshot,
 } from "./types";
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import type { FreeTextOptions } from "./agentProfile";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
@@ -1017,7 +1018,7 @@ export interface PluginAgentProfile {
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
-  free_text_options?: { selected: string; labels: string[] } | null;
+  free_text_options?: FreeTextOptions | null;
 }
 
 export interface PluginAcpDeclaration {
