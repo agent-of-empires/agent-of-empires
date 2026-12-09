@@ -198,12 +198,18 @@ fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
     std::path::Path::new(acp_command?).file_name()?.to_str()
 }
 
-/// Install puts the `advertised` adapter in place, so offer it only when it is one aoe
-/// bundles and the create launches it: a profile `agent_acp_cmd` on a plugin takeover can
-/// point the create elsewhere.
+/// Install puts the `advertised` adapter in the app data directory, so offer it only when it
+/// is one aoe bundles and the create launches that copy: by bare name, which resolves there, or
+/// by its data-dir path. A profile `agent_acp_cmd` on a plugin takeover can point the create
+/// at another binary, or at a path of the same name that Install never writes.
 fn install_offered(advertised: Option<&str>, launched: Option<&str>) -> bool {
     let installs = adapter_binary(advertised);
-    installs.is_some_and(crate::acp::adapters::is_bundled) && adapter_binary(launched) == installs
+    let reaches_install = launched.is_some_and(|command| {
+        crate::acp::acp_client::is_bare_command(command) || command.contains("${aoe_data_dir}")
+    });
+    installs.is_some_and(crate::acp::adapters::is_bundled)
+        && reaches_install
+        && adapter_binary(launched) == installs
 }
 
 /// Resolve the acp launch command + args for a built-in agent from
@@ -4572,6 +4578,15 @@ primitive_schema_version = 3
         .unwrap();
         assert_eq!(launched().as_deref(), Some("/missing/custom-acp"));
         assert!(!install_offered(advertised, launched().as_deref()));
+        // Same name, but a path Install never writes.
+        assert!(!install_offered(
+            advertised,
+            Some("/opt/custom/claude-agent-acp")
+        ));
+        assert!(install_offered(
+            Some("/data/acp/node_modules/.bin/aoe-agent"),
+            Some("${aoe_data_dir}/acp/node_modules/.bin/aoe-agent")
+        ));
         assert!(
             !install_offered(Some("claude"), Some("claude")),
             "not bundled"
