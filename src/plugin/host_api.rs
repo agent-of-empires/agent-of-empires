@@ -1677,7 +1677,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn session_summary_names_the_suggestion_a_session_was_started_from() {
         let mut linked = crate::session::Instance::new("terminal", "/tmp/x");
         assert!(
@@ -1708,6 +1707,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn session_summary_reports_unread_only_while_the_indicator_is_enabled() {
         let mut inst = crate::session::Instance::new("t", "/tmp/plugin-host-test");
         let unread = |inst: &crate::session::Instance| session_summary(inst)["unread"].clone();

@@ -36,7 +36,7 @@ The full view lists every suggestion, one line per row, grouped by repo:
 
 ### Starting one
 
-**Start** runs the suggestion's kind [preset](#presets) at once: agent, view, worktree, sandbox, Yolo mode and the prompt, in the Project the repo is linked to. The Session records what it was started for (the item's own source, when the provider publishes one), so a plugin that reads it can keep marking that Session's row with the thing it is about: with a plugin that binds the recorded source, a GitHub Session started from a review request shows that PR's badge and status even though its worktree sits on a new branch. Whether a row gets that mark is up to the plugin: a build that only matches PRs by branch does not show it, because the Session's branch is not the PR's. There is no New session dialog and no prompt review. A toast names the Session ("Started “<title>”") with **Open**, and the other rows stay usable meanwhile.
+**Start** runs the suggestion's kind [preset](#presets) at once: agent, view, worktree, sandbox, Yolo mode and the prompt, in the Project the repo is linked to. The Session records the item's own source, when the provider publishes one, for plugins to read. There is no New session dialog and no prompt review. A toast names the Session ("Started “<title>”") with **Open**, and the other rows stay usable meanwhile.
 
 If the repo defines [hooks](repo-config.md) you have not approved, Start pauses on **Review this repo's hooks**. **Approve and start** trusts them and starts in one step. Start cannot skip this review, and it asks again when the hooks change.
 

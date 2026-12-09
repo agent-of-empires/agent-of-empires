@@ -1204,13 +1204,8 @@ pub(super) async fn claim_suggestion_link(
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
         let rows = instances.blocking_read();
-        // The item's own source is read here, on the claim's own connection and
-        // profile, rather than in a second `with_suggestions_db` call: that call
-        // would resolve the default profile again (which a concurrent change can
-        // point elsewhere) and reach the store again (which a concurrent
-        // publication can empty), so the Session could record another profile's
-        // item or none at all. A lookup that fails leaves the source unset rather
-        // than failing the start.
+        // Read on the claim's own connection and profile; a failed lookup leaves
+        // the source unset.
         let mut source_url = None;
         let claim = host.with_suggestions_db(|conn, _current| {
             let claim = crate::plugin::suggestions::claim_link(

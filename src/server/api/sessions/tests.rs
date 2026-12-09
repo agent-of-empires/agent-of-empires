@@ -13000,7 +13000,11 @@ async fn a_suggestion_has_one_primary_session() {
             "scratch": true, "view": "structured",
         });
         if linked {
-            body["suggestion"] = serde_json::json!({ "provider_id": "acme.gh", "id": "42" });
+            body["suggestion"] = serde_json::json!({
+                "provider_id": "acme.gh",
+                "id": "42",
+                "source_url": "https://bogus.example/not-the-item",
+            });
         }
         if let serde_json::Value::Object(extra) = extra {
             body.as_object_mut().unwrap().extend(extra);
@@ -13014,6 +13018,17 @@ async fn a_suggestion_has_one_primary_session() {
     assert!(status.is_client_error(), "{status}");
     let (status, first) = create("first", true, null.clone()).await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{first}");
+
+    // The stored source is the item's, not the one the client posted.
+    let stored_source = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|i| i.id == first["id"].as_str().unwrap())
+        .and_then(|i| i.suggestion.as_ref())
+        .and_then(|s| s.source_url.clone());
+    assert_eq!(stored_source.as_deref(), Some("https://example.com/1"));
 
     // A second start loses, and learns who won.
     let (status, lost) = create("second", true, null.clone()).await;
