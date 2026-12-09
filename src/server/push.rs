@@ -1522,11 +1522,13 @@ async fn subscription_status(
     let sub = push.store.get(endpoint).await;
     let delivery = push.store.delivery(endpoint).unwrap_or_default();
     // A binding whose login expired without a logout is dead: the next push would prune the
-    // row, so report it as needing registration and let the dashboard rebind it first.
-    let session_bound = match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
-        Some(id) => login.session_live(id).await,
-        None => false,
-    };
+    // row, so report it as needing registration and let the dashboard rebind it first. A
+    // daemon without a passphrase has nothing to rebind to, so a stored binding is not stale.
+    let session_bound = !login.is_enabled()
+        || match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
+            Some(id) => login.session_live(id).await,
+            None => false,
+        };
     serde_json::json!({
         "registered": sub.is_some(),
         "session_bound": session_bound,
@@ -1810,10 +1812,12 @@ pub async fn action(
     }
     // A passphrase daemon accepts a button only from a device bound to a live login. A row
     // stored before that binding existed is unbound, not exempt, until it re-registers.
-    let may_act = match subscription.login_session.as_deref() {
-        Some(subscribed_by) => state.login_manager.session_live(subscribed_by).await,
-        None => !state.login_manager.is_enabled(),
-    };
+    // Without a passphrase a row an earlier run left bound still works: nothing gates it.
+    let may_act = !state.login_manager.is_enabled()
+        || match subscription.login_session.as_deref() {
+            Some(subscribed_by) => state.login_manager.session_live(subscribed_by).await,
+            None => false,
+        };
     if !may_act {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -2278,6 +2282,52 @@ mod tests {
             .sign_action(&approval_payload(&device_id("https://p/a")))
             .unwrap();
         assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_binding_whose_login_is_gone_is_only_stale_where_logins_gate_push() {
+        let (_dir, push) = push_state();
+        push.store
+            .upsert(subscription("https://p/a", Some("expired-session")))
+            .await
+            .unwrap();
+
+        // The row is bound to a login that is not live, so the next push would prune it and
+        // the dashboard has to register again first.
+        let gated = crate::server::login::LoginManager::new(Some("pass"));
+        let status = subscription_status(&push, "https://p/a", None, &gated).await;
+        assert_eq!(status["session_bound"], false);
+
+        // Without a passphrase there is nothing to rebind to, and the row still gets pushes.
+        let open = crate::server::login::LoginManager::new(None);
+        let status = subscription_status(&push, "https://p/a", None, &open).await;
+        assert_eq!(status["session_bound"], true);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn action_answers_a_bound_row_after_the_passphrase_is_dropped() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_state(dir.path(), |_| {});
+        let push = state.push.clone().unwrap();
+        // A row an earlier passphrase run bound must keep working, not refuse its buttons.
+        push.store
+            .upsert(subscription(
+                "https://p/a",
+                Some("session-from-an-earlier-run"),
+            ))
+            .await
+            .unwrap();
+        let token = push
+            .sign_action(&payload_minted_for(
+                approval_payload(&device_id("https://p/a")),
+                Some("session-from-an-earlier-run"),
+            ))
+            .unwrap();
+        // Reaches the supervisor, which has no worker for this session.
+        assert_eq!(post_action(state, &token).await, StatusCode::BAD_GATEWAY);
     }
 
     #[test]

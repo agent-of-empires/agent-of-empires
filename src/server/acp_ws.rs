@@ -897,15 +897,12 @@ fn approval_body(approval: &crate::acp::approvals::Approval) -> (String, bool) {
         &approval.tool_call.kind,
         &approval.tool_call.args_preview,
     );
-    let detail = if target.is_empty() {
-        approval.tool_call.args_preview.as_str()
-    } else {
-        target.as_str()
-    };
-    let body = if detail.trim().is_empty() {
+    // A tool the summary cannot name (MCP, fetch, other) shows the name alone: its argument
+    // JSON can carry tokens or private text, and a lock screen is not the place for it.
+    let body = if target.trim().is_empty() {
         name.clone()
     } else {
-        format!("{name}: {detail}")
+        format!("{name}: {target}")
     };
     let body = if approval.destructive {
         format!("DESTRUCTIVE: {body}")
@@ -1288,14 +1285,19 @@ where
         }
         // A device whose login session was revoked keeps its stored subscription only until
         // the revoke path drops it, and one whose session expired without a logout never gets
-        // dropped, so prune it here rather than skip it on every push.
-        if let Some(session) = sub.login_session.as_deref() {
-            if !state.login_manager.session_live(session).await {
-                if let Err(error) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
-                    warn!(target: "acp.push", "prune expired subscription: {error}");
-                }
-                continue;
+        // dropped, so prune it here rather than skip it on every push. Without a passphrase
+        // no login sessions are loaded, so a stored binding proves nothing and is ignored.
+        let stale = match sub.login_session.as_deref() {
+            Some(session) if state.login_manager.is_enabled() => {
+                !state.login_manager.session_live(session).await
             }
+            _ => false,
+        };
+        if stale {
+            if let Err(error) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
+                warn!(target: "acp.push", "prune expired subscription: {error}");
+            }
+            continue;
         }
         let Some(url) = super::push::build_push_url(&sub, &path) else {
             continue;
@@ -3267,11 +3269,12 @@ mod tests {
             "DESTRUCTIVE: Bash: cargo publish"
         );
 
-        // No recognizable target: the raw preview still beats the tool name alone.
-        approval.tool_call.args_preview = "something to run".into();
+        // No recognizable target: the name alone, never the raw preview, which can carry
+        // tokens or private text onto a lock screen.
+        approval.tool_call.args_preview = r#"{"query":"Authorization: Bearer sk-live-0"}"#.into();
         assert_eq!(
-            approval_body(&approval).0,
-            "DESTRUCTIVE: Bash: something to run"
+            approval_body(&approval),
+            ("DESTRUCTIVE: Bash".to_string(), false)
         );
     }
 
@@ -3549,6 +3552,29 @@ mod tests {
             .for_device(&crate::server::push::device_id("https://p/a"))
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_push_keeps_a_bound_row_after_the_passphrase_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let push = state.push.clone().unwrap();
+        let mut sub = subscription("https://p/a");
+        sub.login_session = Some("session-from-an-earlier-run".into());
+        push.store.upsert(sub).await.unwrap();
+        let form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &["Yes", "No"],
+        )]);
+        trigger_question_push(&state, "s1", &form, 1).await;
+        // A daemon without a passphrase loads no login sessions, so the binding is inert and
+        // the device keeps the pushes it got before the daemon was restarted without one.
+        assert!(push
+            .store
+            .for_device(&crate::server::push::device_id("https://p/a"))
+            .await
+            .is_some());
     }
 
     #[test]
