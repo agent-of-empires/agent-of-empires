@@ -2360,11 +2360,14 @@ mod wrapped_rows_tests {
     fn popup_shows_last_rows_of_lines_that_only_wrap_inside_the_padding() {
         let _home = crate::session::test_support::isolate_app_dir();
         let dialog = PluginManagerDialog::new();
-        let wraps_at_68 = format!("{}abcd", "abcd ".repeat(13));
-        let mut body: Vec<Line> = (0..30).map(|_| line(&wraps_at_68)).collect();
+        dialog.popup_scroll.set(u16::MAX);
+        let prefix = "abcd ".repeat(13);
+        let sixty_nine_columns = line(&format!("{prefix}abcd"));
+        let mut body = vec![sixty_nine_columns.clone(), sixty_nine_columns];
+        body.extend((0..10).map(|i| line(&format!("row {i}"))));
         body.push(line("END OF BODY"));
-        let footer = vec![line(&format!("{}TAIL", "abcd ".repeat(13)))];
-        let buffer = draw(72, 20, |f, theme| {
+        let footer = vec![line(&format!("{prefix}TAIL"))];
+        let buffer = draw(72, 10, |f, theme| {
             dialog.draw_popup(
                 f,
                 f.area(),
@@ -2372,7 +2375,7 @@ mod wrapped_rows_tests {
                 PopupContent {
                     body,
                     footer,
-                    follow_tail: true,
+                    follow_tail: false,
                     title: "Install",
                 },
             )
