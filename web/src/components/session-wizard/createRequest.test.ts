@@ -140,3 +140,17 @@ describe("buildCreateRequest body", () => {
     expect(buildCreateRequest({ ...base, hookEnv: [] }, false).view).toBe("terminal");
   });
 });
+
+describe("buildCreateRequest mcp_access", () => {
+  it("sends a level only when the draft picked one", () => {
+    const cases: [WizardData["mcpAccess"], string | undefined][] = [
+      ["inherit", undefined],
+      ["tree", "tree"],
+      ["profile", "profile"],
+      ["full", "full"],
+    ];
+    for (const [mcpAccess, want] of cases) {
+      expect(buildCreateRequest({ ...initialData, mcpAccess }, false).mcp_access, mcpAccess).toBe(want);
+    }
+  });
+});

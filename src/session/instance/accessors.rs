@@ -6,11 +6,6 @@ use super::*;
 /// How to bind a Structured view conversation so a switch to Terminal view can carry it.
 pub(crate) const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
 
-/// A sub-session was named as a new session's parent.
-#[derive(Debug, thiserror::Error)]
-#[error("Cannot create sub-session of a sub-session (single level only)")]
-pub struct NestedSubSession;
-
 pub(crate) fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
@@ -29,6 +24,7 @@ impl Instance {
             project_path: project_path.to_string(),
             group_path: String::new(),
             parent_session_id: None,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             command: String::new(),
             extra_args: String::new(),
             tool: "claude".to_string(),
@@ -983,15 +979,6 @@ impl Instance {
     }
     pub fn is_sub_session(&self) -> bool {
         self.parent_session_id.is_some()
-    }
-
-    /// Sessions nest one level deep, so a sub-session cannot parent another.
-    pub fn ensure_can_parent(&self) -> Result<(), NestedSubSession> {
-        if self.is_sub_session() {
-            Err(NestedSubSession)
-        } else {
-            Ok(())
-        }
     }
 
     pub fn is_sandboxed(&self) -> bool {
