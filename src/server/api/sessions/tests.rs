@@ -2161,8 +2161,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         "non_exclusive_pane",
         "late_split",
         "late_split_with_edit",
+        #[cfg(unix)]
+        "sandbox_late_split",
     ] {
-        let late_split = matches!(refusal, "late_split" | "late_split_with_edit");
+        let sandbox_split = refusal == "sandbox_late_split";
+        let late_split = sandbox_split || matches!(refusal, "late_split" | "late_split_with_edit");
         let _home = crate::session::test_support::isolate_app_dir();
         if late_split {
             crate::session::config::update_app_state(|state| {
@@ -2186,6 +2189,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         row.agent_session_id = Some("original-session".into());
         row.snooze(30);
         row.status = Status::Running;
+        #[cfg(unix)]
+        let runtime = sandbox_split.then(|| {
+            crate::session::test_support::sandbox_needing_login(project.path(), &mut row);
+            crate::session::test_support::existing_container_runtime(project.path(), "claude", true)
+        });
         if refusal == "reserved" {
             row.try_acquire_lifecycle_reservation(
                 crate::session::LifecycleOperation::Launch,
@@ -2277,13 +2285,18 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         let response = if late_split {
             let (entered, release) = lifecycle::launch_hook_gate::arm(
                 &id,
-                lifecycle::launch_hook_gate::Stage::BeforeHooks,
+                if sandbox_split {
+                    lifecycle::launch_hook_gate::Stage::BeforeSandboxRetirement
+                } else {
+                    lifecycle::launch_hook_gate::Stage::BeforeHooks
+                },
             );
             let (response, split) = tokio::join!(Box::pin(request), async {
                 tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
                 let admitted = storage.load()?.remove(0);
                 assert!(admitted.lifecycle_reservation.is_some());
                 assert_eq!(admitted.tool, "codex");
+                assert_eq!(admitted.is_sandboxed(), sandbox_split);
                 if refusal == "late_split_with_edit" {
                     storage.update(|rows, _| {
                         rows[0].extra_args = "--concurrent".into();
@@ -2328,6 +2341,13 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 "2"
             );
         }
+        #[cfg(unix)]
+        if let Some((_runtime, calls)) = runtime.as_ref() {
+            assert!(!std::fs::read_to_string(calls)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.starts_with("rm ")));
+        }
         let stored = storage.load()?;
         let live = state.instances.read().await;
         for row in [
@@ -2352,6 +2372,9 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 before.lifecycle_generation + u64::from(late_split),
                 "{refusal}"
             );
+            if late_split {
+                assert!(row.lifecycle_reservation.is_none(), "{refusal}");
+            }
             assert_eq!(row.status, Status::Running, "{refusal}");
         }
     }

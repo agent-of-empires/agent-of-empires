@@ -4138,6 +4138,13 @@ async fn prepare_agent_session_inner(
         if discard_sandbox_container && started.is_structured() {
             started.discard_reserved_restart_container(store, started.lifecycle_generation)?;
         }
+        #[cfg(test)]
+        if discard_sandbox_container && started.is_sandboxed() && !started.is_structured() {
+            tokio::runtime::Handle::current().block_on(launch_hook_gate::pause(
+                &started.id,
+                launch_hook_gate::Stage::BeforeSandboxRetirement,
+            ));
+        }
         let reservation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
@@ -4580,6 +4587,7 @@ pub(super) mod launch_hook_gate {
         BeforeLocks,
         /// After the locks are released, before the pre-launch hooks run.
         BeforeHooks,
+        BeforeSandboxRetirement,
         /// After a structured restart stopped its worker, before the worker thread rechecks.
         AfterTeardown,
         /// After a resume retired the original worker, before the second transaction.
