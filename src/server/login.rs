@@ -1406,6 +1406,7 @@ mod tests {
         assert!(!argon2_verify("hunter3", hash));
 
         assert!(check_passphrase_strength("short").is_some());
+        assert!(check_passphrase_strength("ääää").is_some());
         assert!(check_passphrase_strength("longenough").is_none());
     }
 

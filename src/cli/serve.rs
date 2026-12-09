@@ -418,6 +418,10 @@ fn resolve_auth_mode(auth: Option<AuthMode>, no_auth: bool) -> AuthMode {
     }
 }
 
+fn validate_remote_passphrase(_passphrase: Option<&str>) -> Result<()> {
+    Ok(())
+}
+
 /// Reject mode + flag combinations that the daemon refuses to start
 /// with. Pure for unit testing; produces the same `anyhow::Error`
 /// shape as the inline guards used to.
@@ -4004,6 +4008,42 @@ mod tests {
     }
 
     #[test]
+    fn remote_passphrase_needs_eight_characters_counted_raw() {
+        for (passphrase, chars) in [("%G", 2), ("abcdefg", 7), ("ääää", 4), ("  ab", 4)] {
+            let err = validate_remote_passphrase(Some(passphrase))
+                .expect_err(passphrase)
+                .to_string();
+            for needle in [
+                "at least 8 characters",
+                &format!("got {chars}"),
+                "'$X%G&TEST.demo'",
+                "--passphrase-stdin",
+                "AOE_SERVE_PASSPHRASE",
+                "aoe serve --stop",
+            ] {
+                assert!(
+                    err.contains(needle),
+                    "{passphrase:?} missing {needle:?}: {err}"
+                );
+            }
+        }
+
+        for passphrase in [None, Some(""), Some("   "), Some("        ")] {
+            let err = validate_remote_passphrase(passphrase)
+                .expect_err("blank passphrase")
+                .to_string();
+            assert!(
+                err.contains("[serve] remote") && err.contains("non-empty"),
+                "{passphrase:?}: {err}"
+            );
+        }
+
+        for passphrase in ["abcdefgh", "ääääääää", "  ab    "] {
+            validate_remote_passphrase(Some(passphrase)).expect(passphrase);
+        }
+    }
+
+    #[test]
     fn validate_none_with_remote_rejected() {
         let err = validate_auth_combination(AuthMode::None, false, true, false, true, "127.0.0.1")
             .unwrap_err();
@@ -5394,7 +5434,8 @@ mod tests {
                     .join("profiles/default"),
             )
             .unwrap();
-            let remote = serve_args(&["aoe", "serve", "--remote", "--passphrase", "pw"]);
+            let remote =
+                serve_args(&["aoe", "serve", "--remote", "--passphrase", "long-enough-pw"]);
             let local = serve_args(&["aoe", "serve"]);
 
             install_dev_plugin("acme.dev", true);
@@ -5590,6 +5631,12 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("[serve] remote"), "{err}");
+
+            let short_passphrase = fill(remote_config(), Some("pw"));
+            let err = validate_launch_args("default", &short_passphrase)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("at least 8 characters"), "{err}");
         }
     }
     mod profile_guard {
