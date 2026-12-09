@@ -14,6 +14,8 @@ pub enum ListPickerResult {
     Continue,
     Cancelled,
     Selected(String),
+    /// The key set by [`ListPicker::with_action`] was pressed; the picker closes.
+    Action,
 }
 
 pub struct ListPicker {
@@ -34,6 +36,9 @@ pub struct ListPicker {
     list_area: Rect,
     list_scroll_offset: usize,
     footer: HintButtons,
+    /// `(key label, action label, key)` for a footer hint that closes the picker with
+    /// [`ListPickerResult::Action`]. The key must not be a printable character.
+    action: Option<(&'static str, &'static str, KeyCode)>,
 }
 
 impl ListPicker {
@@ -48,7 +53,13 @@ impl ListPicker {
             list_area: Rect::default(),
             list_scroll_offset: 0,
             footer: HintButtons::default(),
+            action: None,
         }
+    }
+
+    pub fn with_action(mut self, key: &'static str, label: &'static str, code: KeyCode) -> Self {
+        self.action = Some((key, label, code));
+        self
     }
 
     /// Resolve a `(col, row)` to a filtered-list index using the last
@@ -106,6 +117,17 @@ impl ListPicker {
         self.active
     }
 
+    /// Reopen with the items, filter and highlight it closed with.
+    pub fn reopen(&mut self) {
+        self.active = true;
+    }
+
+    /// Pasted text goes to the filter, as typed keys do.
+    pub fn handle_paste(&mut self, text: &str) {
+        crate::tui::dialogs::paste_into_input(&mut self.filter, text);
+        self.selected = 0;
+    }
+
     pub fn activate(&mut self, items: Vec<String>) {
         self.active = true;
         self.items = items;
@@ -129,6 +151,10 @@ impl ListPicker {
         let filtered = self.filtered_items();
         let filtered_len = filtered.len();
 
+        if self.action.is_some_and(|(_, _, code)| code == key.code) {
+            self.active = false;
+            return ListPickerResult::Action;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.active = false;
@@ -178,7 +204,19 @@ impl ListPicker {
         let list_height = filtered_count.min(max_visible) as u16;
         // filter input (1) + border gap (1) + list + hint (1) + borders (2) + margin (2)
         let dialog_height = (list_height + 7).min(area.height);
-        let dialog_width: u16 = 50;
+        let mut hints = vec![
+            ("Type", "filter", KeyCode::Null),
+            ("Enter", "select", KeyCode::Null),
+        ];
+        hints.extend(self.action);
+        hints.push(("Esc", "cancel", KeyCode::Esc));
+        // Wide enough for every hint: borders and margins take 4 columns.
+        let hints_width: usize = hints
+            .iter()
+            .map(|(key, label, _)| key.chars().count() + 1 + label.chars().count())
+            .sum::<usize>()
+            + 2 * (hints.len() - 1);
+        let dialog_width = 50.max(hints_width as u16 + 4);
 
         let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
         self.dialog_area = dialog_area;
@@ -259,17 +297,8 @@ impl ListPicker {
         }
         frame.render_widget(Paragraph::new(lines), chunks[2]);
 
-        self.footer.render(
-            frame,
-            chunks[3],
-            theme,
-            &[
-                ("Type", "filter", KeyCode::Null),
-                ("Enter", "select", KeyCode::Null),
-                ("Esc", "cancel", KeyCode::Esc),
-            ],
-            Alignment::Left,
-        );
+        self.footer
+            .render(frame, chunks[3], theme, &hints, Alignment::Left);
     }
 }
 
@@ -294,7 +323,7 @@ mod tests {
     /// Feed `keys` to a freshly activated picker and describe the final
     /// outcome: `Some(value)` for a selection, `None` for a cancel.
     fn run(items: Vec<String>, keys: &[KeyCode]) -> (ListPicker, Option<Option<String>>) {
-        let mut picker = ListPicker::new("Test");
+        let mut picker = ListPicker::new("Test").with_action("Tab", "browse", KeyCode::Tab);
         assert!(!picker.is_active());
         picker.activate(items);
         assert!(picker.is_active());
@@ -304,6 +333,7 @@ mod tests {
                 ListPickerResult::Continue => None,
                 ListPickerResult::Cancelled => Some(None),
                 ListPickerResult::Selected(v) => Some(Some(v)),
+                ListPickerResult::Action => Some(Some("<action>".to_string())),
             };
         }
         (picker, outcome)
@@ -311,7 +341,7 @@ mod tests {
 
     #[test]
     fn keys_navigate_filter_and_resolve() {
-        use KeyCode::{Backspace, Char, Down, Enter, Esc, Up};
+        use KeyCode::{Backspace, Char, Down, Enter, Esc, Tab, Up};
         // (keys, selected index after, filtered count after, outcome)
         type Case<'a> = (&'a [KeyCode], usize, usize, Option<Option<&'a str>>);
         let cases: &[Case] = &[
@@ -329,6 +359,7 @@ mod tests {
             (&[Char('a'), Down, Enter], 1, 4, Some(Some("Beta"))),
             (&[Char('z'), Char('z'), Enter], 0, 0, Some(None)),
             (&[Char('z'), Char('z'), Backspace, Backspace], 0, 4, None),
+            (&[Char('a'), Tab], 0, 4, Some(Some("<action>"))),
         ];
         for (keys, selected, filtered, want) in cases {
             let (picker, outcome) = run(sample_items(), keys);
@@ -337,6 +368,32 @@ mod tests {
             let want = want.map(|o| o.map(str::to_string));
             assert_eq!(outcome, want, "{keys:?}");
             assert_eq!(picker.is_active(), want.is_none(), "{keys:?}");
+        }
+    }
+
+    /// An action hint does not push Esc cancel off the footer.
+    #[test]
+    fn the_footer_keeps_every_hint_with_an_action() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("empire");
+        let mut picker = ListPicker::new("Test").with_action("Tab", "browse", KeyCode::Tab);
+        picker.activate(sample_items());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| picker.render(frame, frame.area(), &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for hint in ["Tab browse", "Esc cancel"] {
+            assert!(screen.contains(hint), "{hint}\n{screen}");
         }
     }
 

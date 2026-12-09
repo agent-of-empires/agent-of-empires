@@ -414,6 +414,13 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
             view.apply_creation_results().is_none(),
             "receipt alone cannot return an attach id"
         );
+        assert_eq!(
+            crate::session::config::AppStateConfig::load()
+                .unwrap()
+                .new_session_last_tool,
+            None,
+            "an unapplied receipt is not yet remembered"
+        );
         std::fs::write(&path, b"{ invalid json ]").unwrap();
         let unreadable_bytes = std::fs::read(&path).unwrap();
         view.session_feed
@@ -449,6 +456,12 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
         assert!(view.get_instance(&key).is_none());
         assert!(view.pending_creation.is_none());
         assert!(view.get_instance(&committed.id).is_some());
+        let state = crate::session::config::AppStateConfig::load().unwrap();
+        assert_eq!(
+            (state.new_session_last_tool, state.new_session_last_path),
+            (Some("claude".into()), Some(project_dir.clone())),
+            "the accepted launch is remembered"
+        );
         assert!(
             view.apply_creation_results().is_none(),
             "confirmation emits exactly one id"
@@ -655,6 +668,12 @@ fn a_hook_failure_offers_retry_create_without_setup_or_cancel() {
         let first = fail(failure);
         assert!(view.apply_creation_results().is_none());
         assert!(view.creating_stub_id.is_none(), "{case}: the stub is gone");
+        let state = crate::session::config::AppStateConfig::load().unwrap();
+        assert_eq!(
+            (state.new_session_last_tool, state.new_session_last_path),
+            (None, None),
+            "{case}: a refused launch is not remembered"
+        );
 
         let Some(key_code) = key_code else {
             assert!(view.create_hook_failed.is_none(), "{case}");
