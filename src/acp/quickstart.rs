@@ -137,14 +137,39 @@ pub fn bundled_ready_cached() -> bool {
 }
 
 /// Whether a New Session form offers the bundled agent, as the TUI's does: Structured view
-/// isn't off for the Profile, the ACP allowlist permits it, and `ready` (checked last, since
-/// it may run Node) says it can start a turn. It runs only in Structured view.
+/// isn't off for the Profile, the ACP allowlist permits it, no other agent has its name, and
+/// `ready` (checked last, since it may run Node) says it can start a turn. It runs only in
+/// Structured view.
 pub fn bundled_offered(
     config: &crate::session::config::Config,
     policy: &crate::acp::agent_policy::AgentPolicy,
     ready: impl FnOnce() -> bool,
 ) -> bool {
-    config.acp.structured_view != StructuredView::Off && policy.allows(BUNDLED_AGENT) && ready()
+    config.acp.structured_view != StructuredView::Off
+        && policy.allows(BUNDLED_AGENT)
+        && !bundled_name_taken(&config.session)
+        && ready()
+}
+
+/// A built-in, custom or plugin agent has the bundled agent's name, so the agent list
+/// offers that agent in its place.
+fn bundled_name_taken(session: &crate::session::config::SessionConfig) -> bool {
+    let custom = || {
+        session
+            .custom_agents
+            .iter()
+            .filter(|(_, command)| !command.trim().is_empty())
+            .map(|(name, _)| name.as_str())
+    };
+    crate::agents::listed_agents().any(|agent| agent.name == BUNDLED_AGENT)
+        || custom().any(|name| name == BUNDLED_AGENT)
+        || crate::plugin::agent_integration::catalog(
+            &crate::plugin::registry(),
+            crate::agents::builtin_tool_names(),
+            custom(),
+        )
+        .iter()
+        .any(|agent| agent.tool == BUNDLED_AGENT)
 }
 
 /// What the quickstart will do, once detection is folded in with the user's

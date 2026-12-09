@@ -488,17 +488,12 @@ pub async fn list_agents(
                 &hooks_apply,
             );
         }
-        if !agents
-            .iter()
-            .any(|agent| agent.name == crate::acp::quickstart::BUNDLED_AGENT)
-        {
-            agents.extend(bundled_agent_info(
-                &config,
-                &policy,
-                data_dir.as_deref(),
-                crate::acp::quickstart::bundled_ready_cached,
-            ));
-        }
+        agents.extend(bundled_agent_info(
+            &config,
+            &policy,
+            data_dir.as_deref(),
+            crate::acp::quickstart::bundled_ready_cached,
+        ));
         agents
     })
     .await
@@ -4733,6 +4728,18 @@ primitive_schema_version = 3
         let mut off = Config::default();
         off.acp.structured_view = StructuredView::Off;
         assert!(bundled_agent_info(&off, &open, None, || panic!("not probed when off")).is_none());
+        // Setup reads the same rule, so an agent that takes the name is the only one counted.
+        let mut taken = Config::default();
+        taken
+            .session
+            .custom_agents
+            .insert("aoe-agent".into(), "my-agent".into());
+        assert!(bundled_agent_info(&taken, &open, None, || true).is_none());
+        assert!(!crate::acp::quickstart::bundled_offered(
+            &taken,
+            &open,
+            || true
+        ));
     }
 
     #[test]
