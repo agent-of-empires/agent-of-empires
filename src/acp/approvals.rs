@@ -160,19 +160,34 @@ pub(crate) fn tool_target<'a>(
     }
 }
 
-/// Whether `summarize_target` keeps the whole target. It takes only the first line of an
-/// `execute` command, so a script's later lines are not in the summary.
+/// Whether `summarize_target` names everything the approval covers, so a lock-screen
+/// `Allow` stands on the whole request. A bare `read` path does. An `execute` command does
+/// when it is one line and carries nothing else, since the summary keeps only its first line
+/// and ignores any sibling argument. An edit's new content and a move's destination are not
+/// in the summary at all.
 pub fn target_summary_is_complete(kind: &str, args_preview: &str) -> bool {
     let Ok(serde_json::Value::Object(args)) = serde_json::from_str(args_preview) else {
         return false;
     };
-    if kind != "execute" {
-        return true;
+    let only = |keys: &[&str]| args.keys().all(|key| keys.contains(&key.as_str()));
+    match kind {
+        "read" => only(PATH_KEYS),
+        "execute" => {
+            if !only(CMD_KEYS) {
+                return false;
+            }
+            let commands: Vec<&str> = args
+                .iter()
+                .filter(|(key, _)| CMD_KEYS.contains(&key.as_str()))
+                .filter_map(|(_, value)| value.as_str())
+                .collect();
+            match commands.as_slice() {
+                [command] => !command.trim().is_empty() && command.lines().count() <= 1,
+                _ => false,
+            }
+        }
+        _ => false,
     }
-    CMD_KEYS
-        .iter()
-        .find_map(|key| args.get(*key)?.as_str())
-        .is_some_and(|command| command.lines().count() <= 1)
 }
 
 /// Raw path or first command line for the home approval projection.

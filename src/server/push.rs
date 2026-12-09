@@ -581,6 +581,10 @@ pub enum ActionPayload {
         decision: ApprovalDecisionWire,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option_id: Option<String>,
+        /// The login that minted the button. An endpoint can be re-registered by a different
+        /// login, and the old button must not resolve on the new one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
         exp: i64,
     },
     Answer {
@@ -589,6 +593,8 @@ pub enum ActionPayload {
         device: String,
         field: String,
         value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
         exp: i64,
     },
 }
@@ -603,6 +609,12 @@ impl ActionPayload {
     pub fn device(&self) -> &str {
         match self {
             Self::Approval { device, .. } | Self::Answer { device, .. } => device,
+        }
+    }
+
+    pub fn login(&self) -> Option<&str> {
+        match self {
+            Self::Approval { login, .. } | Self::Answer { login, .. } => login.as_deref(),
         }
     }
 }
@@ -1495,7 +1507,8 @@ pub async fn get_status(
         "login_required": state.login_manager.is_enabled(),
     });
     if let Some(endpoint) = query.endpoint.filter(|e| !e.is_empty()) {
-        body["subscription"] = subscription_status(push, &endpoint, auth.map(|a| a.0 .0)).await;
+        body["subscription"] =
+            subscription_status(push, &endpoint, auth.map(|a| a.0 .0), &state.login_manager).await;
     }
     Json(body)
 }
@@ -1504,12 +1517,19 @@ async fn subscription_status(
     push: &PushState,
     endpoint: &str,
     owner: Option<[u8; 32]>,
+    login: &super::login::LoginManager,
 ) -> serde_json::Value {
     let sub = push.store.get(endpoint).await;
     let delivery = push.store.delivery(endpoint).unwrap_or_default();
+    // A binding whose login expired without a logout is dead: the next push would prune the
+    // row, so report it as needing registration and let the dashboard rebind it first.
+    let session_bound = match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
+        Some(id) => login.session_live(id).await,
+        None => false,
+    };
     serde_json::json!({
         "registered": sub.is_some(),
-        "session_bound": sub.as_ref().is_some_and(|s| s.login_session.is_some()),
+        "session_bound": session_bound,
         "owned": sub.is_some_and(|s| Some(s.owner_token_hash) == owner),
         "last_success_at": delivery.last_success_at,
         "last_failure_at": delivery.last_failure_at,
@@ -1783,6 +1803,11 @@ pub async fn action(
     let Some(subscription) = push.store.for_device(payload.device()).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // The button belongs to the login that minted it: a re-registered endpoint can carry a
+    // different one, and the old capability must not answer for the new login.
+    if payload.login() != subscription.login_session.as_deref() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     // A passphrase daemon accepts a button only from a device bound to a live login. A row
     // stored before that binding existed is unbound, not exempt, until it re-registers.
     let may_act = match subscription.login_session.as_deref() {
@@ -1899,7 +1924,48 @@ mod tests {
             device: device.into(),
             decision: ApprovalDecisionWire::Allow,
             option_id: Some("opt".into()),
+            login: None,
             exp: Timestamp::now().as_unix_secs() + 60,
+        }
+    }
+
+    fn payload_minted_for(payload: ActionPayload, login: Option<&str>) -> ActionPayload {
+        let login = login.map(str::to_string);
+        match payload {
+            ActionPayload::Approval {
+                session,
+                nonce,
+                device,
+                decision,
+                option_id,
+                exp,
+                ..
+            } => ActionPayload::Approval {
+                session,
+                nonce,
+                device,
+                decision,
+                option_id,
+                login,
+                exp,
+            },
+            ActionPayload::Answer {
+                session,
+                nonce,
+                device,
+                field,
+                value,
+                exp,
+                ..
+            } => ActionPayload::Answer {
+                session,
+                nonce,
+                device,
+                field,
+                value,
+                login,
+                exp,
+            },
         }
     }
 
@@ -1910,6 +1976,7 @@ mod tests {
             device: device.into(),
             field: "question_0".into(),
             value: "Yes".into(),
+            login: None,
             exp,
         }
     }
@@ -2156,6 +2223,40 @@ mod tests {
             .sign_action(&approval_payload(&device_id("https://p/a")))
             .unwrap();
         assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn action_refuses_a_token_minted_before_the_endpoint_was_re_registered() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let login = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        let state = action_state(dir.path(), |state| state.login_manager = login.clone());
+        let live = login
+            .create_session(&[0xAB; 32], "203.0.113.7", "agent")
+            .await;
+        let push = state.push.clone().unwrap();
+        // The endpoint now belongs to this login; the device still holds a button minted for
+        // a login that logged out, and its session has been replaced rather than seen dead.
+        push.store
+            .upsert(subscription("https://p/a", Some(&live)))
+            .await
+            .unwrap();
+        let device = device_id("https://p/a");
+        let stale = push
+            .sign_action(&payload_minted_for(approval_payload(&device), Some("gone")))
+            .unwrap();
+        assert_eq!(
+            post_action(state.clone(), &stale).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Minted for the row's own login, the same action reaches the supervisor.
+        let current = push
+            .sign_action(&payload_minted_for(approval_payload(&device), Some(&live)))
+            .unwrap();
+        assert_eq!(post_action(state, &current).await, StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]

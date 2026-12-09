@@ -913,12 +913,13 @@ fn approval_body(approval: &crate::acp::approvals::Approval) -> (String, bool) {
         body
     };
     let snippet = push_body_snippet(&body);
+    // A target the summary could not name leaves nothing for `Allow` to stand on.
     let complete = snippet == body
-        && (target.is_empty()
-            || crate::acp::approvals::target_summary_is_complete(
-                &approval.tool_call.kind,
-                &approval.tool_call.args_preview,
-            ));
+        && !target.is_empty()
+        && crate::acp::approvals::target_summary_is_complete(
+            &approval.tool_call.kind,
+            &approval.tool_call.args_preview,
+        );
     (snippet, complete)
 }
 
@@ -988,6 +989,7 @@ fn approval_actions(
                 device: device_id(&sub.endpoint),
                 decision,
                 option_id: Some(option.option_id.clone()),
+                login: sub.login_session.clone(),
                 exp,
             })?;
             // A token this long would make the whole push too big for the service to accept.
@@ -1140,6 +1142,7 @@ fn question_actions(
                 device: device_id(&sub.endpoint),
                 field: question.field_key.clone(),
                 value: option.value.clone(),
+                login: sub.login_session.clone(),
                 exp,
             })?;
             // A token this long would make the whole push too big for the service to accept.
@@ -3198,6 +3201,48 @@ mod tests {
     }
 
     #[test]
+    fn approval_allows_only_what_the_body_names_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |_| {});
+        let sub = subscription("https://p/a");
+        let buttons = || {
+            vec![
+                option("once", ApprovalOptionKind::AllowOnce),
+                option("cancel", ApprovalOptionKind::RejectOnce),
+            ]
+        };
+
+        // An edit's new content is nowhere in the body, so Allow would approve blind.
+        let mut edit = approval(buttons());
+        edit.tool_call.kind = "edit".into();
+        edit.tool_call.args_preview = r#"{"path":"/home/u/.zshrc","content":"rm -rf ~"}"#.into();
+        let (_, complete) = approval_body(&edit);
+        assert!(!complete);
+        assert_eq!(
+            approval_actions(&state, "s1", &edit, &sub, complete)
+                .iter()
+                .map(|a| a.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["deny"]
+        );
+
+        // A sibling argument changes what runs, and the body would not show it.
+        let mut flagged = approval(buttons());
+        flagged.tool_call.args_preview =
+            r#"{"command":"ls","dangerouslyDisableSandbox":true}"#.into();
+        let (body, complete) = approval_body(&flagged);
+        assert_eq!(body, "Bash: ls");
+        assert!(!complete);
+        assert_eq!(
+            approval_actions(&state, "s1", &flagged, &sub, complete)
+                .iter()
+                .map(|a| a.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["deny"]
+        );
+    }
+
+    #[test]
     fn cityhall_sessions_get_no_approval_buttons() {
         let dir = tempfile::tempdir().unwrap();
         let state = action_test_state(dir.path(), |state| state.cityhall_mode = true);
@@ -3479,6 +3524,31 @@ mod tests {
         assert!(
             question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_push_prunes_a_subscription_whose_login_session_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |state| {
+            state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        });
+        let push = state.push.clone().unwrap();
+        let mut sub = subscription("https://p/a");
+        sub.login_session = Some("expired-session".into());
+        push.store.upsert(sub).await.unwrap();
+        let form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &["Yes", "No"],
+        )]);
+        trigger_question_push(&state, "s1", &form, 1).await;
+        // Pruned rather than skipped on every push, so the status check reports the device as
+        // unregistered and the dashboard re-registers it for the login it has now.
+        assert!(push
+            .store
+            .for_device(&crate::server::push::device_id("https://p/a"))
+            .await
+            .is_none());
     }
 
     #[test]
