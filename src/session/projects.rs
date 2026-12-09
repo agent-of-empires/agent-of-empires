@@ -569,21 +569,26 @@ pub fn update_guarded(
     mut patch: ProjectPatch,
     guard: impl FnOnce(&Project, &mut ProjectPatch) -> std::result::Result<(), RegistryError>,
 ) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
-    let canonical_target = canonical_key(anchored_path.unwrap_or(name_or_path));
+    let segment_path = canonical_key(name_or_path);
+    let anchored_path = anchored_path.map(canonical_key);
     let changes_plugin_settings = !patch.plugin_settings.is_empty();
     locked_update_scope(
         profile,
         scope,
         changes_plugin_settings,
         |existing, other, shared| {
-            let idx = existing
-                .iter()
-                .position(|project| project.name.eq_ignore_ascii_case(name_or_path))
+            let at_path = |target: &str| {
+                existing
+                    .iter()
+                    .position(|project| canonical_key(&project.path) == target)
+            };
+            let idx = at_path(&segment_path)
                 .or_else(|| {
                     existing
                         .iter()
-                        .position(|project| canonical_key(&project.path) == canonical_target)
+                        .position(|project| project.name.eq_ignore_ascii_case(name_or_path))
                 })
+                .or_else(|| anchored_path.as_deref().and_then(at_path))
                 .ok_or_else(|| {
                     RegistryError::NotFound(format!(
                         "No project '{}' in {} scope",
@@ -1369,7 +1374,8 @@ mod tests {
 
     #[test]
     #[serial]
-    fn update_matches_the_name_before_a_path_and_applies_the_guard_under_the_lock() -> Result<()> {
+    fn update_matches_a_name_before_the_anchored_path_and_applies_the_guard_under_the_lock(
+    ) -> Result<()> {
         let _guard = crate::session::test_support::isolate_app_dir();
         let first = tempdir().unwrap();
         let second = tempdir().unwrap();
@@ -1385,7 +1391,7 @@ mod tests {
         add(
             "default",
             ProjectScope::Global,
-            Project::new(&second_path, &first_path, ProjectScope::Global),
+            Project::new("first", &first_path, ProjectScope::Global),
             false,
         )
         .unwrap();
@@ -1400,11 +1406,13 @@ mod tests {
                 .collect())
         };
 
-        update(
+        update_guarded(
             "default",
             ProjectScope::Global,
-            &second_path,
+            "first",
+            Some(&second_path),
             tool_patch("codex"),
+            |_, _| Ok(()),
         )?;
         assert_eq!(tools()?, [None, Some("codex".to_owned())]);
 
