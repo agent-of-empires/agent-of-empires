@@ -569,7 +569,9 @@ pub fn update_guarded(
     mut patch: ProjectPatch,
     guard: impl FnOnce(&Project, &mut ProjectPatch) -> std::result::Result<(), RegistryError>,
 ) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
-    let segment_path = canonical_key(name_or_path);
+    let segment_path = Path::new(name_or_path)
+        .is_absolute()
+        .then(|| canonical_key(name_or_path));
     let anchored_path = anchored_path.map(canonical_key);
     let changes_plugin_settings = !patch.plugin_settings.is_empty();
     locked_update_scope(
@@ -582,7 +584,9 @@ pub fn update_guarded(
                     .iter()
                     .position(|project| canonical_key(&project.path) == target)
             };
-            let idx = at_path(&segment_path)
+            let idx = segment_path
+                .as_deref()
+                .and_then(at_path)
                 .or_else(|| {
                     existing
                         .iter()
@@ -1444,6 +1448,47 @@ mod tests {
             tools()?,
             [Some("opencode".to_owned()), Some("codex".to_owned())]
         );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn update_reads_a_relative_selector_as_a_name_and_then_the_anchored_path() -> Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let client_dir = tempdir().unwrap();
+        let client_path = client_dir.path().to_string_lossy().to_string();
+        let daemon_relative = std::env::current_dir()?.join("src");
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new(
+                "daemon-side",
+                daemon_relative.to_string_lossy(),
+                ProjectScope::Global,
+            ),
+            false,
+        )?;
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new("client-side", &client_path, ProjectScope::Global),
+            false,
+        )?;
+
+        update_guarded(
+            "default",
+            ProjectScope::Global,
+            "src",
+            Some(&client_path),
+            ProjectPatch {
+                default_tool: Some(Some("codex".to_owned())),
+                ..Default::default()
+            },
+            |entry, _| {
+                assert_eq!(entry.name, "client-side");
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
