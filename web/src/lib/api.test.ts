@@ -481,6 +481,11 @@ const requestCases: RequestCase[] = [
     { body: { group: "" }, respond: runtimeJson(session), result: { session, cursor } },
   ],
   [
+    "PATCH /api/sessions/a%2Fb/mcp-access",
+    () => api.saveSessionMcpAccess("a/b", "profile"),
+    { body: { mcp_access: "profile" }, respond: runtimeJson(session), result: { mutation: { session, cursor } } },
+  ],
+  [
     "PATCH /api/sessions/s1/diff-base",
     () => api.setSessionDiffBase("s1", "develop"),
     { body: { base_branch: "develop" }, respond: json(session), result: session },
@@ -788,6 +793,38 @@ describe("request shapes", () => {
   });
 });
 
+describe("saveSessionMcpAccess", () => {
+  const rows = (mcpAccess?: string) => runtimeJson({ sessions: [{ id: "s1", mcp_access: mcpAccess }] });
+
+  it.each([
+    ["a server error", () => fetchSpy.mockResolvedValueOnce(empty(503))],
+    ["a lost response", () => offline()],
+  ])("re-reads the session after %s and confirms a committed level", async (_name, fail) => {
+    fail();
+    fetchSpy.mockResolvedValueOnce(rows("full"));
+    const saved = await api.saveSessionMcpAccess("s1", "full");
+    expect(saved?.mutation?.session).toMatchObject({ id: "s1", mcp_access: "full" });
+    expect(saved?.mutation?.cursor).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(lastCall().url).toBe("/api/sessions?state=untrashed");
+  });
+
+  it("reports a failure when the re-read still shows the old level", async () => {
+    offline();
+    fetchSpy.mockResolvedValueOnce(rows("tree"));
+    expect(await api.saveSessionMcpAccess("s1", "full")).toBeNull();
+    offline();
+    fetchSpy.mockResolvedValueOnce(rows(undefined));
+    expect((await api.saveSessionMcpAccess("s1", "inherit"))?.mutation?.session.id).toBe("s1");
+  });
+
+  it("treats a 4xx as a rejection without re-reading", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ error: "elevation_required" }, 403));
+    expect(await api.saveSessionMcpAccess("s1", "full")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("settings saves", () => {
   const typed = [
     ["updateSettings", () => api.updateSettings({ a: 1 }, "p")],
@@ -962,6 +999,29 @@ describe("shared sidebar writes", () => {
   ])("report %s", async (_name, call, response, failure) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await call()).toEqual({ receipt: null, failure });
+  });
+});
+
+describe("approveAgentHooks", () => {
+  it.each([
+    ["approved", new Response(null, { status: 204 }), null],
+    [
+      "an elevation refusal, by status and code",
+      new Response('{"error":"elevation_required"}', {
+        status: 403,
+        headers: { "AoE-Error-Code": "elevation_required" },
+      }),
+      "Confirm your passphrase, then allow again.",
+    ],
+    ["another refusal", new Response('{"message":"read-only"}', { status: 403 }), "read-only"],
+    [
+      "a refusal with no message",
+      new Response("", { status: 500 }),
+      "Couldn't allow agent hooks (server returned 500).",
+    ],
+  ])("reports %s", async (_name, response, error) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.approveAgentHooks()).toBe(error);
   });
 });
 
