@@ -47,6 +47,15 @@ function unboxed(row: string, boxed: boolean): { text: string; indent: number } 
   return { text, indent: inner.length - text.length };
 }
 
+/** Where a marked row's option number starts (if it has one) and where its text starts, in columns. */
+function markedColumns(text: string, indent: number, marker: string): { number?: number; text: number } | null {
+  if (!startsWithMarker(text, marker)) return null;
+  const rest = text.slice(marker.length);
+  const afterMarker = indent + marker.length + rest.length - rest.trimStart().length;
+  const number = NUMBER.exec(rest.trimStart())?.[0];
+  return number ? { number: afterMarker, text: afterMarker + number.length } : { text: afterMarker };
+}
+
 /** Rows the terminal wrapped (`wrapped` lists each row that continues onto the next) as one line each, joined as drawn. */
 function joinSoftWraps(rows: readonly string[], wrapped: readonly number[] | undefined): readonly string[] {
   if (!wrapped?.length) return rows;
@@ -76,26 +85,35 @@ export function highlightsFreeTextOption(
   wrapped?: readonly number[],
 ): boolean {
   if (!spec?.selected || spec.labels.length === 0) return false;
-  const rows = joinSoftWraps(screenRows, wrapped);
-  const boxed = boxedRows(rows);
+  const raw = joinSoftWraps(screenRows, wrapped);
+  const boxed = boxedRows(raw);
   const marker = spec.selected;
-  // Where a marked row's option number starts. A marker as long as an option number ("2." over "2. Yes") also starts
-  // an unhighlighted option, whose number sits in that column rather than the marker's.
-  const numberColumns = new Set<number>();
-  rows.forEach((row, i) => {
+  const rows = raw.map((row, i) => {
     const { text, indent } = unboxed(row, boxed.has(i));
-    const rest = text.slice(marker.length);
-    if (startsWithMarker(text, marker) && NUMBER.test(rest.trimStart()))
-      numberColumns.add(indent + marker.length + rest.length - rest.trimStart().length);
+    return { text, indent, marked: markedColumns(text, indent, marker) };
   });
   for (let i = rows.length - 1; i >= 0; i--) {
-    const { text, indent } = unboxed(rows[i]!, boxed.has(i));
-    if (!startsWithMarker(text, marker) || numberColumns.has(indent)) continue;
+    const { text, indent, marked } = rows[i]!;
+    if (!marked) continue;
+    // The option list holding this row: the rows up to a blank one either side.
+    let top = i;
+    while (top > 0 && rows[top - 1]!.text) top--;
+    let end = i + 1;
+    while (end < rows.length && rows[end]!.text) end++;
+    // A marker as long as an option number ("2." over "2. Yes") also starts an unhighlighted option, whose number sits
+    // in another marked row's number column; a row indented to an earlier option's text column continues that option.
+    const notMarker = rows.slice(top, end).some(({ marked: other }, k) => {
+      const j = top + k;
+      return j !== i && other && (other.number === indent || (j < i && other.text === indent));
+    });
+    if (notMarker) continue;
     const parts = [text.slice(marker.length).trimStart().replace(NUMBER, "")];
-    // A continuation row sits deeper than the marker and starts no option of its own.
+    // A continuation row sits deeper than the marker and starts no option of its own; one at this option's text column
+    // continues it even when it starts with the marker's characters.
     for (let j = i + 1; j < rows.length; j++) {
-      const row = unboxed(rows[j]!, boxed.has(j));
-      if (!row.text || row.indent <= indent || startsWithMarker(row.text, marker) || NUMBER.test(row.text)) break;
+      const row = rows[j]!;
+      const startsOption = row.marked && row.indent !== marked.text;
+      if (!row.text || row.indent <= indent || startsOption || NUMBER.test(row.text)) break;
       parts.push(row.text);
     }
     const option = parts.join(" ");
