@@ -838,7 +838,8 @@ async fn start_outcome(
             "Choose another agent in the preset, then try again.".to_string()
         }
         "agent_hooks_not_approved" => {
-            "Approve agent hooks with `aoe hooks approve` in a terminal, then try again."
+            "Use Start with changes and choose Allow and launch, or run `aoe hooks approve` \
+             in a terminal and try again."
                 .to_string()
         }
         "sandbox_unavailable" => format!(
@@ -1093,6 +1094,8 @@ pub async fn start_suggestion(
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
+            level_elevated: true,
+            level_check: None,
         },
     )
     .await;
@@ -1563,7 +1566,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_start_says_how_to_get_past_it() {
         for (code, needle) in [
-            ("agent_hooks_not_approved", "aoe hooks approve"),
+            ("agent_hooks_not_approved", "choose Allow and launch"),
             (
                 "sandbox_unavailable",
                 "use Start with changes to run without the sandbox",

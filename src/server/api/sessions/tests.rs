@@ -849,6 +849,7 @@ async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyh
             axum::extract::Query(create::CreateSessionQuery { wait: None }),
             None,
             None,
+            None,
             axum::http::HeaderMap::new(),
             Ok(Json(body)),
         )
@@ -973,6 +974,7 @@ async fn an_always_yolo_agent_records_yolo_mode_whatever_the_request_says() -> a
             axum::extract::Query(create::CreateSessionQuery { wait: None }),
             None,
             None,
+            None,
             axum::http::HeaderMap::new(),
             Ok(Json(body)),
         )
@@ -1084,6 +1086,7 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
         create_session(
             State(state),
             axum::extract::Query(create::CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),
@@ -5396,6 +5399,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
             axum::extract::Query(create::CreateSessionQuery { wait: None }),
             None,
             None,
+            None,
             axum::http::HeaderMap::new(),
             Ok(Json(create_body_from_json(serde_json::json!({
                 "path": project.path(), "tool": "claude", "agent_name": agent_name,
@@ -5926,6 +5930,7 @@ async fn a_forked_session_copies_its_parents_mcp_toggles() -> anyhow::Result<()>
         let response = create_session(
             State(state.clone()),
             axum::extract::Query(create::CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),
@@ -12271,6 +12276,7 @@ async fn post_create_bytes_with(
         axum::extract::Query(CreateSessionQuery { wait: None }),
         None,
         None,
+        None,
         headers,
         Ok(axum::Json(serde_json::from_value(body).unwrap())),
     )
@@ -12294,6 +12300,7 @@ async fn post_create_raw(
     let response = create_session(
         axum::extract::State(state.clone()),
         axum::extract::Query(CreateSessionQuery { wait: None }),
+        None,
         None,
         None,
         axum::http::HeaderMap::new(),
@@ -12740,6 +12747,8 @@ async fn a_link_records_whether_start_or_the_wizard_made_it() {
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: StartedVia::Start(Some("the preset prompt".to_string())),
+            level_elevated: true,
+            level_check: None,
         },
     )
     .await;
@@ -13479,6 +13488,7 @@ async fn a_dropped_create_finishes_and_its_retry_returns_the_same_session() {
                 create_session(
                     State(state),
                     axum::extract::Query(CreateSessionQuery { wait: None }),
+                    None,
                     native_origin.then_some(axum::Extension(
                         crate::server::principal::Principal::LocalPeer {
                             uid: nix::unistd::geteuid().as_raw(),
@@ -15568,7 +15578,7 @@ async fn cli_deferred_creation_runs_create_hooks_once_without_launching() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cli_parent_selection_preserves_prefixes_and_refuses_grandchildren() {
+async fn cli_parent_selection_preserves_prefixes_and_allows_grandchildren() {
     use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
     let project = tempfile::tempdir().unwrap();
@@ -15588,14 +15598,9 @@ async fn cli_parent_selection_preserves_prefixes_and_refuses_grandchildren() {
     assert_eq!(status, axum::http::StatusCode::CREATED, "{child}");
     assert_eq!(child["parent_session_id"], parent["id"]);
     assert_eq!(child["group_path"], "aoe");
-    let (status, rejected) = post_create(&state, body("grandchild", child["id"].as_str())).await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{rejected}");
-    assert!(!state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|row| row.title == "grandchild"));
+    let (status, grandchild) = post_create(&state, body("grandchild", child["id"].as_str())).await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{grandchild}");
+    assert_eq!(grandchild["parent_session_id"], child["id"]);
 }
 
 #[tokio::test]
@@ -16182,7 +16187,7 @@ async fn cli_fork_inherits_a_custom_identity_instead_of_its_builtin_token() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
+async fn cli_structured_hook_refusal_comes_before_create_hooks_and_replays() {
     use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
     let app = crate::session::get_app_dir().unwrap();
@@ -16226,7 +16231,7 @@ async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
         .as_str()
         .unwrap()
         .contains("aoe hooks approve"));
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
+    assert!(!marker.exists(), "setup ran before the refusal");
     assert!(state.instances.read().await.is_empty());
 
     crate::session::config::update_app_state(|app| {
@@ -16236,13 +16241,13 @@ async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
     let (status, code, _) = post_create_raw(&state, body.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code.as_deref(), Some("agent_hooks_not_approved"));
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
+    assert!(!marker.exists());
     assert!(state.instances.read().await.is_empty());
 
     body["idempotency_key"] = serde_json::json!("consent-new-intention");
     let (status, created) = post_create(&state, body).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\nx\n");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
 }
 
 #[tokio::test]
@@ -16340,10 +16345,10 @@ async fn cli_relative_adapter_uses_the_provisioned_directory_and_effective_hooks
     );
 }
 
-/// A sub-session is created in its parent's group, and only a top-level session can be a
-/// parent, as `aoe add --parent` decides.
+/// A sub-session defaults to its parent's group, an explicit group wins, and any live session
+/// in the profile can be a parent, at any depth.
 #[tokio::test]
-async fn create_with_a_parent_joins_its_group_one_level_deep() {
+async fn create_with_a_parent_defaults_to_its_group_at_any_depth() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
@@ -16361,6 +16366,7 @@ async fn create_with_a_parent_joins_its_group_one_level_deep() {
     child.id = "child".into();
     child.source_profile = "test".into();
     child.parent_session_id = Some("parent".into());
+    child.group_path = "team".into();
     let mut trashed = Instance::new("trashed", "/tmp/aoe-trashed");
     trashed.id = "trashed".into();
     trashed.source_profile = "test".into();
@@ -16386,24 +16392,27 @@ async fn create_with_a_parent_joins_its_group_one_level_deep() {
     );
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-    // (parent, refusal code, or None when created in the parent's group)
+    // (parent, group sent, refusal code or the group the created session lands in)
     let cases = [
-        ("missing", Some("parent_not_found")),
+        ("missing", "elsewhere", Err("parent_not_found")),
         // Another profile's session can't parent one created in this profile.
-        ("other-parent", Some("parent_not_found")),
-        ("trashed", Some("parent_not_found")),
-        ("child", Some("parent_is_sub_session")),
-        ("parent", None),
+        ("other-parent", "elsewhere", Err("parent_not_found")),
+        ("trashed", "elsewhere", Err("parent_not_found")),
+        ("parent", "elsewhere", Ok("elsewhere")),
+        ("parent", "", Ok("team")),
+        ("child", "", Ok("team")),
     ];
-    for (parent_id, refusal) in cases {
+    for (parent_id, group, outcome) in cases {
         let (status, session) = post_create(
             &state,
             serde_json::json!({
                 "title": "sub", "path": "", "tool": "claude", "scratch": true,
-                "view": "structured", "group": "elsewhere", "parent_session_id": parent_id,
+                "view": "structured", "group": group, "parent_session_id": parent_id,
             }),
         )
         .await;
+        let refusal = outcome.err();
+        let expected_group = outcome.unwrap_or_default();
         if let Some(code) = refusal {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{parent_id}: {session}");
             assert_eq!(session["error"], code, "{parent_id}");
@@ -16420,8 +16429,8 @@ async fn create_with_a_parent_joins_its_group_one_level_deep() {
             .find(|row| row.id == id)
             .cloned()
             .unwrap();
-        assert_eq!(row.parent_session_id.as_deref(), Some("parent"));
-        assert_eq!(row.group_path, "team");
+        assert_eq!(row.parent_session_id.as_deref(), Some(parent_id));
+        assert_eq!(row.group_path, expected_group);
         wait_for("launcher-rejected startup", || {
             state
                 .acp_event_store
@@ -16649,6 +16658,82 @@ async fn cli_create_refuses_a_trashed_parent() {
     assert_eq!(state.instances.read().await.len(), 1);
 }
 
+/// A fresh create that sets a level asks its caller's check once it holds the key lock, and is
+/// refused with `out_of_scope` when the caller no longer covers that level.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_fresh_create_is_refused_when_the_callers_level_check_fails() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir().unwrap();
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = support::build_test_app_state(Vec::new());
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let body: crate::daemon::CreateSessionBody = serde_json::from_value(serde_json::json!({
+        "title": "child", "path": project.path(), "tool": "claude", "profile": "test",
+        "mcp_access": "full", "idempotency_key": "level-check-key",
+    }))
+    .unwrap();
+    let check: create::LevelCheck =
+        Box::new(|level, _| Box::pin(async move { level != aoe_daemon_client::McpAccess::Full }));
+    let response = create::create_session_with(
+        state.clone(),
+        false,
+        "test",
+        false,
+        body,
+        create::CreateOrigin {
+            level_check: Some(check),
+            ..create::CreateOrigin::wizard(crate::daemon::PromptOrigin::Unknown)
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["error"], "out_of_scope", "{refused}");
+    assert!(state.instances.read().await.is_empty());
+}
+
+/// `aoe add --parent` under a sandboxed parent without `--sandbox` is refused as HTTP's create
+/// refuses it, so a host session never lands in a sandboxed session's tree.
+#[tokio::test]
+#[serial_test::serial]
+async fn cli_create_refuses_a_host_child_under_a_sandboxed_parent() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir().unwrap();
+    let mut boxed = Instance::new("boxed", project.path().to_str().unwrap());
+    boxed.id = "boxed-id".into();
+    boxed.source_profile = "test".into();
+    boxed.sandbox_info = Some(
+        serde_json::from_value(
+            serde_json::json!({"enabled": true, "image": "img", "container_name": "boxed"}),
+        )
+        .unwrap(),
+    );
+    support::seed_instances_on_disk_for_test("test", vec![boxed.clone()]);
+    let state = support::build_test_app_state(vec![boxed]);
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, refused) = post_create(
+        &state,
+        serde_json::json!({
+            "title": "child", "path": project.path(), "tool": "", "profile": "test",
+            "cli": {"parent": "boxed-id"},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["error"], "parent_sandboxed", "{refused}");
+    assert!(
+        refused["message"].as_str().unwrap().contains("--sandbox"),
+        "{refused}"
+    );
+    assert_eq!(state.instances.read().await.len(), 1);
+}
+
 /// A refused `--parent` is decided before anything is provisioned, so `-b` with a fresh
 /// worktree leaves no worktree, branch or session behind.
 #[tokio::test]
@@ -16670,10 +16755,16 @@ async fn cli_refused_parent_leaves_no_worktree_branch_or_session() {
     };
     let mut trashed = seeded("trashed-id");
     trashed.trashed_at = Some(crate::time::Timestamp::now());
-    let mut child = seeded("child-id");
-    child.parent_session_id = Some("top-id".into());
-    support::seed_instances_on_disk_for_test("test", vec![trashed.clone(), child.clone()]);
-    let state = support::build_test_app_state(vec![trashed, child]);
+    let mut boxed = seeded("boxed-id");
+    boxed.sandbox_info = Some(
+        serde_json::from_value(
+            serde_json::json!({"enabled": true, "image": "img", "container_name": "boxed"}),
+        )
+        .unwrap(),
+    );
+
+    support::seed_instances_on_disk_for_test("test", vec![trashed.clone(), boxed.clone()]);
+    let state = support::build_test_app_state(vec![trashed, boxed]);
     support::refresh_canonical_metadata_for_test(&state).await;
     let base = repo.head().unwrap().shorthand().unwrap().to_string();
 
@@ -16686,16 +16777,16 @@ async fn cli_refused_parent_leaves_no_worktree_branch_or_session() {
             "in the trash",
         ),
         (
-            "child-id",
-            "feat/under-child",
-            "parent_is_sub_session",
-            "sub-session of a sub-session",
-        ),
-        (
             "missing-id",
             "feat/under-missing",
             "parent_not_found",
             "missing-id",
+        ),
+        (
+            "boxed-id",
+            "feat/under-boxed",
+            "parent_sandboxed",
+            "--sandbox",
         ),
     ];
     for (parent, branch, code, message) in cases {
@@ -17180,6 +17271,39 @@ fn a_required_account_swap_refuses_what_would_start_a_fresh_conversation() {
             .contains("require_account_carry"),
         "an older daemon rejects the field, so a plain restart must not send it"
     );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_start_refused_for_unapproved_hooks_names_the_command_not_the_create_button() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = false)
+        .unwrap();
+    let mut inst = Instance::new("hooks-start", "/tmp/hooks-start");
+    inst.id = "hooks-start".to_string();
+    inst.source_profile = "default".into();
+    inst.tool = "claude".into();
+    inst.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let response = lifecycle::prepare_agent_session(
+        state,
+        "hooks-start".to_string(),
+        Ok(None),
+        lifecycle::AgentPreparation::Start,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "agent_hooks_not_approved");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("aoe hooks approve"), "{message}");
+    assert!(!message.contains("Allow and launch"), "{message}");
 }
 
 #[tokio::test]
@@ -18753,6 +18877,7 @@ async fn missing_path_and_branch_refusals_carry_their_code() {
         create_session(
             State(state),
             axum::extract::Query(CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),

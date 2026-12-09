@@ -94,14 +94,15 @@ pub use sessions::{
     set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
     summarize_session, touch_session_access, trash_session, update_session_archive,
     update_session_diff_base, update_session_group, update_session_ignored,
-    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
-    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
+    update_session_mcp_access, update_session_notifications, update_session_pin,
+    update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
+    OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
-pub use setup::{get_setup, get_setup_runtimes, patch_setup};
+pub use setup::{approve_agent_hooks, get_setup, get_setup_runtimes, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
 };
@@ -593,6 +594,7 @@ mod tests {
                 "set_session_diff_base",
                 "update_session_diff_base",
                 "update_session_group",
+                "update_session_mcp_access",
                 "update_session_notifications",
             ],
         ),
@@ -670,7 +672,11 @@ mod tests {
                 "sandbox_image_dismiss",
             ],
         ),
-        ("setup.rs", include_str!("setup.rs"), &["patch_setup"]),
+        (
+            "setup.rs",
+            include_str!("setup.rs"),
+            &["approve_agent_hooks", "patch_setup"],
+        ),
         (
             "sandbox_login.rs",
             include_str!("sandbox_login.rs"),

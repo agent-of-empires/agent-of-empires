@@ -20,6 +20,7 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
   SettingsFieldDescriptor,
@@ -32,6 +33,7 @@ import type {
   SuggestionsSnapshot,
 } from "./types";
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import type { FreeTextOptions } from "./agentProfile";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
@@ -1016,7 +1018,7 @@ export interface PluginAgentProfile {
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
-  free_text_options?: { selected: string; labels: string[] } | null;
+  free_text_options?: FreeTextOptions | null;
 }
 
 export interface PluginAcpDeclaration {
@@ -2432,6 +2434,23 @@ export async function signOutAllDevices(): Promise<boolean> {
   }
 }
 
+/**
+ * `aoe hooks approve` from the dashboard. Resolves to null once approved, or the sentence to show;
+ * on `elevation_required` the passphrase prompt opens and the sentence asks for a retry.
+ */
+export async function approveAgentHooks(): Promise<string | null> {
+  try {
+    const res = await fetch("/api/hooks/approve", { method: "POST" });
+    if (res.ok) return null;
+    if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required")
+      return "Confirm your passphrase, then allow again.";
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    return rawMessage(payload) || `Couldn't allow agent hooks (server returned ${res.status}).`;
+  } catch {
+    return "Couldn't reach the server.";
+  }
+}
+
 // --- Wizard APIs ---
 
 /** Null when the request failed, so callers can tell "no agents" from "unknown". */
@@ -3265,6 +3284,34 @@ export async function updateSessionGroup(id: string, group: string): Promise<Ses
   }
 }
 
+/** A saved level: the daemon's mutation, or the re-read session and snapshot cursor when only a re-read confirmed it. */
+export type McpAccessSave = { mutation: SessionMutation };
+
+/** Set a session's own aoe tools reach (`inherit` clears it). A 403 `elevation_required`
+ *  pops the global passphrase prompt (handled by the fetch interceptor). A 5xx, an unreadable
+ *  success or a lost response may follow a committed write, so the session is re-read before
+ *  the save is called failed; a 4xx rejected it before anything was stored. */
+export async function saveSessionMcpAccess(id: string, mcpAccess: McpAccessChoice): Promise<McpAccessSave | null> {
+  let uncertain: boolean;
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-access`,
+      jsonInit("PATCH", { mcp_access: mcpAccess }),
+    );
+    const mutation = await sessionMutation(res);
+    if (mutation) return { mutation };
+    uncertain = res.ok || res.status >= 500;
+  } catch {
+    uncertain = true;
+  }
+  if (!uncertain) return null;
+  const sessions = await fetchSessions();
+  const row = sessions?.sessions.find((session) => session.id === id);
+  return sessions && row && (row.mcp_access ?? "inherit") === mcpAccess
+    ? { mutation: { session: row, cursor: sessions.cursor } }
+    : null;
+}
+
 /** Three-preset helper for the sidebar context menu:
  *  - "off":     set all three overrides to false (silence this session)
  *  - "default": clear all three overrides (inherit server defaults)
@@ -4024,7 +4071,7 @@ export interface SetupStatus {
   steps: SetupStep[];
   /** Where the first session starts, from this wizard or the TUI welcome. */
   project_path?: string;
-  /** Agent hooks are approved; only the Daemon host grants that (`aoe hooks approve`). */
+  /** Agent hooks are approved (`aoe hooks approve`, the TUI, or {@link approveAgentHooks}). */
   agent_hooks_acknowledged: boolean;
   tmux: boolean;
   git: boolean;

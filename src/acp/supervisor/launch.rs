@@ -14,7 +14,7 @@ use super::publish::collect_resumable_background_agent_launches;
 use super::{
     lock_recover, BroadcastSink, PendingContextReset, RestartRequestGuard, ResumeKind,
     ResumeReservation, ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError,
-    WorkerHandle, WorkerKind,
+    WorkerHandle, WorkerKind, WorkerPhase,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ProxyFailurePolicy, SpawnConfig};
 use crate::acp::agent_policy::AgentPolicy;
@@ -70,7 +70,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         let outcome = self
             .begin_resume_with_restart_claim(session_id, kind, authority, Some(restart), None, None)
             .await?;
-        Self::reserved(session_id, outcome)
+        let reservation = Self::reserved(session_id, outcome)?;
+        reservation
+            .lease()
+            .set_carried_prompts(restart.carried().clone());
+        Ok(reservation)
     }
 
     fn reserved(
@@ -145,7 +149,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let restart_authorized = restart.is_some_and(|claim| {
             claim.session_id == session_id
                 && Arc::ptr_eq(&claim.requests, &self.restart_requests)
-                && active_restart.is_some_and(|(request_id, token)| {
+                && active_restart.is_some_and(|(request_id, token, _)| {
                     *request_id == claim.request_id && !token.is_cancelled()
                 })
         });
@@ -172,6 +176,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             None
         };
+        // The prior turns' `Stopped` lands before the replacement's first event.
+        // Admission waits until it lands, so the drain keeps the entry owed.
+        if lock_recover(&self.lifecycle).phase(session_id) == WorkerPhase::Absent
+            && !self.settle_orphan_stop(session_id)
+        {
+            return Err(SupervisorError::TeardownPending(session_id.to_string()));
+        }
         let mut table = lock_recover(&self.lifecycle);
         if authority == crate::process::worker_registry::ResumeAuthority::Explicit {
             table.forget_stale_cancel(session_id);

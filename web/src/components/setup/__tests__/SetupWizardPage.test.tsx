@@ -202,16 +202,36 @@ it.each([
   expect(onLeave).toHaveBeenCalledWith(scratch ? { scratch: true } : { initialTab: "recent" });
 });
 
-it("the first-session step points to the host for hook approval instead of granting it", async () => {
-  const { onLeave } = renderPage(
-    { ...status(["agents"]), agent_hooks_acknowledged: false },
-    "/setup?step=first_session",
+it.each([
+  { name: "approved", reply: () => new HttpResponse(null, { status: 204 }), note: "agent hooks" },
+  {
+    name: "passphrase needed",
+    reply: () =>
+      HttpResponse.json(
+        { error: "elevation_required" },
+        { status: 403, headers: { "AoE-Error-Code": "elevation_required" } },
+      ),
+    note: "Confirm your passphrase, then allow again.",
+  },
+  {
+    name: "refused",
+    reply: () => HttpResponse.json({ error: "read_only", message: "This dashboard is read-only." }, { status: 403 }),
+    note: "This dashboard is read-only.",
+  },
+])("Allow on the first-session step approves hooks through the elevated route: $name", async ({ reply, note }) => {
+  const approvals: string[] = [];
+  server.use(
+    http.post("*/api/hooks/approve", ({ request }) => {
+      approvals.push(request.method);
+      return reply();
+    }),
   );
-  expect(screen.getByRole("note").textContent).toContain("aoe hooks approve");
-  expect(screen.queryByRole("checkbox")).toBeNull();
-  fireEvent.click(await enabled("Start session"));
-  await waitFor(() => expect(onLeave).toHaveBeenCalled());
-  expect(patches).toEqual([{ finished: true }]);
+  renderPage({ ...status(["agents"]), agent_hooks_acknowledged: false }, "/setup?step=first_session");
+  expect(screen.getByRole("note").textContent).toContain("agent hooks");
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() => expect(approvals).toEqual(["POST"]));
+  await waitFor(() => expect(screen.getByRole("note").textContent).toContain(note));
+  expect(patches).toEqual([]);
 });
 
 it("Skip on the first-session step finishes setup without opening the form", async () => {

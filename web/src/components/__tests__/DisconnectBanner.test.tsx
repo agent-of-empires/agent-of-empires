@@ -32,8 +32,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function Banner() {
+function Banner({ onRetry = () => {} }: { onRetry?: () => void }) {
   const state = useConnectionBanner();
+  if (state === "down") return <DisconnectBanner state="down" onRetry={onRetry} />;
   return state && <DisconnectBanner state={state} />;
 }
 
@@ -76,16 +77,39 @@ describe("DisconnectBanner", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("names a lost network and offers Try again, which reloads", () => {
-    const reload = vi.fn();
-    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
-    vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, reload });
-    render(<Banner />);
-    act(() => setServerDown(true));
-    expect(screen.getByText("Offline. Reconnecting…")).toBeTruthy();
-    act(() => screen.getByRole("button", { name: "Try again" }).click());
-    expect(reload).toHaveBeenCalledOnce();
-    vi.restoreAllMocks();
+  it("Try again retries in place and never reloads", () => {
+    try {
+      const reload = vi.fn();
+      const onRetry = vi.fn();
+      vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, reload });
+      render(<Banner onRetry={onRetry} />);
+      act(() => setServerDown(true));
+      act(() => screen.getByRole("button", { name: "Try again" }).click());
+      expect(onRetry).toHaveBeenCalledOnce();
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("names a lost network live, offline and back, with no outside rerender", () => {
+    try {
+      let online = true;
+      vi.spyOn(navigator, "onLine", "get").mockImplementation(() => online);
+      render(<Banner />);
+      act(() => setServerDown(true));
+      expect(screen.getByRole("alert").textContent).toContain("Daemon unreachable. Reconnecting…");
+
+      online = false;
+      act(() => window.dispatchEvent(new Event("offline")));
+      expect(screen.getByRole("alert").textContent).toContain("Offline. Reconnecting…");
+
+      online = true;
+      act(() => window.dispatchEvent(new Event("online")));
+      expect(screen.getByRole("alert").textContent).toContain("Daemon unreachable. Reconnecting…");
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("releases the flash timer and the subscription on unmount mid-flash", () => {

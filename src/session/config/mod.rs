@@ -816,7 +816,7 @@ fn default_replay_events() -> u32 {
     0
 }
 
-pub use aoe_daemon_client::{ClientKind, GroupByMode, SidebarView, SortOrder};
+pub use aoe_daemon_client::{ClientKind, GroupByMode, McpAccess, SidebarView, SortOrder};
 
 /// Decodes an optional value, reading one this build cannot decode (such as a removed enum
 /// variant) as `None`.
@@ -2819,10 +2819,25 @@ pub struct McpConfig {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
+        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, reaching as far as its access level allows (its own tree by default)."
     )]
     pub enabled: bool,
 
+    /// How far the `aoe` tools of a Session AoE launches reach. `tree` is the Session,
+    /// the Sessions it started and, to send, read and wait, its siblings; `profile` is
+    /// every live Session in its profile; `full` has no limit and also skips the
+    /// passphrase login. A project and a Session can override it, `inherit` defers to the
+    /// next layer up, and a sandboxed Session never exceeds `tree`.
+    #[serde(default)]
+    #[setting(
+        label = "How far a Session's aoe tools reach",
+        widget = "select",
+        options = "inherit:Inherit (own tree if nothing above sets it),tree:Own tree,profile:Whole profile,full:Everything",
+        repo = "deny",
+        web = "elevation:widens what a Session's credential can do to other Sessions",
+        summary = "Own tree is the Session, the Sessions it started and its siblings. Whole profile reaches every live Session in its profile. Everything has no limit."
+    )]
+    pub access: McpAccess,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[setting(skip)]
     pub toggles: crate::session::mcp::mcp_toggle::McpToggles,
