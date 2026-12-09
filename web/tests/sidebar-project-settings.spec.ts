@@ -124,19 +124,21 @@ test.describe("Sidebar active-project settings (#4036)", () => {
   test("A registration that finishes after another project's editor opened leaves that editor open", async ({
     page,
   }) => {
+    const registry: MockProject[] = [{ name: "repo-b", path: "/tmp/repo-b", scope: "global", pinned: false }];
     await mockApis(
       page,
       [
         { id: "s-1", title: "Mongols", project_path: "/tmp/repo-a" },
         { id: "s-2", title: "Huns", project_path: "/tmp/repo-b" },
       ],
-      [{ name: "repo-b", path: "/tmp/repo-b", scope: "global", pinned: false }],
+      registry,
     );
     let releaseRegistration = () => {};
     const registrationHeld = new Promise<void>((resolve) => (releaseRegistration = resolve));
     await page.route(/\/api\/projects(?:\?.*)?$/, async (r) => {
       if (r.request().method() !== "POST") return r.fallback();
       await registrationHeld;
+      registry.push({ name: "repo-a", path: "/tmp/repo-a", scope: "global", pinned: true });
       return r.fallback();
     });
     await page.goto("/");
@@ -152,12 +154,13 @@ test.describe("Sidebar active-project settings (#4036)", () => {
     await openSettings("repo-b");
     await expect(page.getByText("Edit project 'repo-b'")).toBeVisible();
 
-    const registered = page.waitForResponse(
-      (res) => res.url().endsWith("/api/projects") && res.request().method() === "POST",
-    );
     releaseRegistration();
-    await registered;
-    await page.waitForResponse((res) => /\/api\/projects\?/.test(res.url()) && res.request().method() === "GET");
+    await expect(
+      page
+        .locator("[data-testid='sidebar-group-header']")
+        .filter({ hasText: "repo-a" })
+        .getByTestId("sidebar-group-pinned-marker"),
+    ).toBeVisible();
 
     await expect(page.getByText("Edit project 'repo-b'")).toBeVisible();
     await expect(page.getByText("Edit project 'repo-a'")).toHaveCount(0);
