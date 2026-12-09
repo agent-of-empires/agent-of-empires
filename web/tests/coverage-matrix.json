@@ -1976,7 +1976,8 @@
         "src/components/session-wizard/__tests__/CreateProgressView.test.tsx",
         "src/components/__tests__/CreatingSessionView.test.tsx",
         "src/lib/pendingCreates.test.ts",
-        "src/lib/__tests__/createRecovery.test.ts"
+        "src/lib/__tests__/createRecovery.test.ts",
+        "src/lib/__tests__/creatingSessions.test.ts"
       ],
       "components": [
         "web/src/components/session-wizard/CreateProgressView.tsx",
@@ -1987,7 +1988,7 @@
         "web/src/lib/pendingCreates.ts",
         "web/src/lib/creatingSessions.ts"
       ],
-      "notes": "Launch keeps the form, with Creating session... on its button, until the create's progress (long-polled by its idempotency key with wait=session_id, retried every 100ms while it 404s before the create registers, then at the 700ms poll rate if it keeps failing) names the Session, which the Daemon does as soon as it accepts the create; then the form closes and the app opens the Session, which shows the create's stage, running on_create hook and its output until it leaves Creating. After the form closes, its background poll is the create's only poller, one request at a time, and records progress for the Session's view. A create sent from another tab, or one whose wizard gave up past the replay window, is polled by the view under the row's key one request at a time; a row with no key (a plugin or MCP create) is asked by its Session id only whether a create is behind it. One with no create behind it (a Daemon restart mid-create) says its outcome is unknown and offers Delete, which the Daemon runs without waiting out the dead create's reservation. A refusal before that, an unapproved status hooks one included (the Daemon refuses it before the row, so the wait answer ends unnamed), stays in the form's failure box; one after it toasts with Reopen, which shows a status hooks refusal as the same question, and a success toasts only when another Session is open. A naming answer that lands after the create settled opens nothing."
+      "notes": "Launch keeps the form, with Creating session... on its button, until the create's progress (long-polled by its idempotency key with wait=session_id, retried every 100ms while it 404s before the create registers, then at the 700ms poll rate if it keeps failing) names the Session, which the Daemon does as soon as it accepts the create; then the form closes and the app opens the Session once a list read has its row, so kept views stay mounted (without the row it opens anyway), which shows the create's stage, running on_create hook and its output until it leaves Creating. After the form closes, its background poll is the create's only poller, one request at a time, and records progress for the Session's view. A create sent from another tab, or one whose wizard gave up past the replay window, is polled by the view under the row's key one request at a time; a row with no key (a plugin or MCP create) is asked by its Session id only whether a create is behind it. One with no create behind it (a Daemon restart mid-create) says its outcome is unknown and offers Delete, which the Daemon runs without waiting out the dead create's reservation. A refusal before that, an unapproved status hooks one included (the Daemon refuses it before the row, so the wait answer ends unnamed), stays in the form's failure box; one after it toasts with Reopen, which shows a status hooks refusal as the same question, and a success toasts only when another Session is open. A naming answer that lands after the create settled opens nothing."
     },
     {
       "id": "wizard.attach-existing-worktree",

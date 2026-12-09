@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { CreateProgress } from "./types";
+import type { CreateProgress, SessionResponse } from "./types";
 
 /** Creates this tab sent whose Session is still being created. The wizard that sent one polls its
  *  progress until the request ends and records it here for the Session's view. In memory only. */
@@ -41,4 +41,23 @@ function subscribe(listener: () => void): () => void {
 
 export function useCreatingSession(id: string): CreatingSession | undefined {
   return useSyncExternalStore(subscribe, () => creating.get(id));
+}
+
+/** Opens a Session the wizard handed off by ID once a list read has its row, so the view stacks keep
+ *  their kept views. Without the row it opens anyway, on the standalone progress view. */
+export async function openOnceListed(
+  id: string,
+  {
+    readList,
+    inject,
+    open,
+  }: {
+    readList: () => Promise<{ sessions: SessionResponse[] } | null>;
+    inject: (session: SessionResponse) => void;
+    open: () => void;
+  },
+): Promise<void> {
+  const row = (await readList())?.sessions.find((session) => session.id === id);
+  if (row) inject(row);
+  open();
 }

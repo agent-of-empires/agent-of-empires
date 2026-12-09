@@ -133,6 +133,7 @@ import {
   trashSession,
   retryTrashSession,
   fetchPlugins,
+  fetchSessions,
 } from "./lib/api";
 import type { DeleteSessionOptions, RuntimeCursor, ServerAbout, SettingsResponse } from "./lib/api";
 import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
@@ -185,7 +186,7 @@ import { StopSessionDialog } from "./components/StopSessionDialog";
 import { SwitchViewDialog } from "./components/SwitchViewDialog";
 import { AppShellSkeleton, MainPaneSkeleton } from "./components/AppShellSkeleton";
 import { CreatingSessionView } from "./components/CreatingSessionView";
-import { useCreatingSession } from "./lib/creatingSessions";
+import { openOnceListed, useCreatingSession } from "./lib/creatingSessions";
 import { TrashReadFailed } from "./components/TrashReadFailed";
 import { ContentSplit } from "./components/ContentSplit";
 import { StructuredSessionStack } from "./components/StructuredSessionStack";
@@ -3353,7 +3354,15 @@ function AppContent({
                     clearRestore();
                     if (window.innerWidth < 768) setSidebarOpen(false);
                     refreshSessions();
-                    navigate(`/session/${encodeURIComponent(id)}`);
+                    const from = activeSessionIdRef.current;
+                    void openOnceListed(id, {
+                      readList: () => fetchSessions(),
+                      inject: injectSession,
+                      // Another Session opened meanwhile keeps the screen.
+                      open: () => {
+                        if (activeSessionIdRef.current === from) navigate(`/session/${encodeURIComponent(id)}`);
+                      },
+                    });
                   }}
                   onCreatedInBackground={(session?: SessionResponse) => {
                     if (!session) return;
