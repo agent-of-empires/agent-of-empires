@@ -10,6 +10,21 @@ use super::hint_buttons::HintButtons;
 use super::text_input::set_prefixed_input_cursor_position;
 use crate::tui::styles::Theme;
 
+/// Cut the start of a label that overflows its row. A row is clipped on the
+/// right, which hides the end of a long path or branch, and that end is what
+/// tells two rows apart, so keep it as `DirPicker` does.
+fn fit_row(label: &str, width: usize) -> String {
+    let len = label.chars().count();
+    if len <= width {
+        return label.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let tail: String = label.chars().skip(len + 1 - width).collect();
+    format!("…{tail}")
+}
+
 pub enum ListPickerResult {
     Continue,
     Cancelled,
@@ -251,8 +266,12 @@ impl ListPicker {
                 } else {
                     Style::default().fg(theme.text)
                 };
+                let label = fit_row(
+                    item,
+                    (chunks[2].width as usize).saturating_sub(prefix.len()),
+                );
                 lines.push(Line::from(Span::styled(
-                    format!("{}{}", prefix, item),
+                    format!("{}{}", prefix, label),
                     style,
                 )));
             }
@@ -338,6 +357,58 @@ mod tests {
             assert_eq!(outcome, want, "{keys:?}");
             assert_eq!(picker.is_active(), want.is_none(), "{keys:?}");
         }
+    }
+
+    /// Render at a fixed size and return the screen rows.
+    fn rows(picker: &mut ListPicker, width: u16, height: u16) -> Vec<String> {
+        use ratatui::Terminal;
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let theme = Theme::default();
+        terminal
+            .draw(|frame| picker.render(frame, frame.area(), &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Rows wider than the overlay keep their distinguishing end, so two long
+    /// paths that share a prefix do not render identically.
+    #[test]
+    fn overlong_rows_keep_the_end_that_tells_them_apart() {
+        let shared = "/Users/dev/work/monorepo/projects/";
+        let items = vec![
+            format!("{shared}agent-of-empires-frontend"),
+            format!("{shared}agent-of-empires-backend"),
+        ];
+        assert!(
+            items.iter().all(|item| item.chars().count() > 44),
+            "fixture must overflow the 50-column overlay's 44-cell label width"
+        );
+        let mut picker = ListPicker::new("Test");
+        picker.activate(items);
+        let rows = rows(&mut picker, 100, 20);
+        let rendered: Vec<&String> = rows.iter().filter(|row| row.contains("…")).collect();
+        assert_eq!(rendered.len(), 2, "both rows elided: {rows:?}");
+        assert!(
+            rendered[0].contains("agent-of-empires-frontend"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered[1].contains("agent-of-empires-backend"),
+            "{rendered:?}"
+        );
     }
 
     #[test]
