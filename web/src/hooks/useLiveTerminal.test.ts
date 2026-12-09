@@ -304,7 +304,7 @@ describe("reconnect", () => {
       suspendAndReturn();
       // Nothing answered the probe, so the browser's OPEN was stale.
       expect(FakeWS.sockets).toHaveLength(1);
-      act(() => vi.advanceTimersByTime(1_001));
+      act(() => vi.advanceTimersByTime(3_001));
       expect(ws.readyState).toBe(FakeWS.CLOSED);
 
       // The redial waits for this socket's close so the server releases its size claim first.
@@ -391,7 +391,7 @@ describe("reconnect", () => {
     try {
       mount();
       suspendAndReturn();
-      act(() => vi.advanceTimersByTime(1_001));
+      act(() => vi.advanceTimersByTime(3_001));
       // The browser reports the close as sent but never delivers onclose.
       expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.CLOSED);
       expect(FakeWS.sockets).toHaveLength(1);
@@ -417,7 +417,7 @@ describe("reconnect", () => {
       mount();
       suspendAndReturn();
       hide();
-      act(() => vi.advanceTimersByTime(1_001));
+      act(() => vi.advanceTimersByTime(3_001));
       act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(2);
       FakeWS.sockets[1]!.open();
@@ -426,7 +426,7 @@ describe("reconnect", () => {
       act(() => vi.advanceTimersByTime(5_000));
       show();
       expect(FakeWS.sockets[1]!.json()).toContainEqual(expect.objectContaining({ type: "resync" }));
-      act(() => vi.advanceTimersByTime(1_001));
+      act(() => vi.advanceTimersByTime(3_001));
       expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
       act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(3);
@@ -497,7 +497,7 @@ describe("reconnect", () => {
 
       // The second show probes the socket the first resume left open, and replaces it when it is silent.
       expect(FakeWS.sockets[1]!.json()).toContainEqual(expect.objectContaining({ type: "resync" }));
-      act(() => vi.advanceTimersByTime(1_001));
+      act(() => vi.advanceTimersByTime(3_001));
       expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.CLOSED);
       act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(3);

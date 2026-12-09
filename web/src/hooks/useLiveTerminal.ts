@@ -20,8 +20,10 @@ const MAX_PENDING_INPUT_BYTES = 64 * 1024;
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
 // A resume fires visibilitychange, pageshow and online together; only the first may redial.
 const RESUME_DIAL_GRACE_MS = 2000;
-// A resumed socket that never answers a one-frame probe is dead, whatever its readyState claims.
-const RESUME_PROBE_MS = 1000;
+// A resumed socket that never answers a one-frame probe is dead, whatever its readyState claims. A
+// cellular wake can take a few seconds to deliver the answer, and replacing a live socket costs its
+// pane claim, so the window is generous.
+const RESUME_PROBE_MS = 3000;
 // A shorter hide leaves the socket intact, so closing it would cost a resync and the pane's claim.
 const RESUME_HIDDEN_MIN_MS = 5000;
 
