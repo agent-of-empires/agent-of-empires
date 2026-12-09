@@ -375,6 +375,52 @@ test.describe("worktree and branch", () => {
   });
 });
 
+test.describe("adapter install", () => {
+  const INSTALL = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
+  for (const [label, moveFocus] of [
+    ["lands on the View it turned on", false],
+    ["leaves focus that moved elsewhere", true],
+  ] as const) {
+    test(`a finished install ${label}`, async ({ page }) => {
+      let installed = false;
+      let finish!: () => void;
+      const held = new Promise<void>((resolve) => (finish = resolve));
+      await mockWizardApis(page);
+      await page.route(
+        (url) => url.pathname === "/api/agents",
+        (r) =>
+          r.fulfill({
+            json: [
+              installed
+                ? { ...CLAUDE_AGENT, acp_install_command: INSTALL }
+                : { ...CLAUDE_AGENT, acp_create_ready: false, acp_install_command: INSTALL, acp_installable: true },
+            ],
+          }),
+      );
+      await page.route("**/api/acp/agents/claude/install", async (r) => {
+        await held;
+        installed = true;
+        await r.fulfill({ json: {} });
+      });
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.goto("/");
+      await openWizard(page);
+      await selectProject(page, "/tmp/example");
+      const w = wizard(page);
+      const install = w.getByRole("button", { name: "Install it" });
+      await install.focus();
+      await page.keyboard.press("Enter");
+      const title = w.locator("#wizard-title");
+      if (moveFocus) await title.focus();
+      finish();
+      const view = w.getByRole("radio", { name: "Structured view" });
+      await expect(view).toBeEnabled();
+      await expect(view).toHaveAttribute("aria-checked", "true");
+      await expect(moveFocus ? title : view).toBeFocused();
+    });
+  }
+});
+
 test.describe("agents and presets", () => {
   test("wizard remembers the last-picked agent across reloads", async ({ page }) => {
     // A non-default tool, so a broken restore cannot pass via the claude fallback.

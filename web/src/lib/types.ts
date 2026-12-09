@@ -368,6 +368,8 @@ export interface AgentInfo {
   acp_install_command?: string;
   /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
   structured_only?: boolean;
+  /** The missing adapter is one aoe pins and can install from the dashboard. */
+  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {

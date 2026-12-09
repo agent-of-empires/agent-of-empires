@@ -32,7 +32,7 @@ pub use history::{
     list_importable_sessions,
 };
 pub(crate) use history::{importable_sessions, list_error_response, read_log_tail};
-pub use install::{agent_install_info, install_agent};
+pub use install::{agent_install_info, install_adapter, install_agent};
 pub use prompt::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_force_end_turn,
     acp_prompt, acp_prompt_diff_comments, resolve_approval, resolve_elicitation,
