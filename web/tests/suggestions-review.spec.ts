@@ -201,11 +201,12 @@ test("Start runs the preset in one click: no wizard, a toast with Open", async (
   await page.goto("/suggestions");
 
   await page.getByRole("button", { name: "Start", exact: true }).click();
-  await expect(page.getByRole("status").filter({ hasText: `Started \u201c${item.title}\u201d` })).toBeVisible();
+  const toast = page.getByRole("status").filter({ hasText: `Started \u201c${item.title}\u201d` });
+  await expect(toast).toBeVisible();
   expect(startPosts).toEqual([{ provider_id: "github", id: "issue-1" }]);
   expect(sessionPosts).toEqual([]);
   await expect(page.getByLabel("Prompt", { exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "Open", exact: true }).click();
+  await toast.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page).toHaveURL(/\/session\/started-1$/);
 });
 

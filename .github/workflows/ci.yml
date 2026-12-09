@@ -467,8 +467,44 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/install-nix
+      - name: Add swap headroom on GitHub runners
+        if: runner.environment == 'github-hosted'
+        run: |
+          # A default release build has exhausted the runner's 3 GiB swap.
+          swap=$(mktemp "$RUNNER_TEMP/nix-build.swap.XXXXXX")
+          fallocate -l 4G "$swap"
+          mkswap "$swap"
+          sudo swapon "$swap"
+          swapon --show=NAME,SIZE,USED --bytes
       - name: Build default package
-        run: nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default
+        shell: bash
+        run: |
+          sample() {
+            printf '[nix resources] %s\n' "$(date -u +%FT%TZ)"
+            awk '/^(MemAvailable|SwapTotal|SwapFree):/' /proc/meminfo
+            awk '/^(pswpin|pswpout|oom_kill) /' /proc/vmstat
+            swapon --show=NAME,SIZE,USED --bytes
+            ps -C rustc -o pid,etimes,time,rss --sort=-rss || true
+          }
+
+          sample
+          (
+            timer=
+            trap 'kill "$timer" 2>/dev/null || true; exit 0' TERM
+            while :; do
+              sleep 60 &
+              timer=$!
+              wait "$timer"
+              sample
+            done
+          ) &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true' EXIT
+
+          status=0
+          nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default || status=$?
+          sample
+          exit "$status"
       - name: Run built binary
         run: nix run .#packages.x86_64-linux.default -- --version
 

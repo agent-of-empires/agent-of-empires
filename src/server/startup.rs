@@ -879,7 +879,12 @@ pub(crate) async fn start_server(
     let listener = if core_only {
         None
     } else {
-        Some(tokio::net::TcpListener::bind((host, port)).await?)
+        tracing::debug!(host, port, "binding daemon TCP listener");
+        Some(
+            tokio::net::TcpListener::bind((host, port))
+                .await
+                .with_context(|| format!("bind daemon TCP listener at {host}:{port}"))?,
+        )
     };
     let local_port = listener
         .as_ref()

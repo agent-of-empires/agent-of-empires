@@ -69,7 +69,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.legs != '[]') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-cargo-{1}-{2}/runner=8cpu-linux-x64/family=m8a+c8i+m8i/image=ubuntu26-full-x64/volume=80gb:250mbs/extras=s3-cache', github.run_id, matrix.leg, github.run_attempt) }}
-    timeout-minutes: 40
+    timeout-minutes: ${{ (matrix.leg == 'web-e2e' || matrix.leg == 'core-rest') && (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 60 || 40 }}
     permissions:
       contents: read
       id-token: write
@@ -146,6 +146,11 @@ jobs:
         if: matrix.leg == 'core-rest'
         working-directory: acp-worker/test-shim
         run: npm ci
+      - name: Vendored Crossterm consumer regressions (Linux)
+        if: matrix.leg == 'core-rest'
+        env:
+          CARGO_BUILD_JOBS: '1'
+        run: python3 .github/scripts/test-vendored-crossterm.py
       # Built before the 10 minute suite so a bad download fails fast.
       - name: Cache tmux 3.8
         id: tmux-vt-cache
@@ -511,6 +516,10 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
+      - name: Vendored Crossterm consumer regressions (native kqueue)
+        env:
+          CARGO_BUILD_JOBS: '1'
+        run: python3 .github/scripts/test-vendored-crossterm.py
       # Two steps so the two crate compiles (lib, then lib tests) never run at
       # once: together they overflow the hosted runner's 7 GB and swap.
       - name: Build lib and bins (macOS)
