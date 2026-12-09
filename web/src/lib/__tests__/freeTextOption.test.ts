@@ -60,6 +60,11 @@ describe("highlightsFreeTextOption", () => {
       match: false,
     },
     { case: "no highlighted row", rows: ["  1. Yes", "  2. Type something"], match: false },
+    {
+      case: "a later, indented list's highlight",
+      rows: ["❯ 1. earlier", "", "  ❯ 2. Type something"],
+      match: true,
+    },
   ])("$case", ({ rows, match }) => {
     expect(highlightsFreeTextOption(rows, CLAUDE)).toBe(match);
   });
@@ -166,6 +171,11 @@ describe("highlightsFreeTextOption", () => {
     expect(
       highlightsFreeTextOption(["╭─────────╮", "│ ❯ 1. 1️⃣ │", "╰─────────╯"], { selected: "❯", labels: ["1️⃣"] }),
     ).toBe(true);
+  });
+
+  // A letter marker can start a continuation row's text; the row's column says it continues the option above.
+  it("reads a row at an option's text column as its continuation, even when it starts with the marker", () => {
+    expect(highlightsFreeTextOption(["t 2. Enter", "     text"], { selected: "t", labels: ["Enter text"] })).toBe(true);
   });
 
   it("matches nothing without options", () => {
