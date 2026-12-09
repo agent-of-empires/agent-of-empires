@@ -1417,6 +1417,111 @@ mod tests {
 
     #[test]
     #[serial]
+    fn fresh_commit_refuses_a_peer_pin_transfer_after_the_fence() {
+        use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
+
+        crate::tmux::test_helpers::require_tmux!();
+        let root = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = isolate_resume_environment(root.path());
+        let path = root.path().to_str().unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let binding = ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec![path.into()],
+                configuration: Vec::new(),
+                cwd: path.into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: ConversationProvenance::Asserted,
+            transcript_path: None,
+        };
+        let mut launcher = Instance::new("launching", path);
+        launcher.tool = "claude".into();
+        launcher.source_profile = "fresh-pin-transfer".into();
+        launcher.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);
+        let mut peer = Instance::new("pinned-peer", path);
+        peer.tool = "claude".into();
+        peer.source_profile.clone_from(&launcher.source_profile);
+        peer.resume_intent = ResumeIntent::Use(sid.into());
+        peer.resume_binding = Some(binding.clone());
+        let peer_expected = peer.conversation_state();
+        let storage = crate::session::Storage::new_unwatched(&launcher.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.extend([launcher.clone(), peer.clone()]);
+                Ok(())
+            })
+            .unwrap();
+        let generation = launcher
+            .acquire_lifecycle_reservation(
+                &storage,
+                LifecycleOperation::Launch,
+                Some(Status::Starting),
+            )
+            .unwrap();
+        let (_pane, observation) = observed_dead_resume_fixture(&launcher);
+        let probe = LaunchProbe {
+            tmux_session: launcher.tmux_session().unwrap().name().to_owned(),
+            pane: Some(observation.into()),
+            expected: launcher.conversation_state(),
+        };
+        assert_eq!(
+            launcher
+                .finish_resume_launch(
+                    LaunchSidOutcome::Fresh {
+                        pinned_prior_sid: None,
+                    },
+                    None,
+                    &storage,
+                    generation,
+                    &probe,
+                )
+                .unwrap(),
+            StartOutcome::Fresh
+        );
+
+        peer.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);
+        peer.identity_publisher_launched = true;
+        assert_eq!(
+            peer.persist_session_id_with_storage(&storage, &peer_expected),
+            super::super::sid_persist::SidPersistOutcome::Published
+        );
+        let rows = storage.load().unwrap();
+        let previous_owner = rows.iter().find(|row| row.id == launcher.id).unwrap();
+        assert_eq!(previous_owner.agent_session_id, None);
+        assert!(
+            previous_owner.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+        );
+        let new_owner = rows.iter().find(|row| row.id == peer.id).unwrap();
+        assert_eq!(new_owner.agent_session_binding.as_ref(), Some(&binding));
+
+        let result =
+            launcher.commit_lifecycle_launch(&storage, generation, false, Some(&probe.expected));
+        assert_eq!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<LaunchIndeterminateCause>()),
+            Some(&LaunchIndeterminateCause::OwnershipUnproven),
+            "the commit accepted a conversation whose ownership changed after the fence"
+        );
+        let rows = storage.load().unwrap();
+        let previous_owner = rows.iter().find(|row| row.id == launcher.id).unwrap();
+        assert_eq!(previous_owner.agent_session_id, None);
+        assert!(
+            previous_owner.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+        );
+        let new_owner = rows.iter().find(|row| row.id == peer.id).unwrap();
+        assert_eq!(new_owner.agent_session_binding.as_ref(), Some(&binding));
+    }
+
+    #[test]
+    #[serial]
     #[serial(hook_base)]
     fn fresh_publication_keeps_the_durable_cas_baseline() {
         use crate::session::instance::test_helpers::write_sidecar;

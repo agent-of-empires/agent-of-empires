@@ -504,6 +504,16 @@ mod tests {
             EnsureReadyOutcome::Indeterminate { .. }
         ));
         assert_eq!(crate::tmux::test_helpers::only_pane_id(&name), pane);
+        for command in ["sh", "custom-wrapper"] {
+            instance.command = command.into();
+            assert_eq!(
+                instance.ensure_pane_ready().unwrap(),
+                EnsureReadyOutcome::AlreadyAlive,
+                "a live shell is usable when the configured command is {command}"
+            );
+            assert_eq!(crate::tmux::test_helpers::only_pane_id(&name), pane);
+        }
+        instance.command = "claude".into();
         assert!(crate::tmux::tmux_command()
             .args(["respawn-pane", "-k", "-t", &pane, "exec sleep 60",])
             .status()
