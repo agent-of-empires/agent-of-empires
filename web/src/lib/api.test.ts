@@ -1028,6 +1028,13 @@ describe("approveAgentHooks", () => {
 
 describe("setTelemetryConsent", () => {
   // The order of overlapping saves is covered in telemetryConsentSync.test.tsx.
+  it("waits for each write's own answer: a client timeout would release the next while it can still commit", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ enabled: true, responded: true, do_not_track: false }));
+    await api.setTelemetryConsent(true);
+    expect(lastCall()).toMatchObject({ url: "/api/telemetry/consent", init: { method: "POST" } });
+    expect(lastCall().init?.signal).toBeUndefined();
+  });
+
   it("when the newest save fails, shows what the Daemon holds after the earlier save", async () => {
     let held = false;
     fetchSpy.mockImplementation((input, init) => {

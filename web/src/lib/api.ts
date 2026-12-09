@@ -1822,11 +1822,8 @@ let telemetryConsentSaves = 0;
 let telemetryConsentQueue: Promise<unknown> = Promise.resolve();
 
 async function sendTelemetryConsent(enabled: boolean, save: number): Promise<TelemetryStatus | null> {
-  // Bounded, so a write that never answers cannot hold every later one.
-  const status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", {
-    ...jsonInit("POST", { enabled }),
-    signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
-  });
+  // Not timed out: an abandoned write can still commit at the Daemon after the next choice.
+  const status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
   if (status) {
     notifyTelemetryConsent(status);
     return status;
