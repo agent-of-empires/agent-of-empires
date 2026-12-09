@@ -1695,7 +1695,6 @@ function AppContent({
         yoloMode: latest?.yolo_mode,
         sandboxEnabled: latest?.is_sandboxed,
         profile,
-        group: latest?.group_path || undefined,
         worktreeEnabled: registered?.overrides?.worktree_enabled,
       });
       setShowSessionWizard(true);
@@ -1703,7 +1702,7 @@ function AppContent({
     [sessions, projects, requireProjectProfile],
   );
 
-  // A Session like `session` in its Project: same Agent and Group in Structured view, other fields from the defaults.
+  // A Session like `session` in its Project: same Agent in Structured view, other fields from the defaults.
   const newSessionLike = useCallback(
     (session: SessionResponse): NewSessionLike | undefined => {
       if (caps.readOnly) return undefined;
@@ -1721,7 +1720,6 @@ function AppContent({
             path: repoPath,
             tool: session.tool,
             profile,
-            group: session.group_path || undefined,
             worktreeEnabled: registered?.overrides?.worktree_enabled,
             useStructuredView: true,
           });
