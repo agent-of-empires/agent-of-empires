@@ -30,6 +30,9 @@ const FIELD = "flex flex-col gap-2";
 const GROUP = "flex flex-col gap-4";
 const MORE_OPTIONS_ID = "project-form-more-options";
 const MORE_OPTIONS_HEADING_ID = "project-form-more-options-heading";
+const MORE_OPTIONS_SUMMARY_ID = "project-form-more-options-summary";
+// One name for both states, holding the visible text of each; `aria-expanded` carries the state.
+const MORE_OPTIONS_NAME = "More options for new sessions in this project";
 // Per-browser view state: whether More options was left open, as New Session's fold remembers it.
 const MORE_OPTIONS_KEY = "aoe-project-form-more-options";
 
@@ -279,8 +282,11 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
             type="button"
             // Editing fixes Path and Name, so a folded More options is the first thing to change.
             autoFocus={isEdit && !moreOpen && hasFinePointer()}
+            aria-label={MORE_OPTIONS_NAME}
             aria-expanded={moreOpen}
-            aria-controls={MORE_OPTIONS_ID}
+            // The group exists only while open.
+            aria-controls={moreOpen ? MORE_OPTIONS_ID : undefined}
+            aria-describedby={moreOpen ? undefined : MORE_OPTIONS_SUMMARY_ID}
             onClick={toggleMore}
             // At least 44px on a phone in both states (DESIGN.md).
             className={`flex w-full min-h-8 max-md:min-h-11 items-center gap-3 text-left cursor-pointer ${
@@ -296,7 +302,10 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
             ) : (
               <>
                 <span className="shrink-0 text-[15px] md:text-sm text-text-primary">More options</span>
-                <span className="min-w-0 flex-1 truncate text-right text-[13px] md:text-xs text-text-dim">
+                <span
+                  id={MORE_OPTIONS_SUMMARY_ID}
+                  className="min-w-0 flex-1 truncate text-right text-[13px] md:text-xs text-text-dim"
+                >
                   {moreOptionsSummary({
                     baseBranch,
                     worktree: worktreeOverride,

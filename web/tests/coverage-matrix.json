@@ -5375,7 +5375,7 @@
         "web/src/components/ProjectPluginSettings.tsx",
         "web/src/lib/projectMoreOptions.ts"
       ],
-      "notes": "Add and Edit project share one layout: Path and Name on top (and Scope and Allow override when adding), then More options, folded by default with a one-line summary of what is set and remembered open per browser. Opened it is the \"New sessions in this project\" group: Base branch, Worktree, Start in container, Smart rename, each default reading \"Global default (on|off)\" from the profile's settings, or plain \"Global default\" when they can't load. An existing project's fixed scope sits in the footer, in the Add form's words (Global (all profiles) or Profile-only)."
+      "notes": "Add and Edit project share one layout: Path and Name on top (and Scope and Allow override when adding), then More options, folded by default with a one-line summary of what is set and remembered open per browser. The disclosure keeps one accessible name in both states, describes itself with the summary while folded and points at the group only while it is open. Opened it is the \"New sessions in this project\" group: Base branch, Worktree, Start in container, Smart rename, each default reading \"Global default (on|off)\" from the profile's settings, or plain \"Global default\" when they can't load. An existing project's fixed scope sits in the footer, in the Add form's words (Global (all profiles) or Profile-only)."
     },
     {
       "id": "scratch-overrides-modal",

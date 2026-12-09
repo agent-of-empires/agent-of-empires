@@ -69,16 +69,20 @@ describe("ProjectFormModal", () => {
   it("folds what new sessions get under More options, summarised, and remembers it opened in this browser", () => {
     localStorage.removeItem("aoe-project-form-more-options");
     render(<Form />);
-    const more = screen.getByRole("button", { name: /More options/ });
+    // One accessible name in both states; the summary describes the folded button.
+    const more = screen.getByRole("button", { name: "More options for new sessions in this project" });
     expect(more.getAttribute("aria-expanded")).toBe("false");
-    expect(more.textContent).toContain("base develop · worktree, container and rename: global");
+    expect(more.getAttribute("aria-controls"), "no dangling reference while folded").toBeNull();
+    expect(document.getElementById(more.getAttribute("aria-describedby")!)?.textContent).toBe(
+      "base develop · worktree, container and rename: global",
+    );
     expect(screen.queryByRole("group")).toBeNull();
 
     fireEvent.click(more);
     const group = screen.getByRole("group", { name: "New sessions in this project" });
-    expect(screen.getByRole("button", { name: "New sessions in this project" }).getAttribute("aria-expanded")).toBe(
-      "true",
-    );
+    expect(screen.getByRole("button", { name: "More options for new sessions in this project" })).toBe(more);
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    expect(more.getAttribute("aria-controls")).toBe(group.id);
     for (const label of ["Base branch", "Worktree", "Start in container", "Smart rename"])
       expect(group.contains(screen.getByText(label)), label).toBe(true);
     expect(group.contains(screen.getByText("Path"))).toBe(false);
@@ -86,7 +90,7 @@ describe("ProjectFormModal", () => {
 
     render(<ProjectFormModal profile="alpha" onClose={() => {}} onSaved={() => {}} />);
     expect(screen.getByRole("group", { name: "New sessions in this project" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "New sessions in this project" }));
+    fireEvent.click(screen.getByRole("button", { name: /More options/ }));
     cleanup();
     render(<Form />);
     expect(screen.getByRole("button", { name: /More options/ }).getAttribute("aria-expanded")).toBe("false");
