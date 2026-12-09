@@ -57,6 +57,8 @@ pub struct InstanceParams {
     pub title: String,
     /// `title` was typed by the user, so the agent may be given it as its own session name.
     pub title_typed: bool,
+    /// `title` came from the first message, whose `/` is prose, not a branch namespace.
+    pub titled_by_prompt: bool,
     pub path: String,
     pub group: String,
     pub tool: String,
@@ -879,6 +881,7 @@ pub(crate) fn plan_instance(
         params.worktree_enabled,
         params.worktree_branch.as_deref(),
         &final_title,
+        params.titled_by_prompt,
     );
 
     let effective_worktree_branch: Option<String> = match branch_source {
@@ -1775,6 +1778,7 @@ fn resolve_worktree_branch(
     worktree_enabled: bool,
     worktree_branch: Option<&str>,
     final_title: &str,
+    titled_by_prompt: bool,
 ) -> Option<BranchSource> {
     if !worktree_enabled {
         return None;
@@ -1785,6 +1789,11 @@ fn resolve_worktree_branch(
             // a CLI/API user typing a title-shaped string into the branch field), sanitise here so
             // libgit2 never sees a value it'll reject with InvalidSpec.
             Some(b) => BranchSource::Explicit(git_sanitize_branch_name(b)),
+            // A namespace git may refuse (`docs/...` beside a `docs` branch) is no suffix away
+            // from free, so a first message's `/` becomes a word break.
+            None if titled_by_prompt => {
+                BranchSource::Derived(branch_name_from_title(&final_title.replace('/', " ")))
+            }
             None => BranchSource::Derived(branch_name_from_title(final_title)),
         },
     )
@@ -2586,15 +2595,28 @@ mod tests {
 
     #[test]
     fn test_worktree_branch_derived_from_title_when_name_empty() {
-        let branch = resolve_worktree_branch(true, None, "Fix Login Flow").unwrap();
-        assert!(matches!(branch, BranchSource::Derived(ref s) if s == "fix-login-flow"));
+        let derived = |title: &str, by_prompt: bool| match resolve_worktree_branch(
+            true, None, title, by_prompt,
+        ) {
+            Some(BranchSource::Derived(name)) => name,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(derived("Fix Login Flow", false), "fix-login-flow");
+        // A typed title keeps its namespace; a first message's `/` cannot land under an
+        // existing `docs` branch, where git refuses `docs/...`.
+        assert_eq!(derived("jacob/feature-1", false), "jacob/feature-1");
+        assert_eq!(
+            derived("fix docs/api.md links", true),
+            "fix-docs-api-md-links"
+        );
     }
 
     #[test]
     fn test_worktree_branch_preserves_explicit_name() {
         // The git-safe sanitiser leaves valid refs alone: '/' is a legal
         // namespace separator, so `feat/auth` survives unchanged.
-        let branch = resolve_worktree_branch(true, Some("feat/auth"), "Fix Login Flow").unwrap();
+        let branch =
+            resolve_worktree_branch(true, Some("feat/auth"), "Fix Login Flow", false).unwrap();
         assert!(matches!(branch, BranchSource::Explicit(ref s) if s == "feat/auth"));
     }
 
@@ -2602,9 +2624,13 @@ mod tests {
     fn test_worktree_branch_sanitizes_explicit_with_spaces() {
         // Without this, the value reaches libgit2 and surfaces as the opaque
         // 'reference name … is not valid' InvalidSpec error in the dashboard.
-        let branch =
-            resolve_worktree_branch(true, Some("Exploration and issues v2"), "Fix Login Flow")
-                .unwrap();
+        let branch = resolve_worktree_branch(
+            true,
+            Some("Exploration and issues v2"),
+            "Fix Login Flow",
+            false,
+        )
+        .unwrap();
         assert!(
             matches!(branch, BranchSource::Explicit(ref s) if s == "Exploration-and-issues-v2")
         );
@@ -2667,7 +2693,9 @@ mod tests {
 
     #[test]
     fn test_worktree_branch_disabled_without_worktree() {
-        assert!(resolve_worktree_branch(false, Some("feat/auth"), "Fix Login Flow").is_none());
+        assert!(
+            resolve_worktree_branch(false, Some("feat/auth"), "Fix Login Flow", false).is_none()
+        );
     }
 
     #[test]
@@ -3305,6 +3333,7 @@ mod tests {
         InstanceParams {
             title: "custom session".to_string(),
             title_typed: false,
+            titled_by_prompt: false,
             path: project_path.to_string_lossy().to_string(),
             group: String::new(),
             tool: tool.to_string(),
@@ -3627,6 +3656,7 @@ mod tests {
         let params = InstanceParams {
             title: "Forked".into(),
             title_typed: false,
+            titled_by_prompt: false,
             path: "/tmp".into(),
             group: String::new(),
             tool: "claude".into(),
@@ -3706,6 +3736,7 @@ mod tests {
         let params = InstanceParams {
             title: "Forked".into(),
             title_typed: false,
+            titled_by_prompt: false,
             path: "/tmp".into(),
             group: String::new(),
             tool: "claude".into(),

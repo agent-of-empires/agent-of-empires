@@ -174,6 +174,7 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
         Self {
             title: data.title,
             title_typed: data.title_typed,
+            titled_by_prompt: false,
             path: data.path,
             group: data.group,
             tool: data.tool,

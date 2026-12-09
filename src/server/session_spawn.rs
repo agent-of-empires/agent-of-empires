@@ -415,6 +415,7 @@ pub(crate) async fn spawn_structured_session(
         let mut params = InstanceParams {
             title,
             title_typed,
+            titled_by_prompt: false,
             path,
             group,
             tool,
@@ -481,6 +482,7 @@ pub(crate) async fn spawn_structured_session(
             .and_then(|(text, _)| builder::untitled_prompt_title(&params, crate::session::initial_prompt_title_text(text), &title_refs))
         {
             params.title = title;
+            params.titled_by_prompt = true;
         }
         let mut plan = builder::plan_instance(
             params,
