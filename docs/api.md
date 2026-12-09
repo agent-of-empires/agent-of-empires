@@ -161,6 +161,23 @@ as it does other non-allowlisted POST routes, including over the owner socket.
 MCP POST requests remain tracked runtime work: shutdown interrupts them, and a
 long-running request can delay draining. No request is replayed automatically.
 
+## MCP server toggles
+
+AoE-owned MCP servers (the built-in `aoe` server, plugin-served servers and the
+servers of the global and profile `mcp.json`) can be switched on and off per
+layer; agent-native and project-local `.mcp.json` servers cannot. The decision comes from the first layer that has one:
+session, project, profile, global, then on. Servers keyed `plugin:<plugin id>/<server name>`
+are plugin-served; every other key is a server name.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/mcp/toggles?agent=&profile=&project=&session=` | `{"rows", "plugins", "layers_unreadable"}` for the scope the query names (a `session` takes its profile and project from the session, and its agent too unless `agent` names another). Each row carries `key`, `enabled`, the `decided_by` layer, `unknown` for a stored key that matches no server, and optional `stored` and `inherited` decisions. `layers_unreadable` is true when a layer could not be read; every decision that does not come from the session layer is then off. |
+| `PUT /api/mcp/toggles/{layer}` | `layer` is `global`, `profile`, `project` or `session`. Body `{"key", "enabled", "profile"?, "project"?, "session"?}`; `enabled` is required and `null` resets the key to inherit. `profile`, `project` and `session` name the scope the layer needs and are refused with `invalid_body` when missing. Answers `204`; an invalid key is `invalid_mcp_toggle_key`. |
+
+`PATCH /api/projects/{name}?scope=global` (or `?scope=profile&profile=<name>`; the
+scope is required) takes `overrides.mcp_toggles` as a map of key to a boolean or
+`null`, which writes the project layer the same way.
+
 ## MCP server login
 
 These endpoints log the Daemon in to an http MCP server that asks for OAuth. An `sse` server, a stdio
@@ -181,7 +198,7 @@ carries a token, an authorization code, a PKCE verifier or a client secret.
 | `GET /api/mcp/auth/attempts/{attempt_id}` | The state of a login attempt this Client started: `{"status": "pending" \| "logged_in" \| "failed" \| "expired" \| "cancelled", "verified"?, "error"?}`. `verified` comes with `logged_in`; `error` is the `AoE-Error-Code` of a failed or expired attempt. A Client in `daemon` mode polls this until the browser has come back. Unknown or long-finished attempts are `404` `mcp_login_not_found`. |
 | `DELETE /api/mcp/auth/attempts/{attempt_id}` | Withdraws a pending attempt (`204`): a browser that comes back for it later stores nothing. A Client calls it when the user cancels. Unknown or finished attempts are `404` `mcp_login_not_found`. Needs a read-write Daemon and, like start, an elevated session when login is enabled; the dashboard ignores a refusal, so an attempt it could not withdraw expires after 10 minutes. |
 | `GET /api/mcp/auth?project=&profile=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at"}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
-| `DELETE /api/mcp/auth/{id}` | Logs out: revokes the tokens when the server offers revocation and removes the login. `{"revocation_failed"}`; the login is removed either way. |
+| `DELETE /api/mcp/auth/{id}` | Logs out: revokes the tokens when the server offers revocation and removes the login. `{"revocation_failed"}`; the login is removed either way. When removing it fails, the call fails and the login stays, marked `needs_login` (in memory if that cannot be stored either), so the proxy no longer uses its tokens. |
 
 Each row of `GET /api/mcp/servers` whose server can log in carries `loginId`: the
 `id` its login has or would have in `GET /api/mcp/auth`. The id covers the
@@ -205,8 +222,8 @@ the same URL (best effort, same policy). `loginSupport` is `required`
 (`401` with protected resource metadata discovery accepts; `loginAction` `log_in`),
 `not_required` (the server answered with a success status and no `401`; `none`) or `unknown` (`check_login`).
 Any other non-`401` status (`403`, `405`, `500` and so on) leaves support `unknown`. An `unknown` row carries `loginSupportReason`: `not_checked` (never checked; ask with
-`refresh=true`), `pending` (a requested check has not finished; ask again shortly), `timeout`, `unreachable`, `blocked_url`, `no_metadata` or
-`unexpected_response`; nothing of the response is forwarded. Answers are cached per login
+`refresh=true`), `pending` (a requested check has not finished; ask again shortly), `timeout`, `unreachable`, `blocked_url`, `no_metadata`,
+`unexpected_response` or `store_unreadable` (the Daemon could not read its saved logins, so no row can say whether it has one; the Daemon logs why, and no probe is sent); nothing of the response is forwarded. Answers are cached per login
 id for 1 hour (5 minutes for `unknown`), probes of one server share a single request, at most 4
 run at once, each is cut off after 5 seconds. A shown answer stays until a check replaces
 it. `GET /api/mcp/servers?refresh=true` checks every eligible server that was never
