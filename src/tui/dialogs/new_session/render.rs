@@ -267,7 +267,7 @@ impl NewSessionDialog {
         // Path precedes title: pick the directory before naming the session.
         let path_field_idx = self.path_field();
         let path_placeholder = if self.focused_field == path_field_idx {
-            Some("(Ctrl+P to pick a project)")
+            Some("(Ctrl+P to pick a path)")
         } else {
             None
         };
@@ -613,7 +613,7 @@ impl NewSessionDialog {
                 hint_spans.push(Span::styled("Home/Ctrl+A", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" start  "));
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
-                hint_spans.push(Span::raw(" projects  "));
+                hint_spans.push(Span::raw(" pick  "));
             }
             if self.focused_field == fields.group && !self.existing_groups.is_empty() {
                 if self.group_ghost_text().is_some() {

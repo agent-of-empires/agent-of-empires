@@ -57,7 +57,8 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
     },
     FieldHelp {
         name: "Path",
-        description: "Working directory; Ctrl+P picks a saved project, a repo from your sessions, or browses",
+        description:
+            "Working directory; Ctrl+P picks a registered Project, a repo from your sessions, or browses",
     },
     FieldHelp {
         name: "Tool",
@@ -294,12 +295,12 @@ pub struct NewSessionDialog {
     /// the chosen name back to a path.
     pub(super) available_projects: Vec<crate::session::Project>,
     pub(super) dir_picker: DirPicker,
-    /// Path-row picker: saved projects and repos from existing sessions, with
-    /// the directory browser as its last row.
+    /// Path-row picker: registered Projects and repos from existing sessions,
+    /// with the directory browser as its last row.
     pub(super) path_picker: ListPicker,
     path_choices: Vec<PathChoice>,
     /// Repo paths of the caller's sessions, newest first, which the Path picker
-    /// offers beside the saved projects.
+    /// offers beside the registered Projects.
     pub(super) recent_paths: Vec<String>,
     pub(super) error_message: Option<String>,
     pub(super) show_help: bool,
@@ -666,7 +667,7 @@ impl NewSessionDialog {
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
-            path_picker: ListPicker::new("Pick Project"),
+            path_picker: ListPicker::new("Pick a path"),
             path_choices: Vec::new(),
             recent_paths: Vec::new(),
             worktree_enabled,
@@ -1423,7 +1424,7 @@ impl NewSessionDialog {
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
-            path_picker: ListPicker::new("Pick Project"),
+            path_picker: ListPicker::new("Pick a path"),
             path_choices: Vec::new(),
             recent_paths: Vec::new(),
             worktree_enabled: config.worktree.enabled,
@@ -1517,7 +1518,7 @@ impl NewSessionDialog {
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
-            path_picker: ListPicker::new("Pick Project"),
+            path_picker: ListPicker::new("Pick a path"),
             path_choices: Vec::new(),
             recent_paths: Vec::new(),
             worktree_enabled: false,
@@ -2195,24 +2196,27 @@ impl NewSessionDialog {
         DialogResult::Continue
     }
 
-    /// Repo paths the Path picker offers beside the saved projects, newest first.
-    /// The caller owns where they come from; an empty list falls back to browse.
+    /// Repo paths the Path picker offers beside the registered Projects, newest
+    /// first. The caller owns where they come from; an empty list falls back to
+    /// browse.
     pub fn set_recent_paths(&mut self, paths: Vec<String>) {
         self.recent_paths = paths;
     }
 
-    /// Offer the projects this profile knows and the caller's recent repos, so
-    /// the Path row does not start from a blank prompt. With neither, the
-    /// directory browser opens directly, as it did before the picker existed.
+    /// Offer the registered Projects this profile knows and the caller's recent
+    /// repos, so the Path row does not start from a blank prompt. With neither,
+    /// the directory browser opens directly, as it did before the picker.
     fn open_path_picker(&mut self) {
         let mut choices: Vec<PathChoice> = Vec::new();
+        // Dedupe on the raw string. `load_merged` already merges the scopes by
+        // canonical path, and canonicalizing here would run a blocking
+        // filesystem call for every recent repo before the picker opens, so
+        // one repo on a stalled mount could freeze the dialog.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         match crate::session::projects::load_merged(&self.profile) {
             Ok(projects) => {
                 for project in projects {
-                    if seen.insert(crate::session::projects::canonical_key(
-                        project.path.clone(),
-                    )) {
+                    if seen.insert(project.path.clone()) {
                         choices.push(PathChoice {
                             label: project_picker_label(&project),
                             path: Some(project.path),
@@ -2224,11 +2228,11 @@ impl NewSessionDialog {
             // projects. The picker still opens, over the recent repos and the
             // browser, with the reason in the hint row behind it.
             Err(error) => {
-                self.error_message = Some(format!("Could not load saved projects: {error}"));
+                self.error_message = Some(format!("Could not load registered Projects: {error}"));
             }
         }
         for path in &self.recent_paths {
-            if seen.insert(crate::session::projects::canonical_key(path.clone())) {
+            if seen.insert(path.clone()) {
                 choices.push(PathChoice {
                     label: path.clone(),
                     path: Some(path.clone()),

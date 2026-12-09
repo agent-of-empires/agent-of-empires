@@ -1576,11 +1576,11 @@ fn the_path_picker_offers_recent_repos_then_the_browser() {
     assert_eq!(dialog.path.value(), beta);
 }
 
-/// A saved project is listed by its scope label and outranks a recent repo for
-/// the same path, so the picker never offers one directory twice.
+/// A registered Project is listed by its scope label and outranks a recent repo
+/// for the same path, so the picker never offers one directory twice.
 #[test]
 #[serial_test::serial]
-fn the_path_picker_labels_saved_projects_and_dedupes_the_recent_repo() {
+fn the_path_picker_labels_registered_projects_and_dedupes_the_recent_repo() {
     use crate::session::projects::{self, Project, ProjectScope};
     let temp_home = tempfile::tempdir().expect("temp home");
     let _app = crate::session::test_support::isolate_app_dir_at(temp_home.path());
@@ -1629,7 +1629,7 @@ fn the_path_picker_reports_an_unreadable_registry() {
         dialog
             .error_message
             .as_deref()
-            .is_some_and(|e| e.contains("Could not load saved projects")),
+            .is_some_and(|e| e.contains("Could not load registered Projects")),
         "got {:?}",
         dialog.error_message
     );
