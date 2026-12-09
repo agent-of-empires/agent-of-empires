@@ -959,6 +959,12 @@ impl Instance {
         if !self.command.is_empty() {
             return std::borrow::Cow::Borrowed(&self.command);
         }
+        self.get_default_tool_command()
+    }
+
+    /// The command this session launches when it stores no override, which is also what a
+    /// restart that clears the command runs.
+    pub fn get_default_tool_command(&self) -> std::borrow::Cow<'_, str> {
         self.tool_command_with(self.declared_agent().as_ref())
     }
 
@@ -4221,6 +4227,20 @@ sandbox = "unsupported"
             .expect("resume command");
         assert!(command.contains("--model haiku"), "{command}");
         assert!(command.contains("Reply with exactly"), "{command}");
+
+        // A command edit can make an unchanged argument positional (`omp --model` + `haiku`
+        // to `omp --model sonnet` + `haiku`): the arguments keep their text so the new turn
+        // reaches the resumed conversation.
+        let mut reinterpreted = resumed.clone();
+        reinterpreted.command = "omp --model sonnet".into();
+        reinterpreted.extra_args = "haiku".into();
+        reinterpreted.extra_args_replaced = true;
+        let command = reinterpreted
+            .prepare_launch_command(reinterpreted.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains("--model sonnet haiku"), "{command}");
 
         let mut first = tool_instance("omp", project.to_str().unwrap());
         first.command = "omp --model haiku 'Reply with exactly: ok'".into();

@@ -2608,28 +2608,55 @@ struct ReplacedArgument {
     previous: String,
 }
 
+/// The startup turn a restart substitutes for the one its conversation received.
+#[derive(Default)]
+struct ReplacedLaunch {
+    /// The halves whose text the launch must keep because they contribute a new turn.
+    keep_extra_args: bool,
+    keep_command: bool,
+    /// The values to put back if the launch never creates a pane, for the supplied halves
+    /// that changed. A command edit can make an unchanged argument positional, and only
+    /// restoring the edit lets a retry owe that turn again.
+    previous_extra_args: Option<String>,
+    previous_command: Option<String>,
+}
+
 /// Which of a restart's supplied fields carry a startup turn its conversation has not
-/// received, as `(extra_args, command)`.
+/// received, and what to restore if that launch stops before its pane.
 ///
 /// The two launches are compared whole, so moving the same turn between the command and the
 /// extra arguments is not a replacement, and an option one half leaves pending still owns the
 /// first word of the other. `outgoing.0` is the effective command, so a row that stores none
-/// is read as the agent's default one rather than as unreadable text.
+/// is read as the agent's default one rather than as unreadable text, and a cleared override
+/// reads as `default_command`, the launch it actually runs.
 fn replaced_launch_fields(
     outgoing: (&str, &str),
+    default_command: &str,
     body: &crate::daemon::RestartSessionBody,
-) -> (bool, bool) {
+) -> ReplacedLaunch {
     if body.command_override.is_none() && body.extra_args.is_none() {
-        return (false, false);
+        return ReplacedLaunch::default();
     }
-    let candidate = (
-        body.command_override.as_deref().unwrap_or(outgoing.0),
-        body.extra_args.as_deref().unwrap_or(outgoing.1),
-    );
+    let command = match body.command_override.as_deref() {
+        None => outgoing.0,
+        Some("") => default_command,
+        Some(command) => command,
+    };
+    let candidate = (command, body.extra_args.as_deref().unwrap_or(outgoing.1));
     if !crate::session::capture::replaces_startup_turn(outgoing, candidate) {
-        return (false, false);
+        return ReplacedLaunch::default();
     }
-    (body.extra_args.is_some(), body.command_override.is_some())
+    let (keep_extra_args, keep_command) =
+        crate::session::capture::changed_startup_fields(outgoing, candidate);
+    ReplacedLaunch {
+        keep_extra_args,
+        keep_command,
+        previous_extra_args: body.extra_args.is_some().then(|| outgoing.1.to_owned()),
+        previous_command: body
+            .command_override
+            .is_some()
+            .then(|| outgoing.0.to_owned()),
+    }
 }
 
 /// Record that a launch substitutes a startup turn its row had not delivered, so
@@ -2637,13 +2664,13 @@ fn replaced_launch_fields(
 /// for a launch that stops before it creates its pane.
 fn record_replaced_arguments(
     started: &mut Instance,
-    replaced_extra_args: Option<String>,
-    replaced_command: Option<String>,
+    keep: (bool, bool),
+    previous: (Option<String>, Option<String>),
 ) {
-    started.extra_args_replaced = replaced_extra_args.is_some();
-    started.replaced_extra_args = replaced_extra_args;
-    started.command_replaced = replaced_command.is_some();
-    started.replaced_command = replaced_command;
+    started.extra_args_replaced = keep.0;
+    started.replaced_extra_args = previous.0;
+    started.command_replaced = keep.1;
+    started.replaced_command = previous.1;
 }
 
 /// Put back the arguments a restart replaced when that restart's launch fails before it
@@ -4009,11 +4036,13 @@ async fn prepare_agent_session_inner(
         // launches are compared whole, so moving that turn between the two fields is not a
         // replacement either.
         let outgoing_command = outgoing.get_tool_command();
-        let (replaced_extra_args, replaced_command) = worker_restart
+        let default_command = outgoing.get_default_tool_command();
+        let replaced = worker_restart
             .as_ref()
             .map(|body| {
                 replaced_launch_fields(
                     (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
+                    default_command.as_ref(),
                     body,
                 )
             })
@@ -4052,8 +4081,11 @@ async fn prepare_agent_session_inner(
                     if let Some(mut admitted) = moved.take() {
                         record_replaced_arguments(
                             &mut admitted,
-                            replaced_extra_args.then(|| outgoing.extra_args.clone()),
-                            replaced_command.then(|| outgoing.command.clone()),
+                            (replaced.keep_extra_args, replaced.keep_command),
+                            (
+                                replaced.previous_extra_args.clone(),
+                                replaced.previous_command.clone(),
+                            ),
                         );
                         let generation = admitted.lifecycle_generation;
                         let store: &dyn crate::session::SessionStore = &target_native;
@@ -4147,11 +4179,13 @@ async fn prepare_agent_session_inner(
         started.source_profile = native.storage().profile().to_owned();
         started.file_watch = Some(worker_state.file_watch.clone());
         // Only a launch that creates its pane settles that it delivered the replacement: one
-        // that fails before that puts the replaced arguments back.
-        let superseded_extra_args = replaced_extra_args.then(|| outgoing.extra_args.clone());
-        let superseded_command = replaced_command.then(|| outgoing.command.clone());
+        // that fails before that puts the superseded fields back.
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
-        record_replaced_arguments(&mut started, superseded_extra_args, superseded_command);
+        record_replaced_arguments(
+            &mut started,
+            (replaced.keep_extra_args, replaced.keep_command),
+            (replaced.previous_extra_args, replaced.previous_command),
+        );
         let store: &dyn crate::session::SessionStore = &native;
         let reservation_generation = started.lifecycle_generation;
         // Everything from here to the pane runs after the row recorded the replaced arguments,
@@ -5930,6 +5964,15 @@ mod replaced_launch_tests {
         }
     }
 
+    fn keeps(
+        outgoing: (&str, &str),
+        default_command: &str,
+        body: &crate::daemon::RestartSessionBody,
+    ) -> (bool, bool) {
+        let replaced = replaced_launch_fields(outgoing, default_command, body);
+        (replaced.keep_extra_args, replaced.keep_command)
+    }
+
     #[test]
     fn only_a_changed_startup_turn_is_a_replacement() {
         let outgoing = ("omp --model haiku", "'fix the parser'");
@@ -5955,25 +5998,60 @@ mod replaced_launch_tests {
                 "a new turn in the arguments",
             ),
         ] {
-            assert_eq!(replaced_launch_fields(outgoing, &body), expected, "{label}");
+            assert_eq!(keeps(outgoing, "omp", &body), expected, "{label}");
         }
         // A row that stores no command launches the agent's default one, so its turn still
         // reads as a turn rather than as unreadable text.
         assert_eq!(
-            replaced_launch_fields(
+            keeps(
                 ("omp", "--model haiku 'fix it'"),
+                "omp",
                 &restart(None, Some("--model haiku 'fix it'")),
             ),
             (false, false),
             "a flag-only edit on the default command"
         );
         assert_eq!(
-            replaced_launch_fields(
+            keeps(
                 ("omp", "--model haiku 'fix it'"),
+                "omp",
                 &restart(Some("omp 'fix it'"), Some("")),
             ),
             (false, false),
             "the default command's turn moved into the command"
         );
+    }
+
+    /// A cleared TUI Command field stores an empty override and the launch runs the agent's
+    /// default command, so the turn the conversation received is not re-sent.
+    #[test]
+    fn a_cleared_command_override_reads_as_the_default_command() {
+        let outgoing = ("omp --model haiku", "'fix the parser'");
+        let replaced = replaced_launch_fields(
+            outgoing,
+            "omp",
+            &restart(Some(""), Some("--model haiku 'fix the parser'")),
+        );
+        assert_eq!(
+            (replaced.keep_extra_args, replaced.keep_command),
+            (false, false)
+        );
+        assert!(replaced.previous_extra_args.is_none());
+        assert!(replaced.previous_command.is_none());
+    }
+
+    /// A command edit can turn an unchanged argument into a turn. The arguments must keep
+    /// their text, and only the edited command is restored so a retry still owes that turn.
+    #[test]
+    fn a_command_edit_that_makes_an_unchanged_argument_positional_keeps_it() {
+        let replaced = replaced_launch_fields(
+            ("omp --model", "haiku"),
+            "omp",
+            &restart(Some("omp --model sonnet"), None),
+        );
+        assert!(replaced.keep_extra_args);
+        assert!(!replaced.keep_command);
+        assert!(replaced.previous_extra_args.is_none());
+        assert_eq!(replaced.previous_command.as_deref(), Some("omp --model"));
     }
 }

@@ -215,24 +215,55 @@ pub(crate) fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchT
         launch_startup_turns(previous.0, previous.1),
         launch_startup_turns(candidate.0, candidate.1),
     ) {
-        (Some(before), Some(after)) => before != after,
+        (Some((before_command, before_extra)), Some((after_command, after_extra))) => {
+            !before_command
+                .iter()
+                .chain(&before_extra)
+                .eq(after_command.iter().chain(&after_extra))
+        }
         _ => previous != candidate,
     }
 }
 
-/// The positional words a launch reads as turns: everything after the assignment prefix and
-/// the program word, with `extra_args` appended to the command.
+/// Which halves of `candidate` carry a startup turn `previous` did not, as
+/// `(extra_args, command)`: the fields whose text a relaunch has to keep.
+///
+/// The pair is only read when `replaces_startup_turn` holds, so moving the same turn between
+/// the two halves marks neither. A command edit can make an unchanged argument positional
+/// (`omp --model` + `haiku` to `omp --model sonnet` + `haiku`), which marks the arguments, not
+/// the field that was edited. An unreadable launch falls back to the halves whose text
+/// changed.
+pub(crate) fn changed_startup_fields(
+    previous: LaunchText<'_>,
+    candidate: LaunchText<'_>,
+) -> (bool, bool) {
+    match (
+        launch_startup_turns(previous.0, previous.1),
+        launch_startup_turns(candidate.0, candidate.1),
+    ) {
+        (Some((before_command, before_extra)), Some((after_command, after_extra))) => {
+            (before_extra != after_extra, before_command != after_command)
+        }
+        _ => (previous.1 != candidate.1, previous.0 != candidate.0),
+    }
+}
+
+/// The startup turns each half of a launch contributes, as `(command, extra_args)`.
+///
+/// Both halves are read as one argv, so an option the command leaves pending still owns the
+/// first appended word, but each turn is reported against the half it was written in.
 ///
 /// `None` means the argv could not be read.
-fn launch_startup_turns(command: &str, extra_args: &str) -> Option<Vec<String>> {
+fn launch_startup_turns(command: &str, extra_args: &str) -> Option<(Vec<String>, Vec<String>)> {
     let mut argv = split_argv(command)?;
     let mut program = 0;
     while argv.get(program).is_some_and(|word| is_assignment(word)) {
         program += 1;
     }
     argv.get(program)?;
+    let boundary = argv.len();
     argv.extend(split_argv(extra_args)?);
-    Some(positional_turns(&argv, program + 1))
+    Some(positional_turns(&argv, program + 1, boundary))
 }
 
 fn split_argv(text: &str) -> Option<Vec<String>> {
@@ -242,9 +273,10 @@ fn split_argv(text: &str) -> Option<Vec<String>> {
 }
 
 /// The positional words of `argv` from `first`, read with the same grammar as
-/// `strip_startup_messages`. Everything after `--` is a message.
-fn positional_turns(argv: &[String], first: usize) -> Vec<String> {
-    let mut turns = Vec::new();
+/// `strip_startup_messages`, split into the words written before `boundary` (the command) and
+/// the appended arguments. Everything after `--` is a message.
+fn positional_turns(argv: &[String], first: usize, boundary: usize) -> (Vec<String>, Vec<String>) {
+    let mut indices = Vec::new();
     let mut pending: Option<&str> = None;
     let mut index = first;
     while index < argv.len() {
@@ -257,17 +289,27 @@ fn positional_turns(argv: &[String], first: usize) -> Vec<String> {
             }
         }
         if word == "--" {
-            turns.extend(argv[index + 1..].iter().cloned());
+            indices.extend(index + 1..argv.len());
             break;
         }
         if word.starts_with('-') && word != "-" {
             pending = Some(word);
         } else {
-            turns.push(word.to_owned());
+            indices.push(index);
         }
         index += 1;
     }
-    turns
+    let mut command = Vec::new();
+    let mut extra = Vec::new();
+    for index in indices {
+        let turn = argv[index].clone();
+        if index < boundary {
+            command.push(turn);
+        } else {
+            extra.push(turn);
+        }
+    }
+    (command, extra)
 }
 
 /// The executable name a command word or a declared command names, without its directory.
