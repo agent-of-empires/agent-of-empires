@@ -16,6 +16,28 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
+let writes = 0;
+/** What another tab's `setComposeDraft` writes, and the storage events this tab receives for it, in order. */
+function otherTabWrites(key: string, value: string | null): StorageEvent[] {
+  const [draft, stamp] = [
+    window.localStorage.getItem(key),
+    window.localStorage.getItem("terminal:compose-draft-write"),
+  ];
+  if (value === null) window.localStorage.removeItem(key);
+  else window.localStorage.setItem(key, value);
+  const next = `other${++writes} ${key}`;
+  window.localStorage.setItem("terminal:compose-draft-write", next);
+  return [
+    new StorageEvent("storage", { key, oldValue: draft, newValue: value }),
+    new StorageEvent("storage", { key: "terminal:compose-draft-write", oldValue: stamp, newValue: next }),
+  ];
+}
+const deliver = (...events: StorageEvent[][]) => events.flat().forEach((e) => window.dispatchEvent(e));
+const refuseWrites = () =>
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("full", "QuotaExceededError");
+  });
+
 describe("terminalComposeDrafts", () => {
   it("keeps a draft exactly as typed, per Session terminal, and drops one that is only whitespace", () => {
     const a = composeDraftKey("a", "agent", 0);
@@ -108,14 +130,33 @@ describe("terminalComposeDrafts", () => {
 
   it("keeps a draft storage refused here when two of the other tab's earlier writes are announced after it", () => {
     const key = composeDraftKey("a", "agent", 0);
-    window.localStorage.setItem(key, "first");
-    window.localStorage.setItem(key, "second");
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
+    const early = [otherTabWrites(key, "first"), otherTabWrites(key, "second")];
+    refuseWrites();
     expect(setComposeDraft(key, "a newer draft too long to store"), "kept in memory only").toBe(false);
-    for (const newValue of ["first", "second"]) window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+    deliver(...early);
     expect(getComposeDraft(key), "neither late event replaces the newer draft").toBe("a newer draft too long to store");
+  });
+
+  it.each([
+    { case: "saves, then puts back what storage held", held: "old", later: [["new"], ["old"]] },
+    { case: "saves, then sends, on a key storage didn't hold", held: null, later: [["theirs"], [null]] },
+    { case: "saves another draft first", held: "old", later: [["elsewhere", "b"], ["new"], ["old"]] },
+    { case: "writes after this tab stored another draft", held: "old", mine: true, later: [["new"], ["old"]] },
+  ])("drops a draft storage refused here once another tab $case", ({ held, later, mine }) => {
+    const key = composeDraftKey("a", "agent", 0);
+    if (held !== null) deliver(otherTabWrites(key, held));
+    const refused = refuseWrites();
+    expect(setComposeDraft(key, "a draft too long to store"), "kept in memory only").toBe(false);
+    refused.mockRestore();
+    if (mine) expect(setComposeDraft(composeDraftKey("c", "agent", 0), "mine"), "stored").toBe(true);
+    const events = later.map(([value, session]) =>
+      otherTabWrites(session ? composeDraftKey(session, "agent", 0) : key, value as string | null),
+    );
+    deliver(...events);
+    const last = later.findLast(([, session]) => !session)![0];
+    expect(getComposeDraft(key), "this tab reads the other tab's latest").toBe(last ?? "");
+    expect(clearComposeDraftIfHeld(key, "a draft too long to store"), "a stale sheet can't clear it").toBe(false);
+    expect(window.localStorage.getItem(key)).toBe(last);
   });
 
   it("sweeping a gone Session dismisses its discard's Undo, which then can't write the draft back", () => {
