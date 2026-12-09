@@ -142,6 +142,9 @@ fn resolve_served(
     }
     for entry in entries {
         if let McpEntry::Serve { served } = &entry {
+            if ctx.ignores_mcp_servers {
+                continue;
+            }
             if !ctx
                 .toggles
                 .enabled(&crate::session::mcp::mcp_toggle::plugin_key(
@@ -531,6 +534,7 @@ mod tests {
             cwd: "/w".into(),
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
+            ignores_mcp_servers: false,
             toggles: Default::default(),
         }
     }
@@ -987,6 +991,23 @@ mod tests {
             .map(|(plugin, _)| plugin.clone())
             .collect();
         assert_eq!(notified, ["acme.b"]);
+    }
+
+    #[test]
+    fn an_adapter_that_ignores_mcp_servers_drops_hook_served_entries_without_a_notice() {
+        let mut c = ctx();
+        c.ignores_mcp_servers = true;
+        let caller = FakeCaller::new(vec![]);
+        let entries = vec![
+            McpEntry::Serve {
+                served: ServedServer::new("acme.a", "fs".into(), false),
+            },
+            McpEntry::Server(stdio("keep")),
+        ];
+        let out = resolve_served(&caller, entries, None, &c);
+        assert_eq!(out.servers, [stdio("keep")]);
+        assert!(out.served_by.is_empty() && out.credentials.is_empty());
+        assert!(caller.serve_failures.lock().unwrap().is_empty());
     }
 
     #[test]
