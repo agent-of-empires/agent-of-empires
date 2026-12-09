@@ -47,11 +47,11 @@ function unboxed(row: string, boxed: boolean): { text: string; indent: number } 
   return { text, indent: inner.length - text.length };
 }
 
-/** Where a marked row's option number starts (if it has one) and where its text starts, in columns. */
+/** Where a marked row's option number starts (if it has one) and where its text starts, in terminal cells. */
 function markedColumns(text: string, indent: number, marker: string): { number?: number; text: number } | null {
   if (!startsWithMarker(text, marker)) return null;
   const rest = text.slice(marker.length);
-  const afterMarker = indent + marker.length + rest.length - rest.trimStart().length;
+  const afterMarker = indent + textWidth(marker) + rest.length - rest.trimStart().length;
   const number = NUMBER.exec(rest.trimStart())?.[0];
   return number ? { number: afterMarker, text: afterMarker + number.length } : { text: afterMarker };
 }
@@ -109,11 +109,11 @@ export function highlightsFreeTextOption(
     if (notMarker) continue;
     const parts = [text.slice(marker.length).trimStart().replace(NUMBER, "")];
     // A continuation row sits deeper than the marker and starts no option of its own; one at this option's text column
-    // continues it even when it starts with the marker's characters.
+    // continues it even when it starts with the marker's characters or a number.
     for (let j = i + 1; j < rows.length; j++) {
       const row = rows[j]!;
-      const startsOption = row.marked && row.indent !== marked.text;
-      if (!row.text || row.indent <= indent || startsOption || NUMBER.test(row.text)) break;
+      const startsOption = row.indent !== marked.text && (row.marked || NUMBER.test(row.text));
+      if (!row.text || row.indent <= indent || startsOption) break;
       parts.push(row.text);
     }
     const option = parts.join(" ");

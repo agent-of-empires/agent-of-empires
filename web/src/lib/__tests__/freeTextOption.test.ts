@@ -173,9 +173,18 @@ describe("highlightsFreeTextOption", () => {
     ).toBe(true);
   });
 
-  // A letter marker can start a continuation row's text; the row's column says it continues the option above.
-  it("reads a row at an option's text column as its continuation, even when it starts with the marker", () => {
-    expect(highlightsFreeTextOption(["t 2. Enter", "     text"], { selected: "t", labels: ["Enter text"] })).toBe(true);
+  // A row at an option's text column, counted in terminal cells, continues that option whatever it starts with.
+  it.each([
+    { case: "a letter marker", selected: "t", rows: ["t 2. Enter", "     text"], label: "Enter text" },
+    { case: "a wide marker", selected: "界", rows: ["界 1. Enter", "      界 value"], label: "Enter 界 value" },
+    {
+      case: "a row starting with a number",
+      selected: "2.",
+      rows: ["2. 1. Enter", "      2. text"],
+      label: "Enter 2. text",
+    },
+  ])("a text-column continuation: $case", ({ selected, rows, label }) => {
+    expect(highlightsFreeTextOption(rows, { selected, labels: [label] })).toBe(true);
   });
 
   it("matches nothing without options", () => {
