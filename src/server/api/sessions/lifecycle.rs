@@ -1705,7 +1705,7 @@ fn structured_lifecycle_error(state: &AppState, error: anyhow::Error) -> axum::r
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
-fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result<u64> {
+pub(crate) fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result<u64> {
     if !row.is_structured() {
         return Err(LifecycleTargetError::NotStructured.into());
     }

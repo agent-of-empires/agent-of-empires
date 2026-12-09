@@ -1133,6 +1133,7 @@ mod tests {
                         crate::file_watch::FileWatchService::noop(),
                         &state.status_tx,
                         &state.retry_starting,
+                        &state.boot_seeds,
                     )
                     .await;
                     assert!(
@@ -1230,6 +1231,7 @@ mod tests {
                             crate::file_watch::FileWatchService::noop(),
                             &state.status_tx,
                             &state.retry_starting,
+                            &state.boot_seeds,
                         )
                         .await;
                     }

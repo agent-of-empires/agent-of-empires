@@ -1220,6 +1220,7 @@ pub(crate) async fn start_server(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -1279,8 +1280,9 @@ pub(crate) async fn start_server(
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
-    // Seed acp sessions' status from the on-disk event log before any background task runs.
-    seed_acp_statuses(state.clone()).await;
+    // Seed structured sessions' status before workers start; quiet sessions
+    // without a usable checkpoint finish in the background.
+    drop(seed_acp_statuses(state.clone()).await);
     let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
     let mut failed_repairs = std::collections::HashSet::new();
     if !state.read_only {
