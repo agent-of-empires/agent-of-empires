@@ -12,7 +12,7 @@ provider code lives once that hole is closed.
 
 ## Context
 
-- The `agent_integrations` section of a Manifest (API 21 through 39) already
+- The `agent_integrations` section of a Manifest (API 21 through 40) already
   declares a tool's launch command, flags, ready markers, resume argv, capture
   contexts, reply keys, status hooks, trust record and structured-view profile.
   Core consumes those declarations through `DeclaredAgent`, with offline
@@ -52,7 +52,7 @@ provider code lives once that hole is closed.
   replace a bundled fallback, and the precedence of custom agents and
   `agent_command_override` over any declaration.
 - **A plugin supplies launch detail through declaration fields, not through a
-  call.** `launch.env` (API 39) carries the environment a provider's launch adds
+  call.** `launch.env` (API 40) carries the environment a provider's launch adds
   on the host and in a sandbox, with values templated over a closed set:
   `{cwd}`, `{home}`, `{instance_dir}`, `{instance_id}`, `{launch_id}`. Each is
   resolved for one launch and quoted as a single `env` assignment. An unknown
@@ -110,9 +110,9 @@ provider code lives once that hole is closed.
 ## Consequences
 
 - #4571 closes as superseded by epic #5289 once this record lands.
--   `docs/plugin-api.md` documents `launch.env` with the same "validated, not yet
-  applied" status `session_id.method` already carries, and loses the sentence
-  that promised a `launch_method` wrapper.
+- `docs/plugin-api.md` documents `launch.env` with the same "validated, not yet
+  applied" status `session_id.method` already carries, and the sentence that
+  promised a `launch_method` wrapper is gone.
 - Agents ship on their own cadence, so `api_version` is the compatibility
   boundary. A plugin pinned in `featured.toml` may lag or lead core, and the
   host keeps failing closed: an unusable declaration leaves the session on pane

@@ -326,7 +326,7 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
         "CWD = \"{cwd}\"\nHOME_DIR = \"{home}/store\"\nLAUNCH = \"{launch_id}\"\nID = \"{instance_id}\"\n",
         "PLAIN = \"literal\"\n",
     ] {
-        let parsed = parse(39, &manifest(env));
+        let parsed = parse(40, &manifest(env));
         assert!(!parsed.agent_integrations[0]
             .launch
             .as_ref()
@@ -344,14 +344,14 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
         "PWD = \"{cwd}\"\n",
         "AOE_STORE = \"{instance_dir}\"\n",
     ] {
-        let errors = invalid(39, &manifest(env));
+        let errors = invalid(40, &manifest(env));
         assert!(
             errors.iter().any(|error| error.contains("launch.env")),
             "{env:?}: {errors:?}"
         );
     }
-    // The key is part of schema 39, so a 38 manifest carrying it is rejected.
-    assert!(!invalid(38, &manifest("STORE = \"{cwd}\"\n")).is_empty());
+    // The key is part of schema 40, so a 39 manifest carrying it is rejected.
+    assert!(!invalid(39, &manifest("STORE = \"{cwd}\"\n")).is_empty());
 }
 
 #[test]
