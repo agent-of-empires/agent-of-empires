@@ -14,7 +14,7 @@ use super::publish::collect_resumable_background_agent_launches;
 use super::{
     lock_recover, BroadcastSink, PendingContextReset, RestartRequestGuard, ResumeKind,
     ResumeReservation, ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError,
-    WorkerHandle, WorkerKind,
+    WorkerHandle, WorkerKind, WorkerPhase,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ProxyFailurePolicy, SpawnConfig};
 use crate::acp::agent_policy::AgentPolicy;
@@ -70,7 +70,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         let outcome = self
             .begin_resume_with_restart_claim(session_id, kind, authority, Some(restart), None, None)
             .await?;
-        Self::reserved(session_id, outcome)
+        let reservation = Self::reserved(session_id, outcome)?;
+        reservation
+            .lease()
+            .set_carried_prompts(restart.carried().clone());
+        Ok(reservation)
     }
 
     fn reserved(
@@ -145,7 +149,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let restart_authorized = restart.is_some_and(|claim| {
             claim.session_id == session_id
                 && Arc::ptr_eq(&claim.requests, &self.restart_requests)
-                && active_restart.is_some_and(|(request_id, token)| {
+                && active_restart.is_some_and(|(request_id, token, _)| {
                     *request_id == claim.request_id && !token.is_cancelled()
                 })
         });
@@ -172,6 +176,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             None
         };
+        // The prior turns' `Stopped` lands before the replacement's first event.
+        // Admission waits until it lands, so the drain keeps the entry owed.
+        if lock_recover(&self.lifecycle).phase(session_id) == WorkerPhase::Absent
+            && !self.settle_orphan_stop(session_id)
+        {
+            return Err(SupervisorError::TeardownPending(session_id.to_string()));
+        }
         let mut table = lock_recover(&self.lifecycle);
         if authority == crate::process::worker_registry::ResumeAuthority::Explicit {
             table.forget_stale_cancel(session_id);
@@ -1500,36 +1511,7 @@ pub(super) fn apply_declared_config_dir(
 ) -> Option<std::path::PathBuf> {
     let session = &cfg.session;
     let native_of = |name: &str| crate::acp::agent_profiles::resolve(name).native_config_agent;
-    // After an agent switch `tool` is unchanged but may name another backend: the tool's entry
-    // applies only to a target it launches itself (same key, a built-in alias, or its base).
-    // An explicit execution mapping to another backend keeps the target's own route.
-    let tool_runs_target = target == tool
-        || native_of(target).is_some_and(|built_in| {
-            session
-                .agent_execution_as
-                .get(tool)
-                .is_none_or(|base| native_of(base) == Some(built_in))
-                && (native_of(tool) == Some(built_in)
-                    || [&session.agent_execution_as, &session.agent_detect_as]
-                        .iter()
-                        .any(|map| {
-                            map.get(tool).is_some_and(|base| {
-                                base == native || native_of(base) == Some(built_in)
-                            })
-                        }))
-        });
-    let declared = |name: &str| {
-        session
-            .agent_config_dir
-            .get(name)
-            .is_some_and(|d| crate::session::config::is_resolvable_agent_config_dir(d))
-    };
-    // A compatible wrapper without a usable entry falls back to the target's.
-    let key = if tool_runs_target && (declared(tool) || !declared(target)) {
-        tool
-    } else {
-        target
-    };
+    let key = declared_config_key(session, tool, target, native);
     let native = session
         .agent_execution_as
         .get(key)
@@ -1579,6 +1561,47 @@ pub(super) fn apply_declared_config_dir(
         vec![(variable.into(), dir.to_string_lossy().into_owned())],
     );
     matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
+}
+
+/// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the
+/// target's.
+pub(crate) fn declared_config_key<'a>(
+    session: &crate::session::config::SessionConfig,
+    tool: &'a str,
+    target: &'a str,
+    native: &str,
+) -> &'a str {
+    let native_of = |name: &str| crate::acp::agent_profiles::resolve(name).native_config_agent;
+    // After an agent switch `tool` is unchanged but may name another backend: the tool's entry
+    // applies only to a target it launches itself (same key, a built-in alias, or its base).
+    // An explicit execution mapping to another backend keeps the target's own route.
+    let tool_runs_target = target == tool
+        || native_of(target).is_some_and(|built_in| {
+            session
+                .agent_execution_as
+                .get(tool)
+                .is_none_or(|base| native_of(base) == Some(built_in))
+                && (native_of(tool) == Some(built_in)
+                    || [&session.agent_execution_as, &session.agent_detect_as]
+                        .iter()
+                        .any(|map| {
+                            map.get(tool).is_some_and(|base| {
+                                base == native || native_of(base) == Some(built_in)
+                            })
+                        }))
+        });
+    let declared = |name: &str| {
+        session
+            .agent_config_dir
+            .get(name)
+            .is_some_and(|d| crate::session::config::is_resolvable_agent_config_dir(d))
+    };
+    // A compatible wrapper without a usable entry falls back to the target's.
+    if tool_runs_target && (declared(tool) || !declared(target)) {
+        tool
+    } else {
+        target
+    }
 }
 
 pub(super) fn apply_claude_store_pin(

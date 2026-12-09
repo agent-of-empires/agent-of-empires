@@ -2471,7 +2471,7 @@ pub(super) fn account_targets(row: &Instance) -> Vec<String> {
     names.dedup();
     names
         .into_iter()
-        .filter(|name| *name != row.tool)
+        .filter(|name| *name != row.tool || changes_account(row, name))
         .filter(|name| {
             let body = crate::daemon::RestartSessionBody {
                 tool: Some((*name).to_owned()),
@@ -2482,6 +2482,12 @@ pub(super) fn account_targets(row: &Instance) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// Whether switching to `tool` changes the account the row runs as: another tool, or the row's
+/// own tool while its `agent_name` still launches another account.
+fn changes_account(row: &Instance, tool: &str) -> bool {
+    row.tool != tool || crate::session::conversation_carry::launched_account(row).is_some()
 }
 
 /// Why a restart that demands an account swap (`require_account_carry`) is malformed: the
@@ -2496,7 +2502,7 @@ fn account_swap_precondition<'a>(
     let Some(tool) = body.tool.as_deref() else {
         return Err("An account swap needs the tool to switch to".to_owned());
     };
-    if tool == row.tool {
+    if !changes_account(row, tool) {
         return Err(format!("Session already runs as '{tool}'"));
     }
     if body.command_override.is_some() {
@@ -2584,9 +2590,10 @@ pub(super) fn account_swap_refusal(
         // The launch later attests its destination; one whose retained command or arguments
         // name another agent fails there, after the worker stopped, so attest the swapped row now.
         crate::session::conversation_carry::ToolSwap::KeepConversation(_) => {
+            let launched = crate::session::conversation_carry::launched_account(row).is_some();
             let mut swapped = row.clone();
             swapped.source_profile = target_profile.to_owned();
-            swapped.swap_account(tool);
+            swapped.swap_account_from(tool, launched);
             if let Some(extra_args) = &body.extra_args {
                 swapped.extra_args.clone_from(extra_args);
             }
@@ -2605,6 +2612,7 @@ fn admit_restart(
     row: &mut Instance,
     body: &crate::daemon::RestartSessionBody,
     account_swap: bool,
+    launched: bool,
 ) -> anyhow::Result<()> {
     let now = crate::time::Timestamp::now();
     if let Err(blocked) = row.ensure_startable() {
@@ -2621,12 +2629,10 @@ fn admit_restart(
         now,
     )?;
     if let Some(tool) = &body.tool {
-        if row.tool != *tool {
-            if account_swap {
-                row.swap_account(tool);
-            } else {
-                row.swap_tool(tool);
-            }
+        if account_swap {
+            row.swap_account_from(tool, launched);
+        } else if row.tool != *tool {
+            row.swap_tool(tool);
         }
     }
     if let Some(command) = &body.command_override {
@@ -2651,7 +2657,7 @@ fn admit_restart(
 /// the same agent and so keeps the row's conversation and provider, as the restart itself
 /// decides.
 fn keeps_account(row: &Instance, target: Option<&str>, tool: Option<&str>) -> bool {
-    let Some(tool) = tool.filter(|tool| *tool != row.tool) else {
+    let Some(tool) = tool.filter(|tool| changes_account(row, tool)) else {
         return false;
     };
     matches!(
@@ -2674,12 +2680,14 @@ pub(super) fn apply_restart_settings(
     command: Option<&str>,
 ) {
     let account_swap = keeps_account(row, target, tool);
+    let launched = crate::session::conversation_carry::launched_account(row).is_some();
+    let changes = tool.filter(|tool| row.tool != *tool || launched);
     if let Some(target) = target {
         row.source_profile = target.to_owned();
     }
-    if let Some(tool) = tool.filter(|tool| *tool != row.tool) {
+    if let Some(tool) = changes {
         if account_swap {
-            row.swap_account(tool);
+            row.swap_account_from(tool, launched);
         } else {
             row.swap_tool(tool);
         }
@@ -2832,6 +2840,7 @@ fn reserve_structured_restart(
             LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed.")).into(),
         );
     }
+    let launched = crate::session::conversation_carry::launched_account(&probe).is_some();
     let account_swap = keeps_account(
         &probe,
         body.profile
@@ -2839,7 +2848,7 @@ fn reserve_structured_restart(
             .filter(|target| *target != instance.source_profile),
         body.tool.as_deref(),
     );
-    admit_restart(&mut probe, body, account_swap)?;
+    admit_restart(&mut probe, body, account_swap, launched)?;
     if probe.is_sandboxed() {
         // Strictly, under the locks, before the caller stops the worker; the target
         // profile's store when the restart moves the session.
@@ -3202,6 +3211,7 @@ fn restart_reason(
 ) -> &'static str {
     match (origin, body) {
         (RestartOrigin::StartupRecovery, _) => "startup_recovery",
+        (RestartOrigin::Failover { .. }, _) => "failover",
         (_, Some(body)) if body.discard_sandbox_container => "recreate_container",
         _ => "user",
     }
@@ -3356,6 +3366,7 @@ struct FailoverClaim {
 struct AccountIdentity {
     tool: String,
     detect_as: String,
+    agent_name: Option<String>,
     agent_session_binding: Option<crate::session::ConversationBinding>,
     resume_binding: Option<crate::session::ConversationBinding>,
 }
@@ -3365,6 +3376,7 @@ impl AccountIdentity {
         Self {
             tool: row.tool.clone(),
             detect_as: row.detect_as.clone(),
+            agent_name: row.agent_name.clone(),
             agent_session_binding: row.agent_session_binding.clone(),
             resume_binding: row.resume_binding.clone(),
         }
@@ -3420,9 +3432,11 @@ async fn restore_account(
                 return Ok(());
             }
             row.idle_dormant_since = None;
-            if row.tool == target && before.tool != target {
+            if row.tool == target && (before.tool != target || row.agent_name != before.agent_name)
+            {
                 row.tool = before.tool;
                 row.detect_as = before.detect_as;
+                row.agent_name = before.agent_name;
                 row.agent_session_binding = before.agent_session_binding;
                 row.resume_binding = before.resume_binding;
             }
@@ -3798,11 +3812,12 @@ async fn prepare_agent_session_inner(
                 return Err(LifecycleTargetError::AccountSwapRefused(message).into());
             }
         }
+        let launched = crate::session::conversation_carry::launched_account(&outgoing).is_some();
         let (account_swap, mut conversation_carry) = match worker_restart
             .as_ref()
             .and_then(|body| body.tool.as_deref())
         {
-            Some(tool) if tool != outgoing.tool => {
+            Some(tool) if changes_account(&outgoing, tool) => {
                 match crate::session::conversation_carry::classify(
                     &outgoing,
                     target.unwrap_or(&profile),
@@ -3847,7 +3862,7 @@ async fn prepare_agent_session_inner(
                     .into());
                 }
             }
-            admit_restart(&mut probe, body, account_swap)?;
+            admit_restart(&mut probe, body, account_swap, launched)?;
             if probe.is_sandboxed() && !instance.is_structured() {
                 // Strictly, on what the session holds under these locks (the hook was resolved
                 // before them), and before anything below stops the agent or discards its
@@ -3891,7 +3906,7 @@ async fn prepare_agent_session_inner(
                     ) {
                         return Err(duplicate_session_error(&candidate.title));
                     }
-                    admit_restart(candidate, body, account_swap)?;
+                    admit_restart(candidate, body, account_swap, launched)?;
                     moved = Some(candidate.clone());
                     Ok(())
                 },
@@ -3913,7 +3928,7 @@ async fn prepare_agent_session_inner(
                 }
                 if let Some(body) = &worker_restart {
                     row.source_profile.clone_from(&profile);
-                    admit_restart(row, body, account_swap)?;
+                    admit_restart(row, body, account_swap, launched)?;
                     return Ok(Some(row.clone()));
                 }
                 let now = crate::time::Timestamp::now();
@@ -4182,7 +4197,8 @@ async fn prepare_agent_session_inner(
             } else if error.is::<crate::session::HostHookApprovalRequired>() {
                 crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::AgentHooksNotApproved,
-                    "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host",
+                    // Start, restart and send reach this too, where no Allow and launch is offered.
+                    "Agent hooks are not approved; run `aoe hooks approve` on the Daemon host",
                 )
             } else if let Some(refusal) =
                 error.downcast_ref::<crate::session::ManagedResumeRefused>()
@@ -4324,6 +4340,37 @@ pub(super) async fn sandbox_migration_response(
         Ok(snapshot) => crate::server::runtime::mutation_response(&snapshot.value.cursor, response),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     })
+}
+
+#[cfg(test)]
+mod restart_reason_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_move_keeps_the_repair_decided_before_it() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("repair", "/tmp/x");
+        row.tool = "b".into();
+        row.agent_name = Some("a".into());
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("b".into()),
+            require_account_carry: true,
+            ..Default::default()
+        };
+        admit_restart(&mut row, &body, true, true).unwrap();
+        assert_eq!(row.agent_name, None);
+    }
+
+    #[test]
+    fn a_failover_restart_is_not_reported_as_the_users() {
+        let failover = RestartOrigin::Failover {
+            park_seq: 0,
+            generation: 0,
+        };
+        assert_eq!(restart_reason(failover, None), "failover");
+        assert_eq!(restart_reason(RestartOrigin::Explicit, None), "user");
+    }
 }
 
 /// Holds one session's restart at a named point, so a test can run another operation there.

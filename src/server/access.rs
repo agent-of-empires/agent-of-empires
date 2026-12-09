@@ -470,11 +470,13 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // The setup wizard never shows in CityHall mode.
     ("PATCH", "/api/setup"),
     ("POST", "/api/acp/quickstart"),
+    ("POST", "/api/hooks/approve"),
     ("POST", "/api/sandbox/image-pull"),
     ("POST", "/api/sandbox/image-pull/cancel"),
     ("POST", "/api/sandbox/image-dismiss"),
     ("POST", "/api/sessions/creation-trust"),
     ("POST", "/api/sessions/empty-trash"),
+    ("PATCH", "/api/sessions/{id}/mcp-access"),
     ("POST", "/api/sessions/{id}/restart"),
     ("POST", "/api/sessions/{id}/recreate-container"),
     ("POST", "/api/sessions/{id}/tools/ensure"),
@@ -2152,9 +2154,11 @@ mod tests {
     /// `plugins::mutation_gate` (plugin lifecycle, sandbox login) and handler-side
     /// `handler_elevated`. Mixed routes are `Elevated` with a body that trips the gate:
     /// `PATCH /api/settings` (machine-wide leaves only), `POST /api/projects` and
-    /// `PATCH /api/projects/{name}` (plugin settings only) and
-    /// `PATCH /api/profiles/{name}/settings` (elevation-only leaves such as `worktree.enabled`).
-    /// `DELETE /api/projects/{name}` elevates only for stored plugin settings, so an empty
+    /// `PATCH /api/projects/{name}` (plugin settings or `mcp_access` only; so does a create that
+    /// sets or shadows `mcp_access`) and
+    /// `PATCH /api/profiles/{name}/settings` (elevation-only leaves such as `worktree.enabled`)
+    /// and `POST /api/sessions` (a non-inherit `mcp_access` only).
+    /// `DELETE /api/projects/{name}` elevates only for stored plugin settings or `mcp_access`, so an empty
     /// request is `NotElevated`.
     const ELEVATION_ROUTES: &[(&str, &str, Elevation, &str)] = &[
         ("POST", "/api/acp/quickstart", Elevation::NotElevated, "{}"),
@@ -2167,6 +2171,7 @@ mod tests {
         ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
         ("POST", "/api/git/clone", Elevation::NotElevated, "{}"),
+        ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("PATCH", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
@@ -2237,7 +2242,12 @@ mod tests {
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login/{login_id}/code", Elevation::Elevated, "{\"code\":\"c\"}"),
-        ("POST", "/api/sessions", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions",
+            Elevation::Elevated,
+            r#"{"path":"/tmp","tool":"claude","mcp_access":"full"}"#,
+        ),
         ("POST", "/api/sessions/creation-trust", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/empty-trash", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}", Elevation::NotElevated, "{}"),
@@ -2271,6 +2281,7 @@ mod tests {
         ("PUT", "/api/sessions/{id}/file", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/ignored", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/mcp-access", Elevation::Elevated, "{}"),
         ("PATCH", "/api/sessions/{id}/notifications", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/paste-image", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/pin", Elevation::NotElevated, "{}"),
