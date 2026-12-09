@@ -181,7 +181,7 @@ impl HomeView {
         match crate::session::projects::load_merged(&profile) {
             Ok(projects) if projects.is_empty() => {
                 self.projects_dialog =
-                    Some(ProjectsDialog::new_adding(&profile).with_tools(&self.dialog_tools()));
+                    Some(ProjectsDialog::new_adding(&profile).with_tools(&self.available_tools));
             }
             Ok(projects) => {
                 self.project_session_picker_dialog =

@@ -62,7 +62,7 @@ impl HomeView {
     /// offered alongside the terminal agents, so a machine with none still gets
     /// a dialog rather than the no-agents pointer, and the wizard's choice stays
     /// selectable where native tools exist.
-    pub(super) fn dialog_tools(&self) -> crate::tmux::AvailableTools {
+    fn dialog_tools(&self) -> crate::tmux::AvailableTools {
         self.dialog_tools_with_bundle(self.bundle_ready())
     }
 
@@ -3751,7 +3751,7 @@ impl HomeView {
             ActionId::Projects => {
                 let profile = self.config_profile();
                 self.projects_dialog =
-                    Some(ProjectsDialog::new(&profile).with_tools(&self.dialog_tools()));
+                    Some(ProjectsDialog::new(&profile).with_tools(&self.available_tools));
             }
             ActionId::Plugins => {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());
