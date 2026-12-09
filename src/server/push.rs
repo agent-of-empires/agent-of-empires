@@ -325,6 +325,16 @@ pub fn device_id(endpoint: &str) -> String {
         .collect()
 }
 
+/// Short, stable name for one login session. A notification token is readable from any page
+/// that calls `getNotifications()`, so it carries this instead of the `aoe_session` cookie
+/// value.
+pub fn login_binding(login: &str) -> String {
+    sha256_token(login)[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 impl SubscriptionStore {
     pub fn load_or_empty(path: PathBuf) -> Self {
         let subs = match std::fs::read_to_string(&path) {
@@ -581,8 +591,9 @@ pub enum ActionPayload {
         decision: ApprovalDecisionWire,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option_id: Option<String>,
-        /// The login that minted the button. An endpoint can be re-registered by a different
-        /// login, and the old button must not resolve on the new one.
+        /// A [`login_binding`] of the login that minted the button. An endpoint can be
+        /// re-registered by a different login, and the old button must not resolve on the new
+        /// one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<String>,
         exp: i64,
@@ -593,6 +604,7 @@ pub enum ActionPayload {
         device: String,
         field: String,
         value: String,
+        /// A [`login_binding`] of the login that minted the button.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<String>,
         exp: i64,
@@ -1806,8 +1818,10 @@ pub async fn action(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     // The button belongs to the login that minted it: a re-registered endpoint can carry a
-    // different one, and the old capability must not answer for the new login.
-    if payload.login() != subscription.login_session.as_deref() {
+    // different one, and the old capability must not answer for the new login. The token names
+    // that login by binding, so the cookie value never leaves the daemon.
+    let bound_login = subscription.login_session.as_deref().map(login_binding);
+    if payload.login() != bound_login.as_deref() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     // A passphrase daemon accepts a button only from a device bound to a live login. A row
@@ -1934,7 +1948,7 @@ mod tests {
     }
 
     fn payload_minted_for(payload: ActionPayload, login: Option<&str>) -> ActionPayload {
-        let login = login.map(str::to_string);
+        let login = login.map(login_binding);
         match payload {
             ActionPayload::Approval {
                 session,

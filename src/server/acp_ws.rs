@@ -930,7 +930,7 @@ fn approval_actions(
     sub: &super::push::Subscription,
     body_shows_target: bool,
 ) -> Vec<super::push::PushAction> {
-    use super::push::{device_id, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use super::push::{device_id, login_binding, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
     use crate::acp::approvals::ApprovalOptionKind;
     use crate::acp::protocol::ApprovalDecisionWire;
     if state.cityhall_mode
@@ -986,7 +986,7 @@ fn approval_actions(
                 device: device_id(&sub.endpoint),
                 decision,
                 option_id: Some(option.option_id.clone()),
-                login: sub.login_session.clone(),
+                login: sub.login_session.as_deref().map(login_binding),
                 exp,
             })?;
             // A token this long would make the whole push too big for the service to accept.
@@ -1111,7 +1111,7 @@ fn question_actions(
     sub: &super::push::Subscription,
     question_shown: bool,
 ) -> Vec<super::push::PushAction> {
-    use super::push::{device_id, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use super::push::{device_id, login_binding, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
     if state.cityhall_mode
         || !question_shown
         // A passphrase daemon trusts only a device bound to the login that registered it.
@@ -1139,7 +1139,7 @@ fn question_actions(
                 device: device_id(&sub.endpoint),
                 field: question.field_key.clone(),
                 value: option.value.clone(),
-                login: sub.login_session.clone(),
+                login: sub.login_session.as_deref().map(login_binding),
                 exp,
             })?;
             // A token this long would make the whole push too big for the service to accept.
@@ -3375,6 +3375,40 @@ mod tests {
         assert!(
             question_actions(&state, "s1", &url, &subscription("https://p/a"), true).is_empty()
         );
+    }
+
+    #[test]
+    fn action_tokens_name_the_login_by_binding_not_by_its_cookie_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_test_state(dir.path(), |state| {
+            state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        });
+        let push = state.push.clone().unwrap();
+        let cookie = "aoe-session-cookie-value";
+        let mut sub = subscription("https://p/a");
+        sub.login_session = Some(cookie.into());
+        let approval = approval(vec![
+            option("proceed_once", ApprovalOptionKind::AllowOnce),
+            option("cancel", ApprovalOptionKind::RejectOnce),
+        ]);
+        let form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &["Yes", "No"],
+        )]);
+        let tokens: Vec<String> = approval_actions(&state, "s1", &approval, &sub, true)
+            .into_iter()
+            .chain(question_actions(&state, "s1", &form, &sub, true))
+            .map(|action| action.token)
+            .collect();
+        assert_eq!(tokens.len(), 4);
+        let binding = crate::server::push::login_binding(cookie);
+        for token in tokens {
+            let payload = push.verify_action(&token).unwrap();
+            assert_eq!(payload.login(), Some(binding.as_str()));
+            // A page can read the token back out of the notification it was shown.
+            assert_ne!(payload.login(), Some(cookie));
+        }
     }
 
     #[test]
