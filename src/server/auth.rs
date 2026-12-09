@@ -150,9 +150,6 @@ fn is_mcp_path(path: &str) -> bool {
 fn is_login_session_exempt(path: &str) -> bool {
     path == "/"
         || path == "/login"
-        // Page shell only: /api/setup stays session-gated, and
-        // patch_setup checks read_only and CityHall itself.
-        || path == "/setup"
         || path.starts_with("/session/")
         || path.starts_with("/plugins/")
         || path == "/api/login"
@@ -298,6 +295,11 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return true;
     }
 
+    // Lets aoe write into agents' own settings files.
+    if path == "/api/hooks/approve" && method == Method::POST {
+        return true;
+    }
+
     // Adding or removing a passkey changes who can sign in.
     if method == Method::POST
         && (path == "/api/passkeys/register/start" || path == "/api/passkeys/register/finish")
@@ -306,6 +308,16 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
     }
     if method == Method::DELETE && path.starts_with("/api/passkeys/") {
         return true;
+    }
+
+    // A session's own `mcp.access` layer widens what a leaked session credential can do.
+    if method == Method::PATCH {
+        if let Some(rest) = path.strip_prefix("/api/sessions/") {
+            if matches!(rest.split('/').collect::<Vec<_>>().as_slice(), [id, "mcp-access"] if !id.is_empty())
+            {
+                return true;
+            }
+        }
     }
 
     // Device / login-session management.
@@ -376,7 +388,7 @@ pub struct AuthenticatedCallerSession(pub String);
 
 /// Request extension marking a `/mcp` request that authenticated with the scoped credential
 /// injected into a session's `aoe` entry. It skips the passphrase login, so the tools confine
-/// its [`AuthenticatedCallerSession`] to itself and the sessions it started.
+/// its [`AuthenticatedCallerSession`] to what its access level reaches.
 #[derive(Clone, Copy, Debug)]
 pub struct ScopedMcpCaller;
 
@@ -1577,7 +1589,6 @@ mod tests {
         let exempt = [
             "/",
             "/login",
-            "/setup",
             "/session/abc",
             "/session/2626c6af68754732",
             "/plugins/github/prs",
@@ -1678,11 +1689,13 @@ mod tests {
                 Method::DELETE,
                 "/api/profiles/work/acp-defaults/claude/model",
             ),
+            (Method::PATCH, "/api/sessions/abc123/mcp-access"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
             (Method::POST, "/api/passkeys/register/start"),
             (Method::POST, "/api/passkeys/register/finish"),
             (Method::DELETE, "/api/passkeys/abc123"),
+            (Method::POST, "/api/hooks/approve"),
         ];
         for (method, path) in gated {
             assert!(requires_elevation(&method, path), "{method} {path}");

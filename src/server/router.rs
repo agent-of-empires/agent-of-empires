@@ -142,6 +142,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             patch(api::update_session_group).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/mcp-access",
+            patch(api::update_session_mcp_access).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/diff/files",
             get(api::session_diff_files),
         )
@@ -530,7 +534,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .patch(api::patch_setup)
                 .layer(read_only.clone()),
         )
-        .route("/api/setup/runtimes", get(api::get_setup_runtimes))
+        .route("/api/hooks/approve", post(api::approve_agent_hooks))
         .route(
             "/api/app-state/dismiss-update",
             post(api::dismiss_update).layer(read_only.clone()),

@@ -10,7 +10,7 @@ aoe
 
 `aoe` starts or reuses the local Daemon, which keeps running when you quit; `aoe serve --stop` stops it. If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, or a Daemon left over from an upgrade shows as **Outdated**, the TUI says why and `r` retries. Startup and recovery are covered in [Starting the server](guides/web-dashboard.md#starting-the-server).
 
-The first `aoe` opens a welcome screen that asks one thing: whether to work here or in the browser. Here, the new-session form opens next. The browser starts the dashboard and continues in its [setup](guides/web/dashboard.md#first-run-onboarding). Answering or skipping on either surface ends first run on both.
+The first `aoe` opens a welcome screen that asks one thing: whether to work here or in the browser. Here, the new-session form opens next. The browser starts the dashboard and opens its [New Session form](guides/web/dashboard.md#first-run-onboarding) there. Answering or skipping on either surface ends first run on both.
 
 | Key | Action |
 |-----|--------|

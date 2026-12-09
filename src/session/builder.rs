@@ -1111,7 +1111,10 @@ pub(crate) fn plan_instance(
         &params.command_override,
         Some(params.yolo_mode),
     );
-    if instance.command.trim().is_empty() && crate::agents::get_agent(&params.tool).is_none() {
+    if instance.command.trim().is_empty()
+        && crate::agents::get_agent(&params.tool).is_none()
+        && params.tool != crate::acp::quickstart::BUNDLED_AGENT
+    {
         bail!(
             "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
             params.tool
@@ -3386,6 +3389,15 @@ mod tests {
         .unwrap();
         assert_eq!(unmapped.instance.command, "ssh -t host opencode");
         assert_eq!(unmapped.instance.detect_as, "");
+
+        // The bundled agent launches its ACP adapter, so it needs no terminal command.
+        build_instance(
+            custom_agent_params(project.path(), "aoe-agent"),
+            &[],
+            &[],
+            "default",
+        )
+        .expect("the bundled agent builds");
 
         for tool in ["remote-missing", "whitespace-agent"] {
             let Err(err) = build_instance(

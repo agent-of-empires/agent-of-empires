@@ -20,6 +20,7 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
   SettingsFieldDescriptor,
@@ -32,10 +33,11 @@ import type {
   SuggestionsSnapshot,
 } from "./types";
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import type { FreeTextOptions } from "./agentProfile";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
-import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { notifyTelemetryConsent } from "./telemetryConsentEvents";
 import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
@@ -1016,7 +1018,7 @@ export interface PluginAgentProfile {
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
-  free_text_options?: { selected: string; labels: string[] } | null;
+  free_text_options?: FreeTextOptions | null;
 }
 
 export interface PluginAcpDeclaration {
@@ -1484,21 +1486,6 @@ export function updateMachineSettings(updates: Record<string, unknown>): Promise
   return announceOutcome(sendSave("/api/settings?layer=machine", jsonInit("PATCH", updates)));
 }
 
-/** Like `updateMachineSettings`, but reports a needed passphrase to the caller
- *  instead of raising the global elevation prompt. */
-export async function updateMachineSettingsInline(
-  updates: Record<string, unknown>,
-): Promise<SaveOutcome | "elevation_required"> {
-  const headers = { [INLINE_ELEVATION_HEADER]: "1", "X-Aoe-Write-Stamp": `${writeTab}.${++writeSeq}` };
-  const init = { ...jsonInit("PATCH", updates, headers), signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) };
-  const reply = await send("/api/settings?layer=machine", init).catch(() => null);
-  if (reply?.status === 403 && stringField(reply.payload, "error") === "elevation_required")
-    return "elevation_required";
-  const outcome = reply ? saveOutcome(reply) : "uncertain";
-  if (outcome !== "rejected") notifySettingsChanged();
-  return outcome;
-}
-
 /**
  * Sets the global theme (name and/or color mode). Dedicated endpoint, not
  * `PATCH /api/settings`: the theme is a global preference but cosmetic, so it
@@ -1825,12 +1812,31 @@ export function fetchTelemetryStatus(): Promise<TelemetryStatus | null> {
 /// Set the opt-in state. The daemon owns the anonymous install id; the
 /// browser never posts to the telemetry backend itself. Returns the updated
 /// status, or null on failure.
-export async function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
-  try {
-    return await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
-  } catch {
-    return null;
+export function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
+  const save = ++telemetryConsentSaves;
+  // One write at a time, in the order the user chose, so the Daemon keeps the latest choice.
+  const sent = telemetryConsentQueue.then(() => sendTelemetryConsent(enabled, save));
+  telemetryConsentQueue = sent;
+  return sent;
+}
+let telemetryConsentSaves = 0;
+let telemetryConsentQueue: Promise<unknown> = Promise.resolve();
+
+async function sendTelemetryConsent(enabled: boolean, save: number): Promise<TelemetryStatus | null> {
+  // Not timed out: an abandoned write can still commit at the Daemon after the next choice.
+  const status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
+  if (status) {
+    notifyTelemetryConsent(status);
+    return status;
   }
+  // The newest save failed: show what the Daemon holds, which an earlier save may have set.
+  if (save === telemetryConsentSaves) {
+    void fetchTelemetryStatus().then((held) => {
+      // A save made during the read is newer than what it returned.
+      if (held && save === telemetryConsentSaves) notifyTelemetryConsent(held);
+    });
+  }
+  return null;
 }
 
 /// Allowlisted usage-signal names the daemon accepts on `/api/telemetry/seen`.
@@ -2429,6 +2435,23 @@ export async function signOutAllDevices(): Promise<boolean> {
     return await fetchOk("/api/login/logout-all", { method: "POST" });
   } catch {
     return false;
+  }
+}
+
+/**
+ * `aoe hooks approve` from the dashboard. Resolves to null once approved, or the sentence to show;
+ * on `elevation_required` the passphrase prompt opens and the sentence asks for a retry.
+ */
+export async function approveAgentHooks(): Promise<string | null> {
+  try {
+    const res = await fetch("/api/hooks/approve", { method: "POST" });
+    if (res.ok) return null;
+    if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required")
+      return "Confirm your passphrase, then allow again.";
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    return rawMessage(payload) || `Couldn't allow agent hooks (server returned ${res.status}).`;
+  } catch {
+    return "Couldn't reach the server.";
   }
 }
 
@@ -3265,6 +3288,34 @@ export async function updateSessionGroup(id: string, group: string): Promise<Ses
   }
 }
 
+/** A saved level: the daemon's mutation, or the re-read session and snapshot cursor when only a re-read confirmed it. */
+export type McpAccessSave = { mutation: SessionMutation };
+
+/** Set a session's own aoe tools reach (`inherit` clears it). A 403 `elevation_required`
+ *  pops the global passphrase prompt (handled by the fetch interceptor). A 5xx, an unreadable
+ *  success or a lost response may follow a committed write, so the session is re-read before
+ *  the save is called failed; a 4xx rejected it before anything was stored. */
+export async function saveSessionMcpAccess(id: string, mcpAccess: McpAccessChoice): Promise<McpAccessSave | null> {
+  let uncertain: boolean;
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-access`,
+      jsonInit("PATCH", { mcp_access: mcpAccess }),
+    );
+    const mutation = await sessionMutation(res);
+    if (mutation) return { mutation };
+    uncertain = res.ok || res.status >= 500;
+  } catch {
+    uncertain = true;
+  }
+  if (!uncertain) return null;
+  const sessions = await fetchSessions();
+  const row = sessions?.sessions.find((session) => session.id === id);
+  return sessions && row && (row.mcp_access ?? "inherit") === mcpAccess
+    ? { mutation: { session: row, cursor: sessions.cursor } }
+    : null;
+}
+
 /** Three-preset helper for the sidebar context menu:
  *  - "off":     set all three overrides to false (silence this session)
  *  - "default": clear all three overrides (inherit server defaults)
@@ -3995,62 +4046,19 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
   );
 }
 
-// --- Setup wizard ---
-
-export type SetupStepKey =
-  | "theme_telemetry"
-  | "agents"
-  | "project"
-  | "worktrees"
-  | "sandbox"
-  | "notifications"
-  | "first_session";
-
-export interface SetupStep {
-  key: SetupStepKey;
-  required: boolean;
-  /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
-  configured: boolean;
-  /** Configured only because the user kept this optional step's defaults in the wizard. */
-  confirmed: boolean;
-  skipped: boolean;
-}
+// --- First run ---
 
 export interface SetupStatus {
   finished: boolean;
-  /** The user left for the dashboard, so `/` stops redirecting to `/setup`. */
+  /** First run was skipped from the TUI welcome. */
   deferred: boolean;
-  banner_dismissed: boolean;
-  steps: SetupStep[];
-  /** Where the first session starts, from this wizard or the TUI welcome. */
+  /** Where the first session starts, from the TUI welcome. */
   project_path?: string;
-  /** Agent hooks are approved; only the Daemon host grants that (`aoe hooks approve`). */
-  agent_hooks_acknowledged: boolean;
-  tmux: boolean;
-  git: boolean;
-  access: { serve_mode: string; tunnel_url?: string };
+  /** The served Profile has an Agent to start a session with. */
+  agent_installed: boolean;
 }
 
-export type SetupPatch = Partial<{
-  skip_step: SetupStepKey;
-  confirm_step: SetupStepKey;
-  unskip_step: SetupStepKey;
-  finished: boolean;
-  deferred: boolean;
-  banner_dismissed: boolean;
-  /** Where the first session starts. An empty string clears it. */
-  project_path: string;
-}>;
-
-export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";
-
-export interface RuntimeStatus {
-  kind: ContainerRuntimeKind;
-  installed: boolean;
-  running: boolean;
-  /** How to start it on the Daemon's platform. */
-  start_command: string;
-}
+export type SetupPatch = Partial<{ finished: boolean; deferred: boolean }>;
 
 export function fetchSetup(): Promise<SetupStatus | null> {
   return fetchJson<SetupStatus>("/api/setup", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
@@ -4063,9 +4071,6 @@ export function updateSetup(patch: SetupPatch): Promise<{ ok: boolean; message?:
   });
 }
 
-export function fetchSetupRuntimes(): Promise<RuntimeStatus[] | null> {
-  return fetchJson<RuntimeStatus[]>("/api/setup/runtimes");
-}
 // --- Suggested sessions ---
 
 export type SuggestionResult<T = undefined> = { ok: true; data: T } | { ok: false; error: string; stale: boolean };

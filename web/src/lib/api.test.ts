@@ -5,6 +5,7 @@ import * as api from "./api";
 import type { ServerAbout } from "./api";
 import { reportError } from "./logger";
 import { onSettingsChanged } from "./settingsEvents";
+import { onTelemetryConsent } from "./telemetryConsentEvents";
 import type { CreateSessionRequest, SettingsFieldDescriptor } from "./types";
 
 vi.mock("./logger", async (importOriginal) => ({
@@ -481,6 +482,11 @@ const requestCases: RequestCase[] = [
     { body: { group: "" }, respond: runtimeJson(session), result: { session, cursor } },
   ],
   [
+    "PATCH /api/sessions/a%2Fb/mcp-access",
+    () => api.saveSessionMcpAccess("a/b", "profile"),
+    { body: { mcp_access: "profile" }, respond: runtimeJson(session), result: { mutation: { session, cursor } } },
+  ],
+  [
     "PATCH /api/sessions/s1/diff-base",
     () => api.setSessionDiffBase("s1", "develop"),
     { body: { base_branch: "develop" }, respond: json(session), result: session },
@@ -788,6 +794,38 @@ describe("request shapes", () => {
   });
 });
 
+describe("saveSessionMcpAccess", () => {
+  const rows = (mcpAccess?: string) => runtimeJson({ sessions: [{ id: "s1", mcp_access: mcpAccess }] });
+
+  it.each([
+    ["a server error", () => fetchSpy.mockResolvedValueOnce(empty(503))],
+    ["a lost response", () => offline()],
+  ])("re-reads the session after %s and confirms a committed level", async (_name, fail) => {
+    fail();
+    fetchSpy.mockResolvedValueOnce(rows("full"));
+    const saved = await api.saveSessionMcpAccess("s1", "full");
+    expect(saved?.mutation?.session).toMatchObject({ id: "s1", mcp_access: "full" });
+    expect(saved?.mutation?.cursor).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(lastCall().url).toBe("/api/sessions?state=untrashed");
+  });
+
+  it("reports a failure when the re-read still shows the old level", async () => {
+    offline();
+    fetchSpy.mockResolvedValueOnce(rows("tree"));
+    expect(await api.saveSessionMcpAccess("s1", "full")).toBeNull();
+    offline();
+    fetchSpy.mockResolvedValueOnce(rows(undefined));
+    expect((await api.saveSessionMcpAccess("s1", "inherit"))?.mutation?.session.id).toBe("s1");
+  });
+
+  it("treats a 4xx as a rejection without re-reading", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ error: "elevation_required" }, 403));
+    expect(await api.saveSessionMcpAccess("s1", "full")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("settings saves", () => {
   const typed = [
     ["updateSettings", () => api.updateSettings({ a: 1 }, "p")],
@@ -962,6 +1000,62 @@ describe("shared sidebar writes", () => {
   ])("report %s", async (_name, call, response, failure) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await call()).toEqual({ receipt: null, failure });
+  });
+});
+
+describe("approveAgentHooks", () => {
+  it.each([
+    ["approved", new Response(null, { status: 204 }), null],
+    [
+      "an elevation refusal, by status and code",
+      new Response('{"error":"elevation_required"}', {
+        status: 403,
+        headers: { "AoE-Error-Code": "elevation_required" },
+      }),
+      "Confirm your passphrase, then allow again.",
+    ],
+    ["another refusal", new Response('{"message":"read-only"}', { status: 403 }), "read-only"],
+    [
+      "a refusal with no message",
+      new Response("", { status: 500 }),
+      "Couldn't allow agent hooks (server returned 500).",
+    ],
+  ])("reports %s", async (_name, response, error) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.approveAgentHooks()).toBe(error);
+  });
+});
+
+describe("setTelemetryConsent", () => {
+  // The order of overlapping saves is covered in telemetryConsentSync.test.tsx.
+  it("waits for each write's own answer: a client timeout would release the next while it can still commit", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ enabled: true, responded: true, do_not_track: false }));
+    await api.setTelemetryConsent(true);
+    expect(lastCall()).toMatchObject({ url: "/api/telemetry/consent", init: { method: "POST" } });
+    expect(lastCall().init?.signal).toBeUndefined();
+  });
+
+  it("when the newest save fails, shows what the Daemon holds after the earlier save", async () => {
+    let held = false;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input).includes("/api/telemetry/status"))
+        return Promise.resolve(json({ enabled: held, responded: true, do_not_track: false }));
+      const { enabled } = JSON.parse(String(init?.body)) as { enabled: boolean };
+      if (!enabled) return Promise.resolve(json({ error: "boom" }, 500));
+      held = true;
+      return Promise.resolve(json({ enabled: true, responded: true, do_not_track: false }));
+    });
+    const announced: boolean[] = [];
+    const unsubscribe = onTelemetryConsent((s) => announced.push(s.enabled));
+    try {
+      // Settings turns it on, then the banner's later "off" fails.
+      const settings = api.setTelemetryConsent(true);
+      expect(await api.setTelemetryConsent(false)).toBeNull();
+      expect((await settings)?.enabled).toBe(true);
+      await vi.waitFor(() => expect(announced).toEqual([true, true]));
+    } finally {
+      unsubscribe();
+    }
   });
 });
 
@@ -2016,14 +2110,12 @@ describe("profile settings write guard", () => {
       const schemaRead = api.getSettingsSchema();
       const machineRead = api.fetchMachineSettings();
       const telemetryRead = api.fetchTelemetryStatus();
-      const save = api.updateMachineSettingsInline({ worktree: { enabled: true } });
       const setupRead = api.fetchSetup();
       const setupSave = api.updateSetup({ deferred: true });
       stalls.abort();
       expect(await schemaRead).toBeNull();
       expect(await machineRead).toBeNull();
       expect(await telemetryRead).toBeNull();
-      expect(await save).toBe("uncertain");
       expect(await setupRead).toBeNull();
       expect(await setupSave).toEqual({ ok: false });
     } finally {

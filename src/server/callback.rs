@@ -264,6 +264,10 @@ fn is_fire_worthy(status: Status) -> bool {
     matches!(status, Status::Idle | Status::Waiting | Status::Error)
 }
 
+fn fires_for(change: &StatusChange) -> bool {
+    !change.rearms_error() && !change.boot_seed && is_fire_worthy(change.new)
+}
+
 /// Dispatch debounced callbacks for fire-worthy status transitions.
 pub async fn spawn_consumer(state: Arc<AppState>) {
     let work = state.runtime.work.clone();
@@ -298,7 +302,7 @@ async fn handle_status_change(
     semaphore: Arc<tokio::sync::Semaphore>,
     change: StatusChange,
 ) {
-    if change.rearms_error() || !is_fire_worthy(change.new) {
+    if !fires_for(&change) {
         return;
     }
     let session_id = change.instance_id.clone();
@@ -388,6 +392,34 @@ async fn handle_status_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fires_for_live_moves_only() {
+        let change = |old, new, boot_seed| StatusChange {
+            instance_id: "sess-cb".into(),
+            instance_title: "cb".into(),
+            effective_profile: "default".into(),
+            old,
+            new,
+            at: crate::time::Timestamp::now(),
+            restores_prior: false,
+            boot_seed,
+        };
+        // (old, new, boot seed, fires)
+        for (old, new, boot_seed, want) in [
+            (Status::Running, Status::Idle, false, true),
+            (Status::Running, Status::Running, false, false),
+            (Status::Error, Status::Error, false, false),
+            (Status::Running, Status::Idle, true, false),
+            (Status::Stopped, Status::Waiting, true, false),
+        ] {
+            assert_eq!(
+                fires_for(&change(old, new, boot_seed)),
+                want,
+                "{old:?} {new:?} {boot_seed}"
+            );
+        }
+    }
 
     #[test]
     fn validate_callback_url_rejects_unsafe_and_accepts_public_targets() {

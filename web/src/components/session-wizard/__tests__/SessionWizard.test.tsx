@@ -31,6 +31,7 @@ import { SANDBOX_IMAGE_PULLED_EVENT, SANDBOX_IMAGE_PULL_STARTED_EVENT } from "..
 import { RUNNING_RECHECK_MS } from "../useSandboxImageRowStatus";
 
 const createSession = vi.fn();
+const approveAgentHooks = vi.fn();
 const onOpenSettingsTab = vi.fn();
 const reviewCreationTrust = vi.fn();
 const FINGERPRINT = {
@@ -74,6 +75,7 @@ vi.mock("../../../lib/api", () => ({
     ],
   }),
   createSession: (...args: unknown[]) => createSession(...args),
+  approveAgentHooks: () => approveAgentHooks(),
   reviewCreationTrust: (...args: unknown[]) => reviewCreationTrust(...args),
 }));
 
@@ -1138,6 +1140,30 @@ describe("SessionWizard unknown create outcome", () => {
     expect(sent.idempotency_key).not.toBe(key);
   });
 
+  it("Allow and launch on an adopted create's hooks refusal resends that create, not the open form", async () => {
+    await launchInBackgroundAndClose();
+    renderWizard({ path: "/tmp/other", tool: "claude" });
+    await waitFor(() => expect(screen.getByText(/may still be created/)).toBeTruthy());
+    const adopted = payload(0);
+    createSession.mockResolvedValue({
+      ok: false,
+      error: "not approved",
+      failure: { code: "agent_hooks_not_approved", stage: "starting", message: "not approved", reference: null },
+    });
+    await launch();
+    const allow = await screen.findByTestId("create-failure-allow_hooks");
+    const before = createSession.mock.calls.length;
+    createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
+    approveAgentHooks.mockResolvedValueOnce(null);
+    fireEvent.click(allow);
+    await waitFor(() => expect(createSession.mock.calls.length).toBe(before + 1));
+    const { idempotency_key, ...resent } = payload(before);
+    // The first send of a resend names no earlier Daemon run.
+    const { idempotency_key: adoptedKey, retry_origin: _, ...original } = adopted;
+    expect(resent).toEqual(original);
+    expect(idempotency_key).not.toBe(adoptedKey);
+  });
+
   it("an adopted create refused in the background toasts plainly, since there is no form to reopen", async () => {
     await launchInBackgroundAndClose();
     const action = vi.fn();
@@ -1490,6 +1516,25 @@ describe("SessionWizard Group field", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload()).toMatchObject({ group: "client/new" });
+  });
+});
+
+describe("SessionWizard aoe tools reach", () => {
+  it("sends no level by default and the picked one otherwise", async () => {
+    renderWizard({ path: "/tmp/proj" });
+    const row = await screen.findByTestId("wizard-mcp-access-row");
+    expect(row.textContent).toContain("project, profile or global setting");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().mcp_access).toBeUndefined();
+    cleanup();
+
+    renderWizard({ path: "/tmp/proj" });
+    fireEvent.click(await screen.findByRole("radio", { name: "Whole profile" }));
+    expect(screen.getByTestId("wizard-mcp-access-row").textContent).toContain("every live session in its profile");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
+    expect(payload(1)).toMatchObject({ mcp_access: "profile" });
   });
 });
 
@@ -2075,6 +2120,52 @@ describe("SessionWizard create failures", () => {
     return renderWizard({ path: "/tmp/proj", tool: "claude", sandboxEnabled: true });
   };
 
+  it.each([
+    { approved: true, launches: 2 },
+    { approved: false, launches: 1 },
+  ])(
+    "Allow and launch approves the hooks, then relaunches only once approved ($approved)",
+    async ({ approved, launches }) => {
+      createSession.mockResolvedValueOnce(failure("agent_hooks_not_approved", "starting", "not approved"));
+      if (approved) createSession.mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+      approveAgentHooks.mockResolvedValueOnce(approved ? null : "Confirm your passphrase, then allow again.");
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await launch();
+      expect((await screen.findByTestId("create-failure")).textContent).toContain("Allow agent hooks to launch");
+      fireEvent.click(screen.getByTestId("create-failure-allow_hooks"));
+      await waitFor(() => expect(approveAgentHooks).toHaveBeenCalledOnce());
+      await act(async () => {});
+      expect(createSession).toHaveBeenCalledTimes(launches);
+    },
+  );
+
+  it.each([
+    ["a second click", 2],
+    ["closing", 1],
+    ["an edit", 1],
+  ])(
+    "Allow and launch approves once, and with %s during the approval sends %i creates in all",
+    async (during, creates) => {
+      createSession.mockResolvedValueOnce(failure("agent_hooks_not_approved", "starting", "not approved"));
+      let approve!: (error: string | null) => void;
+      approveAgentHooks.mockReturnValueOnce(new Promise((r) => (approve = r)));
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await launch();
+      const allow = (await screen.findByTestId("create-failure-allow_hooks")) as HTMLButtonElement;
+      fireEvent.click(allow);
+      await waitFor(() => expect(approveAgentHooks).toHaveBeenCalledOnce());
+      if (during === "a second click") {
+        fireEvent.click(allow);
+        expect(allow.disabled).toBe(true);
+      } else if (during === "closing") cleanup();
+      else fireEvent.click(screen.getByRole("switch", { name: "Yolo mode" }));
+      await act(async () => approve(null));
+      await act(async () => {});
+      expect(approveAgentHooks).toHaveBeenCalledOnce();
+      expect(createSession).toHaveBeenCalledTimes(creates);
+    },
+  );
+
   it("Retry asks the Container runtime again and, still down, makes Launch without Sandbox the way forward", async () => {
     createSession.mockResolvedValueOnce(UNAVAILABLE);
     sandboxed();
@@ -2245,6 +2336,22 @@ describe("SessionWizard create failures", () => {
     expect(payload(2).skip_on_create).toBeUndefined();
   });
 
+  it("Allow and launch after Create without setup still skips setup", async () => {
+    createSession
+      .mockResolvedValueOnce(failure("hook_failed", "running_hooks", "An on_create hook exited with code 1."))
+      .mockResolvedValueOnce(failure("agent_hooks_not_approved", "starting", "not approved"))
+      .mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+    approveAgentHooks.mockResolvedValueOnce(null);
+    renderWizard();
+    await launch();
+    await screen.findByTestId("create-failure");
+    fireEvent.click(screen.getByTestId("create-failure-create_without_setup"));
+    fireEvent.click(await screen.findByTestId("create-failure-allow_hooks"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(3));
+    expect(payload(1).skip_on_create).toBe(true);
+    expect(payload(2).skip_on_create).toBe(true);
+  });
+
   /** Backgrounds a create that then fails with `sent`, and returns what Reopen hands the next wizard.
    *  `whileSending` runs after Launch, before the progress view replaces the form. */
   const backgroundFailure = async (
@@ -2282,6 +2389,43 @@ describe("SessionWizard create failures", () => {
     cleanup();
     return { message, label, restore: onReopenFailure.mock.calls[0]![0] };
   };
+
+  it("Reopen keeps a Create without setup choice for Allow and launch", async () => {
+    const toastAction = vi.fn();
+    toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: toastAction };
+    let finish!: (r: unknown) => void;
+    createSession
+      .mockResolvedValueOnce(failure("hook_failed", "running_hooks", "An on_create hook exited with code 1."))
+      .mockReturnValueOnce(new Promise((r) => (finish = r)));
+    const onReopenFailure = vi.fn();
+    render(
+      <SessionWizard
+        servedProfile="default"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onCreatedInBackground={vi.fn()}
+        onReopenFailure={onReopenFailure}
+        prefill={{ path: "/tmp/proj", tool: "claude" }}
+      />,
+    );
+    await launch();
+    fireEvent.click(await screen.findByTestId("create-failure-create_without_setup"));
+    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+    await act(async () => finish(failure("agent_hooks_not_approved", "starting", "not approved")));
+    await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
+    toastBus.handler = null;
+    toastAction.mock.calls[0]![2]();
+    cleanup();
+    const restore = onReopenFailure.mock.calls[0]![0];
+
+    createSession.mockClear();
+    createSession.mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+    approveAgentHooks.mockResolvedValueOnce(null);
+    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={restore} />);
+    fireEvent.click(await screen.findByTestId("create-failure-allow_hooks"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().skip_on_create).toBe(true);
+  });
 
   it("a background failure toasts its title and reference, and Reopen restores the box", async () => {
     const sent = failure(
@@ -2676,6 +2820,22 @@ describe("SessionWizard View row", () => {
     pickAgent("claude");
     await waitFor(() => expect(radio("Structured view").disabled).toBe(false));
     expect(selected()).toBe("structured");
+  });
+
+  it("the bundled agent runs Structured even after Terminal view was chosen, and launches Structured", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([...AGENTS, agent("aoe-agent", { structured_only: true })]);
+    renderWizard();
+    await waitFor(() => expect(selected()).toBe("structured"));
+    fireEvent.click(radio("Terminal view"));
+    expect(selected()).toBe("terminal");
+    pickAgent("aoe-agent");
+    await waitFor(() => expect(radio("Terminal view").disabled).toBe(true));
+    expect(selected()).toBe("structured");
+    expect(screen.getByTestId("wizard-view-row").textContent).toContain("Structured view only");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(payload().tool).toBe("aoe-agent");
+    expect(payload().view).toBe("structured");
   });
 
   it("arrow keys move the selection and skip a disabled option", async () => {

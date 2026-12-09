@@ -610,6 +610,28 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
     .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolIdentity {
+    Configured,
+    Bundled,
+}
+
+/// What `tool` names for a create. A configured agent wins over the bundled one of the
+/// same name, since the agent list offers only the configured row then.
+pub(super) fn session_tool_identity(
+    tool: &str,
+    profile: &str,
+    project_path: &std::path::Path,
+) -> Option<ToolIdentity> {
+    if validate_session_tool_identity(tool, profile, project_path) {
+        Some(ToolIdentity::Configured)
+    } else if tool == crate::acp::quickstart::BUNDLED_AGENT {
+        Some(ToolIdentity::Bundled)
+    } else {
+        None
+    }
+}
+
 pub(super) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
@@ -1331,6 +1353,7 @@ async fn record_suggestion_start(
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
+    session: Option<axum::Extension<crate::server::auth::AuthenticatedBrowserSession>>,
     local: Option<axum::Extension<crate::server::principal::Principal>>,
     request_id: Option<axum::Extension<crate::server::router::RequestId>>,
     headers: axum::http::HeaderMap,
@@ -1349,6 +1372,15 @@ pub async fn create_session(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
+    let level_elevated = crate::server::auth::handler_elevated(
+        &state,
+        session.as_deref(),
+        crate::server::principal::authorize(
+            local.as_deref(),
+            crate::server::principal::Capability::SkipElevation,
+        ),
+    )
+    .await;
     let wait_ready = query.wait.as_deref() == Some("ready");
     let prompt_origin = crate::server::api::prompt_origin(&headers);
     create_session_with(
@@ -1357,7 +1389,10 @@ pub async fn create_session(
         &reference,
         wait_ready,
         body,
-        CreateOrigin::wizard(prompt_origin),
+        CreateOrigin {
+            level_elevated,
+            ..CreateOrigin::wizard(prompt_origin)
+        },
     )
     .await
 }
@@ -1370,7 +1405,21 @@ pub(crate) struct CreateOrigin {
     /// Attributes the body's own `initial_prompt` when no `initial_turn` is given.
     pub(crate) prompt_origin: crate::daemon::PromptOrigin,
     pub(crate) via: crate::plugin::suggestions::StartedVia,
+    /// Whether the caller may set a session's `mcp_access`; a fresh create that sets one without
+    /// it is refused, after any replay of the same key has been answered.
+    pub(crate) level_elevated: bool,
+    /// Asks whether the scoped caller may still create at this level under this parent, once the
+    /// create holds its key lock.
+    pub(crate) level_check: Option<LevelCheck>,
 }
+
+pub(crate) type LevelCheck = Box<
+    dyn FnOnce(
+            aoe_daemon_client::McpAccess,
+            Option<String>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send,
+>;
 
 impl CreateOrigin {
     /// A create whose prompt, if any, is the body's, and whose link is a wizard start.
@@ -1379,6 +1428,8 @@ impl CreateOrigin {
             initial_turn: None,
             prompt_origin,
             via: crate::plugin::suggestions::StartedVia::Wizard,
+            level_elevated: true,
+            level_check: None,
         }
     }
 }
@@ -1398,6 +1449,8 @@ pub(crate) async fn create_session_with(
         initial_turn,
         prompt_origin: body_prompt_origin,
         via,
+        level_elevated,
+        level_check,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -1501,6 +1554,22 @@ pub(crate) async fn create_session_with(
     } else {
         None
     };
+    if !level_elevated && body.mcp_access.is_some_and(|level| !level.is_inherit()) {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ElevationRequired,
+            "setting a session's aoe tools reach needs a recent passphrase",
+        );
+    }
+    if let Some(check) = level_check {
+        let level = body.mcp_access.unwrap_or_default();
+        if !check(level, body.parent_session_id.clone()).await {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "out_of_scope",
+                "The calling session's access level no longer allows this create.",
+            );
+        }
+    }
     let namespace = state.profile_namespace.read().await;
     let default_profile = state.served_profile().to_string();
     let (mut body, mut resolution_warnings) = match super::cli_create::resolve_cli_creation(
@@ -1768,27 +1837,39 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
-
+    let Some(identity) = session_tool_identity(
+        &body.tool,
+        validation_profile,
+        std::path::Path::new(&body.path),
+    ) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!("Unknown agent '{}'", body.tool),
+        );
+    };
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
     //
     // Such a view is a default rather than a request, so the adapter fallback below treats
     // it as a preference.
-    let implicit_view = body.view.is_none();
+    // The bundled agent is an ACP registry entry with no terminal UI, so its view is never
+    // a fallback-eligible default.
+    let bundled = identity == ToolIdentity::Bundled;
+    let implicit_view = body.view.is_none() && !bundled;
     if body.view.is_none() {
-        body.view = Some(resolve_omitted_view(&body, validation_profile).await);
+        body.view = Some(if bundled {
+            crate::session::View::Structured
+        } else {
+            resolve_omitted_view(&body, validation_profile).await
+        });
     }
-
-    if !validate_session_tool_identity(
-        &body.tool,
-        validation_profile,
-        std::path::Path::new(&body.path),
-    ) {
+    if bundled && body.view != Some(crate::session::View::Structured) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "validation_failed",
-            format!("Unknown agent '{}'", body.tool),
+            format!("{} runs only in Structured view", body.tool),
         );
     }
 
@@ -1882,7 +1963,7 @@ pub(crate) async fn create_session_with(
         );
     }
 
-    // A sub-session lives in its parent's group, as `aoe add --parent` places it.
+    // A sub-session defaults to its parent's group; an explicit group wins.
     if let Some(parent_id) = body.parent_session_id.as_deref() {
         // The parent must be a live session in the profile this one is created in, as
         // the CLI resolves it; the sidebar links parents by (profile, id). CityHall
@@ -1908,14 +1989,18 @@ pub(crate) async fn create_session_with(
                 format!("No session {parent_id} to be the parent"),
             );
         };
-        if let Err(e) = parent.ensure_can_parent() {
+        if parent.is_sandboxed() && !body.sandbox {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "parent_is_sub_session",
-                e.to_string(),
+                "parent_sandboxed",
+                format!(
+                    "Session {parent_id} is sandboxed, so a session under it must be sandboxed too"
+                ),
             );
         }
-        body.group = parent.group_path;
+        if body.group.is_empty() {
+            body.group = parent.group_path;
+        }
     }
 
     let worktree_enabled = create_body_uses_worktree(&body);
@@ -2147,6 +2232,7 @@ pub(crate) async fn create_session_with(
         suggestion: body.suggestion,
         pending_initial_turn: None,
         parent_session_id: body.parent_session_id,
+        mcp_access: body.mcp_access,
         cli: body.cli,
         acp_mode_id: None,
         view: body.view.unwrap_or(crate::session::View::Terminal),
@@ -2551,6 +2637,12 @@ fn create_cause(e: &anyhow::Error) -> (&anyhow::Error, Option<&CreateHookFailed>
 pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, String) {
     if let Some(duplicate) = e.downcast_ref::<crate::server::session_spawn::CliDuplicateSession>() {
         return ("create_failed", duplicate.to_string());
+    }
+    if let Some(refused) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<super::cli_create::CliParentRefused>())
+    {
+        return (refused.code(), refused.to_string());
     }
     use crate::containers::error::DockerError;
     use crate::session::builder::BuildRefusal;
