@@ -1,7 +1,7 @@
 //! The ACP event listener: turning agent events into session status,
 //! unread marks, and stored session ids.
 
-use crate::server::push::{publish_status_change, StatusChange};
+use crate::server::push::{publish_boot_seed, publish_status_change, StatusChange};
 use crate::session::Instance;
 use crate::session::Status;
 use std::sync::Arc;
@@ -170,6 +170,37 @@ async fn response_window_allows(
     request.is_pending(&fold)
 }
 
+/// Seed deferred sessions whose logs moved, then replay turn ends the dropped
+/// frames carried.
+async fn recover_after_lag(state: &AppState, skipped: u64) {
+    tracing::warn!(
+        target: "acp.event_listener",
+        skipped,
+        "broadcast lagged; status and acp_session_id may briefly desync"
+    );
+    for id in deferred_sessions_past_boot(state).await {
+        seed_boot_status(state, &id).await;
+    }
+    let recovered = recover_structured_unread_after_lag(
+        &state.instances,
+        &state.session_service,
+        &state.instance_locks,
+        state.file_watch.clone(),
+        &state.status_tx,
+        &state.retry_starting,
+        &state.boot_seeds,
+    )
+    .await;
+    if recovered > 0 {
+        tracing::info!(
+            target: "acp.event_listener",
+            skipped,
+            recovered,
+            "replayed turn-end unread marks missed by the lagged frames"
+        );
+    }
+}
+
 pub(super) async fn acp_event_listener(state: Arc<AppState>) {
     let mut rx = state.acp_events_tx.subscribe();
     loop {
@@ -182,28 +213,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             Ok(f) => f,
             // Unread is edge-triggered; replay missed durable turn ends.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(
-                    target: "acp.event_listener",
-                    skipped,
-                    "broadcast lagged; status and acp_session_id may briefly desync"
-                );
-                let recovered = recover_structured_unread_after_lag(
-                    &state.instances,
-                    &state.session_service,
-                    &state.instance_locks,
-                    state.file_watch.clone(),
-                    &state.status_tx,
-                    &state.retry_starting,
-                )
-                .await;
-                if recovered > 0 {
-                    tracing::info!(
-                        target: "acp.event_listener",
-                        skipped,
-                        recovered,
-                        "replayed turn-end unread marks missed by the lagged frames"
-                    );
-                }
+                recover_after_lag(&state, skipped).await;
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -545,6 +555,10 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         if status_update.is_none() && acp_change.is_none() && load_session_capability.is_none() {
             continue;
         }
+        if boot_seed_head(&state.boot_seeds, &frame.session_id).is_some_and(|head| frame.seq > head)
+        {
+            seed_boot_status(&state, &frame.session_id).await;
+        }
         // Identity and capability updates share lifecycle snapshot exclusion.
         let mutation_lock = if acp_change.is_some() || load_session_capability.is_some() {
             Some(state.instance_lock(&frame.session_id).await)
@@ -792,31 +806,264 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
     crate::telemetry::consent::bump(counter);
 }
 
-/// Seed each acp-enabled session's `Instance.status` from the most
-/// recent lifecycle event in the on-disk event log. Runs once at
-/// daemon startup, before the status poll loop and the acp event
-/// listener start, so a session that was mid-turn when the previous
-/// daemon died doesn't render Idle until the next live event arrives.
-/// Acts via the same `apply_status_intent` path as the live listener
-/// so push subscribers and the broadcast channel see the seeded
-/// transitions as ordinary StatusChange events. See #1103 (B).
-pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) {
-    let acp_ids: Vec<String> = state
+/// Seed each structured session's `Instance.status` from its event log at
+/// daemon startup, before workers and the acp event listener start, so a
+/// session that was mid-turn when the previous daemon died doesn't render Idle
+/// until its next live event (#1103).
+///
+/// A busy row, whose runner may reattach, folds before this returns, so its
+/// fold is warm. A quiet row whose control checkpoint is at its log head seeds
+/// from it without folding; one a short tail behind folds before this returns.
+/// Folds start from the whole log if the checkpoint proves unusable. The rest
+/// are left in [`AppState::boot_seeds`] and seeded by the returned task, or
+/// earlier by [`seed_boot_status`].
+pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+    use crate::acp::state::FOLD_VERSION;
+    let rows: Vec<(String, BootRow)> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|i| i.is_structured())
-        .map(|i| i.id.clone())
+        .map(|i| (i.id.clone(), BootRow::of(i)))
         .collect();
-    for id in acp_ids {
-        let Some(projected) = folded_sidebar_status(&state.session_service, &id).await else {
+    let store = Arc::clone(&state.acp_event_store);
+    let heads = tokio::task::spawn_blocking(move || store.checkpoint_heads())
+        .await
+        .unwrap_or_default();
+    let mut deferred = Vec::new();
+    for (id, boot_row) in rows {
+        let usable = heads
+            .get(&id)
+            .filter(|h| h.fold_version == FOLD_VERSION && h.last_seq <= h.head_seq);
+        let projected = match usable {
+            // A busy row's runner may reattach and stream into a cold fold.
+            _ if matches!(
+                boot_row.status,
+                Status::Running | Status::Waiting | Status::Error
+            ) =>
+            {
+                folded_sidebar_status(&state.session_service, &id).await
+            }
+            Some(head) if head.last_seq == head.head_seq && head.sidebar_status.is_some() => {
+                head.sidebar_status
+            }
+            Some(head)
+                if head.last_seq < head.head_seq
+                    && head.head_seq - head.last_seq <= CHECKPOINT_INTERVAL =>
+            {
+                folded_sidebar_status(&state.session_service, &id).await
+            }
+            _ => {
+                deferred.push((id, boot_row));
+                continue;
+            }
+        };
+        let Some(projected) = projected else {
             continue;
         };
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
             apply_status_seed(inst, projected, &state.status_tx);
         }
+    }
+    // No worker runs yet, so these heads are the logs this daemon did not see.
+    let store = Arc::clone(&state.acp_event_store);
+    let deferred = tokio::task::spawn_blocking(move || {
+        deferred
+            .into_iter()
+            .map(|(id, row)| {
+                let head = store.highest_seq(&id);
+                (id, BootSeed { row, head })
+            })
+            .filter(|(_, seed)| seed.head > 0)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let ids = {
+        let mut seeds = lock_boot_seeds(&state.boot_seeds);
+        deferred
+            .into_iter()
+            .map(|(id, seed)| {
+                state.acp_control_cache.mark(&id, seed.head);
+                seeds.insert(id.clone(), seed);
+                id
+            })
+            .collect()
+    };
+    crate::task_util::spawn_supervised(
+        "acp.seed_statuses",
+        crate::task_util::PanicPolicy::Log,
+        seed_deferred_statuses(state, ids),
+    )
+}
+
+/// Concurrent folds of sessions with no usable checkpoint.
+const DEFERRED_SEED_WORKERS: usize = 3;
+
+async fn seed_deferred_statuses(state: Arc<AppState>, ids: Vec<String>) {
+    use futures_util::StreamExt;
+    let sessions = ids.len();
+    futures_util::stream::iter(ids)
+        .for_each_concurrent(DEFERRED_SEED_WORKERS, |id| {
+            let state = Arc::clone(&state);
+            async move { seed_boot_status(&state, &id).await }
+        })
+        .await;
+    tracing::debug!(target: "acp.control_fold", sessions, "boot seed finished");
+}
+
+/// A row as boot saw it. Every start, stop and handoff takes a new lifecycle
+/// generation, so a row that went there and back no longer matches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BootRow {
+    status: Status,
+    lifecycle_generation: u64,
+}
+
+impl BootRow {
+    fn of(inst: &Instance) -> Self {
+        Self {
+            status: inst.status,
+            lifecycle_generation: inst.lifecycle_generation,
+        }
+    }
+}
+
+/// A deferred boot seed: the row at boot and its log head then.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BootSeed {
+    row: BootRow,
+    head: u64,
+}
+
+/// Deferred boot seeds by session id. Never held across an await. Order:
+/// `instances`, then this map.
+pub(crate) type BootSeeds = std::sync::Mutex<std::collections::HashMap<String, BootSeed>>;
+
+fn lock_boot_seeds(
+    seeds: &BootSeeds,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, BootSeed>> {
+    seeds.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The log head at boot of a session whose boot seed is still pending.
+fn boot_seed_head(seeds: &BootSeeds, id: &str) -> Option<u64> {
+    lock_boot_seeds(seeds).get(id).map(|seed| seed.head)
+}
+
+/// Deferred sessions whose logs grew past their boot heads. Only these can have
+/// had a frame dropped by a lag; the rest stay with the seed task.
+async fn deferred_sessions_past_boot(state: &AppState) -> Vec<String> {
+    let pending: Vec<(String, u64)> = lock_boot_seeds(&state.boot_seeds)
+        .iter()
+        .map(|(id, seed)| (id.clone(), seed.head))
+        .collect();
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let store = Arc::clone(&state.acp_event_store);
+    tokio::task::spawn_blocking(move || {
+        pending
+            .into_iter()
+            .filter(|(id, head)| store.highest_seq(id) > *head)
+            .map(|(id, _)| id)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Apply a deferred session's boot seed, once: the sidebar status as of its
+/// boot head, as the boot seed would have written it.
+///
+/// The writers that apply a status from the log call this first, so a turn
+/// end the listener applies later keeps its Running to Idle edge. A row that
+/// moved since boot, or that a Retry owns, is left alone.
+pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
+    let Some(BootSeed {
+        row: boot_row,
+        head: boot_head,
+    }) = lock_boot_seeds(&state.boot_seeds).get(id).copied()
+    else {
+        return;
+    };
+    let retrying = || {
+        state
+            .retry_starting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
+    };
+    // Skip the fold for a row that already moved; the check under the write
+    // lock below decides.
+    let moved = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|i| i.id == id)
+        .is_none_or(|i| BootRow::of(i) != boot_row)
+        || retrying();
+    let projected = if moved {
+        None
+    } else {
+        boot_head_status(state, id, boot_head).await
+    };
+    let changed = {
+        // Orders the commit against every publish, so one projects it and drains its note.
+        let _publication = state.publication.write().await;
+        let mut instances = state.instances.write().await;
+        if lock_boot_seeds(&state.boot_seeds).remove(id).is_none() {
+            return;
+        }
+        state.acp_control_cache.unmark(id);
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        let retrying = retrying();
+        if BootRow::of(inst) != boot_row || retrying {
+            tracing::debug!(
+                target: "acp.control_fold",
+                session = %id,
+                boot = ?boot_row,
+                now = ?BootRow::of(inst),
+                retrying,
+                "skipped a deferred status seed"
+            );
+            return;
+        }
+        let Some(projected) = projected else {
+            return;
+        };
+        // Consumers may already listen; this corrects the boot row, not a live move.
+        if let Some(prev) = commit_status_seed(inst, projected) {
+            publish_boot_seed(&state.status_tx, inst, prev);
+        }
+        let changed = inst.status != boot_row.status;
+        if changed {
+            state
+                .runtime
+                .note_boot_seed(id.to_owned(), boot_row.status, inst.status);
+        }
+        changed
+    };
+    if changed {
+        state.note_row_mutation();
+        state.runtime.request_publish();
+    }
+}
+
+/// The sidebar status at a deferred session's boot head. Any hydrate of the
+/// session records it on the way past, so the seed and the fold share one
+/// replay; only a fold warmed before the boot mark replays to it again.
+async fn boot_head_status(state: &AppState, id: &str, boot_head: u64) -> Option<Status> {
+    state.session_service.fold_control_state(id).await;
+    match state.acp_control_cache.marked_status(id) {
+        Some(status) => Some(status),
+        None => state.session_service.sidebar_status_at(id, boot_head).await,
     }
 }
 
@@ -834,10 +1081,17 @@ pub(crate) fn apply_status_seed(
     projected: Status,
     status_tx: &broadcast::Sender<StatusChange>,
 ) {
+    if let Some(prev) = commit_status_seed(inst, projected) {
+        publish_status_change(status_tx, inst, prev);
+    }
+}
+
+/// [`apply_status_seed`] without the publish.
+fn commit_status_seed(inst: &mut Instance, projected: Status) -> Option<Status> {
     if inst.status == Status::Stopped && matches!(projected, Status::Running | Status::Waiting) {
         inst.status = Status::Idle;
     }
-    apply_status_intent(inst, StatusPolicy::Authoritative, projected, status_tx);
+    commit_status_intent(inst, StatusPolicy::Authoritative, projected)
 }
 
 /// Whether reaching `status` should release a plugin's `sessions.turn.send` pending mark:
@@ -1346,6 +1600,7 @@ pub(super) async fn recover_structured_unread_after_lag(
     file_watch: Arc<crate::file_watch::FileWatchService>,
     status_tx: &broadcast::Sender<StatusChange>,
     retry_starting: &RetryStarting,
+    boot_seeds: &BootSeeds,
 ) -> usize {
     let ids: Vec<String> = instances
         .read()
@@ -1357,6 +1612,10 @@ pub(super) async fn recover_structured_unread_after_lag(
     let unread_enabled = crate::session::unread_enabled();
     let mut marked = 0usize;
     for id in ids {
+        // Still deferred means no frame of it was dropped.
+        if boot_seed_head(boot_seeds, &id).is_some() {
+            continue;
+        }
         let fold = service.fold_control_state(&id).await;
         if fold.last_seq == 0 {
             continue;
@@ -1984,6 +2243,7 @@ mod tests {
             crate::file_watch::FileWatchService::noop(),
             &status_tx,
             &state.retry_starting,
+            &state.boot_seeds,
         )
         .await;
 
@@ -2103,6 +2363,7 @@ mod tests {
                 crate::file_watch::FileWatchService::noop(),
                 &status_tx,
                 &state.retry_starting,
+                &state.boot_seeds,
             )
             .await;
 
@@ -2863,6 +3124,7 @@ mod tests {
                 crate::file_watch::FileWatchService::noop(),
                 &state.status_tx,
                 &state.retry_starting,
+                &state.boot_seeds,
             )
             .await;
 
@@ -2936,6 +3198,7 @@ mod tests {
                 crate::file_watch::FileWatchService::noop(),
                 &state.status_tx,
                 &state.retry_starting,
+                &state.boot_seeds,
             )
             .await;
             let mut seen = Vec::new();
@@ -3991,7 +4254,7 @@ mod tests {
                 .acp_event_store
                 .record(&id, 1, &event)
                 .expect("record");
-            seed_acp_statuses(state.clone()).await;
+            seed_acp_statuses(state.clone()).await.await.unwrap();
             assert_eq!(state.instances.read().await[0].status, want, "{event:?}");
         }
 
@@ -3999,8 +4262,482 @@ mod tests {
         let mut fresh = stopped_structured_instance();
         fresh.status = Status::Starting;
         let state = test_support::build_test_app_state(vec![fresh]);
-        seed_acp_statuses(state.clone()).await;
+        seed_acp_statuses(state.clone()).await.await.unwrap();
         assert_eq!(state.instances.read().await[0].status, Status::Starting);
+    }
+
+    /// Boot reads no event rows for quiet sessions whose checkpoint is current,
+    /// however long their logs, and leaves their folds cold.
+    #[tokio::test]
+    async fn boot_seeds_from_current_checkpoints_without_reading_the_log() {
+        use crate::acp::state::test_support::prompt;
+        let mut rows_read = Vec::new();
+        for events_per_session in [10u64, 100] {
+            let instances = (0..3).map(|_| stopped_structured_instance()).collect();
+            let state = test_support::build_test_app_state(instances);
+            let store = &state.acp_event_store;
+            for inst in state.instances.read().await.iter() {
+                let mut fold = crate::acp::state::AcpState::default();
+                for seq in 1..=events_per_session {
+                    store.record(&inst.id, seq, &prompt("go")).unwrap();
+                    let _ = fold.apply_event(seq, prompt("go"));
+                }
+                let json = fold.to_checkpoint().unwrap();
+                let status = fold.sidebar_status();
+                assert_eq!(
+                    store.write_checkpoint(&inst.id, events_per_session, status, &json),
+                    crate::acp::event_store::CheckpointWrite::Written
+                );
+            }
+            let before = store.rows_read();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            rows_read.push(store.rows_read() - before);
+            for inst in state.instances.read().await.iter() {
+                assert_eq!(inst.status, Status::Running, "a stale Stopped is lifted");
+                assert!(!state.acp_control_cache.is_hydrated(&inst.id));
+            }
+        }
+        assert_eq!(rows_read, [0, 0]);
+    }
+
+    /// A busy row's runner may reattach and stream at once, so boot folds it
+    /// before returning, from a checkpoint at its head without reading the log.
+    /// A quiet row stays cold: deferred with no checkpoint, seeded from one.
+    #[tokio::test]
+    async fn boot_folds_busy_rows_inline_and_defers_quiet_ones() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let statuses = [
+            Status::Running,
+            Status::Waiting,
+            Status::Error,
+            Status::Idle,
+            Status::Stopped,
+        ];
+        for checkpointed in [false, true] {
+            let instances = statuses
+                .iter()
+                .map(|status| {
+                    let mut inst = stopped_structured_instance();
+                    inst.status = *status;
+                    inst
+                })
+                .collect();
+            let state = test_support::build_test_app_state(instances);
+            let ids: Vec<(String, String)> = state
+                .instances
+                .read()
+                .await
+                .iter()
+                .map(|i| (i.id.clone(), i.tool.clone()))
+                .collect();
+            let store = &state.acp_event_store;
+            for (id, tool) in &ids {
+                store.record(id, 1, &prompt("go")).unwrap();
+                store.record(id, 2, &stopped("end_turn")).unwrap();
+                if checkpointed {
+                    let agent = crate::acp::state::AgentName(tool.clone());
+                    let gate = crate::acp::control_cache::CheckpointGate::default();
+                    crate::acp::control_cache::hydrate(store, id, agent, None, None, &gate);
+                }
+            }
+            let before = store.rows_read();
+            seed_acp_statuses(state.clone()).await.abort();
+            if checkpointed {
+                assert_eq!(store.rows_read() - before, 0, "no event row is read");
+            }
+            for (status, (id, _)) in statuses.iter().zip(&ids) {
+                let busy = matches!(status, Status::Running | Status::Waiting | Status::Error);
+                let case = format!("{status:?}, checkpointed {checkpointed}");
+                assert_eq!(state.acp_control_cache.is_hydrated(id), busy, "{case}");
+                assert_eq!(
+                    boot_seed_head(&state.boot_seeds, id),
+                    (!busy && !checkpointed).then_some(2),
+                    "{case}"
+                );
+            }
+            assert_eq!(state.instances.read().await[0].status, Status::Idle);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deferred_boot_fold_leaves_a_checkpoint_for_the_next_boot() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let inst = stopped_structured_instance();
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let store = &state.acp_event_store;
+        for (seq, event) in [prompt("go"), stopped("end_turn"), prompt("again")]
+            .into_iter()
+            .enumerate()
+        {
+            store.record(&id, seq as u64 + 1, &event).unwrap();
+        }
+        seed_acp_statuses(state.clone()).await.await.unwrap();
+        assert_eq!(state.instances.read().await[0].status, Status::Running);
+
+        state.acp_control_cache.forget(&id);
+        let before = store.rows_read();
+        seed_acp_statuses(state.clone()).await.await.unwrap();
+        assert_eq!(store.rows_read() - before, 0);
+        assert!(
+            state.acp_control_cache.is_hydrated(&id),
+            "the row is now Running, so it folds from the checkpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deferred_seed_leaves_a_row_that_moved_since_boot_or_a_retry_owns() {
+        type Move = fn(&mut Instance);
+        let idle: Move = |i| i.status = Status::Idle;
+        // A user start then stop with no frame between: back to its boot status.
+        let restarted: Move = |i| {
+            let generation = i.lifecycle_generation;
+            i.resume_structured_after_retirement(generation).unwrap();
+            crate::server::api::sessions::reserve_structured_user_stop(i).unwrap();
+        };
+        // (how the row moved after boot, a Retry owns it, want)
+        for (moved_to, retrying, want) in [
+            (None, false, Status::Running),
+            (Some(("idle", idle)), false, Status::Idle),
+            (Some(("restarted", restarted)), false, Status::Stopped),
+            (None, true, Status::Stopped),
+        ] {
+            let (state, id) = deferred_seed_fixture(Status::Stopped);
+            let task = seed_acp_statuses(state.clone()).await;
+            if let Some((_, move_row)) = moved_to {
+                move_row(&mut state.instances.write().await[0]);
+            }
+            let moved_to = moved_to.map(|(name, _)| name);
+            if retrying {
+                state
+                    .retry_starting
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), RetryAttempt::rolled_back_for_test());
+            }
+            let before = state.acp_event_store.rows_read();
+            task.await.unwrap();
+            assert_eq!(
+                state.instances.read().await[0].status,
+                want,
+                "{moved_to:?} {retrying}"
+            );
+            let skipped = moved_to.is_some() || retrying;
+            assert_eq!(
+                state.acp_event_store.rows_read() - before,
+                u64::from(!skipped),
+                "a skipped seed folds nothing: {moved_to:?} {retrying}"
+            );
+        }
+    }
+
+    /// A reattached in-flight turn reseeds from the current fold after the boot
+    /// seed, which then cannot put back the boot head's Running.
+    #[tokio::test]
+    async fn an_in_flight_reattach_seeds_the_boot_status_first() {
+        use crate::acp::state::test_support::stopped;
+        let (state, id) = deferred_seed_fixture(Status::Idle);
+        seed_acp_statuses(state.clone()).await.abort();
+        publish_live(&state, &id, 2, stopped("end_turn"));
+        crate::server::acp_reconciler::seed_in_flight_status(&state, &id).await;
+        seed_deferred_statuses(state.clone(), vec![id]).await;
+        assert_eq!(state.instances.read().await[0].status, Status::Idle);
+    }
+
+    /// Record an event and fold it as the sink does, returning the frame it
+    /// would broadcast.
+    fn publish_live(state: &AppState, id: &str, seq: u64, event: Event) -> AcpBroadcastFrame {
+        state.acp_event_store.record(id, seq, &event).unwrap();
+        AcpBroadcastFrame {
+            session_id: id.to_string(),
+            seq,
+            sidebar_status: state.acp_control_cache.apply_if_cached(id, seq, &event),
+            event: Arc::new(event),
+            worker_generation: None,
+        }
+    }
+
+    /// A structured row with `status` at boot whose log holds one prompt.
+    fn deferred_seed_fixture(status: Status) -> (Arc<AppState>, String) {
+        let mut inst = stopped_structured_instance();
+        inst.source_profile = "acp-deferred-seed".to_string();
+        inst.status = status;
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let go = crate::acp::state::test_support::prompt("go");
+        state.acp_event_store.record(&id, 1, &go).unwrap();
+        (state, id)
+    }
+
+    /// A turn the old daemon left open ends live before the deferred fold runs.
+    /// Whichever of the seed task, the listener's frame, or its lag recovery
+    /// seeds first writes the boot-time Running, so the listener's Stopped
+    /// takes the Running to Idle edge and marks the row unread.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deferred_seed_keeps_the_unread_edge_of_a_turn_end_after_boot() {
+        use crate::acp::state::test_support::{chunk, stopped};
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum First {
+            Task,
+            Frame,
+            Lag,
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::set_unread_enabled(true);
+        for (boot_status, first) in [
+            (Status::Idle, First::Task),
+            (Status::Idle, First::Frame),
+            (Status::Idle, First::Lag),
+        ] {
+            let (state, id) = deferred_seed_fixture(boot_status);
+            seed_profile_store("acp-deferred-seed", state.instances.read().await.clone());
+            // Current-thread runtime: the seed task cannot run before the next await.
+            let task = seed_acp_statuses(state.clone()).await;
+            let frame = publish_live(&state, &id, 2, stopped("end_turn"));
+            if first == First::Task {
+                task.await.unwrap();
+                assert_eq!(
+                    state.instances.read().await[0].status,
+                    Status::Running,
+                    "{boot_status:?}"
+                );
+            } else {
+                task.abort();
+            }
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            await_subscribed(&state).await;
+            state.acp_events_tx.send(frame).unwrap();
+            if first == First::Lag {
+                // Overflow the channel with another session's output so the
+                // Stopped frame is dropped.
+                for seq in 1..=8 {
+                    let frame = publish_live(&state, "other", seq, chunk("..."));
+                    state.acp_events_tx.send(frame).unwrap();
+                }
+            }
+            let row = await_row(&state, &id, |i| i.unread, "the turn end marks unread").await;
+            listener.abort();
+            let _ = listener.await;
+            assert_eq!(row.status, Status::Idle, "{first:?}");
+            assert!(lock_boot_seeds(&state.boot_seeds).is_empty(), "{first:?}");
+            if first == First::Frame {
+                // The seed ran once: a second would put back the boot-head Running.
+                seed_deferred_statuses(state.clone(), vec![id.clone()]).await;
+                assert_eq!(state.instances.read().await[0].status, Status::Idle);
+            }
+        }
+    }
+
+    /// A quiet row whose log left a turn open is lifted even after live frames
+    /// without a status advance the log.
+    #[tokio::test]
+    async fn a_deferred_seed_lifts_a_quiet_row_whose_log_left_a_turn_open() {
+        let (state, id) = deferred_seed_fixture(Status::Idle);
+        let task = seed_acp_statuses(state.clone()).await;
+        let capabilities = Event::PromptCapabilities {
+            image: false,
+            audio: false,
+            embedded_context: false,
+            load_session: Some(true),
+            steering: false,
+        };
+        assert!(status_policy(&capabilities).is_none());
+        publish_live(&state, &id, 2, capabilities);
+        task.await.unwrap();
+        assert_eq!(state.instances.read().await[0].status, Status::Running);
+    }
+
+    /// A deferred seed corrects a status persisted before the restart. The
+    /// dashboard sees it, but no notifier treats it as a live move.
+    #[tokio::test]
+    async fn a_deferred_seed_reaches_the_dashboard_but_notifies_nothing() {
+        let want = Status::Running;
+        for boot in [Status::Idle, Status::Stopped] {
+            let (state, _) = deferred_seed_fixture(boot);
+            let mut rx = state.status_tx.subscribe();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            assert_eq!(state.instances.read().await[0].status, want, "{boot:?}");
+            assert!(state.runtime.take_publish_request().await, "{boot:?}");
+            let mut changes = Vec::new();
+            while let Ok(change) = rx.try_recv() {
+                changes.push(change);
+            }
+            assert_eq!(changes.last().map(|c| c.new), Some(want), "{boot:?}");
+            for change in changes {
+                assert!(change.boot_seed, "{boot:?} {change:?}");
+                let mut cues = crate::server::sound_cues::Dwells::default();
+                cues.on_change(&change, tokio::time::Instant::now());
+                assert_eq!(cues.next_due(), None, "{boot:?} {change:?}");
+            }
+        }
+    }
+
+    /// A deferred seed published after the first snapshot runs no status hook,
+    /// and a live move afterwards still runs one, even back to the boot status.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deferred_seed_runs_no_status_hook() {
+        use crate::status_hooks::{take_recorded_launches, StatusHookConfig};
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        for reverted_first in [false, true] {
+            take_recorded_launches();
+            let (state, _) = deferred_seed_fixture(Status::Idle);
+            state.canonical_metadata.write().await.status_hooks.insert(
+                "acp-deferred-seed".into(),
+                StatusHookConfig {
+                    enabled: true,
+                    on_change: Some("notify".into()),
+                    ..Default::default()
+                },
+            );
+            state.runtime.publish(&state).await.unwrap();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            if reverted_first {
+                state.instances.write().await[0].status = Status::Idle;
+                state.runtime.publish(&state).await.unwrap();
+                state.instances.write().await[0].status = Status::Running;
+            } else {
+                state.runtime.publish(&state).await.unwrap();
+                state.instances.write().await[0].status = Status::Idle;
+            }
+            state.runtime.publish(&state).await.unwrap();
+            state.runtime.work.drain().await;
+            let launches: Vec<_> = take_recorded_launches()
+                .into_iter()
+                .map(|l| (l.context.old_status, l.context.new_status))
+                .collect();
+            let live = if reverted_first {
+                (Status::Idle, Status::Running)
+            } else {
+                (Status::Running, Status::Idle)
+            };
+            assert_eq!(launches, [live], "reverted_first={reverted_first}");
+        }
+    }
+
+    /// A deferred session with a log of `head` prompts, a checkpoint at
+    /// `checkpoint` if given, and its seed task aborted before it ran.
+    async fn deferred_seed_log(
+        boot_status: Status,
+        head: u64,
+        checkpoint: Option<u64>,
+    ) -> (Arc<AppState>, String) {
+        use crate::acp::state::test_support::prompt;
+        let (state, id) = deferred_seed_fixture(boot_status);
+        let inst = state.instances.read().await[0].clone();
+        let agent = inst.agent_name.clone().unwrap_or(inst.tool.clone());
+        let mut fold = crate::acp::state::AcpState::new(
+            crate::acp::state::AcpSessionId(id.clone()),
+            crate::acp::state::AgentName(agent),
+            None,
+        );
+        let _ = fold.apply_event(1, prompt("go"));
+        let store = &state.acp_event_store;
+        for seq in 2..=head {
+            store.record(&id, seq, &prompt("go")).unwrap();
+            if checkpoint.is_some_and(|at| seq <= at) {
+                let _ = fold.apply_event(seq, prompt("go"));
+            }
+        }
+        if let Some(at) = checkpoint {
+            let json = fold.to_checkpoint().unwrap();
+            assert_eq!(
+                store.write_checkpoint(&id, at, fold.sidebar_status(), &json),
+                crate::acp::event_store::CheckpointWrite::Written
+            );
+        }
+        seed_acp_statuses(state.clone()).await.abort();
+        assert_eq!(boot_seed_head(&state.boot_seeds, &id), Some(head));
+        (state, id)
+    }
+
+    /// A live frame that reaches a deferred session before its seed task does
+    /// costs one replay of the log in total: the frame's hydrate and the seed
+    /// share it, from the start or past a checkpoint retention pruned past.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_frame_before_the_deferred_seed_replays_the_log_once() {
+        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+        use crate::acp::state::test_support::stopped;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::set_unread_enabled(true);
+        for (checkpoint, head) in [(None, 50), (Some(10), 12 + CHECKPOINT_INTERVAL)] {
+            let (state, id) = deferred_seed_log(Status::Idle, head, checkpoint).await;
+            seed_profile_store("acp-deferred-seed", state.instances.read().await.clone());
+            let store = &state.acp_event_store;
+            let frame = publish_live(&state, &id, head + 1, stopped("end_turn"));
+            assert_eq!(frame.sidebar_status, None, "the fold is cold");
+            // Retention may have pruned the log's start.
+            let log = store.replay_from(&id, checkpoint.unwrap_or(0)).len() as u64;
+            let before = store.rows_read();
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            await_subscribed(&state).await;
+            state.acp_events_tx.send(frame).unwrap();
+            // The seed's Running, then the frame's Idle.
+            let row = await_row(&state, &id, |i| i.unread, "the turn end marks unread").await;
+            listener.abort();
+            let _ = listener.await;
+            assert_eq!(row.status, Status::Idle);
+            let rows = store.rows_read() - before;
+            assert!(rows <= log, "{checkpoint:?}: read {rows} rows of {log}");
+        }
+    }
+
+    /// Lag recovery folds only the deferred sessions whose logs moved past
+    /// their boot heads; the quiet ones stay with the seed task.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn lag_recovery_leaves_quiet_deferred_sessions_to_the_seed_task() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::set_unread_enabled(true);
+        let profile = "acp-deferred-lag";
+        let rows: Vec<Instance> = (0..20)
+            .map(|_| {
+                let mut inst = stopped_structured_instance();
+                inst.source_profile = profile.to_string();
+                inst.status = Status::Idle;
+                inst
+            })
+            .collect();
+        seed_profile_store(profile, rows.clone());
+        let ids: Vec<String> = rows.iter().map(|i| i.id.clone()).collect();
+        let state = test_support::build_test_app_state(rows);
+        for id in &ids {
+            for seq in 1..=20 {
+                state
+                    .acp_event_store
+                    .record(id, seq, &prompt("go"))
+                    .unwrap();
+            }
+        }
+        seed_acp_statuses(state.clone()).await.abort();
+        let (active, quiet) = ids.split_first().unwrap();
+        // A Stopped whose frame the lag dropped.
+        publish_live(&state, active, 21, stopped("end_turn"));
+        recover_after_lag(&state, 1).await;
+        let row = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == *active)
+            .cloned()
+            .unwrap();
+        assert!(row.unread, "the turn end marks unread");
+        assert_eq!(row.status, Status::Idle);
+        let pending = lock_boot_seeds(&state.boot_seeds).clone();
+        for id in quiet {
+            assert!(
+                pending.contains_key(id),
+                "a quiet session was seeded inline"
+            );
+            assert!(!state.acp_control_cache.is_hydrated(id));
+        }
     }
 
     #[tokio::test]
@@ -4039,7 +4776,7 @@ mod tests {
                     .record(&id, index as u64 + 1, event)
                     .unwrap();
             }
-            seed_acp_statuses(state.clone()).await;
+            seed_acp_statuses(state.clone()).await.await.unwrap();
             assert_eq!(state.instances.read().await[0].status, Status::Running);
             // The store write bypasses the cache; a reboot starts cold.
             state.acp_control_cache.forget(&id);
@@ -4056,7 +4793,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-            seed_acp_statuses(state.clone()).await;
+            seed_acp_statuses(state.clone()).await.await.unwrap();
             assert_eq!(
                 state.instances.read().await[0].status,
                 if main_running {
