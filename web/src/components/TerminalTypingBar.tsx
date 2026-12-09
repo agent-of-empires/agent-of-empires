@@ -98,13 +98,14 @@ export function TerminalTypingBar({
           aria-label={hasDraft ? "Compose, draft saved. Tap to continue" : undefined}
           onClick={onCompose}
           onMouseDown={keepFocus}
-          className={`${hasDraft ? `${ROW_SHAPE} border-surface-500 bg-surface-700` : ROW_BUTTON} gap-[7px] px-3.5 text-sm font-medium text-text-primary`}
+          className={`${hasDraft ? `${ROW_SHAPE} border-surface-500 bg-surface-700` : ROW_BUTTON} gap-[7px] px-3.5 text-sm font-medium text-text-primary max-[390px]:w-12 max-[390px]:justify-center max-[390px]:px-0`}
         >
           <StrokeIcon size={18} strokeWidth="1.75" hidden>
             <path d="M12 20h9" />
             <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
           </StrokeIcon>
-          {hasDraft ? "Draft" : "Compose"}
+          {/* Below 390px the joystick leaves the terminal label too little room, so Compose keeps only its icon. */}
+          <span className="max-[390px]:sr-only">{hasDraft ? "Draft" : "Compose"}</span>
           {hasDraft && <span aria-hidden="true" className="size-[7px] rounded-full bg-status-waiting" />}
         </button>
       )}
