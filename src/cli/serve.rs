@@ -197,6 +197,9 @@ pub struct ServeArgs {
 
     /// Require a passphrase for login (second-factor auth).
     /// Can also be set via AOE_SERVE_PASSPHRASE environment variable.
+    /// --remote needs at least 8 characters. Single-quote a value with shell
+    /// characters such as $, & or |: --passphrase '$X%G&TEST.demo', or use
+    /// --passphrase-stdin.
     #[arg(long)]
     pub passphrase: Option<String>,
 
