@@ -63,6 +63,9 @@ struct Entry {
     gate: CheckpointGate,
     /// Held while a transcript rung builds, so one builds at a time.
     rung_flight: Mutex<()>,
+    /// Held while a connect seed reads, so a second one resumes from the
+    /// checkpoint the first wrote.
+    seed_flight: Mutex<()>,
 }
 
 type Slot = Arc<Entry>;
@@ -241,7 +244,8 @@ impl ControlStateCache {
 
     /// The session's control state and the last seq folded into it, from its
     /// checkpoint and the tail after it, without caching it. Leaves a
-    /// checkpoint behind as a hydrate does. A failed log read is an error.
+    /// checkpoint behind as a hydrate does, one seed per session at a time. A
+    /// failed log read is an error.
     pub fn seed(
         &self,
         store: &EventStore,
@@ -249,8 +253,10 @@ impl ControlStateCache {
         agent: AgentName,
         model: Option<String>,
     ) -> rusqlite::Result<(AcpState, u64)> {
+        let slot = self.slot(session_id);
+        let _flight = lock(&slot.seed_flight);
         // Taken before the read, so a log cleared meanwhile is not checkpointed.
-        let gate = self.slot(session_id).gate.clone();
+        let gate = slot.gate.clone();
         let cold = try_fold_cold(store, session_id, agent, model, None)?;
         let (state, last_seq, _, _) = checkpoint_cold(store, session_id, &gate, cold);
         Ok((state, last_seq))
@@ -981,10 +987,6 @@ mod tests {
         assert!(store.load_checkpoint("s-2").is_none());
     }
 
-    /// An un-hydrated session must not start folding mid-stream: the
-    /// handshake events that carry `steering` sit near seq 1 and never
-    /// repeat, so a partial fold would tell dispatch a steerable agent is not
-    /// steerable and reintroduce #2805.
     /// A connect seed equals a fold of the whole log under the Instance's
     /// identity, reads only the tail after a usable checkpoint, and caches
     /// nothing.
@@ -1067,6 +1069,38 @@ mod tests {
         assert!(state.turn_active);
     }
 
+    /// Concurrent seeds of an uncheckpointed log share one full replay.
+    #[test]
+    fn concurrent_seeds_replay_the_log_once() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let head = 5_000;
+        store.record("s-1", 1, &prompt("go")).unwrap();
+        for seq in 2..=head {
+            store.record("s-1", seq, &chunk("x")).unwrap();
+        }
+        let cache = ControlStateCache::new();
+        let barrier = std::sync::Barrier::new(2);
+        let before = store.rows_read();
+        let seeds: Vec<_> = std::thread::scope(|scope| {
+            let seed = || {
+                barrier.wait();
+                cache
+                    .seed(&store, "s-1", AgentName("claude".into()), None)
+                    .unwrap()
+            };
+            let handles = [scope.spawn(seed), scope.spawn(seed)];
+            handles.map(|h| h.join().unwrap())
+        })
+        .into();
+        assert_eq!(store.rows_read() - before, head);
+        assert_eq!((seeds[0].1, seeds[1].1), (head, head));
+        assert_eq!(comparable(&seeds[0].0), comparable(&seeds[1].0));
+    }
+
+    /// An un-hydrated session must not start folding mid-stream: the
+    /// handshake events that carry `steering` sit near seq 1 and never
+    /// repeat, so a partial fold would tell dispatch a steerable agent is not
+    /// steerable and reintroduce #2805.
     #[test]
     fn a_session_nothing_hydrated_stays_uncached() {
         let cache = ControlStateCache::new();
