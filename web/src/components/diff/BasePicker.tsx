@@ -135,7 +135,7 @@ export function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repo
                 className={i === highlightIdx ? OPTION_HIGHLIGHTED : OPTION}
               >
                 <span className="min-w-0 truncate">{b.name}</span>
-                <span className="ml-auto shrink-0 text-meta text-text-secondary">
+                <span className="ml-auto shrink-0 font-sans text-meta text-text-secondary">
                   {b.is_current ? "current" : b.remote_only ? "remote" : "local"}
                 </span>
               </li>

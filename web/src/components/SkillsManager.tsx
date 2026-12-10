@@ -426,13 +426,16 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
         >
           <p>{summarizeSyncOutcomes(syncOutcomes)}</p>
           {syncOutcomes.some((outcome) => outcome.status === "conflict" || outcome.status === "error") && (
-            <ul className="mt-2 space-y-1 font-mono text-[11px] md:text-meta text-text-secondary">
+            <ul className="mt-2 space-y-1 text-meta text-text-secondary">
               {syncOutcomes
                 .filter((outcome) => outcome.status === "conflict" || outcome.status === "error")
                 .map((outcome, index) => (
                   <li key={`${outcome.root}:${outcome.directory}:${index}`} className="flex items-center gap-2">
                     <span>
-                      {outcome.status} {outcome.root}/{outcome.directory}
+                      {outcome.status}{" "}
+                      <span className="font-mono">
+                        {outcome.root}/{outcome.directory}
+                      </span>
                       {outcome.message ? `: ${outcome.message}` : ""}
                     </span>
                     {outcome.status === "conflict" && (

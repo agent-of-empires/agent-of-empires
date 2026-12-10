@@ -83,7 +83,7 @@ function Row({ tool }: { tool: ActivityTool }) {
           {tool.call ? (
             <ToolCard tool={tool.call.tool} result={tool.call.result} nested />
           ) : (
-            <p className="whitespace-pre-wrap break-all px-2 py-1 font-mono text-[11px] md:text-meta text-text-secondary">
+            <p className="whitespace-pre-wrap break-all px-2 py-1 font-mono text-meta text-text-secondary">
               {tool.detail ?? tool.target ?? tool.name}
             </p>
           )}
@@ -103,7 +103,7 @@ function Fold({ node, dashed }: { node: Extract<ActivityNode, { type: "fold" }>;
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className={[
-          "flex h-7 w-full items-center gap-2 px-2 text-left text-meta text-text-secondary hover:bg-surface-800",
+          "flex min-h-7 w-full items-center gap-2 px-2 text-left text-meta text-text-secondary hover:bg-surface-800",
           dashed ? "border border-dashed border-surface-700" : "",
         ].join(" ")}
       >

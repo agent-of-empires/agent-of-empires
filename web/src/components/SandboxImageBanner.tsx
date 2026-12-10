@@ -59,7 +59,7 @@ export function SandboxImageBanner({ view }: { view: SandboxImageBannerView }) {
           fraction={progress.known ? (progress.done ?? 0) / progress.known : undefined}
         >
           {layerCount(progress) && <span aria-hidden="true">{layerCount(progress)}</span>}
-          <span className="text-text-secondary">· Sessions keep running</span>
+          <span className="font-sans text-meta text-text-secondary">· Sessions keep running</span>
           {view.onCancel && (
             <button
               type="button"

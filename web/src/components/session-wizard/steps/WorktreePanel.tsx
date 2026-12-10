@@ -186,7 +186,7 @@ function BaseBranchPicker({ data, onChange }: { data: WizardData; onChange: (fie
                 className={i === highlightIdx ? LISTBOX_OPTION_ACTIVE : LISTBOX_OPTION}
               >
                 <span className="truncate">{b.name}</span>
-                <span className="text-meta text-text-secondary shrink-0">
+                <span className="font-sans text-meta shrink-0">
                   {b.is_current ? "current" : b.remote_only ? "remote" : "local"}
                 </span>
               </li>

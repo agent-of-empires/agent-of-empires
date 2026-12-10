@@ -242,7 +242,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                     {action.icon && <span className="shrink-0 text-text-muted">{action.icon}</span>}
                     <span className="truncate">{action.title}</span>
                     {action.subtitle && (
-                      <span className="truncate text-text-muted text-xs md:text-meta">{action.subtitle}</span>
+                      <span className="truncate text-meta text-text-secondary">{action.subtitle}</span>
                     )}
                     <span className="flex-1" />
                     {action.shortcut && <kbd className={`${KBD} max-md:hidden`}>{action.shortcut}</kbd>}

@@ -135,7 +135,7 @@ function SignInPanel({ id, signIn, onLeave }: { id: string; signIn?: SignInConte
       tabIndex={-1}
       aria-labelledby={headingId}
       data-testid="sign-in-popover"
-      className="absolute bottom-full left-0 z-30 mb-2 w-80 focus:outline-none max-w-[calc(100vw-2rem)] rounded-lg border border-surface-700 bg-surface-850 p-3 text-xs md:text-meta text-text-secondary shadow-xl"
+      className="absolute bottom-full left-0 z-30 mb-2 w-80 focus:outline-none max-w-[calc(100vw-2rem)] rounded-lg border border-surface-700 bg-surface-850 p-3 text-meta text-text-secondary shadow-xl"
     >
       <h2 id={headingId} className="text-sm font-medium text-text-primary">
         {name} isn't signed in

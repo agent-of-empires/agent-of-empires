@@ -260,9 +260,16 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         deeper,
         composite(theme.error, bg, 0.1),
     ];
-    let hint = lift_until(theme.hint, bg, &text_surfaces, READING_TEXT_CONTRAST_RATIO);
-    // Lifting moves in 10% steps, so a theme whose hint sits close to its text could
-    // end with secondary brighter than primary; primary keeps a lead over it.
+    // Secondary stops short of the best primary the background allows, so a mid-tone
+    // background cannot push both roles to the same pole colour.
+    let primary_reach = worst_contrast(readable_on(bg), &text_surfaces);
+    let hint = lift_until(
+        theme.hint,
+        bg,
+        &text_surfaces,
+        READING_TEXT_CONTRAST_RATIO.min(primary_reach - PRIMARY_TEXT_LEAD),
+    );
+    // Primary is lifted past wherever secondary landed.
     let primary_floor =
         READING_TEXT_CONTRAST_RATIO.max(contrast_ratio(hint, bg) + PRIMARY_TEXT_LEAD);
     css.insert(
@@ -473,18 +480,13 @@ fn active_frame(accent: Color, bg: Color, fill: Color) -> Color {
     lift_until(accent, bg, &surfaces, NON_TEXT_CONTRAST_RATIO)
 }
 
-/// `color` mixed toward `bg`'s readable pole in 10% steps until it clears
+/// `color` mixed toward `bg`'s readable pole in 2% steps until it clears
 /// `floor` against every surface. When no step does (surfaces on both sides of
 /// mid-grey), it returns the step whose worst surface reads best.
 fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color {
     let pole = readable_on(bg);
-    let worst = |c: Color| {
-        surfaces
-            .iter()
-            .map(|s| contrast_ratio(c, *s))
-            .fold(f32::INFINITY, f32::min)
-    };
-    let steps: [Color; 11] = std::array::from_fn(|step| mix(color, pole, step as f32 / 10.0));
+    let worst = |c: Color| worst_contrast(c, surfaces);
+    let steps: [Color; 51] = std::array::from_fn(|step| mix(color, pole, step as f32 / 50.0));
     steps
         .into_iter()
         .find(|c| worst(*c) >= floor)
@@ -492,8 +494,16 @@ fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color 
             steps
                 .into_iter()
                 .max_by(|a, b| worst(*a).total_cmp(&worst(*b)))
-                .expect("eleven steps")
+                .expect("fifty-one steps")
         })
+}
+
+/// `c`'s lowest contrast against any of `surfaces`.
+fn worst_contrast(c: Color, surfaces: &[Color]) -> f32 {
+    surfaces
+        .iter()
+        .map(|s| contrast_ratio(c, *s))
+        .fold(f32::INFINITY, f32::min)
 }
 
 /// `fg` at `alpha` over an opaque `bg`, matching how the browser composites
@@ -793,6 +803,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn primary_text_stays_ahead_of_secondary_on_a_mid_tone_background() {
+        // Black on #aaaaaa reaches only about 9:1, so secondary must not take the pole as well.
+        let theme = Theme {
+            background: Color::Rgb(0xaa, 0xaa, 0xaa),
+            hint: Color::Rgb(0xee, 0xee, 0xee),
+            text: Color::Rgb(0, 0, 0),
+            ..Theme::default()
+        };
+        let projection = web_projection(&theme, ThemeAppearance::Light);
+        let var = |k: &str| color_from_hex(projection.css_vars.get(k).unwrap());
+        let bg = var("--color-surface-900");
+        let primary = contrast_ratio(var("--color-text-primary"), bg);
+        let secondary = contrast_ratio(var("--color-text-secondary"), bg);
+        assert!(
+            primary > secondary,
+            "primary {primary:.2} does not lead secondary {secondary:.2}"
+        );
     }
 
     #[test]

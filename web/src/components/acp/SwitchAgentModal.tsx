@@ -220,7 +220,7 @@ export function SwitchAgentModal({
                         )}
                       </span>
                       {a.description !== agentName(a.name) && (
-                        <span className="block text-xs md:text-meta text-text-muted">{a.description}</span>
+                        <span className="block text-meta text-text-secondary">{a.description}</span>
                       )}
                     </span>
                   </label>

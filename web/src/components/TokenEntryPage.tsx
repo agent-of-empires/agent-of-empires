@@ -70,7 +70,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
           </div>
 
           {/* Explanation */}
-          <p className="text-xs md:text-meta text-text-muted mb-6 text-center leading-relaxed">
+          <p className="text-meta text-text-secondary mb-6 text-center leading-relaxed">
             Your session token has expired or is missing. Paste the dashboard URL or token from{" "}
             <code className="text-brand-500 font-mono">aoe serve</code> to reconnect.
           </p>

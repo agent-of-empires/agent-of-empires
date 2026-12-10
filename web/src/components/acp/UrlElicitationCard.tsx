@@ -136,12 +136,12 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
 
       {phase === "rolled-back" && <p className={`${PROMPT_ERROR} pb-1`}>Could not reach the server. Try again.</p>}
       {stale && (
-        <p className="px-3 pb-1 text-xs md:text-meta text-text-secondary">
+        <p className="px-3 pb-1 text-meta text-text-secondary">
           Waiting for the session state before the link can open.
         </p>
       )}
       {blocked && (
-        <p className="px-3 pb-1 text-xs md:text-meta text-text-secondary">
+        <p className="px-3 pb-1 text-meta text-text-secondary">
           Your browser blocked the popup. Open the link above, then confirm.
         </p>
       )}

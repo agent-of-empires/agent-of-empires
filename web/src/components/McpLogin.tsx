@@ -299,7 +299,7 @@ export function McpLoginDialog({
   } else if (phase.kind === "ready" && !pasting) {
     body = (
       <div>
-        <p className="text-xs md:text-meta text-text-muted">
+        <p className="text-meta text-text-secondary">
           Sign in on the login page. This dialog finishes on its own once the browser is back at aoe.
         </p>
         <LoginLink url={phase.url} copied={copied} onCopy={() => void writeClipboard(phase.url).then(setCopied)} />
@@ -320,7 +320,7 @@ export function McpLoginDialog({
           void submit();
         }}
       >
-        <p className="text-xs md:text-meta text-text-muted">
+        <p className="text-meta text-text-secondary">
           {phase.mode === "daemon"
             ? "Sign in on the login page, then copy the full address the browser ends up on and paste it here."
             : "Sign in on the login page. The browser then lands on an address that does not load; copy that full address and paste it here."}
@@ -469,7 +469,7 @@ export function McpLoginState({
         </button>
       )}
       {action === "check_login" && (
-        <span data-testid="mcp-login-unknown" className="text-xs md:text-meta text-text-muted">
+        <span data-testid="mcp-login-unknown" className="text-meta text-text-secondary">
           {supportReasonText(server.loginSupportReason)}
         </span>
       )}

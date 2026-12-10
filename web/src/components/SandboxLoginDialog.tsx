@@ -279,7 +279,7 @@ export function SandboxLoginDialog({
           void submit();
         }}
       >
-        <p className="text-xs md:text-meta text-text-muted">
+        <p className="text-meta text-text-secondary">
           Sign in in your browser, then paste the code it shows. The login applies to every sandbox of this agent.
         </p>
         <div className="mt-3 flex items-center gap-2">

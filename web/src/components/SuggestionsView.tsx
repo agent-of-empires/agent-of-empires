@@ -445,7 +445,7 @@ export function SuggestionsView({
                     >
                       {closed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                       {group.name} <span className="text-text-dim">{group.items.length}</span>
-                      {unlinked && <span className="font-sans text-text-secondary"> · no Project yet</span>}
+                      {unlinked && <span className="font-sans text-meta text-text-secondary"> · no Project yet</span>}
                     </button>
                   </h2>
                   {!closed && (

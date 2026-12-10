@@ -140,8 +140,8 @@
   --color-text-primary: #e5e5e5;
   --color-text-secondary: #bfbfbf;
   --color-text-muted: #bfbfbf;
-  --color-text-dim: #9a9a9a;
-  --color-text-subtle: #9a9a9a;
+  --color-text-dim: #989898;
+  --color-text-subtle: #989898;
   --color-text-bright: #fafafa;
 
   /* Semantic Status */
@@ -166,7 +166,7 @@
   --color-text-on-status-error: #000000;
   /* Error as body text: projected as the theme error lifted until it clears
      4.5:1 on surface-900, -850 and the error banner's tint (see resolved.rs). This default is zinc's. */
-  --color-status-error-text: #f26969;
+  --color-status-error-text: #f26262;
   --color-status-starting: #f59e0b;
   --color-status-stopped: #525252;
   /* Dormant: a structured-view worker auto-stopped for inactivity

@@ -59,9 +59,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[15px] md:text-sm font-semibold text-text-primary">{agent.name}</span>
               {agent.kind === "custom" && (
-                <span className="rounded px-1.5 py-px text-[10px] md:text-meta font-mono uppercase tracking-wide bg-surface-700 text-text-secondary">
-                  Custom
-                </span>
+                <span className="rounded px-1.5 py-px text-meta bg-surface-700 text-text-primary">Custom</span>
               )}
               {agent.lifecycle?.state === "deprecated" && (
                 <span

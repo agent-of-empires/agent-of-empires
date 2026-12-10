@@ -124,9 +124,7 @@ export function SuggestionRow({
           <p className={`truncate text-sm text-text-primary ${stale ? "opacity-[0.55]" : ""} md:min-w-0 md:flex-1`}>
             {title}
           </p>
-          <p
-            className={`mt-0.5 truncate text-meta md:mt-0 md:flex-none md:max-w-[45%] ${stale ? "text-text-dim" : "text-text-muted"}`}
-          >
+          <p className={`mt-0.5 truncate text-meta md:mt-0 md:flex-none md:max-w-[45%] text-text-secondary`}>
             {inlineRef && (
               <>
                 <span className="font-mono text-text-secondary">{inlineRef}</span>
