@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Navigate, useLocation, useSearchParams } from "react-router-dom";
-import { getSettingsSchema } from "../../lib/api";
+import { getSettingsSchema, onSettingsSchemaLoaded } from "../../lib/api";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import { resolveSettingsRoute } from "./settingsRoutes";
 
@@ -18,18 +18,33 @@ export function SettingsRedirect({
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const field = searchParams.get("field");
-  // The schema says which page holds a field; the fetch is cached and shared with SettingsView.
+  // The schema says which page holds a field. The fetch is cached and shared with SettingsView, whose Retry
+  // reaches this component through the load listener after a failed first fetch.
   const [schema, setSchema] = useState<SettingsFieldDescriptor[] | null>(null);
   useEffect(() => {
     if (!field) return;
     let cancelled = false;
-    void getSettingsSchema().then((s) => {
-      if (!cancelled) setSchema(s);
-    });
+    const take = (s: SettingsFieldDescriptor[] | null) => {
+      if (!cancelled && s) setSchema(s);
+    };
+    const unsubscribe = onSettingsSchemaLoaded(take);
+    void getSettingsSchema().then(take);
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [field]);
   const route = resolveSettingsRoute(tab, field, cityhall, schema);
-  return route ? <Navigate to={`/settings/${route}${location.search}`} replace /> : children;
+  const [rendered, setRendered] = useState(false);
+  if (!route && !rendered) setRendered(true);
+  const redirect = route && <Navigate to={`/settings/${route}${location.search}`} replace />;
+  // Before the page has rendered, the redirect replaces it, so an earlier tab's id never draws. After, the
+  // children keep the same position in both branches, so React keeps them mounted.
+  if (redirect && !rendered) return redirect;
+  return (
+    <>
+      {redirect || null}
+      {children}
+    </>
+  );
 }

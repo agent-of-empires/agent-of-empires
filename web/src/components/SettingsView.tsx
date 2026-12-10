@@ -186,6 +186,7 @@ const SCHEMA_BACKED_TABS = new Set<TabId>([
   "updates",
   "logs",
   "notifications",
+  "trash",
 ]);
 
 /// Resolves the value `selectedProfile` should take when the mount-time
@@ -808,10 +809,19 @@ export function SettingsView({
           </div>
         );
 
-      case "notifications":
+      case "notifications": {
+        // Browser-push controls render regardless of schema state; one guard stands in for both schema sections.
+        const guard = schemaGuard();
+        if (guard) {
+          return (
+            <div className="space-y-6">
+              <NotificationSettings />
+              {guard}
+            </div>
+          );
+        }
         return (
           <div className="space-y-6">
-            {/* Browser-push controls render regardless of schema state. */}
             <NotificationSettings />
             <div className="space-y-4">
               <div>
@@ -820,36 +830,32 @@ export function SettingsView({
                   Which session events send a push notification, for every browser.
                 </p>
               </div>
-              {schemaGuard() ??
-                (settings && (
-                  <SchemaSection
-                    section="web"
-                    schema={schema}
-                    focusRequest={focusRequest}
-                    values={web}
-                    onSaveField={sendSave}
-                    hideFields={[
-                      ...fieldsOnTab(schema, "web", "layout"),
-                      ...fieldsOnTab(schema, "web", "web-terminal"),
-                    ]}
-                  />
-                ))}
+              {settings && (
+                <SchemaSection
+                  section="web"
+                  schema={schema}
+                  focusRequest={focusRequest}
+                  values={web}
+                  onSaveField={sendSave}
+                  hideFields={[...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")]}
+                />
+              )}
             </div>
             <div className="space-y-4">
               <h4 className={CAPTION}>Sounds</h4>
-              {schemaGuard() ??
-                (settings && (
-                  <SchemaSection
-                    section="sound"
-                    schema={schema}
-                    focusRequest={focusRequest}
-                    values={settings.sound ?? {}}
-                    onSaveField={sendSave}
-                  />
-                ))}
+              {settings && (
+                <SchemaSection
+                  section="sound"
+                  schema={schema}
+                  focusRequest={focusRequest}
+                  values={settings.sound ?? {}}
+                  onSaveField={sendSave}
+                />
+              )}
             </div>
           </div>
         );
+      }
 
       case "web-terminal":
         return (

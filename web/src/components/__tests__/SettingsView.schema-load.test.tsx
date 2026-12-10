@@ -85,6 +85,14 @@ describe("SettingsView schema load", () => {
     expect(screen.getByText("Default profile")).toBeTruthy();
   });
 
+  it.each(["trash", "notifications"])("shows one schema error and one Retry on %s", async (tab) => {
+    vi.mocked(api.getSettingsSchema).mockResolvedValue(null);
+    renderView(tab);
+    await waitFor(() => expect(screen.getByText("Failed to load settings schema.")).toBeTruthy());
+    expect(screen.getAllByText("Failed to load settings schema.")).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(1);
+  });
+
   describe("Suggestions tab", () => {
     const SNAPSHOT = {
       prefs: {

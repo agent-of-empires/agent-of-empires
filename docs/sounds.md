@@ -1,6 +1,6 @@
 # Sound Effects
 
-AoE can play a sound when a session changes state (start, running, waiting, idle, error), on the machine running aoe, in the web dashboard, or both. The structured view also plays a chime in the browser when a pending approval or question lands. The sounds are built into aoe, so there is nothing to install. Turn them on in Settings (Sound) in the TUI or the dashboard, or in `config.toml`:
+AoE can play a sound when a session changes state (start, running, waiting, idle, error), on the machine running aoe, in the web dashboard, or both. The structured view also plays a chime in the browser when a pending approval or question lands. The sounds are built into aoe, so there is nothing to install. Turn them on in Settings (Sound) in the TUI, Settings (Notifications) in the dashboard, or in `config.toml`:
 
 ```toml
 [sound]

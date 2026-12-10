@@ -372,6 +372,9 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
   const shortcutBar = toggle("show_shortcut_bar");
   const structuredBadge = toggle("show_structured_badge");
   const strictStaging = toggle("plugin_staging_sandbox");
+  // Defaults has an Advanced fold per schema section; these rows are in the session section's.
+  const openSessionFold = (name: RegExp) =>
+    page.locator('[data-settings-section="session"]').getByRole("button", { name }).click();
   const saveToggle = async (locator: Locator) => {
     const [saved] = await Promise.all([
       page.waitForResponse(
@@ -383,11 +386,7 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
   };
 
   await page.goto(`${serve.baseUrl}/settings/defaults`);
-  // The session section's Advanced fold comes before Structured view's.
-  await page
-    .getByRole("button", { name: /Advanced/ })
-    .first()
-    .click();
+  await openSessionFold(/Advanced/);
   await expect(strictStaging).not.toBeChecked();
   await saveToggle(strictStaging);
   expect((await getJson(machineUrl)).session.plugin_staging_sandbox).toBe(true);
@@ -429,12 +428,12 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
 
   await serve.restart();
   await page.reload();
-  await page.getByRole("button", { name: /Advanced/ }).click();
+  await openSessionFold(/Advanced/);
   await expect(strictStaging).toBeChecked();
   await saveToggle(strictStaging);
   expect((await getJson(machineUrl)).session.plugin_staging_sandbox).toBe(false);
   await page.reload();
-  await page.getByRole("button", { name: /Advanced/ }).click();
+  await openSessionFold(/Advanced/);
   await expect(strictStaging).not.toBeChecked();
   await page.getByRole("button", { name: /Terminal UI/ }).click();
   await expect(shortcutBar).not.toBeChecked();

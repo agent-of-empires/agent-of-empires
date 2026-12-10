@@ -173,7 +173,7 @@ The compact sidebar labels it **Projects** in every mode.
 
 ## Settings
 
-![The settings view with its section groups and the profile picker on the Defaults page](../../assets/web/settings.png)
+![The settings view with its section groups and the profile picker on the Session tab](../../assets/web/settings.png)
 
 Settings are grouped into **Appearance** (Theme, Layout for side panels and the diff), **Notifications** ([web push](../../push-notifications.md) and sounds), **Access** (Devices & passkeys, Security), **Agents & tools** (MCP servers, Skills, Plugins), **New Sessions** (Defaults, including Structured view; Worktrees; Sandbox), **Sessions** (Profiles, Idle & sleep, Trash), **Terminal** (Web terminal, Tmux), and **System** (Updates, Usage data, Logs, CityHall). On a phone, Settings opens on this grouped list, with a short value on some rows, such as the theme or the number of Devices. Links to an earlier page name, such as `/settings/session` or `/settings/structured-view`, open the page that now holds it, and `?field=<section.field>` opens the page that shows that setting. The panel is generated from the same settings schema as the TUI, so a field declared once appears on both and they cannot drift; fields only the TUI reads sit under a **Terminal UI** fold. The host environment list is the one config knob the dashboard does not surface.
 
