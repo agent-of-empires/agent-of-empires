@@ -16,18 +16,65 @@ struct Args {
     /// Write one line per added pin naming the source tree it was hashed from
     #[arg(long)]
     summary: Option<PathBuf>,
+    /// Index to bump; the workflow gives each plugin its own copy
+    #[arg(long, default_value = INDEX_PATH)]
+    index: PathBuf,
+    /// Pin only this plugin id
+    #[arg(long, value_name = "ID")]
+    only: Option<String>,
+    /// Print the featured plugin ids, one per line, and exit
+    #[arg(long)]
+    list_ids: bool,
 }
 
 fn main() {
     let args = Args::parse();
-    match bump(Path::new(INDEX_PATH), args.summary.as_deref()) {
+    if args.list_ids {
+        match list_ids(&args.index) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    match bump(&args.index, args.only.as_deref(), args.summary.as_deref()) {
         Ok(0) => println!("Featured pins are current."),
-        Ok(added) => println!("Added {added} pin(s) to {INDEX_PATH}."),
+        Ok(added) => println!("Added {added} pin(s) to {}.", args.index.display()),
         Err(error) => {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
     }
+}
+
+/// The plugin ids the index knows, in file order, so one run can cover them.
+fn list_ids(path: &Path) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let document: DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let plugins = document
+        .get("plugins")
+        .and_then(|plugins| plugins.as_table())
+        .ok_or_else(|| anyhow!("{} has no [plugins] table", path.display()))?;
+    for (id, _) in plugins.iter() {
+        println!("{id}");
+    }
+    Ok(())
+}
+
+/// The ids a run covers: all of them, or the one it was asked for.
+fn selected_ids(ids: Vec<String>, only: Option<&str>) -> Result<Vec<String>> {
+    let Some(only) = only else {
+        return Ok(ids);
+    };
+    let selected: Vec<String> = ids.into_iter().filter(|id| id == only).collect();
+    if selected.is_empty() {
+        bail!("the index has no featured entry {only}");
+    }
+    Ok(selected)
 }
 
 /// One release pin, kept so `--summary` can name the source tree behind it.
@@ -51,7 +98,7 @@ impl Pin {
 
 /// Pins every release above a plugin's newest pinned version, so an install naming
 /// any published `@ref` verifies. Returns how many pins were added.
-fn bump(path: &Path, summary: Option<&Path>) -> Result<usize> {
+fn bump(path: &Path, only: Option<&str>, summary: Option<&Path>) -> Result<usize> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut document: DocumentMut = text
@@ -65,7 +112,7 @@ fn bump(path: &Path, summary: Option<&Path>) -> Result<usize> {
     let mut added = 0;
     let mut pins = Vec::new();
     let mut failures = Vec::new();
-    let ids: Vec<String> = plugins.iter().map(|(id, _)| id.to_owned()).collect();
+    let ids = selected_ids(plugins.iter().map(|(id, _)| id.to_owned()).collect(), only)?;
     for id in ids {
         let entry = plugins
             .get_mut(&id)
@@ -321,8 +368,8 @@ fn repository_url(repository: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ambiguous_versions, featurable, manifest_read_error, release_version, releases_to_pin, Pin,
-        Unpinned,
+        ambiguous_versions, featurable, manifest_read_error, release_version, releases_to_pin,
+        selected_ids, Pin, Unpinned,
     };
 
     fn version(text: &str) -> semver::Version {
@@ -395,6 +442,18 @@ mod tests {
         let denied =
             manifest_read_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert!(matches!(denied, Unpinned::Failed(_)));
+    }
+
+    #[test]
+    fn a_run_covers_one_plugin_only_when_asked() {
+        let ids = || vec!["acme.one".to_owned(), "acme.two".to_owned()];
+        assert_eq!(selected_ids(ids(), None).unwrap(), ids());
+        assert_eq!(
+            selected_ids(ids(), Some("acme.two")).unwrap(),
+            vec!["acme.two"]
+        );
+        let error = selected_ids(ids(), Some("acme.typo")).unwrap_err();
+        assert!(error.to_string().contains("acme.typo"), "{error:#}");
     }
 
     #[test]

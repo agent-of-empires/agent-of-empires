@@ -1,8 +1,8 @@
 name: Featured pins
 
-# Pins released featured plugins on `main` in their own PR, so a nightly carries
-# a new pin without waiting for the next stable release. The pinned source trees
-# are what a reviewer approves; see docs/development/releases.md.
+# Pins released featured plugins on `main`, one PR per plugin, so a release that
+# is held in review (or cannot be hashed) does not delay the others. The pinned
+# source trees are what a reviewer approves; see docs/development/releases.md.
 
 on:
   push:
@@ -16,13 +16,10 @@ on:
 permissions:
   contents: read
 
-# Held from generation through publication: a run whose `pin` finishes late
-# must not force-push an older pin set over a newer one. Never cancel, since a
-# cancelled run can leave the pin PR branch half-pushed.
-concurrency:
-  group: featured-pins
-  cancel-in-progress: false
-
+# No workflow-wide group: the `pin` job only reads, and `publish` holds one
+# group per plugin so a late run for a plugin cannot force-push an older pin set
+# over a newer one. Never cancel, since a cancelled run can leave a pin branch
+# half-pushed.
 jobs:
   pin:
     name: Pin featured plugin releases
@@ -32,6 +29,9 @@ jobs:
       contents: read
       # The kache build cache.
       id-token: write
+    outputs:
+      # The publish matrix. One job per plugin, so each PR carries one plugin.
+      ids: ${{ steps.pin.outputs.ids }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
@@ -49,6 +49,7 @@ jobs:
       # This job compiles a dependency tree, so it runs no git or `gh` write and
       # holds no write credential. Public release lists need no write scope.
       - name: Pin featured plugin releases
+        id: pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -56,42 +57,57 @@ jobs:
           OUT="$RUNNER_TEMP/pin"
           rm -rf "$OUT"
           mkdir -p "$OUT"
+          cargo build --locked -q -p aoe-featured-pins
+          BIN=target/debug/aoe-featured-pins
+          IDS="$("$BIN" --list-ids)"
+          JSON=""
+          while IFS= read -r id; do
+            if [ -n "$id" ]; then
+              JSON="$JSON\"$id\","
+            fi
+          done <<< "$IDS"
+          echo "ids=[${JSON%,}]" >> "$GITHUB_OUTPUT"
           STATUS=0
-          cargo run --locked -p aoe-featured-pins -- --summary "$OUT/pins.md" || STATUS=$?
-          # The summary is this run's explicit result: without it the command
-          # failed before pinning anything, so a nonzero status is never a
-          # partial result.
-          if [ ! -f "$OUT/pins.md" ]; then
-            echo "::error title=Featured pins::The pin command produced no result."
-            exit 1
-          fi
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            # A per-plugin copy, so one PR's diff holds only that plugin's pins.
+            cp plugins/featured.toml "$OUT/$id.toml"
+            "$BIN" --index "$OUT/$id.toml" --only "$id" --summary "$OUT/$id.md" || STATUS=$?
+          done <<< "$IDS"
           # One unpinnable upstream release must not hold back the others' pins.
           if [ "$STATUS" -ne 0 ]; then
             echo "::warning title=Featured pins::Pinned every release that could be hashed; the rest is retried on the next run."
           fi
-          cp plugins/featured.toml "$OUT/featured.toml"
 
-      # Only the pinned file and its summary cross to the job that publishes:
-      # no build workspace, and no state a dependency's build script could have
-      # left behind, reaches the job holding the write credential.
+      # Only the per-plugin index copies and their summaries cross to the job
+      # that publishes: no build workspace, and no state a dependency's build
+      # script could have left behind, reaches the job holding the write
+      # credential.
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: featured-pin
           # Named individually: the directory could also hold a file a
           # dependency's build script left there.
           path: |
-            ${{ runner.temp }}/pin/featured.toml
-            ${{ runner.temp }}/pin/pins.md
+            ${{ runner.temp }}/pin/*.toml
+            ${{ runner.temp }}/pin/*.md
           if-no-files-found: error
           retention-days: 1
 
   publish:
-    name: Open or update the pin pull request
+    name: Open or update the pin PR for ${{ matrix.id }}
     needs: pin
     if: github.repository == 'agent-of-empires/agent-of-empires' && github.ref == 'refs/heads/main'
     runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pins-publish-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        id: ${{ fromJson(needs.pin.outputs.ids) }}
+    concurrency:
+      group: featured-pins-${{ matrix.id }}
+      cancel-in-progress: false
     steps:
       - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
@@ -107,11 +123,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          BRANCH: featured-pins
+          BRANCH: featured-pins/${{ matrix.id }}
+          ID: ${{ matrix.id }}
           PIN: ${{ runner.temp }}/pin
         run: |
           set -euo pipefail
-          cp "$PIN/featured.toml" plugins/featured.toml
+          cp "$PIN/$ID.toml" plugins/featured.toml
           if git diff --quiet -- plugins/featured.toml; then
             exit 0
           fi
@@ -138,11 +155,11 @@ jobs:
             # A hash is not reviewable, so the commit body names each pinned
             # release's source tree for the reviewer who approves this PR.
             {
-              echo "chore(plugins): pin featured plugin releases"
+              echo "chore(plugins): pin featured plugin releases for $ID"
               echo
               echo "Source tree of each added pin:"
               echo
-              cat "$PIN/pins.md"
+              cat "$PIN/$ID.md"
             } > "$RUNNER_TEMP/message.txt"
             git commit -F "$RUNNER_TEMP/message.txt"
             # The write credential rides this one push, not the checkout.
@@ -153,13 +170,13 @@ jobs:
           {
             echo "## Description"
             echo
-            echo "Pins the featured plugin releases below on \`main\`, so a nightly carries"
-            echo "a new pin without waiting for the next stable release."
+            echo "Pins the featured plugin releases for \`$ID\` below on \`main\`, so a"
+            echo "nightly carries a new pin without waiting for the next stable release."
             echo
             echo "Each line names the tagged source tree that was hashed. Read those trees,"
             echo "diffed against that plugin's previously pinned release, before approving:"
             echo
-            cat "$PIN/pins.md"
+            cat "$PIN/$ID.md"
             echo
             echo "## PR Type"
             echo
@@ -194,5 +211,5 @@ jobs:
             exit 0
           fi
           gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
-            --title "chore(plugins): pin featured plugin releases" \
+            --title "chore(plugins): pin featured plugin releases for $ID" \
             --body-file "$RUNNER_TEMP/body.md"
