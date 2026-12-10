@@ -240,15 +240,24 @@ receipts use per-row revisions so an older Retry cannot overwrite restored state
 
 The daemon folds the event stream once per WebSocket connection into two projections, so clients do not re-derive them:
 
-- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame is folded over the whole session even with a `since` cursor, because clients adopt it verbatim.
+- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame covers the whole session even with a `since` cursor, because clients adopt it verbatim; it starts from the stored control checkpoint, not from seq 0.
 - **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side.
 
-With a `since` cursor, retained prefix events advance the projection watermark
+With a `since` cursor, prefix events advance the projection watermark
 without recreating historical rows. Tool lifecycle and latest output survive
 the cursor, so later completions keep their correlation and turn ends close
 only still-open tools once. Turn endings discard orphaned output; metadata
-alone does not reopen completed or elicited tools. After broadcast lag, both
-projections rebuild from retained history before processing queued frames.
+alone does not reopen completed or elicited tools. While `acp.replay_events`
+is 0, that prefix state is stored every 1,000 events (a rung), and a connect
+observes only the events after the newest rung at or below its cursor. A
+session without one builds it on that connect.
+
+A `since` of 0, or one more than 2,000 events behind, starts at the newest rung
+instead: `transcript_snapshot.base_seq` is the rung, `has_more_history` is
+true, and older rows come from the replay endpoint with
+`before=base_seq+1`. Raw frames start after `base_seq` too. After broadcast
+lag, both projections rebuild the same way from the socket's last `base_seq`
+before processing queued frames.
 
 A non-zero `since` outside the retained window makes the daemon send one
 `cursor_outside_retained_history` frame (`since`, `lowest_seq`,

@@ -186,9 +186,8 @@ pub async fn connect(
 
 /// [`connect`], with control over whether the server forwards the raw event
 /// frames. A consumer that renders only the folded projections (the native
-/// structured view since Tier 1.3) passes `forward_frames: false` so a long
-/// session's whole event history is not shipped on every open; the server
-/// still folds it to build the connect snapshots.
+/// structured view since Tier 1.3) passes `forward_frames: false` so the
+/// replayed events are not shipped on every open.
 pub async fn connect_with(
     endpoint: &DaemonEndpoint,
     session_id: &str,
