@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
+import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { SETTINGS_TITLE_ID, settingsSubPageOf } from "../settings/settingsSubPage";
 import {
   createProfile,
   deleteProfile,
@@ -8,11 +10,21 @@ import {
   getProfileSettings,
   renameProfile,
   setDefaultProfile,
-  updateProfileSettings,
 } from "../../lib/api";
 import type { HooksOverride, ProfileInfo, ProfileSettingsResponse } from "../../lib/types";
 import { buildEffectiveHooks } from "../../lib/profileHooks";
+import {
+  BUTTON_DANGER,
+  BUTTON_DANGER_GHOST_SM,
+  BUTTON_GHOST,
+  BUTTON_GHOST_SM,
+  BUTTON_PRIMARY,
+  BUTTON_SECONDARY,
+  BUTTON_SECONDARY_SM,
+  INPUT,
+} from "../../lib/surfaces";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
+import { ProfileDescriptionField } from "./ProfileDescriptionField";
 import { McpToggles } from "../McpToggles";
 import { validateProfileName } from "./profileName";
 import { isImeComposing } from "../../lib/ime";
@@ -21,59 +33,87 @@ import { settingsPage, type TabId } from "../settings/settingsRoutes";
 interface Props {
   readOnly?: boolean;
   onRenamed: () => Promise<void> | void;
+  /** The Settings pages a Profile can override fields on; each gets a button that opens it scoped to the Profile. */
+  editTabs: readonly TabId[];
 }
 
-// Per-section editing stays in those Settings pages, scoped via ?profile=.
-const EDIT_SECTIONS = (["defaults", "theme", "sandbox", "worktrees", "trash"] as const satisfies readonly TabId[]).map(
-  (tab) => ({ tab, label: settingsPage(tab).label }),
+const EXPLAINER =
+  "A Profile is a separate set of Sessions, Projects and settings, like one for work and one for personal projects. Most people only need one.";
+
+const DEFAULT_TAG =
+  "shrink-0 rounded border border-dashed border-surface-600 px-1 font-mono text-[11px] md:text-meta text-text-secondary";
+
+const PLUS_ICON = (
+  <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.5" />
+  </svg>
 );
 
-const SECONDARY_BUTTON =
-  "px-3 py-1.5 rounded-md border border-surface-700 text-xs md:text-meta text-text-secondary hover:bg-surface-800 cursor-pointer";
-const LINK_BUTTON = "text-meta text-text-secondary hover:text-text-primary cursor-pointer";
+type NameInput = { mode: "create" | "rename"; value: string };
 
-export function ProfilesSection({ readOnly, onRenamed }: Props) {
+export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const navigate = useNavigate();
-  const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
-  const [selected, setSelected] = useState<string>("");
+  const location = useLocation();
+  const wide = useIsWideViewport();
+  const [profiles, setProfiles] = useState<ProfileInfo[] | null>(null);
+  const [selected, setSelected] = useState("");
+  // A phone shows the list, then the picked Profile in its place, as its own history entry so Back returns to the list.
+  const detailName = wide ? null : (settingsSubPageOf(location.state)?.profile ?? null);
+  const phoneDetail = detailName !== null && !!profiles?.some((p) => p.name === detailName);
+  const sectionRef = useRef<HTMLDivElement>(null);
+  const wasDetail = useRef(false);
+  // The Profile a reload or Forward reopens on, read once by the first load.
+  const reopenDetail = useRef(detailName);
   const [profileSettings, setProfileSettings] = useState<ProfileSettingsResponse | null>(null);
   const [globalHooks, setGlobalHooks] = useState<HooksOverride | undefined>(undefined);
-  const [description, setDescription] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [nameInput, setNameInput] = useState<{ mode: "create" | "rename"; value: string } | null>(null);
-
+  const [nameInput, setNameInput] = useState<NameInput | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const flushDescription = useRef<(() => Promise<void>) | null>(null);
   // Drops a slow load for a previously selected profile.
   const loadSeq = useRef(0);
-  // A late load must not clobber an in-progress description edit.
-  const descriptionDirty = useRef(false);
 
   const selectProfile = (name: string) => {
+    void flushDescription.current?.();
     setSelected(name);
+    setConfirmingDelete(false);
+    setProfileSettings(null);
+    setGlobalHooks(undefined);
     const seq = ++loadSeq.current;
-    descriptionDirty.current = false;
-    const clear = (err: string | null) => {
-      setProfileSettings(null);
-      setGlobalHooks(undefined);
-      setDescription("");
-      setError(err);
-    };
-    if (!name) return clear(null);
+    if (!name) return;
     Promise.all([getProfileSettings(name), fetchMachineSettings()])
       .then(([profile, global]) => {
         if (seq !== loadSeq.current) return;
         setProfileSettings(profile);
         setGlobalHooks(global?.hooks);
-        setError(null);
-        if (!descriptionDirty.current) {
-          setDescription(typeof profile?.description === "string" ? profile.description : "");
-        }
       })
       .catch(() => {
-        if (seq === loadSeq.current) clear("Failed to load profile settings");
+        if (seq === loadSeq.current) setError("Couldn't load this Profile's settings.");
       });
   };
 
   const reload = async () => setProfiles(await fetchProfiles());
+
+  const openDetail = (name: string, replace = false) => {
+    if (wide) return;
+    navigate(
+      { pathname: location.pathname, search: location.search },
+      { replace, state: { settingsSubPage: { label: name, back: "Profiles", profile: name } } },
+    );
+  };
+
+  // Entering the detail focuses the header's title (the Profile's name); leaving it returns focus to the row it was
+  // opened from.
+  useEffect(() => {
+    if (phoneDetail) document.getElementById(SETTINGS_TITLE_ID)?.focus();
+    else if (wasDetail.current) {
+      const rows = sectionRef.current?.querySelectorAll<HTMLElement>("[data-profile]") ?? [];
+      Array.from(rows)
+        .find((row) => row.dataset.profile === selected)
+        ?.focus();
+    }
+    wasDetail.current = phoneDetail;
+  }, [phoneDetail, selected]);
 
   useEffect(() => {
     let cancelled = false;
@@ -81,15 +121,18 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
       const list = await fetchProfiles();
       if (cancelled) return;
       setProfiles(list);
-      selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
+      const want = reopenDetail.current;
+      const reopened = want !== null && list.some((p) => p.name === want) ? want : null;
+      selectProfile(reopened ?? list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
     })();
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const openInput = (mode: "create" | "rename", value: string) => {
+  const openInput = (mode: NameInput["mode"], value: string) => {
     setNameInput({ mode, value });
+    setConfirmingDelete(false);
     setError(null);
   };
 
@@ -103,184 +146,279 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
     const { mode } = nameInput;
     const trimmed = nameInput.value.trim();
     if (mode === "rename" && trimmed === selected) return closeInput();
-    const err = validateProfileName(trimmed);
-    if (err) return setError(err);
+    const invalid = validateProfileName(trimmed);
+    if (invalid) return setError(invalid);
+    if (mode === "rename") await flushDescription.current?.();
     const ok = mode === "create" ? await createProfile(trimmed) : await renameProfile(selected, trimmed);
-    if (!ok) return setError(`Failed to ${mode} profile`);
+    if (!ok) return setError(mode === "create" ? `Couldn't create ${trimmed}.` : `Couldn't rename ${selected}.`);
     if (mode === "rename") await onRenamed();
     closeInput();
-    selectProfile(trimmed);
     await reload();
+    selectProfile(trimmed);
+    if (mode === "create") openDetail(trimmed);
+    else if (phoneDetail) openDetail(trimmed, true);
   };
 
   const handleDelete = async (name: string) => {
-    if (!confirm(`Delete profile "${name}"?`)) return;
-    if (!(await deleteProfile(name))) return setError("Failed to delete profile");
-    if (selected === name) selectProfile("");
-    await reload();
+    await flushDescription.current?.();
+    if (!(await deleteProfile(name))) {
+      setConfirmingDelete(false);
+      return setError(`Couldn't delete ${name}.`);
+    }
+    setError(null);
+    const list = await fetchProfiles();
+    setProfiles(list);
+    selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
+    if (phoneDetail) navigate(-1);
   };
 
   const handleSetDefault = async (name: string) => {
+    setError(null);
     if (await setDefaultProfile(name)) await reload();
+    else setError(`Couldn't make ${name} the default.`);
   };
 
-  const handleSaveDescription = async () => {
-    setError(null);
-    const trimmed = description.trim();
-    const outcome = await updateProfileSettings(selected, { description: trimmed ? trimmed : null });
-    if (outcome !== "committed") {
-      return setError(
-        outcome === "uncertain" ? "Could not confirm the description was saved" : "Failed to save description",
-      );
-    }
-    descriptionDirty.current = false;
-    await reload();
-  };
+  const errorBanner = error && (
+    <div role="alert" className="px-3 py-2 bg-status-error/10 border border-status-error/30 rounded-lg">
+      <p className="text-[15px] md:text-body text-status-error">{error}</p>
+    </div>
+  );
+
+  const nameField = (label: string, submitLabel: string) =>
+    nameInput && (
+      <div className="flex flex-wrap gap-2">
+        <input
+          type="text"
+          aria-label={label}
+          value={nameInput.value}
+          autoFocus
+          onChange={(e) => {
+            setNameInput({ ...nameInput, value: e.target.value });
+            setError(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !isImeComposing(e)) void submitName();
+            if (e.key === "Escape") closeInput();
+          }}
+          className={`${INPUT} flex-1 min-w-40 !w-auto`}
+        />
+        <button type="button" onClick={() => void submitName()} className={BUTTON_PRIMARY}>
+          {submitLabel}
+        </button>
+        <button type="button" onClick={closeInput} className={BUTTON_GHOST}>
+          Cancel
+        </button>
+      </div>
+    );
+
+  const newProfile =
+    !readOnly &&
+    (nameInput?.mode === "create" ? (
+      nameField("New Profile name", "Create")
+    ) : (
+      <button type="button" onClick={() => openInput("create", "")} className={`${BUTTON_SECONDARY} self-start`}>
+        {PLUS_ICON}
+        New Profile
+      </button>
+    ));
+
+  const explainer = <p className="text-[15px] md:text-body leading-normal text-text-secondary">{EXPLAINER}</p>;
+
+  if (profiles === null) {
+    return (
+      <div className="space-y-4" data-testid="profiles-section">
+        {explainer}
+      </div>
+    );
+  }
+
+  if (profiles.length === 0) {
+    return (
+      <div className="space-y-4" data-testid="profiles-section">
+        {explainer}
+        <p className="text-[15px] md:text-body text-status-error">Couldn't load your Profiles.</p>
+        <button type="button" onClick={() => void reload()} className={BUTTON_SECONDARY_SM}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+
+  const [only] = profiles;
+  if (profiles.length === 1 && only) {
+    return (
+      <div className="space-y-4" data-testid="profiles-section">
+        {explainer}
+        {errorBanner}
+        <div className="flex flex-col gap-3 rounded-xl max-md:rounded-2xl border border-dashed border-surface-600 p-4">
+          <h3 className="text-[16px] md:text-body font-medium text-text-primary">{only.name}</h3>
+          <p className="text-[15px] md:text-body leading-normal text-text-secondary">
+            You have one Profile. Add another to keep a client or side project's Sessions and settings separate.
+          </p>
+          {newProfile}
+        </div>
+      </div>
+    );
+  }
 
   const selectedInfo = profiles.find((p) => p.name === selected);
   const isDefault = selectedInfo?.is_default ?? false;
-  const creating = nameInput?.mode === "create";
+
+  const renameButton = selectedInfo && !readOnly && (
+    <button
+      type="button"
+      aria-label={`Rename ${selectedInfo.name}`}
+      onClick={() => openInput("rename", selectedInfo.name)}
+      className={BUTTON_GHOST_SM}
+    >
+      <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" aria-hidden="true">
+        <path
+          d="M3 13l.6-2.6L10.8 3.2a1.2 1.2 0 0 1 1.7 0l.3.3a1.2 1.2 0 0 1 0 1.7L5.6 12.4 3 13z"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.3"
+        />
+      </svg>
+    </button>
+  );
 
   return (
-    <div className="space-y-3" data-testid="profiles-section">
-      <p className="text-meta text-text-secondary">Manage configuration profiles and inspect their lifecycle hooks.</p>
-
-      {!readOnly && !nameInput && (
-        <button
-          type="button"
-          onClick={() => openInput("create", "")}
-          className="px-3 py-1.5 text-sm bg-brand-600 hover:bg-brand-700 text-surface-900 rounded-md cursor-pointer font-medium"
+    <div ref={sectionRef} className="space-y-4" data-testid="profiles-section">
+      {/* A phone's Profile page is titled by the header and keeps the explainer to the list. */}
+      {!phoneDetail && explainer}
+      {errorBanner}
+      <div className="md:grid md:grid-cols-[13rem_minmax(0,1fr)] md:border-t md:border-surface-700/40">
+        <div
+          className={`flex flex-col gap-3 md:pt-4 md:pr-4 md:border-r md:border-surface-700/40 ${phoneDetail ? "max-md:hidden" : ""}`}
         >
-          + New profile
-        </button>
-      )}
-
-      {error && (
-        <div className="px-3 py-2 bg-red-900/20 border border-red-700/30 rounded-md">
-          <p className="text-sm text-red-400">{error}</p>
-        </div>
-      )}
-
-      {nameInput && (
-        <div className="flex gap-2 bg-surface-850 border border-surface-700 rounded-lg p-3">
-          <input
-            type="text"
-            value={nameInput.value}
-            autoFocus
-            onChange={(e) => {
-              setNameInput({ ...nameInput, value: e.target.value });
-              setError(null);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !isImeComposing(e)) submitName();
-              if (e.key === "Escape") closeInput();
-            }}
-            placeholder={creating ? "Profile name" : "New name"}
-            className="flex-1 bg-surface-900 border border-surface-700 rounded-md px-2 py-1.5 text-sm text-text-primary focus:border-brand-600 focus:outline-none"
-          />
-          <button
-            type="button"
-            onClick={submitName}
-            className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-hover text-xs md:text-meta font-medium text-text-on-brand cursor-pointer"
+          <div
+            role="group"
+            aria-label="Profiles"
+            className="flex flex-col md:gap-0.5 max-md:bg-surface-800 max-md:border max-md:border-surface-700/50 max-md:rounded-2xl max-md:shadow-md max-md:overflow-hidden"
           >
-            {creating ? "Create" : "Rename"}
-          </button>
-          <button type="button" onClick={closeInput} className={SECONDARY_BUTTON}>
-            Cancel
-          </button>
-        </div>
-      )}
-
-      <div className="flex gap-4">
-        <nav className="w-44 shrink-0 flex flex-col gap-1">
-          {profiles.map((p) => (
-            <button
-              key={p.name}
-              type="button"
-              onClick={() => selectProfile(p.name)}
-              className={`flex items-center justify-between rounded-md px-3 py-2 text-sm text-left cursor-pointer ${
-                p.name === selected ? "bg-brand-600/20 text-text-primary" : "text-text-secondary hover:bg-surface-800"
-              }`}
-            >
-              <span className="truncate">{p.name}</span>
-              {p.is_default && (
-                <span className="ml-2 shrink-0 rounded-md bg-brand-600/15 px-1.5 py-0.5 text-[11px] md:text-meta font-medium text-brand-300">
-                  default
+            {profiles.map((p) => (
+              <button
+                key={p.name}
+                data-profile={p.name}
+                type="button"
+                aria-current={p.name === selected ? "true" : undefined}
+                onClick={() => {
+                  if (p.name !== selected) selectProfile(p.name);
+                  openDetail(p.name);
+                }}
+                className={`flex items-center gap-2 text-left cursor-pointer md:min-h-8 md:px-3 md:rounded-md md:text-body max-md:min-h-12 max-md:px-4 max-md:text-[16px] max-md:[&:not(:last-child)]:shadow-[inset_0_-1px_0_color-mix(in_srgb,var(--color-surface-600)_45%,transparent)] max-md:active:bg-surface-700/60 ${
+                  p.name === selected
+                    ? "md:bg-surface-700/70 text-text-primary"
+                    : "text-text-secondary max-md:text-text-primary md:hover:bg-surface-800/60"
+                }`}
+              >
+                <span className="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5 md:py-1">
+                  <span className="min-w-0 max-w-full truncate">{p.name}</span>
+                  {p.is_default && <span className={DEFAULT_TAG}>Opens by default</span>}
                 </span>
-              )}
-            </button>
-          ))}
-        </nav>
+                <svg className="md:hidden w-3.5 h-3.5 text-text-dim" viewBox="0 0 12 12" aria-hidden="true">
+                  <path d="M4.5 2l4.5 4-4.5 4" stroke="currentColor" strokeWidth="1.5" fill="none" />
+                </svg>
+              </button>
+            ))}
+          </div>
+          {newProfile}
+        </div>
 
-        <div className="flex-1 min-w-0">
-          {selectedInfo ? (
-            <div className="flex flex-col gap-4">
-              <div className="flex items-center gap-2">
-                <h2 className="text-base font-semibold text-text-primary">{selectedInfo.name}</h2>
-                {!readOnly && (
-                  <>
-                    {!isDefault && (
-                      <button type="button" onClick={() => handleSetDefault(selectedInfo.name)} className={LINK_BUTTON}>
-                        Set as default
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => openInput("rename", selectedInfo.name)}
-                      className={LINK_BUTTON}
-                    >
-                      Rename
-                    </button>
-                    {!isDefault && (
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(selectedInfo.name)}
-                        className="text-meta text-text-secondary hover:text-red-400 cursor-pointer"
-                      >
-                        Delete
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-
-              <div>
-                <label className="block text-meta text-text-secondary mb-1">Description</label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={description}
-                    disabled={readOnly}
-                    onChange={(e) => {
-                      descriptionDirty.current = true;
-                      setDescription(e.target.value);
-                    }}
-                    placeholder="What this profile is for"
-                    className="flex-1 bg-surface-900 border border-surface-700 rounded-md px-2 py-1.5 text-sm text-text-primary focus:border-brand-600 focus:outline-none disabled:opacity-60"
-                  />
-                  {!readOnly && (
-                    <button type="button" onClick={handleSaveDescription} className={SECONDARY_BUTTON}>
-                      Save
-                    </button>
+        <div className={`min-w-0 md:pt-4 md:pl-5 ${phoneDetail ? "" : "max-md:hidden"}`}>
+          {selectedInfo && (
+            <div className="flex flex-col gap-5">
+              {nameInput?.mode === "rename" ? (
+                nameField("Profile name", "Rename")
+              ) : phoneDetail && readOnly && !isDefault ? null : (
+                <div className="flex flex-wrap items-center gap-2 pb-3 border-b border-surface-700/40">
+                  {!phoneDetail && (
+                    <h3 className="text-[17px] md:text-base font-semibold text-text-primary truncate">
+                      {selectedInfo.name}
+                    </h3>
+                  )}
+                  {!phoneDetail && renameButton}
+                  {isDefault && <span className={DEFAULT_TAG}>Opens by default</span>}
+                  <span className="flex-1" />
+                  {/* A phone keeps Rename with the Profile's other actions, since the header holds its name. */}
+                  {!readOnly && (phoneDetail || (!isDefault && !confirmingDelete)) && (
+                    <div role="group" aria-label="Profile actions" className="flex items-center gap-2">
+                      {phoneDetail && renameButton}
+                      {!isDefault && !confirmingDelete && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleSetDefault(selectedInfo.name)}
+                            className={BUTTON_GHOST_SM}
+                          >
+                            Make default
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setError(null);
+                              setConfirmingDelete(true);
+                            }}
+                            className={BUTTON_DANGER_GHOST_SM}
+                          >
+                            Delete
+                          </button>
+                        </>
+                      )}
+                    </div>
                   )}
                 </div>
-              </div>
+              )}
 
-              <div>
-                <h3 className="text-sm font-semibold text-text-primary mb-2">Edit configuration</h3>
-                <div className="flex flex-wrap gap-2">
-                  {EDIT_SECTIONS.map((s) => (
+              {confirmingDelete && !isDefault && (
+                <div
+                  role="group"
+                  aria-label={`Delete ${selectedInfo.name}`}
+                  className="flex flex-col gap-3 rounded-lg border border-status-error/40 bg-status-error/10 p-3"
+                >
+                  <p className="text-[15px] md:text-body text-text-primary">
+                    Delete {selectedInfo.name}? Its Sessions list and settings are removed, and this can't be undone.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
                     <button
-                      key={s.tab}
                       type="button"
-                      onClick={() => navigate(`/settings/${s.tab}?profile=${encodeURIComponent(selectedInfo.name)}`)}
-                      className={SECONDARY_BUTTON}
+                      onClick={() => void handleDelete(selectedInfo.name)}
+                      className={BUTTON_DANGER}
                     >
-                      {s.label} &rarr;
+                      Delete {selectedInfo.name}
                     </button>
-                  ))}
+                    <button type="button" autoFocus onClick={() => setConfirmingDelete(false)} className={BUTTON_GHOST}>
+                      Cancel
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
+
+              <ProfileDescriptionField
+                key={`description:${selectedInfo.name}`}
+                profile={selectedInfo.name}
+                stored={profileSettings ? (profileSettings.description ?? "") : null}
+                readOnly={readOnly}
+                flushRef={flushDescription}
+              />
+
+              {editTabs.length > 0 && (
+                <div>
+                  <h4 className="text-[15px] md:text-sm font-semibold text-text-primary mb-2">Edit configuration</h4>
+                  <div className="flex flex-wrap gap-2">
+                    {editTabs.map((tab) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        onClick={() => navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`)}
+                        className={BUTTON_SECONDARY_SM}
+                      >
+                        {settingsPage(tab).label} &rarr;
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <HooksReadOnlyPanel groups={buildEffectiveHooks(profileSettings?.hooks, globalHooks)} />
 
@@ -290,10 +428,6 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
                 readOnly={readOnly}
               />
             </div>
-          ) : (
-            <p className="text-sm text-text-secondary">
-              {profiles.length === 0 ? "No profiles yet." : "Select a profile to view its details."}
-            </p>
           )}
         </div>
       </div>

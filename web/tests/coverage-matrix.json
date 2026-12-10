@@ -1857,13 +1857,17 @@
       "id": "profiles.page",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/profiles-page.spec.ts"],
+      "specs": ["tests/profiles-page.spec.ts", "src/components/profiles/__tests__/ProfilesSection.test.tsx"],
       "components": [
         "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/profiles/ProfileDescriptionField.tsx",
+        "web/src/components/settings/SettingsHeader.tsx",
+        "web/src/components/settings/settingsSubPage.ts",
         "web/src/components/SettingsView.tsx",
         "web/src/App.tsx",
         "web/src/components/WorkspaceSidebar.tsx"
-      ]
+      ],
+      "notes": "With two or more Profiles: a list tagging the one that opens by default, New Profile, and the picked Profile's name with Rename, Make default and Delete (neither on the default), Delete confirming in the page and Cancel sending nothing; the Description saves once typing pauses, says Saved or that it couldn't save with Try again, and a waiting save goes out before a rename or delete. With one Profile: the explainer, its name and New Profile only. On a phone the list, then the picked Profile in its place as its own history entry, titled in the header with its name (no explainer and no second name, focus on that title, Rename in one group beside Make default and Delete, a rename retitles it): the Settings header's back and the browser's Back return to the list (focus back on its row), then to Settings. Read-only shows no changes."
     },
     {
       "id": "web.primary-button-on-brand",
@@ -1887,9 +1891,15 @@
       "id": "profiles.edit-links",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
-      "components": ["web/src/components/profiles/ProfilesSection.tsx"],
-      "notes": "A Profile's Edit configuration buttons each open their Settings page scoped to the Profile with ?profile=, Trash included, so the Profile's trash overrides stay reachable."
+      "specs": [
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/settings/__tests__/settingsRoutes.test.ts"
+      ],
+      "components": [
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/settings/settingsRoutes.ts"
+      ],
+      "notes": "A Profile's Edit configuration buttons are the Settings pages that show the Profile picker, each page holding a field a Profile can override (Trash, Tmux, Updates and MCP servers included), and each opens its page scoped to the Profile with ?profile=."
     },
     {
       "id": "profiles.hooks-readonly",
@@ -1921,7 +1931,10 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
-      "components": ["web/src/components/profiles/ProfilesSection.tsx"]
+      "components": [
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/profiles/ProfileDescriptionField.tsx"
+      ]
     },
     {
       "id": "profiles.override",

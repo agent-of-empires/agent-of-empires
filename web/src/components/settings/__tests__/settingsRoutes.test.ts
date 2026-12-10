@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pageForTabId, resolveSettingsRoute } from "../settingsRoutes";
+import { pageForTabId, profileScopedPages, resolveSettingsRoute } from "../settingsRoutes";
 import { descriptor } from "./fixtures";
 
 const field = (key: string, web_tab?: string) => {
@@ -74,5 +74,44 @@ describe("pageForTabId", () => {
     expect(pageForTabId("session", true)).toBe("trash");
     expect(pageForTabId("trash", false)).toBe("trash");
     expect(pageForTabId("nope", false)).toBeUndefined();
+  });
+});
+
+describe("profileScopedPages", () => {
+  it("lists, in nav order, each page that renders a field a Profile can override", () => {
+    const overridable = [
+      "session.default_tool",
+      "acp.default_agent",
+      "session.delete_to_trash",
+      "theme.name",
+      "sandbox.default_image",
+      "worktree.path_template",
+      "tmux.status_bar",
+      "updates.update_check_mode",
+      "mcp.access",
+      "diff.context_lines",
+    ].map((k) => field(k));
+    const notOverridable = descriptor({
+      section: "systemd",
+      field: "enabled",
+      label: "enabled",
+      profile_overridable: false,
+    });
+    const localOnly = descriptor({
+      section: "sound",
+      field: "enabled",
+      label: "enabled",
+      web_write: { policy: "local_only", reason: "" },
+    });
+    expect(profileScopedPages([...overridable, notOverridable, localOnly])).toEqual([
+      "theme",
+      "mcp-servers",
+      "defaults",
+      "worktrees",
+      "sandbox",
+      "trash",
+      "tmux",
+      "updates",
+    ]);
   });
 });

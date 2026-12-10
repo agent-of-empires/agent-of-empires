@@ -36,6 +36,7 @@ import {
 import type { NavigateOptions, To } from "react-router-dom";
 import { useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { SettingsRedirect } from "./components/settings/SettingsRedirect";
+import { settingsSubPageOf } from "./components/settings/settingsSubPage";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
@@ -2801,6 +2802,11 @@ function AppContent({
               });
             }}
             onShowList={() => {
+              // A sub-page (a Profile opened from the Profiles list) is its own entry: back pops to the page below.
+              if (settingsSubPageOf(location.state)) {
+                navigate(-1);
+                return;
+              }
               if ((location.state as { fromSettingsList?: boolean } | null)?.fromSettingsList) {
                 navigate(-1);
                 return;
@@ -2814,6 +2820,7 @@ function AppContent({
             }}
             profile={searchParams.get("profile")}
             historyKey={location.key}
+            subPage={settingsSubPageOf(location.state)}
             onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
             presetFocus={
               searchParams.get("preset_provider") && searchParams.get("preset_criterion")
