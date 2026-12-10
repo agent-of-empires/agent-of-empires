@@ -1892,8 +1892,8 @@ function adoptBackgroundAgents(
     };
   });
   if (snapshotIsNewer) return adopted;
-  const adoptedIds = new Set(held.map((a) => a.agentId));
-  return [...held, ...adopted.filter((a) => !adoptedIds.has(a.agentId))];
+  const heldIds = new Set(held.map((a) => a.agentId));
+  return [...held, ...adopted.filter((a) => !heldIds.has(a.agentId))];
 }
 
 /** Adopt the daemon's folded control state. Leaves `lastSeq` to the raw frames that dedupe replays. */
