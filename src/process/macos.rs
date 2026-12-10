@@ -2467,7 +2467,7 @@ pub(super) fn terminal_session_identities(
 ) -> anyhow::Result<Option<Vec<super::PrimeProcessIdentity>>> {
     let daemon_sid = super::process_session_id(std::process::id())?;
     let mut command = Command::new("/bin/ps");
-    command.args(["-A", "-o", "pid=,stat="]);
+    command.args(["-A", "-o", "pid=,stat=,pgid="]);
     let (collector, output) = crate::session::capture::run_with_complete_stdout(
         command,
         std::time::Duration::from_secs(2),

@@ -2693,16 +2693,28 @@ fn terminal_session_census_from_ps(
 ) -> anyhow::Result<Option<Vec<PrimeProcessIdentity>>> {
     use anyhow::Context;
 
+    let snapshot = std::str::from_utf8(output)?;
+    // The collector holds its foreign group alive throughout its own snapshot.
+    let foreign_group = foreign_collector.and_then(|collector| {
+        snapshot.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()?.parse::<u32>().ok()? != collector {
+                return None;
+            }
+            fields.nth(1)?.parse::<i32>().ok().filter(|pgid| *pgid > 0)
+        })
+    });
     let mut identities = Vec::new();
     let mut unclassified_exit = false;
-    for line in std::str::from_utf8(output)?.lines() {
+    for line in snapshot.lines() {
         let mut fields = line.split_whitespace();
         let pid = fields.next().context("missing process PID")?.parse()?;
         let zombie = fields
             .next()
             .context("missing process state")?
             .starts_with('Z');
-        if zombie || foreign_collector == Some(pid) {
+        let pgid = fields.next().context("missing process group")?.parse()?;
+        if zombie || foreign_collector == Some(pid) || foreign_group == Some(pgid) {
             continue;
         }
         match session_id(pid)? {
@@ -3289,7 +3301,7 @@ mod tests {
     #[test]
     fn terminal_census_cannot_attest_two_empty_passes_when_pids_disappear() {
         // Each listed member forks its successor after ps, then gets reaped before getsid.
-        let attested = [(b"101 S\n", 101), (b"102 S\n", 102)].map(|(snapshot, reaped)| {
+        let attested = [(b"101 S 30\n", 101), (b"102 S 31\n", 102)].map(|(snapshot, reaped)| {
             terminal_session_census_from_ps(
                 snapshot,
                 100,
@@ -3324,7 +3336,7 @@ mod tests {
         };
         assert_eq!(
             terminal_session_census_from_ps(
-                b"101 S\n102 S\n103 S\n104 Z\n",
+                b"101 S 30\n102 S 90\n103 S 100\n104 Z 100\n",
                 100,
                 None,
                 session_id,
@@ -3337,23 +3349,32 @@ mod tests {
             }])
         );
         assert_eq!(
-            terminal_session_census_from_ps(b"102 S\n104 Z\n", 100, None, session_id, start_id)
-                .unwrap(),
+            terminal_session_census_from_ps(
+                b"102 S 90\n104 Z 100\n",
+                100,
+                None,
+                session_id,
+                start_id
+            )
+            .unwrap(),
             Some(vec![])
         );
         assert_eq!(
-            terminal_session_census_from_ps(b"103 S\n", 100, None, session_id, |_| Ok(None))
+            terminal_session_census_from_ps(b"103 S 100\n", 100, None, session_id, |_| Ok(None))
                 .unwrap(),
             None
         );
     }
 
     #[test]
-    fn terminal_census_ignores_only_its_proven_foreign_collector() {
-        let passes: [(&[u8], Option<u32>, bool); 3] = [
-            (b"101 R\n", Some(101), true),
-            (b"101 R\n", None, false),
-            (b"101 R\n102 S\n", Some(101), false),
+    fn terminal_census_ignores_only_the_proven_foreign_collector_group() {
+        let passes: [(&[u8], Option<u32>, bool); 6] = [
+            (b"101 R 40\n102 S 40\n", Some(101), true),
+            (b"101 R 40\n102 S 40\n", None, false),
+            (b"101 R 40\n102 S 41\n", Some(101), false),
+            (b"102 S 40\n", Some(101), false),
+            (b"101 R 0\n102 S 0\n", Some(101), false),
+            (b"101 R 40\n", Some(101), true),
         ];
         for (snapshot, foreign_collector, attested_empty) in passes {
             let result = terminal_session_census_from_ps(
