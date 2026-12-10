@@ -33,7 +33,7 @@ pub(crate) async fn run_forwarder(
     loop {
         tokio::select! {
             recv = rx.recv() => match recv {
-                Ok(change) if change.rearms_error() => {}
+                Ok(change) if change.rearms_error() || change.boot_seed => {}
                 Ok(change) => {
                     host.emit_session_status_changed(&change).await;
                 }
@@ -83,6 +83,7 @@ mod tests {
             new: Status::Idle,
             at: crate::time::Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
         }
     }
 
@@ -155,6 +156,27 @@ mod tests {
         // Events are handled in order, so seeing sess-2 means sess-1 was already dropped.
         tx.send(StatusChange {
             effective_profile: "other".to_string(),
+            ..change(1)
+        })
+        .unwrap();
+        tx.send(change(2)).unwrap();
+        assert_eq!(next_session_id(&mut rx).await, "sess-2");
+        assert!(rx.try_recv().is_err(), "nothing else was forwarded");
+
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skips_boot_seed_corrections() {
+        let (host, mut rx, _tmp) = host_with_worker().await;
+        let (tx, brx) = broadcast::channel(16);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(run_forwarder(brx, host, shutdown.clone()));
+
+        // Events are handled in order, so seeing sess-2 means sess-1 was already dropped.
+        tx.send(StatusChange {
+            boot_seed: true,
             ..change(1)
         })
         .unwrap();

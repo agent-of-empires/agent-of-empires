@@ -429,13 +429,21 @@ impl Instance {
     /// override is something else, so automatic input cannot expect the agent's
     /// input box behind it.
     pub(crate) fn launches_agent_itself(&self) -> bool {
+        self.launches_agent_itself_with(|| self.declared_agent())
+    }
+
+    /// As [`Self::launches_agent_itself`], with the caller's declaration lookup.
+    pub(crate) fn launches_agent_itself_with(
+        &self,
+        declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
         if self.command.is_empty() {
             return true;
         }
         if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
             return self.command == agent.binary;
         }
-        self.declared_agent().is_some_and(|agent| {
+        declared().is_some_and(|agent| {
             agent.contribution().command.as_deref() == Some(self.command.as_str())
         })
     }

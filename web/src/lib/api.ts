@@ -33,10 +33,11 @@ import type {
   SuggestionsSnapshot,
 } from "./types";
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import type { FreeTextOptions } from "./agentProfile";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
-import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { notifyTelemetryConsent } from "./telemetryConsentEvents";
 import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
@@ -628,11 +629,8 @@ export function sessionRawFileUrl(id: string, filePath: string): string {
 // --- Settings ---
 
 /** Sections and fields come from the server schema (`SchemaSettings`, generated), so a name the
- *  server lacks fails to compile. `app_state`, `hooks` and plugin sections are outside the schema. */
+ *  server lacks fails to compile. `hooks` and plugin sections are outside the schema. */
 export type SettingsResponse = SchemaSettings & {
-  app_state?: {
-    has_seen_web_tour?: boolean;
-  };
   hooks?: HooksOverride;
 } & { [K in `plugin:${string}`]?: Record<string, unknown> };
 
@@ -1017,7 +1015,7 @@ export interface PluginAgentProfile {
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
-  free_text_options?: { selected: string; labels: string[] } | null;
+  free_text_options?: FreeTextOptions | null;
 }
 
 export interface PluginAcpDeclaration {
@@ -1485,21 +1483,6 @@ export function updateMachineSettings(updates: Record<string, unknown>): Promise
   return announceOutcome(sendSave("/api/settings?layer=machine", jsonInit("PATCH", updates)));
 }
 
-/** Like `updateMachineSettings`, but reports a needed passphrase to the caller
- *  instead of raising the global elevation prompt. */
-export async function updateMachineSettingsInline(
-  updates: Record<string, unknown>,
-): Promise<SaveOutcome | "elevation_required"> {
-  const headers = { [INLINE_ELEVATION_HEADER]: "1", "X-Aoe-Write-Stamp": `${writeTab}.${++writeSeq}` };
-  const init = { ...jsonInit("PATCH", updates, headers), signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) };
-  const reply = await send("/api/settings?layer=machine", init).catch(() => null);
-  if (reply?.status === 403 && stringField(reply.payload, "error") === "elevation_required")
-    return "elevation_required";
-  const outcome = reply ? saveOutcome(reply) : "uncertain";
-  if (outcome !== "rejected") notifySettingsChanged();
-  return outcome;
-}
-
 /**
  * Sets the global theme (name and/or color mode). Dedicated endpoint, not
  * `PATCH /api/settings`: the theme is a global preference but cosmetic, so it
@@ -1509,21 +1492,6 @@ export async function updateMachineSettingsInline(
  */
 export function updateTheme(patch: { name?: string; color_mode?: string }): Promise<SaveOutcome> {
   return announceOutcome(sendSave("/api/theme", jsonInit("PATCH", patch)));
-}
-
-/**
- * Marks the first-run dashboard tour as seen for this server. Single-purpose
- * endpoint (not PATCH /api/settings) so the cosmetic flag stays off the
- * passphrase/elevation wall. Returns false on read-only servers (403) or
- * network failure; callers treat that as nonfatal and suppress the tour in
- * memory for the current page.
- */
-export async function markWebTourSeen(): Promise<boolean> {
-  try {
-    return await fetchOk("/api/app-state/web-tour-seen", { method: "POST" });
-  } catch {
-    return false;
-  }
 }
 
 // --- Tips ---
@@ -1540,6 +1508,8 @@ export interface TipsResponse {
   enabled: boolean;
   /** Web-eligible tips in catalog order, each flagged with its seen state. */
   tips: TipDto[];
+  /** Sessions ever created, across profiles. */
+  sessions_created: number;
 }
 
 /** Fetch the web-surface tips and whether tips are enabled. Null on failure so
@@ -1548,8 +1518,8 @@ export function fetchTips(): Promise<TipsResponse | null> {
   return fetchJson<TipsResponse>("/api/tips");
 }
 
-/** Mark one tip seen (mark-seen-on-view). Best-effort; returns success. Mirrors
- *  {@link markWebTourSeen}: off the elevation wall, blocked on read-only. */
+/** Mark one tip seen (mark-seen-on-view). Best-effort; returns success. Off the
+ *  elevation wall, blocked on read-only. */
 export async function markTipSeen(id: string): Promise<boolean> {
   try {
     return await fetchOk("/api/app-state/tip-seen", jsonInit("POST", { id }));
@@ -1826,12 +1796,31 @@ export function fetchTelemetryStatus(): Promise<TelemetryStatus | null> {
 /// Set the opt-in state. The daemon owns the anonymous install id; the
 /// browser never posts to the telemetry backend itself. Returns the updated
 /// status, or null on failure.
-export async function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
-  try {
-    return await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
-  } catch {
-    return null;
+export function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
+  const save = ++telemetryConsentSaves;
+  // One write at a time, in the order the user chose, so the Daemon keeps the latest choice.
+  const sent = telemetryConsentQueue.then(() => sendTelemetryConsent(enabled, save));
+  telemetryConsentQueue = sent;
+  return sent;
+}
+let telemetryConsentSaves = 0;
+let telemetryConsentQueue: Promise<unknown> = Promise.resolve();
+
+async function sendTelemetryConsent(enabled: boolean, save: number): Promise<TelemetryStatus | null> {
+  // Not timed out: an abandoned write can still commit at the Daemon after the next choice.
+  const status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
+  if (status) {
+    notifyTelemetryConsent(status);
+    return status;
   }
+  // The newest save failed: show what the Daemon holds, which an earlier save may have set.
+  if (save === telemetryConsentSaves) {
+    void fetchTelemetryStatus().then((held) => {
+      // A save made during the read is newer than what it returned.
+      if (held && save === telemetryConsentSaves) notifyTelemetryConsent(held);
+    });
+  }
+  return null;
 }
 
 /// Allowlisted usage-signal names the daemon accepts on `/api/telemetry/seen`.
@@ -2361,6 +2350,36 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
   return payload as unknown as InstallAgentResponse;
 }
 
+/** Why an adapter install didn't finish; `retry` once the user can try again as is. */
+export interface InstallAdapterFailure {
+  message: string;
+  retry: boolean;
+}
+
+/**
+ * Install an Agent's pinned ACP adapter into aoe's data dir. Resolves to null once installed. On
+ * `elevation_required` the passphrase prompt opens and the failure asks for a retry.
+ */
+export async function installAgentAdapter(agent: string): Promise<InstallAdapterFailure | null> {
+  try {
+    const { ok, status, payload } = await send(`/api/acp/agents/${encodeURIComponent(agent)}/install`, {
+      method: "POST",
+    });
+    if (ok) return null;
+    const code = stringField(payload, "error");
+    if (code === "elevation_required") return { message: "Confirm your passphrase, then install again.", retry: true };
+    // A failed npm run or a timeout may be transient, and a proxy (no error code) can time out
+    // a long install that then finishes; trying again is cheap once the adapter is current.
+    const retry =
+      code === "install_failed" ||
+      code === "install_timeout" ||
+      (!code && (status === 502 || status === 504 || status === 524));
+    return { message: rawMessage(payload) || `Server returned ${status}`, retry };
+  } catch {
+    return { message: "Couldn't reach the server.", retry: true };
+  }
+}
+
 /** How to install a session's ACP adapter, from `GET /acp/install-info`. */
 export interface AgentInstallInfo {
   agent: string;
@@ -2839,41 +2858,34 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   }
 }
 
-/** Progress of an in-flight create sent with `key`; null once it has finished. */
-export async function fetchCreateProgress(key: string): Promise<CreateProgress | null> {
+/** The Daemon's answer for a `Creating` row with no create behind it, as a restart leaves one. */
+export const CREATE_OUTCOME_UNKNOWN = "create_outcome_unknown";
+
+/** Progress of an in-flight create sent with `key`; null once it has finished, or before it
+ *  is registered. `untilNamed` holds the answer until the Daemon names the Session, for at
+ *  most 10s: an answer without `session_id` means ask again. */
+export async function fetchCreateProgress(
+  key: string,
+  untilNamed = false,
+): Promise<CreateProgress | typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
-    const res = await fetch(`/api/sessions/create-progress/${encodeURIComponent(key)}`);
-    return res.ok ? ((await res.json()) as CreateProgress) : null;
+    const res = await fetch(
+      `/api/sessions/create-progress/${encodeURIComponent(key)}${untilNamed ? "?wait=session_id" : ""}`,
+    );
+    if (res.ok) return (await res.json()) as CreateProgress;
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
   } catch {
     return null;
   }
 }
 
-// --- Clone ---
-
-export async function cloneRepo(
-  url: string,
-  opts?: { destination?: string; shallow?: boolean; bare?: boolean },
-): Promise<{ ok: boolean; path?: string; error?: string }> {
+/** Whether a Creating row has a create behind it, for a row with no `idempotency_key` to poll. */
+export async function fetchCreationOutcome(sessionId: string): Promise<typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
-    const body: Record<string, unknown> = { url };
-    if (opts?.destination) body.destination = opts.destination;
-    if (opts?.shallow) body.shallow = true;
-    if (opts?.bare) body.bare = true;
-    const res = await fetch("/api/git/clone", jsonInit("POST", body));
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        ok: false,
-        error: data.message || `Clone failed (${res.status})`,
-      };
-    }
-    return { ok: true, path: data.path };
-  } catch (e) {
-    return {
-      ok: false,
-      error: `Network error: ${e instanceof Error ? e.message : "connection failed"}`,
-    };
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/creation`);
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
+  } catch {
+    return null;
   }
 }
 
@@ -4041,62 +4053,19 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
   );
 }
 
-// --- Setup wizard ---
-
-export type SetupStepKey =
-  | "theme_telemetry"
-  | "agents"
-  | "project"
-  | "worktrees"
-  | "sandbox"
-  | "notifications"
-  | "first_session";
-
-export interface SetupStep {
-  key: SetupStepKey;
-  required: boolean;
-  /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
-  configured: boolean;
-  /** Configured only because the user kept this optional step's defaults in the wizard. */
-  confirmed: boolean;
-  skipped: boolean;
-}
+// --- First run ---
 
 export interface SetupStatus {
   finished: boolean;
-  /** The user left for the dashboard, so `/` stops redirecting to `/setup`. */
+  /** First run was skipped from the TUI welcome. */
   deferred: boolean;
-  banner_dismissed: boolean;
-  steps: SetupStep[];
-  /** Where the first session starts, from this wizard or the TUI welcome. */
+  /** Where the first session starts, from the TUI welcome. */
   project_path?: string;
-  /** Agent hooks are approved (`aoe hooks approve`, the TUI, or {@link approveAgentHooks}). */
-  agent_hooks_acknowledged: boolean;
-  tmux: boolean;
-  git: boolean;
-  access: { serve_mode: string; tunnel_url?: string };
+  /** The served Profile has an Agent to start a session with. */
+  agent_installed: boolean;
 }
 
-export type SetupPatch = Partial<{
-  skip_step: SetupStepKey;
-  confirm_step: SetupStepKey;
-  unskip_step: SetupStepKey;
-  finished: boolean;
-  deferred: boolean;
-  banner_dismissed: boolean;
-  /** Where the first session starts. An empty string clears it. */
-  project_path: string;
-}>;
-
-export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";
-
-export interface RuntimeStatus {
-  kind: ContainerRuntimeKind;
-  installed: boolean;
-  running: boolean;
-  /** How to start it on the Daemon's platform. */
-  start_command: string;
-}
+export type SetupPatch = Partial<{ finished: boolean; deferred: boolean }>;
 
 export function fetchSetup(): Promise<SetupStatus | null> {
   return fetchJson<SetupStatus>("/api/setup", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
@@ -4109,9 +4078,6 @@ export function updateSetup(patch: SetupPatch): Promise<{ ok: boolean; message?:
   });
 }
 
-export function fetchSetupRuntimes(): Promise<RuntimeStatus[] | null> {
-  return fetchJson<RuntimeStatus[]>("/api/setup/runtimes");
-}
 // --- Suggested sessions ---
 
 export type SuggestionResult<T = undefined> = { ok: true; data: T } | { ok: false; error: string; stale: boolean };

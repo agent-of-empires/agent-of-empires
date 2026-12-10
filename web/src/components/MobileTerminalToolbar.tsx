@@ -34,6 +34,9 @@ interface Props {
   onCtrlClear: () => void;
   /** The live view's hidden input element, which owns keyboard focus. */
   inputElRef: RefObject<HTMLTextAreaElement | null>;
+  /** Asked inside Enter's tap while the keyboard is closed: whether Enter picks a choice that wants typed text, so
+   *  focus moves in the same tap, the only time iOS opens the keyboard. */
+  enterOpensKeyboard?: () => boolean;
   /** The row's element, for a parent that measures it. */
   rowRef?: Ref<HTMLDivElement>;
   /** Before the socket opens: the row holds its height, and no key acts. */
@@ -117,6 +120,7 @@ export function MobileTerminalToolbar({
   onCtrlToggle,
   onCtrlClear,
   inputElRef,
+  enterOpensKeyboard,
   rowRef,
   disabled = false,
 }: Props) {
@@ -135,9 +139,10 @@ export function MobileTerminalToolbar({
     (data: string) => {
       haptic();
       invalidateRetainedImeContext(inputElRef.current);
-      sendData(data);
+      const sent = sendData(data);
       onCtrlClear();
       refocusTerminal();
+      return sent;
     },
     [sendData, inputElRef, onCtrlClear, refocusTerminal, haptic],
   );
@@ -223,6 +228,23 @@ export function MobileTerminalToolbar({
                 className="absolute top-1.5 right-[calc(50%-14px)] size-[7px] rounded-full bg-status-waiting"
               />
             )}
+          </button>
+        );
+      case "enter":
+        return (
+          <button
+            key={spec.id}
+            type="button"
+            aria-label={spec.name}
+            className={KEY_CLASS}
+            disabled={disabled}
+            onClick={() => {
+              const openKeyboard = !keyboardOpen && (enterOpensKeyboard?.() ?? false);
+              // Focus only once the Enter went out: a refused write leaves the keyboard closed.
+              if (send(spec.data!) && openKeyboard) inputElRef.current?.focus();
+            }}
+          >
+            <KeyFace spec={spec} />
           </button>
         );
       case "ctrl-c":
