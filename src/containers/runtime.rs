@@ -1022,7 +1022,7 @@ impl ContainerState {
 /// The host path of a bind source as `docker inspect` reports it. Docker Desktop
 /// for macOS reports host paths under its VM's `/host_mnt`, sometimes with a
 /// trailing slash.
-fn docker_bind_host_path(source: &str) -> &str {
+pub(super) fn docker_bind_host_path(source: &str) -> &str {
     let source = source
         .strip_prefix("/host_mnt")
         .filter(|rest| rest.starts_with('/'))
