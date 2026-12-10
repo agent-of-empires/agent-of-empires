@@ -1240,10 +1240,10 @@ pub(crate) fn merge_transcript_rows(
 
 /// Insert an older page's rows in front of `rows`, in page order. A held tool
 /// start takes the older page's real start time and richer data. It stays put
-/// when a held row that stays before it also precedes it in the older page, as
-/// in a page overlapping the held rows; otherwise it is a placeholder the newer
-/// page synthesized, and moves to its older page position. Any other repeat
-/// keeps the held row where it is.
+/// when it has that start time already or a held row that stays before it also
+/// precedes it in the older page, as in a page overlapping the held rows;
+/// otherwise it is a placeholder the newer page synthesized, and moves to its
+/// older page position. Any other repeat keeps the held row where it is.
 pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<TranscriptRow>) {
     use std::collections::{HashMap, HashSet};
 
@@ -1275,6 +1275,7 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
             anchor = anchor.min(pos);
             continue;
         };
+        let stays = anchor < pos || prev_tool.started_at == start.started_at;
         // The placeholder carries the completion time, which would zero the duration.
         let mut merged = merge_tool_start(prev_tool, start);
         merged.started_at = start.started_at;
@@ -1282,7 +1283,7 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
         row.text = merged.name.clone();
         row.at = merged.started_at;
         row.tool = Some(merged);
-        if anchor < pos {
+        if stays {
             merged_in_place.push((idx, row));
         } else {
             moved.insert(pos, (idx, row));
@@ -3426,17 +3427,21 @@ mod tests {
         }
     }
 
-    /// An older page that repeats the rows held moves none of them.
+    /// An older page that repeats the rows held moves none of them, including
+    /// one that starts at a held tool start.
     #[test]
     fn an_overlapping_older_page_keeps_a_held_tool_start_in_place() {
-        let held = page([
+        let events = [
             chunk_at(1),
             (2, started(tool("t", "Bash"))),
             (3, completed("t", false, "out")),
-        ]);
-        let mut rows = held.clone();
-        prepend_transcript_rows(&mut rows, held);
-        assert_eq!(ids(&rows), ["msg-1", "start-t", "done-t"]);
+        ];
+        let held = page(events.clone());
+        for from in [0, 1] {
+            let mut rows = held.clone();
+            prepend_transcript_rows(&mut rows, page(events[from..].to_vec()));
+            assert_eq!(ids(&rows), ["msg-1", "start-t", "done-t"], "from {from}");
+        }
     }
 
     fn tool_of_rows<'a>(rows: &'a [TranscriptRow], id: &str) -> &'a ToolCall {
