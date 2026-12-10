@@ -88,6 +88,14 @@ pub async fn queue_enqueue(
     else {
         return (StatusCode::NOT_FOUND, "session not found").into_response();
     };
+    if state
+        .session_service
+        .flush_prompt_outcome(&id)
+        .await
+        .is_err()
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, QUEUE_SAVE_FAILED).into_response();
+    }
     if let Some(admission) = state.session_service.prompt_admission(&id, &req.id).await {
         return match admission {
             PromptAdmission::Queued(row) => Json(row).into_response(),
@@ -343,6 +351,11 @@ pub async fn queue_edit(
         // be delivered, and silently discarding what the user typed is worse
         // than a 400.
         EditQueuedOutcome::WouldEmpty => (StatusCode::BAD_REQUEST, "empty prompt").into_response(),
+        EditQueuedOutcome::DeliveryUnknown => (
+            StatusCode::CONFLICT,
+            "Delivery of this prompt is unconfirmed. Remove the row and submit the edit as a new prompt.",
+        )
+            .into_response(),
         EditQueuedOutcome::PersistFailed => {
             (StatusCode::INTERNAL_SERVER_ERROR, QUEUE_SAVE_FAILED).into_response()
         }

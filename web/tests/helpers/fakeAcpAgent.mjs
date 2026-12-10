@@ -498,8 +498,11 @@ async function handleRequest(msg) {
     case "session/new":
     case "session/load": {
       if (method === "session/new" && ++newSessionRequests === 2) {
-        if (process.env.FAKE_ACP_RESET_REPLY === "runner-error") {
-          sendError(id, -32001, "agent exited before answering");
+        if (process.env.FAKE_ACP_RESET_REPLY === "exit") {
+          process.exit(0);
+        }
+        if (process.env.FAKE_ACP_RESET_REPLY === "refused") {
+          sendError(id, -32001, "adapter refused the reset");
           return;
         }
         if (process.env.FAKE_ACP_RESET_REPLY === "malformed") {

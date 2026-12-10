@@ -1772,6 +1772,7 @@ describe("server queue", () => {
   let queueClearError: number | "network" | null;
   // Holds a PATCH before it is applied.
   let queuePatchHeld: Promise<void> | null;
+  let queuePatchConflict: string | null;
   const row = (id: string, text: string, extra: Partial<ServerQueuedPrompt> = {}): ServerQueuedPrompt => ({
     id,
     seq: serverQueue.size,
@@ -1797,6 +1798,7 @@ describe("server queue", () => {
     queueDeleteHeld = null;
     queueClearError = null;
     queuePatchHeld = null;
+    queuePatchConflict = null;
     vi.mocked(reportAcpInteraction).mockClear();
     vi.mocked(listServerQueue).mockClear();
     vi.mocked(reportError).mockClear();
@@ -1837,6 +1839,7 @@ describe("server queue", () => {
           const apply = () => {
             const existing = queue.get(decodeURIComponent(item));
             if (!existing) return new Response("queued prompt not found", { status: 404 });
+            if (queuePatchConflict) return new Response(queuePatchConflict, { status: 409 });
             existing.text = (JSON.parse(body!) as { text: string }).text;
             return new Response(null, { status: 204 });
           };
@@ -2720,6 +2723,22 @@ describe("server queue", () => {
     await waitFor(() => {
       expect(reopened.result.current.state.queuedPrompts).toMatchObject([{ id, text: "edited" }]);
       expect(reopened.result.current.state.queuedPrompts[0]?.pending).toBeFalsy();
+    });
+  });
+
+  it("restores the server's text when an edit to a held row is refused", async () => {
+    serverQueue.set("reset", row("reset", "/clear"));
+    const hook = await openSession("sess-held-edit");
+    await waitFor(() => expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "/clear" }]));
+    const release = Promise.withResolvers<void>();
+    queuePatchHeld = release.promise;
+    queuePatchConflict = "Remove the original row and submit the edit as a new prompt.";
+    act(() => hook.result.current.editQueuedPrompt("reset", "replacement"));
+    expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "replacement" }]);
+    release.resolve();
+    await waitFor(() => {
+      expect(hook.result.current.state.queuedPrompts).toMatchObject([{ id: "reset", text: "/clear" }]);
+      expect(hook.result.current.state.lastError).toBe(queuePatchConflict);
     });
   });
 

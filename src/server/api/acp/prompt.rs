@@ -232,6 +232,11 @@ async fn answer_prompt(
         Err(PromptSubmitError::StopFenced) => stop_fenced_refused(),
         Err(PromptSubmitError::QueuedPromptGone) => queued_prompt_gone(),
         Err(PromptSubmitError::QueuedPromptChanged) => queued_prompt_changed(),
+        Err(PromptSubmitError::QueueDeliveryUnknown) => (
+            StatusCode::CONFLICT,
+            "Delivery of a queued prompt is unconfirmed. Remove that row to resume the queue.",
+        )
+            .into_response(),
         Err(PromptSubmitError::QueuedAttachmentsMissing) => queued_attachments_missing(),
         Err(PromptSubmitError::LoginRequired { blocked, queued_id }) => {
             sandbox_login_required_queued(&blocked, &queued_id)
@@ -306,6 +311,7 @@ pub(crate) enum PromptSubmitError {
     InvalidPromptId(String),
     QueuedPromptGone,
     QueuedPromptChanged,
+    QueueDeliveryUnknown,
     QueuedAttachmentsMissing,
     /// A foreground prompt's start was refused, or its launch cancelled after admission,
     /// because a newer stop won (409); the prompt was neither sent nor queued.
@@ -355,6 +361,11 @@ async fn submit_prompt_locked(
     req: PromptSubmission<'_>,
     submission: SubmissionHold,
 ) -> Result<PromptSubmitted, PromptSubmitError> {
+    state
+        .session_service
+        .flush_prompt_outcome(id)
+        .await
+        .map_err(|_| PromptSubmitError::Turn(SendTurnError::PromptReceipt { published: false }))?;
     if let Some(prompt_id) = &req.prompt_id {
         if let Some(admission) = state.session_service.prompt_admission(id, prompt_id).await {
             let promoting = req.queued_prompt_id.as_ref() == Some(prompt_id)
@@ -374,6 +385,9 @@ async fn submit_prompt_locked(
         },
         None => None,
     };
+    if queued_row.is_some() && state.session_service.queue_has_unconfirmed_prompt(id).await {
+        return Err(PromptSubmitError::QueueDeliveryUnknown);
+    }
     if let Some(prompt_id) = &req.prompt_id {
         if !queued_row.as_ref().is_some_and(|row| &row.id == prompt_id) {
             validate_new_prompt_id(prompt_id).map_err(PromptSubmitError::InvalidPromptId)?;

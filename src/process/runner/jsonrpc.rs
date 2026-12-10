@@ -37,24 +37,36 @@ pub(super) fn parse_notification(line: &[u8]) -> Option<(String, serde_json::Val
 /// A response with neither result nor error is a null result (`session/set_mode` answers `{}`).
 pub(super) fn parse_agent_call_outcome(
     line: &[u8],
-) -> Result<serde_json::Value, control_protocol::JsonRpcError> {
+) -> Result<
+    serde_json::Value,
+    (
+        control_protocol::JsonRpcError,
+        control_protocol::AgentErrorOrigin,
+    ),
+> {
+    use control_protocol::{AgentErrorOrigin, JsonRpcError, DAEMON_GONE};
+
     let mut value: serde_json::Value = match serde_json::from_slice(line) {
         Ok(v) => v,
         Err(e) => {
-            return Err(control_protocol::JsonRpcError::new(
-                control_protocol::DAEMON_GONE,
-                format!("agent response was not JSON: {e}"),
-            ))
+            return Err((
+                JsonRpcError::new(DAEMON_GONE, format!("agent response was not JSON: {e}")),
+                AgentErrorOrigin::Runner,
+            ));
         }
     };
     if let Some(error) = value.get_mut("error").map(std::mem::take) {
         if !error.is_null() {
-            return Err(serde_json::from_value(error.clone()).unwrap_or_else(|_| {
-                control_protocol::JsonRpcError::new(
-                    control_protocol::DAEMON_GONE,
-                    format!("agent error envelope was malformed: {error}"),
-                )
-            }));
+            return Err(match serde_json::from_value(error) {
+                Ok(error) => (error, AgentErrorOrigin::Adapter),
+                Err(e) => (
+                    JsonRpcError::new(
+                        DAEMON_GONE,
+                        format!("agent error envelope was malformed: {e}"),
+                    ),
+                    AgentErrorOrigin::Runner,
+                ),
+            });
         }
     }
     Ok(value
