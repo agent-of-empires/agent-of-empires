@@ -1675,9 +1675,9 @@ fn assemble_seed_stream(
         out.extend_from_slice(b"\x1b[?1h");
     }
     out.extend_from_slice(&seed_rows(body, wraps, cols));
-    // capture-pane leaves a row that runs to the edge styled, and tmux does not
-    // report the pane's pen, so start from a reset one: apps send no SGR for
-    // plain text after their own reset.
+    // capture-pane's trailing SGR is the last captured cell's style, not the
+    // pane's pen, which tmux does not report. Apps send no SGR for plain text
+    // after their own reset, so continuing that style would paint it on.
     out.extend_from_slice(b"\x1b[0m");
     // 1-based CUP, clamped to the grid.
     let cy = seeded_cursor_row(body, state, rows).min(rows.saturating_sub(1)) + 1;
@@ -4620,11 +4620,14 @@ mod tests {
     #[test]
     fn seed_leaves_no_pen_from_a_last_row_ending_styled() {
         // capture-pane leaves a row's style open when it runs to the edge.
-        for last_row in [
-            "\x1b[38;5;244m\u{2500}\u{2500}\u{2500}\u{2500}",
-            "\x1b[4mlink",
+        for (last_row, style) in [
+            (
+                "\x1b[38;5;244m\u{2500}\u{2500}\u{2500}\u{2500}",
+                (vt100::Color::Idx(244), false),
+            ),
+            ("\x1b[4mlink", (vt100::Color::Default, true)),
         ] {
-            let body = format!("hello\n{last_row}\n");
+            let body = format!("hi\n{last_row}\n");
             let state = PaneSeedState {
                 cursor_y: 0,
                 pane_height: 2,
@@ -4636,13 +4639,21 @@ mod tests {
                 &assemble_seed_stream(body.as_bytes(), &[], &state, (4, 2)),
             );
             // The app's pen is already reset, so its next write sends no SGR.
-            feed_whole(&mut grid, b"\x1b[1;1Hplain");
-            let cell = grid.screen().cell(0, 0).unwrap();
-            assert_eq!(cell.contents(), "p", "{last_row:?}");
+            feed_whole(&mut grid, b"\x1b[1;1Hok");
+            let style_at = |row, col| {
+                let cell = grid.screen().cell(row, col).unwrap();
+                (cell.fgcolor(), cell.underline())
+            };
             assert_eq!(
-                (cell.fgcolor(), cell.underline()),
+                style_at(1, 0),
+                style,
+                "seeded row keeps its style: {last_row:?}"
+            );
+            assert_eq!(grid.screen().cell(0, 0).unwrap().contents(), "o");
+            assert_eq!(
+                style_at(0, 0),
                 (vt100::Color::Default, false),
-                "{last_row:?}"
+                "pen: {last_row:?}"
             );
         }
     }
