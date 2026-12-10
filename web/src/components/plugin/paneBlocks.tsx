@@ -92,7 +92,7 @@ function RowSignal({ badge, wrap }: { badge: Obj; wrap?: boolean }) {
   if (!text && !icon) return null;
   return (
     <span
-      className={`inline-flex items-center gap-0.5 font-mono text-[10px] ${wrap ? "min-w-0 wrap-anywhere" : ""} ${accent ? "" : toneTextClass(validTone(badge.tone))}`}
+      className={`inline-flex items-center gap-0.5 font-mono text-[10px] md:text-meta ${wrap ? "min-w-0 wrap-anywhere" : ""} ${accent ? "" : toneTextClass(validTone(badge.tone))}`}
       style={accent}
       title={tooltip || text || undefined}
       aria-label={text ? undefined : tooltip || undefined}
@@ -135,7 +135,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       <span className={`flex min-w-0 ${align} gap-2`}>
         {avatar ? (
           <span
-            className="flex size-5 shrink-0 items-center justify-center rounded-full bg-surface-700 font-mono text-[9px] text-text-secondary"
+            className="flex size-5 shrink-0 items-center justify-center rounded-full bg-surface-700 font-mono text-[9px] md:text-meta text-text-secondary"
             aria-hidden
           >
             {avatar.slice(0, 3)}
@@ -155,7 +155,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
         )}
         {value && (
           <span
-            className={`ml-auto ${wrap ? "min-w-0 wrap-anywhere" : "shrink-0"} font-mono text-[11px] ${accent && !valueTone ? "" : toneTextClass(valueTone ?? tone)}`}
+            className={`ml-auto ${wrap ? "min-w-0 wrap-anywhere" : "shrink-0"} font-mono text-[11px] md:text-meta ${accent && !valueTone ? "" : toneTextClass(valueTone ?? tone)}`}
             style={valueTone ? undefined : accent}
           >
             {value}
@@ -164,7 +164,9 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       </span>
       {(sublabel || badges.length > 0) && (
         <span className={`flex min-w-0 ${align} gap-2`}>
-          {sublabel && <span className={`min-w-0 ${textClamp} font-mono text-[10px] text-text-dim`}>{sublabel}</span>}
+          {sublabel && (
+            <span className={`min-w-0 ${textClamp} font-mono text-[10px] md:text-meta text-text-dim`}>{sublabel}</span>
+          )}
           {badges.length > 0 && (
             <span className={`ml-auto flex items-center gap-1.5 ${wrap ? "min-w-0 shrink flex-wrap" : "shrink-0"}`}>
               {badges.map((b, i) => (
@@ -303,7 +305,7 @@ function BlockCallout({ block, pluginId, sessionId }: BlockProps) {
               {title}
             </div>
           )}
-          {detail && <div className="text-[11px] leading-snug text-text-secondary">{detail}</div>}
+          {detail && <div className="text-[11px] md:text-meta leading-snug text-text-secondary">{detail}</div>}
         </div>
       </div>
       {actions.map((a, i) => (
@@ -357,7 +359,7 @@ function BlockSparkline({ block }: { block: Obj }) {
             ))
         )}
       </svg>
-      {caption && <span className="text-[10px] text-text-dim">{caption}</span>}
+      {caption && <span className="text-[10px] md:text-meta text-text-dim">{caption}</span>}
     </div>
   );
 }
@@ -387,7 +389,7 @@ function BlockBar({ block }: { block: Obj }) {
           />
         ))}
       </div>
-      {caption && <span className="text-[10px] text-text-dim">{caption}</span>}
+      {caption && <span className="text-[10px] md:text-meta text-text-dim">{caption}</span>}
     </div>
   );
 }
@@ -412,8 +414,8 @@ function BlockComment({ block }: { block: Obj }) {
       <div className="flex items-center justify-between gap-2 text-text-secondary">
         <span className="min-w-0 truncate font-medium">{author}</span>
         <span className="flex shrink-0 items-center gap-1.5">
-          {where && <span className="font-mono text-[10px] text-text-dim truncate max-w-40">{where}</span>}
-          <span className={`text-[10px] ${resolved ? "text-status-running" : "text-status-waiting"}`}>
+          {where && <span className="font-mono text-[10px] md:text-meta text-text-dim truncate max-w-40">{where}</span>}
+          <span className={`text-[10px] md:text-meta ${resolved ? "text-status-running" : "text-status-waiting"}`}>
             {resolved ? "resolved" : "unresolved"}
           </span>
         </span>
@@ -444,7 +446,7 @@ function BlockComment({ block }: { block: Obj }) {
           aria-expanded={expanded}
           aria-controls={bodyId}
           onClick={() => setExpanded((v) => !v)}
-          className="mt-0.5 text-[10px] text-text-dim hover:text-text-primary cursor-pointer"
+          className="mt-0.5 text-[10px] md:text-meta text-text-dim hover:text-text-primary cursor-pointer"
         >
           {expanded ? "less" : "more"}
         </button>
@@ -486,7 +488,7 @@ function BlockSection({ block, pluginId, sessionId, wrap }: BlockProps) {
     <span className={`ml-auto flex items-center gap-1.5 ${wrap ? "min-w-0 shrink flex-wrap" : "shrink-0"}`}>
       {value && (
         <span
-          className={`font-mono text-[10px] normal-case ${toneTextClass(validTone(block.value_tone))} ${wrap ? "wrap-anywhere" : ""}`}
+          className={`font-mono text-[10px] md:text-meta normal-case ${toneTextClass(validTone(block.value_tone))} ${wrap ? "wrap-anywhere" : ""}`}
         >
           {value}
         </span>

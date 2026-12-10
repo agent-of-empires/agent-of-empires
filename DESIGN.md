@@ -83,6 +83,10 @@ content. It is denser and quieter than the marketing site.
 
 - Use self-hosted Geist Sans for headings and body copy, and Geist Mono for
   session names, paths, status glyphs, shortcuts, and data.
+- Desktop UI text matches github.com's sizes: 14px for body text, rows and
+  menus (`md:text-body`) and 12px for secondary text and labels
+  (`md:text-meta`). Phones keep their own sizes.
+- Conversation prose uses `--font-prose`, which is Geist Sans.
 - Rows are 28 to 32px and buttons 32 to 40px on desktop; on a phone, tap
   targets are at least 44px and inputs use 16px text.
 - Draw surfaces from `web/src/lib/surfaces.ts` (cards, captions, inputs,

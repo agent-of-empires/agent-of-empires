@@ -83,7 +83,7 @@ function SkillGroup({
         type="button"
         onClick={onToggle}
         aria-expanded={!collapsed}
-        className="flex w-full items-center justify-between px-3 py-2 font-mono text-[11px] uppercase tracking-wider text-text-dim hover:text-text-secondary"
+        className="flex w-full items-center justify-between px-3 py-2 font-mono text-[11px] md:text-meta uppercase tracking-wider text-text-dim hover:text-text-secondary"
       >
         <span>{title}</span>
         {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -101,13 +101,13 @@ function SkillGroup({
             }`}
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-[13px] font-medium text-text-primary">{skill.directory}</span>
+              <span className="truncate text-[13px] md:text-body font-medium text-text-primary">{skill.directory}</span>
               <ProvenanceBadge
                 label={labelForProvenance(skill.provenance, roots)}
                 tone={skill.provenance.kind === "aoe-managed" ? "primary" : "neutral"}
               />
             </div>
-            <p className="mt-1 line-clamp-2 text-[11px] leading-4 text-text-dim">{skill.description}</p>
+            <p className="mt-1 line-clamp-2 text-[11px] md:text-meta leading-4 text-text-dim">{skill.description}</p>
           </button>
         ))}
     </div>
@@ -339,7 +339,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
 
   if (loadError) {
     return (
-      <div className="rounded-lg border border-status-error/30 bg-status-error/10 p-4 text-[13px] text-status-error">
+      <div className="rounded-lg border border-status-error/30 bg-status-error/10 p-4 text-[13px] md:text-body text-status-error">
         Could not load skills.{" "}
         <button type="button" onClick={() => void load()} className={BUTTON_INLINE}>
           Retry
@@ -354,7 +354,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h3 className="font-mono text-sm uppercase tracking-widest text-text-primary">Skills Library</h3>
-            <p className="mt-1 text-[12px] text-text-dim">
+            <p className="mt-1 text-[12px] md:text-meta text-text-dim">
               Browse skills installed for other agents. Adopt a skill before editing it so the original stays untouched.
             </p>
           </div>
@@ -363,7 +363,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
               type="button"
               disabled={readOnly}
               onClick={() => setShowCreateForm((current) => !current)}
-              className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
+              className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
             >
               + New skill
             </button>
@@ -371,14 +371,14 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
               type="button"
               disabled={busy || readOnly}
               onClick={() => void sync()}
-              className="h-8 cursor-pointer rounded-md border border-surface-700 bg-surface-800 px-3 text-[12px] font-semibold text-text-secondary transition-colors duration-150 hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-40"
+              className="h-8 cursor-pointer rounded-md border border-surface-700 bg-surface-800 px-3 text-[12px] md:text-meta font-semibold text-text-secondary transition-colors duration-150 hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
               Share with all agents
             </button>
           </div>
         </div>
         {readOnly && (
-          <p className="mt-3 border-t border-surface-700/60 pt-3 text-[12px] text-text-dim">
+          <p className="mt-3 border-t border-surface-700/60 pt-3 text-[12px] md:text-meta text-text-dim">
             This server is read-only, so skills cannot be created, edited, or shared here.
           </p>
         )}
@@ -389,20 +389,20 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
               value={newDirectory}
               onChange={(event) => setNewDirectory(event.target.value)}
               placeholder="new-skill"
-              className="rounded border border-surface-700 bg-surface-900 px-3 py-2 font-mono text-[12px] text-text-primary outline-none focus:border-brand-500"
+              className="rounded border border-surface-700 bg-surface-900 px-3 py-2 font-mono text-[12px] md:text-meta text-text-primary outline-none focus:border-brand-500"
             />
             <input
               aria-label="New skill description"
               value={newDescription}
               onChange={(event) => setNewDescription(event.target.value)}
               placeholder="When should agents use it?"
-              className="rounded border border-surface-700 bg-surface-900 px-3 py-2 text-[12px] text-text-primary outline-none focus:border-brand-500"
+              className="rounded border border-surface-700 bg-surface-900 px-3 py-2 text-[12px] md:text-meta text-text-primary outline-none focus:border-brand-500"
             />
             <button
               type="button"
               disabled={busy || readOnly || !newDirectory.trim()}
               onClick={() => void create()}
-              className="h-8 cursor-pointer rounded-md bg-brand-600 px-4 text-[12px] font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
+              className="h-8 cursor-pointer rounded-md bg-brand-600 px-4 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
             >
               Create
             </button>
@@ -413,7 +413,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
       {notice && (
         <div
           role="status"
-          className="rounded border border-surface-700 bg-surface-800 px-3 py-2 text-[12px] text-text-secondary"
+          className="rounded border border-surface-700 bg-surface-800 px-3 py-2 text-[12px] md:text-meta text-text-secondary"
         >
           {notice}
         </div>
@@ -422,11 +422,11 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
       {syncOutcomes && (
         <div
           role="status"
-          className="rounded border border-surface-700 bg-surface-800 px-3 py-2 text-[12px] text-text-secondary"
+          className="rounded border border-surface-700 bg-surface-800 px-3 py-2 text-[12px] md:text-meta text-text-secondary"
         >
           <p>{summarizeSyncOutcomes(syncOutcomes)}</p>
           {syncOutcomes.some((outcome) => outcome.status === "conflict" || outcome.status === "error") && (
-            <ul className="mt-2 space-y-1 font-mono text-[11px] text-text-dim">
+            <ul className="mt-2 space-y-1 font-mono text-[11px] md:text-meta text-text-dim">
               {syncOutcomes
                 .filter((outcome) => outcome.status === "conflict" || outcome.status === "error")
                 .map((outcome, index) => (
@@ -441,7 +441,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                         disabled={busy || readOnly}
                         onClick={() => void replaceConflict(outcome)}
                         aria-label={`Replace ${outcome.directory} in ${outcome.root}`}
-                        className="h-8 cursor-pointer rounded-md border border-status-error/40 px-2 text-[11px] text-status-error transition-colors duration-150 hover:bg-status-error/10 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="h-8 cursor-pointer rounded-md border border-status-error/40 px-2 text-[11px] md:text-meta text-status-error transition-colors duration-150 hover:bg-status-error/10 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         Replace
                       </button>
@@ -464,9 +464,9 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder="Search skills"
-              className="w-full rounded border border-surface-700 bg-surface-900 px-3 py-2 text-[12px] text-text-primary outline-none focus:border-brand-500"
+              className="w-full rounded border border-surface-700 bg-surface-900 px-3 py-2 text-[12px] md:text-meta text-text-primary outline-none focus:border-brand-500"
             />
-            <label className="flex items-center gap-2 text-[11px] text-text-secondary">
+            <label className="flex items-center gap-2 text-[11px] md:text-meta text-text-secondary">
               <input
                 type="checkbox"
                 checked={hideManagedExternal}
@@ -495,14 +495,14 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
             onSelect={select}
           />
           {data && managedSkills.length === 0 && adoptableSkills.length === 0 && (
-            <p className="p-4 text-[12px] text-text-dim">No matching skills.</p>
+            <p className="p-4 text-[12px] md:text-meta text-text-dim">No matching skills.</p>
           )}
         </aside>
 
         <section className="flex min-h-0 flex-col overflow-y-auto rounded-lg border border-surface-700/60 bg-surface-850/70">
           {!selected && (
             <div className="flex h-full items-center justify-center p-6">
-              <p className="text-[12px] text-text-dim">Select a skill to inspect its instructions.</p>
+              <p className="text-[12px] md:text-meta text-text-dim">Select a skill to inspect its instructions.</p>
             </div>
           )}
           {selected && (
@@ -515,14 +515,14 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                     tone={selected.provenance.kind === "aoe-managed" ? "primary" : "neutral"}
                   />
                 </div>
-                <p className="font-mono text-[11px]">
+                <p className="font-mono text-[11px] md:text-meta">
                   <span className="text-text-dim">{sourceId(selected)}</span>
                   <span className="text-text-muted"> / </span>
                   <span className="text-brand-500">{selected.directory}</span>
                 </p>
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex gap-4">
-                    <span className="border-b-2 border-brand-500 pb-1 font-mono text-[11px] uppercase tracking-wider text-brand-500">
+                    <span className="border-b-2 border-brand-500 pb-1 font-mono text-[11px] md:text-meta uppercase tracking-wider text-brand-500">
                       SKILL.md
                     </span>
                   </div>
@@ -533,7 +533,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                     <button
                       type="button"
                       onClick={() => setViewMode("raw")}
-                      className={`cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition-colors duration-150 ${
+                      className={`cursor-pointer rounded-md px-2 py-1 text-[11px] md:text-meta font-medium transition-colors duration-150 ${
                         viewMode === "raw"
                           ? "bg-brand-600 text-text-on-brand"
                           : "text-text-secondary hover:text-text-primary"
@@ -544,7 +544,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                     <button
                       type="button"
                       onClick={() => setViewMode("preview")}
-                      className={`cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition-colors duration-150 ${
+                      className={`cursor-pointer rounded-md px-2 py-1 text-[11px] md:text-meta font-medium transition-colors duration-150 ${
                         viewMode === "preview"
                           ? "bg-brand-600 text-text-on-brand"
                           : "text-text-secondary hover:text-text-primary"
@@ -567,7 +567,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                       value={draft}
                       onChange={(event) => setDraft(event.target.value)}
                       spellCheck={false}
-                      className="min-h-[16rem] w-full flex-1 resize-none rounded-md border border-surface-700 bg-surface-950 p-4 font-mono text-[12px] leading-5 text-text-primary outline-none focus:border-brand-500 read-only:text-text-secondary"
+                      className="min-h-[16rem] w-full flex-1 resize-none rounded-md border border-surface-700 bg-surface-950 p-4 font-mono text-[12px] md:text-meta leading-5 text-text-primary outline-none focus:border-brand-500 read-only:text-text-secondary"
                     />
                   ) : (
                     <div className="min-h-[16rem] flex-1 overflow-y-auto rounded-md border border-surface-700 bg-surface-950 p-4">
@@ -577,7 +577,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                     </div>
                   )
                 ) : (
-                  <p className="text-[13px] text-text-dim">Loading skill...</p>
+                  <p className="text-[13px] md:text-body text-text-dim">Loading skill...</p>
                 )}
               </div>
 
@@ -587,19 +587,21 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                     type="button"
                     disabled={busy || readOnly}
                     onClick={() => void remove()}
-                    className="h-8 cursor-pointer rounded-md border border-status-error/40 px-3 text-[12px] text-status-error transition-colors duration-150 hover:bg-status-error/10 disabled:cursor-not-allowed disabled:opacity-40"
+                    className="h-8 cursor-pointer rounded-md border border-status-error/40 px-3 text-[12px] md:text-meta text-status-error transition-colors duration-150 hover:bg-status-error/10 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Delete
                   </button>
                 ) : (
-                  <p className="text-[11px] text-text-dim">
+                  <p className="text-[11px] md:text-meta text-text-dim">
                     External skills are read-only. Adopt this package to make an editable AoE-managed copy.
                   </p>
                 )}
                 <div className="flex items-center gap-3">
                   {selected.writable ? (
                     <>
-                      <span className={`text-[11px] ${dirty ? "text-status-warning" : "text-status-running"}`}>
+                      <span
+                        className={`text-[11px] md:text-meta ${dirty ? "text-status-warning" : "text-status-running"}`}
+                      >
                         {dirty ? "Unsaved changes" : "All changes saved"}
                       </span>
                       <button
@@ -607,7 +609,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                         disabled={busy || dirty || readOnly}
                         title={dirty ? "Save or discard your changes before sharing" : undefined}
                         onClick={() => void shareSkill()}
-                        className="h-8 cursor-pointer rounded-md border border-surface-700 bg-surface-800 px-3 text-[12px] text-text-secondary transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="h-8 cursor-pointer rounded-md border border-surface-700 bg-surface-800 px-3 text-[12px] md:text-meta text-text-secondary transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         Share this skill
                       </button>
@@ -615,7 +617,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                         type="button"
                         disabled={busy || !dirty || readOnly}
                         onClick={discard}
-                        className="h-8 cursor-pointer rounded-md border border-surface-700 bg-surface-800 px-3 text-[12px] text-text-secondary transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="h-8 cursor-pointer rounded-md border border-surface-700 bg-surface-800 px-3 text-[12px] md:text-meta text-text-secondary transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         Discard
                       </button>
@@ -623,7 +625,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                         type="button"
                         disabled={busy || !dirty || readOnly}
                         onClick={() => void save()}
-                        className="h-8 cursor-pointer rounded-md bg-brand-600 px-4 text-[12px] font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="h-8 cursor-pointer rounded-md bg-brand-600 px-4 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         Save
                       </button>
@@ -633,7 +635,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                       type="button"
                       disabled={busy || readOnly}
                       onClick={() => void adopt()}
-                      className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
+                      className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       Adopt into AoE
                     </button>

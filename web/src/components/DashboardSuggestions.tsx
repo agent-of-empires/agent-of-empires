@@ -108,7 +108,7 @@ export function DashboardSuggestions({
           id="suggested-sessions-heading"
           tabIndex={-1}
           ref={focusHeading ? focusOnMount : undefined}
-          className="text-[11px] font-mono uppercase tracking-[0.16em] text-text-muted outline-none"
+          className="text-[11px] md:text-meta font-mono uppercase tracking-[0.16em] text-text-muted outline-none"
         >
           Suggested sessions
         </h2>

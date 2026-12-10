@@ -24,7 +24,8 @@ const STATUS: Record<SubagentStatus, { glyph: string; word: string; dot: string;
   unknown: { glyph: "?", word: "Unknown", dot: "bg-text-dim/60", tone: "text-text-dim" },
 };
 
-const SECTION_HEAD = "sticky top-0 z-10 flex items-center gap-2 px-3 py-1 text-[10px] uppercase tracking-wider";
+const SECTION_HEAD =
+  "sticky top-0 z-10 flex items-center gap-2 px-3 py-1 text-[10px] md:text-meta uppercase tracking-wider";
 
 function toCardStatus(s: SubagentStatus): Status {
   return s === "running" || s === "waiting" ? "running" : s === "failed" ? "err" : s === "stopped" ? "stopped" : "ok";
@@ -102,17 +103,17 @@ export function SubagentDetail({ record, alwaysOpen = false, actions, stopChildI
         >
           <span className={`h-2 w-2 shrink-0 rounded-full ${st.dot}`} />
           <Sparkles className="h-3.5 w-3.5 shrink-0 text-text-dim" />
-          <span className="hidden text-[11px] uppercase tracking-wider text-text-dim @min-[480px]:inline">
+          <span className="hidden text-[11px] md:text-meta uppercase tracking-wider text-text-dim @min-[480px]:inline">
             subagent
           </span>
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">{record.description}</span>
           {record.background && (
-            <span className="hidden rounded bg-surface-700 px-1.5 text-[10px] text-text-dim @min-[480px]:inline">
+            <span className="hidden rounded bg-surface-700 px-1.5 text-[10px] md:text-meta text-text-dim @min-[480px]:inline">
               background
             </span>
           )}
-          {elapsed && <span className="shrink-0 text-[11px] tabular-nums text-text-dim">{elapsed}</span>}
-          <span className={`shrink-0 text-[11px] ${st.tone}`}>
+          {elapsed && <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">{elapsed}</span>}
+          <span className={`shrink-0 text-[11px] md:text-meta ${st.tone}`}>
             <span aria-hidden>{st.glyph} </span>
             {st.word}
           </span>
@@ -136,11 +137,11 @@ export function SubagentDetail({ record, alwaysOpen = false, actions, stopChildI
         {record.description} {st.word}
       </span>
       {summary && (!open || alwaysOpen) && (
-        <p className="truncate px-3 pb-1.5 pl-9 text-[11px] text-text-dim">{summary}</p>
+        <p className="truncate px-3 pb-1.5 pl-9 text-[11px] md:text-meta text-text-dim">{summary}</p>
       )}
       {open && (
         <div id={`${uid}-body`} ref={bodyRef} className="border-t border-surface-800">
-          {record.warning && <p className="px-3 py-1 text-[11px] text-status-error">{record.warning}</p>}
+          {record.warning && <p className="px-3 py-1 text-[11px] md:text-meta text-status-error">{record.warning}</p>}
           <InputSection record={record} />
           {(record.toolCount > 0 || record.status === "running") && (
             <ActivitySection record={record} errors={errors} bodyRef={bodyRef} scrollToNewest={alwaysOpen} />
@@ -258,9 +259,13 @@ function OutputSection({ record }: { record: SubagentRecord }) {
   if (status === "failed") {
     body = (
       <>
-        <pre className="whitespace-pre-wrap break-words font-mono text-[11px] text-status-error">{error}</pre>
+        <pre className="whitespace-pre-wrap break-words font-mono text-[11px] md:text-meta text-status-error">
+          {error}
+        </pre>
         {!record.background && (
-          <p className="mt-1 text-[11px] text-text-dim">The main agent gets this error as the Task result.</p>
+          <p className="mt-1 text-[11px] md:text-meta text-text-dim">
+            The main agent gets this error as the Task result.
+          </p>
         )}
       </>
     );
@@ -269,7 +274,7 @@ function OutputSection({ record }: { record: SubagentRecord }) {
   } else if (status === "running") {
     body = latestNote ? (
       <>
-        <p className="mb-1 text-[11px] text-text-dim">Latest note, not the final report</p>
+        <p className="mb-1 text-[11px] md:text-meta text-text-dim">Latest note, not the final report</p>
         <p className="whitespace-pre-wrap break-words">{latestNote}</p>
       </>
     ) : (
@@ -302,7 +307,7 @@ function OutputSection({ record }: { record: SubagentRecord }) {
         {body}
         {record.earlierReport && (
           <div className="mt-2 text-text-dim">
-            <p className="mb-1 text-[11px]">Output from an earlier run</p>
+            <p className="mb-1 text-[11px] md:text-meta">Output from an earlier run</p>
             <SteppedMarkdown text={record.earlierReport} />
           </div>
         )}

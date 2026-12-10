@@ -97,8 +97,8 @@ function SortableTab({ id, location, groupIndex, isActive, desc, onActivate, onC
         className="flex items-center gap-1 pl-2 pr-1 cursor-pointer min-w-0 touch-none"
       >
         <PaneIcon icon={desc.icon} iconAssetUrl={desc.iconAssetUrl} className="size-3.5 shrink-0" />
-        <span className="text-[11px] font-medium truncate max-w-[10rem]">{desc.title}</span>
-        {desc.badge && <span className="font-mono text-[10px] text-text-dim shrink-0">{desc.badge}</span>}
+        <span className="text-[11px] md:text-meta font-medium truncate max-w-[10rem]">{desc.title}</span>
+        {desc.badge && <span className="font-mono text-[10px] md:text-meta text-text-dim shrink-0">{desc.badge}</span>}
       </button>
       <button
         type="button"

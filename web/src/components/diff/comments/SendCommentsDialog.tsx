@@ -149,7 +149,7 @@ export function SendCommentsDialog({
       dismissOn="mousedown"
       headerEnd={
         <>
-          <span className="shrink-0 text-[13px] md:text-[11px] text-text-dim">
+          <span className="shrink-0 text-[13px] md:text-meta text-text-dim">
             {comments.length} comment{comments.length === 1 ? "" : "s"}
           </span>
           <CloseButton onClick={onClose} />
@@ -157,7 +157,7 @@ export function SendCommentsDialog({
       }
       footer={
         <>
-          <label className="mr-auto max-md:basis-full max-md:min-h-11 flex items-center gap-2 text-[13px] md:text-[11px] text-text-dim cursor-pointer">
+          <label className="mr-auto max-md:basis-full max-md:min-h-11 flex items-center gap-2 text-[13px] md:text-meta text-text-dim cursor-pointer">
             <input
               type="checkbox"
               checked={clearAfterSend}
@@ -196,7 +196,7 @@ export function SendCommentsDialog({
 
       <section>
         <div className={LABEL}>Comments preview (auto-generated, read-only)</div>
-        <div className="border border-surface-700/60 rounded-lg p-3 bg-surface-950 max-h-72 overflow-auto text-[13px]">
+        <div className="border border-surface-700/60 rounded-lg p-3 bg-surface-950 max-h-72 overflow-auto text-[13px] md:text-body">
           {preview ? <CommentMarkdown text={preview} /> : <span className="text-text-dim italic">No comments.</span>}
         </div>
       </section>
@@ -212,7 +212,9 @@ export function SendCommentsDialog({
         />
       </section>
 
-      {error && <div className="text-[13px] text-status-error bg-status-error/10 rounded-lg p-3">{error}</div>}
+      {error && (
+        <div className="text-[13px] md:text-body text-status-error bg-status-error/10 rounded-lg p-3">{error}</div>
+      )}
     </Dialog>
   );
 }

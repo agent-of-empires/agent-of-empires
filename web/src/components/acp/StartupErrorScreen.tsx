@@ -288,7 +288,10 @@ export function StartupErrorScreen({
           ? `${agentStart} couldn't be updated${sandboxed ? " in this sandbox" : ""}`
           : headlineFor(detail, agentStart, sandboxed)}
       </h2>
-      <p data-testid="startup-error-version" className="mt-1 break-words font-mono text-[12px] text-text-subtle">
+      <p
+        data-testid="startup-error-version"
+        className="mt-1 break-words font-mono text-[12px] md:text-meta text-text-subtle"
+      >
         {updateFailed ? failureLine(install.result, install.error) : versionLineFor(detail)}
       </p>
 
@@ -491,7 +494,7 @@ export function StartupErrorScreen({
             {updateFailed && install.output && (
               <pre
                 data-testid="startup-error-install-output"
-                className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] text-text-subtle"
+                className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-subtle"
               >
                 {install.output}
               </pre>
@@ -666,7 +669,7 @@ function DetailRows({ detail, sandboxed }: { detail: IncompatibleAgentDetail; sa
   }
   rows.push(["Where", sandboxed ? "This Session's container" : "Host, where the Daemon runs"]);
   return (
-    <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 font-mono text-[11px] text-text-subtle">
+    <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 font-mono text-[11px] md:text-meta text-text-subtle">
       {rows.map(([label, value]) => (
         <div key={label} className="contents">
           <dt className="font-medium text-text-subtle">{label}</dt>

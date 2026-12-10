@@ -410,7 +410,7 @@ export function SuggestionsSettings({
         ))}
 
       <details className="group" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
-        <summary className="cursor-pointer font-mono text-[11px] uppercase tracking-[0.14em] text-text-muted">
+        <summary className="cursor-pointer font-mono text-[11px] md:text-meta uppercase tracking-[0.14em] text-text-muted">
           Advanced
         </summary>
         <div className="mt-2 divide-y divide-surface-700/40">

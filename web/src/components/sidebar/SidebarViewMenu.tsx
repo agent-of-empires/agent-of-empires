@@ -152,7 +152,7 @@ export function SidebarViewMenu({
           {lockReason && (
             <div
               id={reasonId}
-              className="px-3 pt-1 pb-1.5 text-[12px] text-text-muted"
+              className="px-3 pt-1 pb-1.5 text-[12px] md:text-meta text-text-muted"
               data-testid="sidebar-view-lock-reason"
             >
               {lockReason}

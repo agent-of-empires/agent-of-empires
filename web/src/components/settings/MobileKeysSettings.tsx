@@ -69,7 +69,9 @@ export function MobileKeysSettings() {
             return (
               <li key={id} className="flex items-center gap-2 pl-3">
                 <span className="w-14 shrink-0 font-mono text-sm text-text-primary">{spec.label}</span>
-                <span className="flex-1 min-w-0 truncate text-[13px] text-text-secondary">{spec.name}</span>
+                <span className="flex-1 min-w-0 truncate text-[13px] md:text-body text-text-secondary">
+                  {spec.name}
+                </span>
                 <RowButton label={`Move ${spec.name} up`} disabled={i === 0} onClick={() => move(i, i - 1)}>
                   {"↑"}
                 </RowButton>
@@ -108,7 +110,7 @@ export function MobileKeysSettings() {
       <label className="flex items-center justify-between gap-3 cursor-pointer">
         <div>
           <div className="text-[15px] md:text-sm text-text-primary">Arrow joystick on mobile</div>
-          <p className="text-[13px] leading-normal text-text-secondary mt-0.5">
+          <p className="text-[13px] md:text-body leading-normal text-text-secondary mt-0.5">
             Drag the pad to send arrow keys; drag further to repeat faster.
           </p>
         </div>

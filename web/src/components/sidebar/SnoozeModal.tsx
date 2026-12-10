@@ -67,7 +67,9 @@ export function SnoozeModal({
       label="Snooze session"
       heading="Snooze"
       title={title}
-      subtitle={<div className="mt-1 text-[11px] text-text-dim">How long should this session sit out?</div>}
+      subtitle={
+        <div className="mt-1 text-[11px] md:text-meta text-text-dim">How long should this session sit out?</div>
+      }
       onCancel={onCancel}
     >
       <div className="flex flex-col py-2">
@@ -156,10 +158,10 @@ function SnoozeSection({
 }) {
   return (
     <div className="px-4 py-3 border-t border-surface-700/40">
-      <div className="text-[11px] font-mono uppercase tracking-widest text-text-muted mb-2">{label}</div>
+      <div className="text-[11px] md:text-meta font-mono uppercase tracking-widest text-text-muted mb-2">{label}</div>
       <div className="flex items-center gap-2">{children}</div>
       {error && (
-        <div role="alert" data-testid={errorTestId} className="mt-1 text-[11px] text-status-error">
+        <div role="alert" data-testid={errorTestId} className="mt-1 text-[11px] md:text-meta text-status-error">
           {error}
         </div>
       )}

@@ -130,10 +130,10 @@ export function DeleteSessionDialog({
     >
       {workspace ? (
         <div className="space-y-2">
-          <p id={PROMPT_ID} className="text-[13px] text-text-secondary">
+          <p id={PROMPT_ID} className="text-[13px] md:text-body text-text-secondary">
             {permanent ? "Permanently delete this workspace?" : "Move this workspace to Trash?"}
           </p>
-          <p className="text-[12px] text-text-dim" data-testid="delete-session-affected-count">
+          <p className="text-[12px] md:text-meta text-text-dim" data-testid="delete-session-affected-count">
             This affects all {sessions.length} sessions in this workspace.
           </p>
           <ul
@@ -141,14 +141,14 @@ export function DeleteSessionDialog({
             data-testid="delete-session-affected-list"
           >
             {sessions.map((session) => (
-              <li key={session.id} className="font-mono text-[12px] text-text-secondary break-all">
+              <li key={session.id} className="font-mono text-[12px] md:text-meta text-text-secondary break-all">
                 {session.title}
               </li>
             ))}
           </ul>
         </div>
       ) : (
-        <p id={PROMPT_ID} className="text-[13px] text-text-secondary">
+        <p id={PROMPT_ID} className="text-[13px] md:text-body text-text-secondary">
           Delete <span className="font-mono text-text-primary break-all">{sessionTitle}</span>?
         </p>
       )}
@@ -166,7 +166,7 @@ export function DeleteSessionDialog({
       {permanent && hasOptions && (
         <div className="space-y-2 pt-1">
           {worktreeShared && (
-            <p className="text-[12px] text-text-dim" data-testid="delete-session-shared-worktree">
+            <p className="text-[12px] md:text-meta text-text-dim" data-testid="delete-session-shared-worktree">
               Worktree and branch are kept:{" "}
               {worktreeSharedWith.length === 1
                 ? `"${worktreeSharedWith[0]}" still uses it`
@@ -267,8 +267,10 @@ function Checkbox({
         )}
       </span>
       <span className="flex flex-col min-w-0">
-        <span className="text-[13px] text-text-secondary group-hover:text-text-primary transition-colors">{label}</span>
-        {detail && <span className="text-[12px] text-text-dim">{detail}</span>}
+        <span className="text-[13px] md:text-body text-text-secondary group-hover:text-text-primary transition-colors">
+          {label}
+        </span>
+        {detail && <span className="text-[12px] md:text-meta text-text-dim">{detail}</span>}
       </span>
     </label>
   );

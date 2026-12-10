@@ -198,7 +198,7 @@ export function StartMenu({
       {(close) => (
         <>
           {uses && (
-            <div className="border-b border-surface-700/60 px-3 pb-2 pt-1 text-[11px] text-text-dim">
+            <div className="border-b border-surface-700/60 px-3 pb-2 pt-1 text-[11px] md:text-meta text-text-dim">
               <div>Start uses</div>
               <div className="mt-0.5 text-text-secondary">{uses}</div>
             </div>
@@ -214,7 +214,9 @@ export function StartMenu({
             }}
           >
             Start with changes
-            <span className="block text-[11px] text-text-dim">Opens the New session dialog, prefilled</span>
+            <span className="block text-[11px] md:text-meta text-text-dim">
+              Opens the New session dialog, prefilled
+            </span>
           </button>
           <button
             type="button"
@@ -250,7 +252,7 @@ export function StartMenu({
               }}
             >
               Edit the {kindLabel} preset
-              <span className="block text-[11px] text-text-dim">Settings › Suggestions</span>
+              <span className="block text-[11px] md:text-meta text-text-dim">Settings › Suggestions</span>
             </button>
           )}
           {onDismiss && (

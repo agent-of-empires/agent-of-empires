@@ -71,7 +71,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
         aria-controls={open ? panelId : undefined}
         aria-label={activeCount > 0 ? `Filter, ${activeCount} active` : "Filter"}
         data-testid="sidebar-filter-menu"
-        className={`inline-flex items-center gap-1 h-8 max-md:h-11 px-2 rounded-md border text-[12px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
+        className={`inline-flex items-center gap-1 h-8 max-md:h-11 px-2 rounded-md border text-[12px] md:text-meta cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
           open || activeCount > 0
             ? "border-surface-600 bg-surface-700/60 text-text-primary"
             : "border-surface-700 text-text-secondary hover:text-text-primary hover:bg-surface-700/40"
@@ -80,7 +80,10 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
         <ListFilter size={13} aria-hidden />
         Filter
         {activeCount > 0 && (
-          <span aria-hidden className="tabular-nums rounded-full bg-text-primary text-surface-950 px-1.5 text-[11px]">
+          <span
+            aria-hidden
+            className="tabular-nums rounded-full bg-text-primary text-surface-950 px-1.5 text-[11px] md:text-meta"
+          >
             {activeCount}
           </span>
         )}
@@ -96,19 +99,21 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
           data-testid="sidebar-filter-menu-panel"
           className={`${MENU} absolute right-0 top-full mt-1 z-50 w-60 max-w-full focus:outline-none max-h-[calc(100vh-10rem)] overflow-y-auto overscroll-contain px-1.5`}
         >
-          {sections.length === 0 && <p className="px-2 py-2 text-[12px] text-text-muted">No Sessions to filter.</p>}
+          {sections.length === 0 && (
+            <p className="px-2 py-2 text-[12px] md:text-meta text-text-muted">No Sessions to filter.</p>
+          )}
           {sections.map((section) => (
             <fieldset
               key={section.id}
               className="border-0 m-0 p-0 [&+&]:border-t [&+&]:border-surface-700/60 [&+&]:mt-1"
             >
-              <legend className="px-2 pt-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-text-dim">
+              <legend className="px-2 pt-2 pb-1 text-[10px] md:text-meta font-mono uppercase tracking-wider text-text-dim">
                 {section.legend}
               </legend>
               {section.options.map((o) => (
                 <label
                   key={o.value}
-                  className="flex items-center gap-2 min-h-[30px] max-md:min-h-11 px-2 rounded-md text-[13px] text-text-secondary hover:bg-surface-700/50 hover:text-text-primary cursor-pointer"
+                  className="flex items-center gap-2 min-h-[30px] max-md:min-h-11 px-2 rounded-md text-[13px] md:text-body text-text-secondary hover:bg-surface-700/50 hover:text-text-primary cursor-pointer"
                 >
                   <input
                     type="checkbox"
@@ -120,9 +125,11 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
                   {o.status && <StatusMark status={o.status} />}
                   <span className={`min-w-0 flex-1 ${o.className ?? ""}`}>
                     <span className="block truncate">{o.label}</span>
-                    {o.detail && <span className="block truncate text-[11px] text-text-dim">{o.detail}</span>}
+                    {o.detail && (
+                      <span className="block truncate text-[11px] md:text-meta text-text-dim">{o.detail}</span>
+                    )}
                   </span>
-                  <span className="font-mono text-[11px] text-text-dim tabular-nums">
+                  <span className="font-mono text-[11px] md:text-meta text-text-dim tabular-nums">
                     {o.count}
                     <span className="sr-only"> Sessions</span>
                   </span>
