@@ -55,7 +55,7 @@ The approval shelf shows the request itself above its buttons: the command or pa
 | Any         | `Ctrl+C`        | Cancel the in-flight prompt |
 | Any         | `Ctrl+Q`        | Leave the structured view |
 | Any         | `Ctrl+O`        | Open the session in the web dashboard |
-| Any         | `Ctrl+X`        | Clear every queued prompt |
+| Any         | `Ctrl+X`        | Clear the prompts counted in the queue strip |
 | Any         | `Ctrl+T`        | Stop the newest running subagent; the turn continues |
 | Any         | Click the transcript | Focus the transcript |
 
@@ -100,6 +100,8 @@ The composer keeps messages the session cannot accept yet:
 3. **Idle-dormant session.** The POST itself is the wake path: the server respawns the worker, holds the request until it is ready, then delivers it.
 
 The daemon owns the queue, so any client reads the same entries and they survive a page reload, a reconnect, and leaving the view. Queued attachment bytes become eligible for periodic cleanup 24 hours after queueing; a drain batch is dropped unsent only when it has neither text nor remaining attachments, otherwise it is sent without the cleaned-up ones.
+
+**Clear all** in the dashboard removes the rows shown when you click it. Expand a collapsed queue to include the hidden rows. In the TUI, **Ctrl+X** covers the rows counted in the queue strip when you press it. Prompts queued after either action stay queued.
 
 Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓ to save), or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
 

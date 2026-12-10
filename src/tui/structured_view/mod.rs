@@ -2228,20 +2228,25 @@ async fn edit_queued_prompt(
     false
 }
 
-/// Clear the daemon-owned queue, then drop the local mirror and end any recall
-/// browse (keeping the composer text as a draft). Leaves the mirror intact on
-/// failure so the user can retry.
 async fn clear_queue(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    let http = state.http.clone();
-    let session_id = state.session_id.clone();
-    match http.queue_clear(&session_id).await {
+    let ids: Vec<_> = state
+        .queue
+        .entries()
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect();
+    let result = state.http.queue_clear(&state.session_id, &ids).await;
+    if result.is_ok() {
+        state.queue.clear();
+        state.cancel_recall();
+    }
+    refresh_queue(state).await;
+    match result {
         Ok(()) => {
-            state.queue.clear();
-            state.cancel_recall();
             set_toast(
                 state,
                 toast_deadline,
-                "queue cleared".into(),
+                "shown prompts cleared".into(),
                 ToastKind::Info,
             );
         }
@@ -2368,6 +2373,71 @@ mod tests {
 
     fn composer_text(state: &StructuredViewState) -> String {
         state.composer.lines().join("\n")
+    }
+
+    #[tokio::test]
+    async fn ctrl_x_sends_the_displayed_queue_ids_and_refreshes_the_mirror() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        for status in [StatusCode::NO_CONTENT, StatusCode::INTERNAL_SERVER_ERROR] {
+            let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let mut state = test_state();
+            state.queue.push("shown".into());
+            let mut remote = queue::QueueMirror::default();
+            remote.push("shown".into());
+            remote.push("from another client".into());
+            let rows = remote.entries()[usize::from(status.is_success())..].to_vec();
+            let app = Router::new().route(
+                "/api/sessions/s-1/queue",
+                get(move || async move { Json(rows) }).delete(
+                    move |Json(body): Json<serde_json::Value>| async move {
+                        sent.send(body).unwrap();
+                        status
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            state.http = HttpClient::new(DaemonEndpoint::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+                Source::Env,
+            ))
+            .unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            state.set_composer_text("keep this draft");
+            let mut deadline = None;
+            let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+            let result =
+                handle_terminal_event(&mut state, CrosstermEvent::Key(key), &mut deadline).await;
+            server.abort();
+            let _ = server.await;
+
+            assert!(!result.unwrap());
+            assert_eq!(
+                requests.try_recv().unwrap(),
+                serde_json::json!({"ids":["test-0"]})
+            );
+            let expected = if status.is_success() {
+                vec!["from another client"]
+            } else {
+                vec!["shown", "from another client"]
+            };
+            assert_eq!(
+                state
+                    .queue
+                    .entries()
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(composer_text(&state), "keep this draft");
+            assert_eq!(
+                matches!(state.toast.unwrap().kind, ToastKind::Error),
+                !status.is_success()
+            );
+        }
     }
 
     #[test]

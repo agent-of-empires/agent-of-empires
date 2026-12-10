@@ -51,6 +51,11 @@ pub struct EditRequest {
     pub text: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ClearRequest {
+    pub ids: Vec<String>,
+}
+
 async fn session_exists(state: &AppState, id: &str) -> bool {
     state.instances.read().await.iter().any(|i| i.id == id)
 }
@@ -394,10 +399,11 @@ pub async fn queue_remove(
     }
 }
 
-/// `DELETE /api/sessions/{id}/queue`: drop every queued prompt.
+/// `DELETE /api/sessions/{id}/queue`: remove the supplied row ids.
 pub async fn queue_clear(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    req: Result<Json<ClearRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
@@ -405,8 +411,18 @@ pub async fn queue_clear(
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
-    state.session_service.clear_queued_prompts(&id).await;
-    StatusCode::NO_CONTENT.into_response()
+    let Json(ClearRequest { ids }) = match req {
+        Ok(j) => j,
+        Err(rej) => return rej.into_response(),
+    };
+    match state.session_service.clear_queued_prompts(&id, ids).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(QueuePersistFailed) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the queue clear could not be saved; try again",
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +430,137 @@ mod tests {
     use super::*;
     use crate::session::Instance;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn bulk_delete_requires_a_scope_and_cleans_only_matching_rows() {
+        use crate::server::peer::ConnectionPeer;
+        use axum::body::{to_bytes, Body};
+        use axum::extract::ConnectInfo;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let session = |id: &str| {
+            let mut inst = Instance::new(id, "/tmp/aoe-scoped-clear");
+            inst.id = id.into();
+            inst.view = crate::session::View::Structured;
+            inst
+        };
+        let state = crate::server::test_support::build_test_app_state(vec![
+            session("target"),
+            session("other"),
+        ]);
+        let blob = |id: &str| crate::acp::event_store::AttachmentBlob {
+            id: id.into(),
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "text/plain".into(),
+            name: None,
+            data: b"queued bytes".to_vec(),
+        };
+        for (session, prompt) in [("target", "a"), ("target", "b"), ("other", "a")] {
+            let blob = blob(prompt);
+            state
+                .session_service
+                .enqueue_prompt(
+                    session,
+                    prompt.into(),
+                    prompt.into(),
+                    vec![blob.to_ref()],
+                    None,
+                    QueueSender::default(),
+                )
+                .await
+                .unwrap();
+            assert!(state
+                .acp_event_store
+                .record_pending_attachment(session, prompt, &blob));
+        }
+        assert!(state.acp_event_store.record_pending_attachment(
+            "target",
+            "unknown",
+            &blob("unknown")
+        ));
+
+        let app = crate::server::test_support::build_router_for_test(state.clone());
+        let request = |method, session: &str, json: Option<&str>| {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(format!("/api/sessions/{session}/queue"))
+                .extension(ConnectInfo(ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                }));
+            if json.is_some() {
+                req = req.header(axum::http::header::CONTENT_TYPE, "application/json");
+            }
+            app.clone().oneshot(
+                req.body(Body::from(json.unwrap_or_default().to_owned()))
+                    .unwrap(),
+            )
+        };
+        let list_ids = |session| {
+            let response = request(Method::GET, session, None);
+            async move {
+                let response = response.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 8192).await.unwrap();
+                let rows: Vec<crate::daemon::QueuedPromptEntry> =
+                    serde_json::from_slice(&body).unwrap();
+                rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
+            }
+        };
+
+        for (body, expected) in [
+            (None, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (Some(""), StatusCode::BAD_REQUEST),
+            (Some("{}"), StatusCode::UNPROCESSABLE_ENTITY),
+            (Some(r#"{"ids":null}"#), StatusCode::UNPROCESSABLE_ENTITY),
+            (Some(r#"{"ids":["a",2]}"#), StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            assert_eq!(
+                request(Method::DELETE, "target", body)
+                    .await
+                    .unwrap()
+                    .status(),
+                expected,
+                "{body:?}"
+            );
+        }
+        for body in [r#"{"ids":[]}"#, r#"{"ids":["unknown"]}"#] {
+            assert_eq!(
+                request(Method::DELETE, "target", Some(body))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(list_ids("target").await, ["a", "b"]);
+
+        for _ in 0..2 {
+            assert_eq!(
+                request(
+                    Method::DELETE,
+                    "target",
+                    Some(r#"{"ids":["a","unknown","a"]}"#)
+                )
+                .await
+                .unwrap()
+                .status(),
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(list_ids("target").await, ["b"]);
+            assert_eq!(list_ids("other").await, ["a"]);
+        }
+        let pending = |session, prompt| {
+            state
+                .acp_event_store
+                .load_pending_attachments_for_ref(session, prompt)
+        };
+        assert!(pending("target", "a").is_empty());
+        for (session, prompt) in [("target", "b"), ("target", "unknown"), ("other", "a")] {
+            assert_eq!(pending(session, prompt)[0].data, blob(prompt).data);
+        }
+    }
 
     /// #3621: `POST /queue` rewrites an existing row's text and blobs when the
     /// client re-posts its id, so it must wait for an in-flight delivery the way

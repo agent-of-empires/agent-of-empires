@@ -8,7 +8,7 @@
 //! same underlying state, so both views stay consistent; neither owns the
 //! other, which avoids an `AppState`/`PluginHost` reference cycle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -2546,35 +2546,68 @@ impl SessionService {
         taken
     }
 
-    /// Drop every queued prompt for a session, plus every attachment blob
-    /// buffered for those prompts.
-    ///
-    /// Serialized against delivery like the other queue mutations: clearing
-    /// inside the drain's snapshot-to-send window empties the durable rows
-    /// while the batch the drain already copied still goes to the agent, so
-    /// the user watches the queue empty and then sees it sent anyway.
-    pub(crate) async fn clear_queued_prompts(self: &Arc<Self>, id: &str) {
-        let Some(_submission) = self.prompt_submission_for_session(id).await else {
-            return;
-        };
-        let cleared_ids = self
-            .mutate_instance_persisted(id, move |inst| {
-                let ids: Vec<String> = inst.queued_prompts.iter().map(|q| q.id.clone()).collect();
-                inst.queued_prompts.clear();
-                ids
-            })
-            .await
-            .unwrap_or_default();
-        tracing::debug!(
-            target: "acp.queue",
-            session = %id,
-            rows = cleared_ids.len(),
-            "queued prompts cleared"
-        );
-        for prompt_id in cleared_ids {
-            self.acp_event_store
-                .delete_pending_attachments_for_ref(id, &prompt_id);
+    /// Remove selected rows and their buffered attachments under the submission lock.
+    pub(crate) async fn clear_queued_prompts(
+        self: &Arc<Self>,
+        id: &str,
+        ids: Vec<String>,
+    ) -> Result<(), QueuePersistFailed> {
+        if ids.is_empty() {
+            return Ok(());
         }
+        let Some(submission) = self.prompt_submission_for_session(id).await else {
+            return Ok(());
+        };
+        let ids: HashSet<_> = ids.into_iter().collect();
+        let has_match = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|inst| inst.id == id)
+            .is_some_and(|inst| inst.queued_prompts.iter().any(|row| ids.contains(&row.id)));
+        if !has_match {
+            return Ok(());
+        }
+
+        let service = Arc::clone(self);
+        let id = id.to_owned();
+        // Finish the persistence and blob cleanup even if the HTTP client drops its reply.
+        tokio::spawn(async move {
+            let _submission = submission;
+            let Some((cleared_ids, persisted)) = service
+                .mutate_instance_persisted_with(&id, false, move |inst| {
+                    let previous = inst.queued_prompts.clone();
+                    let cleared_ids: Vec<_> = inst
+                        .queued_prompts
+                        .extract_if(.., |row| ids.contains(&row.id))
+                        .map(|row| row.id)
+                        .collect();
+                    let undo: Undo = Box::new(move |inst| inst.queued_prompts = previous);
+                    (cleared_ids, Some(undo))
+                })
+                .await
+            else {
+                return Ok(());
+            };
+            if !persisted {
+                return Err(QueuePersistFailed);
+            }
+            for prompt_id in &cleared_ids {
+                service
+                    .acp_event_store
+                    .delete_pending_attachments_for_ref(&id, prompt_id);
+            }
+            tracing::debug!(
+                target: "acp.queue",
+                session = %id,
+                rows = cleared_ids.len(),
+                "queued prompts cleared"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err(QueuePersistFailed))
     }
 
     /// Snapshot the session's queue, ordered by `seq`.
@@ -6253,7 +6286,11 @@ mod tests {
         assert_eq!(claims.try_recv().expect("holder claim"), "sess-mut");
         let clear = {
             let service = Arc::clone(&service);
-            async move { service.clear_queued_prompts("sess-mut").await }
+            async move {
+                service
+                    .clear_queued_prompts("sess-mut", vec!["q1".into()])
+                    .await
+            }
         };
         tokio::pin!(clear);
         assert!(
@@ -6269,7 +6306,8 @@ mod tests {
         drop(delivering);
         tokio::time::timeout(Duration::from_secs(10), clear)
             .await
-            .expect("the clear lands once the delivery releases the session");
+            .expect("the clear lands once the delivery releases the session")
+            .unwrap();
         assert!(service.queued_prompts_snapshot("sess-mut").await.is_empty());
     }
 
@@ -9580,7 +9618,10 @@ blocked_markers = ["reached the concurrent session limit"]
         let snap = service.queued_prompts_snapshot("sess-q").await;
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].text, "second edited");
-        service.clear_queued_prompts("sess-q").await;
+        service
+            .clear_queued_prompts("sess-q", vec!["b".into()])
+            .await
+            .unwrap();
         assert!(service.queued_prompts_snapshot("sess-q").await.is_empty());
 
         // A gone session is a None/no-op, never a panic.
@@ -9595,6 +9636,90 @@ blocked_markers = ["reached the concurrent session limit"]
             )
             .await
             .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clear_queued_prompts_keeps_rows_and_blobs_if_persistence_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("clear", "/tmp/aoe-clear");
+        inst.view = crate::session::View::Structured;
+        let id = inst.id.clone();
+        let profile = inst.source_profile.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![inst.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = &state.session_service;
+        let blob = |id: &str| crate::acp::event_store::AttachmentBlob {
+            id: id.into(),
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "text/plain".into(),
+            name: None,
+            data: b"keep until persisted".to_vec(),
+        };
+        for prompt in ["a", "b"] {
+            let blob = blob(prompt);
+            service
+                .enqueue_prompt(
+                    &id,
+                    prompt.into(),
+                    prompt.into(),
+                    vec![blob.to_ref()],
+                    None,
+                    QueueSender::default(),
+                )
+                .await
+                .unwrap();
+            assert!(state
+                .acp_event_store
+                .record_pending_attachment(&id, prompt, &blob));
+        }
+        let storage = crate::session::Storage::new_unwatched(&profile).unwrap();
+        let disk_ids = || {
+            storage.load().unwrap()[0]
+                .queued_prompts
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let dir = storage.sessions_path().parent().unwrap();
+        let original = std::fs::metadata(dir).unwrap().permissions();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = service.clear_queued_prompts(&id, vec!["a".into()]).await;
+        std::fs::set_permissions(dir, original).unwrap();
+
+        assert!(failed.is_err());
+        assert_eq!(disk_ids(), ["a", "b"]);
+        let memory = service.queued_prompts_snapshot(&id).await;
+        assert_eq!(
+            memory.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            state
+                .acp_event_store
+                .load_pending_attachments_for_ref(&id, "a")[0]
+                .data,
+            blob("a").data
+        );
+
+        service
+            .clear_queued_prompts(&id, vec!["a".into()])
+            .await
+            .unwrap();
+        assert_eq!(disk_ids(), ["b"]);
+        assert!(state
+            .acp_event_store
+            .load_pending_attachments_for_ref(&id, "a")
+            .is_empty());
+        assert_eq!(
+            state
+                .acp_event_store
+                .load_pending_attachments_for_ref(&id, "b")[0]
+                .data,
+            blob("b").data
+        );
     }
 
     /// A session sender reaches the published prompt on an immediate send and, after the

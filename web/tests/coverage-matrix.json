@@ -6017,7 +6017,15 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
+      "notes": "Clear reconciles overlapping lists and a late enqueue reply with the Daemon. It refreshes even if a failed or lost Clear response leaves the polled count unchanged."
+    },
+    {
+      "id": "acp.story.queue-clear-visible-rows",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/queue.spec.ts"],
+      "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/hooks/useAcpSession.ts", "web/src/lib/api.ts"],
+      "notes": "The collapsed phone queue sends only the visible row ID. A delayed Clear and its replay preserve the hidden row, a follow-up submitted after reopening, and the follow-up's attachment bytes."
     },
     {
       "id": "acp.story.queue-recall-arrow",

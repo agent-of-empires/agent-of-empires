@@ -193,7 +193,7 @@ describe("prompt queue", () => {
       { kind: "dequeue_prompt", id: "a" },
     );
     expect(s.queuedPrompts).toMatchObject([{ id: "b", text: "edited", pending: false }]);
-    expect(reducer(s, { kind: "clear_queue" }).queuedPrompts).toEqual([]);
+    expect(reducer(s, { kind: "clear_queue", ids: new Set(["b"]) }).queuedPrompts).toEqual([]);
   });
 
   it("server prompt rows settle their own and merged ids when the live frame was missed (#5401)", () => {

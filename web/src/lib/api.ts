@@ -2308,9 +2308,9 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
   return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
 }
 
-/** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId), { method: "DELETE" });
+/** Remove the supplied row ids from a session's queue (DELETE /queue). */
+export async function clearServerQueue(sessionId: string, ids: readonly string[]): Promise<boolean> {
+  return fetchOk(queuePath(sessionId), jsonInit("DELETE", { ids }));
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---

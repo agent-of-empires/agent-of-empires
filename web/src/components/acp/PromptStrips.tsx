@@ -272,7 +272,7 @@ interface QueuedPromptsStripProps {
   queued: QueuedPrompt[];
   onRemove: (id: string) => void;
   onEdit: (id: string, text: string) => void;
-  onClear: () => void;
+  onClear: (ids: string[]) => void;
   /** Send now when the agent is free, or interrupt a running non-steerable turn. */
   onSendNow: (prompt: QueuedPrompt) => void;
   canSendNow: boolean;
@@ -342,7 +342,7 @@ export function QueuedPromptsStrip({
         {queued.length > 1 && (
           <button
             type="button"
-            onClick={onClear}
+            onClick={() => onClear(visible.map((q) => q.id))}
             className="shrink-0 uppercase tracking-wider text-text-subtle hover:text-text-secondary transition-colors"
           >
             Clear all

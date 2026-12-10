@@ -866,14 +866,15 @@ impl HttpClient {
         Ok(())
     }
 
-    /// `DELETE /api/sessions/{id}/queue`: drop every queued prompt.
-    pub async fn queue_clear(&self, session_id: &str) -> Result<(), HttpError> {
+    /// `DELETE /api/sessions/{id}/queue`: remove the supplied row ids.
+    pub async fn queue_clear(&self, session_id: &str, ids: &[&str]) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self.execute(self.http.delete(&url)).await?;
+        let body = serde_json::json!({ "ids": ids });
+        let res = self.execute(self.http.delete(&url).json(&body)).await?;
         check_status(res, session_id)?;
         Ok(())
     }

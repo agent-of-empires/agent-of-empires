@@ -139,6 +139,12 @@ Raw event frames still stream for what the daemon does not model (worker lifecyc
 
 The daemon also owns prompt dispatch: `POST /acp/prompt` runs `acp::dispatch::decide` and returns `sent`, `steered`, or `queued`, and the server-owned queue persists follow-ups until its turn-end drain. Cancelling and compacting turns always queue; a dormant worker is sent the prompt so the request wakes it.
 
+`DELETE /api/sessions/{id}/queue` requires a JSON body such as `{"ids":["prompt-id"]}`.
+Send the row IDs shown by the Client at the time of Clear, and reuse that list
+when retrying the request. An empty list is a no-op. Missing or malformed
+scopes return a client error. A successful `204` means the Daemon removed
+matching rows and their queued attachments. Duplicate and absent IDs are ignored.
+
 ## Retained history consistency
 
 Retained page identity combines the event-store incarnation with the session
