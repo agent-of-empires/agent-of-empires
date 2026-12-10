@@ -1,5 +1,5 @@
 import { passkeysSupported } from "../../lib/passkeySupport";
-import type { TabId } from "./settingsTabs";
+import type { TabId } from "./settingsRoutes";
 
 /** A hand-written settings row search can reach. Its component renders `label` as the row's heading and marks it
  *  with `data-settings-anchor={id}`, so the heading and the hit cannot drift apart. */
@@ -34,7 +34,7 @@ export const PASSKEYS_ROW: SettingsSearchRow = {
 
 export const SPLIT_DIFF_ROW: SettingsSearchRow = {
   id: "diff-split",
-  tab: "diff",
+  tab: "layout",
   label: "Side-by-side diff",
   summary: "Show changes in two columns instead of one.",
   keywords: ["split", "unified"],
@@ -42,7 +42,7 @@ export const SPLIT_DIFF_ROW: SettingsSearchRow = {
 
 export const TREE_DIFF_ROW: SettingsSearchRow = {
   id: "diff-tree",
-  tab: "diff",
+  tab: "layout",
   label: "Tree file list",
   summary: "Group changed files into folders.",
   keywords: ["flat", "folders"],
@@ -50,7 +50,7 @@ export const TREE_DIFF_ROW: SettingsSearchRow = {
 
 export const MOBILE_KEYS_ROW: SettingsSearchRow = {
   id: "mobile-keys",
-  tab: "terminal",
+  tab: "web-terminal",
   label: "Mobile key row",
   summary: "Extra keys above a phone's keyboard in the live terminal.",
   keywords: ["phone", "toolbar", "keyboard", "esc", "ctrl"],

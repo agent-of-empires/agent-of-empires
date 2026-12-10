@@ -206,7 +206,7 @@ test.describe("scratch sessions", () => {
 });
 
 // #5910: a page load of /settings/* under a passphrase redirects to /login, so the link must route in the app.
-test("the wizard's Worktree settings link lands on Settings › Worktree with a passphrase set", async ({
+test("the wizard's Worktree settings link lands on Settings › Worktrees with a passphrase set", async ({
   servePreauthed,
   page,
 }) => {
@@ -221,8 +221,8 @@ test("the wizard's Worktree settings link lands on Settings › Worktree with a 
     .getByRole("link", { name: "Worktree settings ›" })
     .click();
   await expect(wizard).toHaveCount(0);
-  await expect(page).toHaveURL(/\/settings\/worktree$/);
-  await expect(page.getByRole("heading", { name: "Worktree" }).first()).toBeVisible();
+  await expect(page).toHaveURL(/\/settings\/worktrees$/);
+  await expect(page.getByRole("heading", { name: "Worktrees" }).first()).toBeVisible();
   await expect(page.locator("input#passphrase")).toHaveCount(0);
 });
 

@@ -20,7 +20,7 @@ test("a global MCP server switched off stays on for the Session that overrides i
   const sessionId = await sessionIdByTitle(serve.baseUrl, "mcp-toggle-session");
   await enableStructuredViewAndWait(serve.baseUrl, sessionId, 30_000, serve.home);
 
-  await page.goto(`${serve.baseUrl}/settings/mcp`);
+  await page.goto(`${serve.baseUrl}/settings/mcp-servers`);
   const globalDocs = page.getByTestId("mcp-server-row").filter({ hasText: "mcp-docs" });
   const globalChoices = globalDocs.getByRole("group", { name: "docs at this layer" });
   await expect(globalDocs).toContainText("On, by default");
@@ -50,7 +50,7 @@ test("a global MCP server switched off stays on for the Session that overrides i
   await expect(sessionDocs).toContainText("On, set here (inherits Off from global)");
   await expect(sessionDocs.getByRole("button", { name: "On" })).toHaveAttribute("aria-pressed", "true");
 
-  await page.goto(`${serve.baseUrl}/settings/mcp`);
+  await page.goto(`${serve.baseUrl}/settings/mcp-servers`);
   await expect(globalDocs).toContainText("Off, set here");
   await expect(globalChoices.getByRole("button", { name: "Off" })).toHaveAttribute("aria-pressed", "true");
 });

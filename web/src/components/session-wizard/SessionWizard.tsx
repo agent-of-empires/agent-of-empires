@@ -1773,7 +1773,7 @@ export function SessionWizard({
                     canFix={canFixStructuredView}
                     onOpenSettings={() => {
                       onClose();
-                      onOpenSettingsTab("structured-view", "acp.allowed_agents");
+                      onOpenSettingsTab("defaults", "acp.allowed_agents");
                     }}
                     installing={adapterInstalls[d.tool]?.pending === true}
                     installError={adapterInstalls[d.tool]?.error ?? null}
@@ -1834,7 +1834,7 @@ export function SessionWizard({
               <WorktreeInfo
                 onOpenSettings={() => {
                   onClose();
-                  onOpenSettingsTab("worktree");
+                  onOpenSettingsTab("worktrees");
                 }}
               />
             }

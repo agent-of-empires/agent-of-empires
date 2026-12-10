@@ -28,6 +28,8 @@ const SHARED_CREDENTIAL = descriptor({
 });
 
 vi.mock("../../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),

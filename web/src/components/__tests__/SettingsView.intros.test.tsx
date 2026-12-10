@@ -24,6 +24,8 @@ const SCHEMA = [
 ];
 
 vi.mock("../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   fetchSettings: vi.fn(() => Promise.resolve({ worktree: {}, sandbox: {} })),
@@ -62,7 +64,7 @@ afterEach(() => {
 
 describe("Settings tab intros", () => {
   it("opens with Details collapsed, folds into About on Got it, and reopens from About", async () => {
-    renderTab("worktree");
+    renderTab("worktrees");
     await waitFor(() => expect(intro()).not.toBeNull());
     expect(intro()?.textContent).toContain("own copy of the branch");
     expect(about()).toBeNull();
@@ -86,7 +88,7 @@ describe("Settings tab intros", () => {
   });
 
   it("re-reads the folds when the Daemon's web UI state arrives after the view mounted", async () => {
-    renderTab("worktree");
+    renderTab("worktrees");
     await waitFor(() => expect(intro()).not.toBeNull());
     vi.mocked(api.getWebUiState).mockResolvedValue({ [KEY("worktree")]: "folded" });
     await act(() => hydrateWebUiStateFromServer());
@@ -96,7 +98,7 @@ describe("Settings tab intros", () => {
 
   it("keeps an intro the user reopened open when the Daemon's same fold arrives later", async () => {
     localStorage.setItem(KEY("worktree"), "folded");
-    renderTab("worktree");
+    renderTab("worktrees");
     await waitFor(() => expect(about()).not.toBeNull());
     let respond: (state: Record<string, string>) => void = () => {};
     vi.mocked(api.getWebUiState).mockReturnValue(new Promise((resolve) => (respond = resolve)));
@@ -120,7 +122,7 @@ describe("Settings tab intros", () => {
     let respond: (state: Record<string, string> | null) => void = () => {};
     vi.mocked(api.getWebUiState).mockReturnValue(new Promise((resolve) => (respond = resolve)));
     const hydrating = sync.hydrateWebUiStateFromServer();
-    render(<FreshView onClose={() => {}} tab="worktree" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />);
+    render(<FreshView onClose={() => {}} tab="worktrees" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />);
     await waitFor(() => expect(screen.queryByText(/Loading settings/)).toBeNull());
     expect(intro()).toBeNull();
     expect(about()).toBeNull();
@@ -144,7 +146,7 @@ describe("Settings tab intros", () => {
     const view = (readOnly?: boolean) => (
       <FreshView
         onClose={() => {}}
-        tab="worktree"
+        tab="worktrees"
         onSelectTab={() => {}}
         onServerAboutRefresh={() => {}}
         readOnly={readOnly}
@@ -185,7 +187,7 @@ describe("Settings tab intros", () => {
 
   it("keeps a read-only dashboard's fold on the device, where hydration can't undo it", async () => {
     localStorage.setItem(KEY("worktree"), "unfolded");
-    renderTab("worktree", true);
+    renderTab("worktrees", true);
     await waitFor(() => expect(intro()).not.toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "Got it" }));
     // The Daemon refuses read-only writes, so the synced key keeps its value.
@@ -199,7 +201,7 @@ describe("Settings tab intros", () => {
 
   it("drops a read-only device override once a writable dashboard folds", async () => {
     localStorage.setItem("aoe-local-settings-intro-worktree", "unfolded");
-    renderTab("worktree");
+    renderTab("worktrees");
     await waitFor(() => expect(intro()).not.toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "Got it" }));
     expect(localStorage.getItem(KEY("worktree"))).toBe("folded");
@@ -207,9 +209,9 @@ describe("Settings tab intros", () => {
   });
 
   it.each<[string, string, Record<string, string>, "intro" | "about" | "neither"]>([
-    ["folded on another Device, then hydrated", "worktree", { worktree: "folded" }, "about"],
-    ["stored unfolded", "worktree", { worktree: "unfolded" }, "intro"],
-    ["another tab folded", "worktree", { plugins: "folded" }, "intro"],
+    ["folded on another Device, then hydrated", "worktrees", { worktree: "folded" }, "about"],
+    ["stored unfolded", "worktrees", { worktree: "unfolded" }, "intro"],
+    ["another tab folded", "worktrees", { plugins: "folded" }, "intro"],
     ["a tab without an intro", "sandbox", {}, "neither"],
   ])("%s", async (_label, tab, stored, shown) => {
     for (const [id, value] of Object.entries(stored)) localStorage.setItem(KEY(id), value);

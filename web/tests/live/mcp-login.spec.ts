@@ -59,7 +59,8 @@ async function logInThroughTheBrowser(page: Page, passphrase?: string): Promise<
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
   } else {
-    await expect(consent).toHaveURL(/\/settings\/mcp$/);
+    // The callback page links the old /settings/mcp; the dashboard replaces it with the page that took it over.
+    await expect(consent).toHaveURL(/\/settings\/mcp-servers$/);
   }
   await expect(loggedInRow).toBeVisible();
   await expect(dialog.getByText("Logged in. Running sessions need a respawn.")).toBeVisible();
@@ -74,7 +75,7 @@ test("a token-mode Daemon finishes an MCP login from the browser's cross-site re
 }) => {
   const serve = await spawnServe({ authMode: "token", seedFn: seedServers });
   await page.goto(`${serve.baseUrl}/?token=${serve.authToken}`);
-  await page.goto(`${serve.baseUrl}/settings/mcp`);
+  await page.goto(`${serve.baseUrl}/settings/mcp-servers`);
 
   const dialog = await logInThroughTheBrowser(page);
   await dialog.getByRole("button", { name: "Close" }).click();
@@ -108,7 +109,7 @@ test("a server that asks for no login shows no login action, and an unreachable 
   fake = await startFakeOAuth({ protectedResource: false });
   const open = await spawnServe({ authMode: "token", seedFn: seedServers });
   await page.goto(`${open.baseUrl}/?token=${open.authToken}`);
-  await page.goto(`${open.baseUrl}/settings/mcp`);
+  await page.goto(`${open.baseUrl}/settings/mcp-servers`);
   const row = page.getByTestId("mcp-server-row").filter({ hasText: "docs" });
   await expect(row).toBeVisible();
   await expect(row.getByTestId("mcp-login-unknown")).toHaveText("Not checked yet");
@@ -120,7 +121,7 @@ test("a server that asks for no login shows no login action, and an unreachable 
   await fake.close();
   const gone = await spawnServe({ authMode: "token", seedFn: seedServerAt(() => closedUrl) });
   await page.goto(`${gone.baseUrl}/?token=${gone.authToken}`);
-  await page.goto(`${gone.baseUrl}/settings/mcp`);
+  await page.goto(`${gone.baseUrl}/settings/mcp-servers`);
   const goneRow = page.getByTestId("mcp-server-row").filter({ hasText: "docs" });
   await goneRow.getByRole("button", { name: "check login docs" }).click();
   await expect(goneRow.getByTestId("mcp-login-unknown")).toHaveText("The server could not be reached");

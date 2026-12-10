@@ -37,7 +37,7 @@ describe("SettingsSearch", () => {
     const { onJump } = search("tool-call");
 
     const hit = screen.getByTestId("settings-search-hit-acp-show_tool_durations");
-    expect(hit.textContent).toContain("Sessions › Structured view · How long each tool call took");
+    expect(hit.textContent).toContain("New Sessions › Defaults · How long each tool call took");
     expect(hit.textContent).toContain("acp.show_tool_durations");
     expect(screen.queryByTestId("settings-search-hit-theme-name")).toBeNull();
 
@@ -47,7 +47,7 @@ describe("SettingsSearch", () => {
         kind: "setting",
         section: "acp",
         field: "show_tool_durations",
-        tab: "structured-view",
+        tab: "defaults",
       }),
     );
   });
@@ -56,27 +56,27 @@ describe("SettingsSearch", () => {
     const { onJump } = search("phone");
     const devices = screen.getByTestId("settings-search-hit-page-devices");
     expect(devices.textContent).toContain("Page");
-    expect(devices.textContent).toContain("Dashboard · Browsers and phones signed in to the Web dashboard.");
+    expect(devices.textContent).toContain("Access · Browsers and phones signed in to the Web dashboard.");
     fireEvent.click(devices);
     expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ kind: "page", tab: "devices" }));
 
     cleanup();
-    search("logs");
-    expect(screen.getByTestId("settings-search-hit-page-logs")).toBeTruthy();
+    search("suggestions", buildSidebar(true));
+    expect(screen.getByTestId("settings-search-hit-page-suggestions")).toBeTruthy();
     cleanup();
-    search("logs", buildSidebar(true));
-    expect(screen.queryByTestId("settings-search-hit-page-logs")).toBeNull();
+    search("suggestions");
+    expect(screen.queryByTestId("settings-search-hit-page-suggestions")).toBeNull();
   });
 
   it("finds a hand-written row and jumps to its anchor on its page", () => {
     const { onJump } = search("mobile key");
     const row = screen.getByTestId("settings-search-hit-row-mobile-keys");
     expect(row.textContent).toContain(
-      "Dashboard › Terminal · Extra keys above a phone's keyboard in the live terminal.",
+      "Terminal › Web terminal · Extra keys above a phone's keyboard in the live terminal.",
     );
     fireEvent.click(row);
     expect(onJump).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "row", anchor: "mobile-keys", tab: "terminal" }),
+      expect.objectContaining({ kind: "row", anchor: "mobile-keys", tab: "web-terminal" }),
     );
   });
 
@@ -104,7 +104,7 @@ describe("SettingsSearch", () => {
     // "yolo" is scattered across "your" and "tools" on MCP servers, and transposed in "duratoins".
     search("yolo");
     expect(screen.getByTestId("settings-search-hit-session-yolo_mode_default")).toBeTruthy();
-    expect(screen.queryByTestId("settings-search-hit-page-mcp")).toBeNull();
+    expect(screen.queryByTestId("settings-search-hit-page-mcp-servers")).toBeNull();
     cleanup();
     search("duratoins");
     expect(screen.getByTestId("settings-search-hit-acp-show_tool_durations")).toBeTruthy();
@@ -117,7 +117,7 @@ describe("SettingsSearch", () => {
     expect(first?.getAttribute("data-selected")).toBe("true");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onJump).toHaveBeenCalledWith(
-      expect.objectContaining({ section: "acp", field: "default_agent", tab: "structured-view" }),
+      expect.objectContaining({ section: "acp", field: "default_agent", tab: "defaults" }),
     );
   });
 

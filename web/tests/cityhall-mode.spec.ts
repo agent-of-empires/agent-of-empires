@@ -124,7 +124,7 @@ test("Settings, its tabs, and settings search are curated to the CityHall subset
   await page.goto("/settings");
 
   // Scope to the visible tab strip; desktop and mobile both render one.
-  for (const label of ["Theme", "Sessions", "MCP servers", "Telemetry", "Plugins"]) {
+  for (const label of ["Theme", "Trash", "MCP servers", "Usage data", "Plugins"]) {
     await expect(page.locator("button:visible", { hasText: label }).first()).toBeVisible();
   }
   await expect(page.getByText("Sandbox")).toHaveCount(0);
@@ -146,7 +146,9 @@ test("Settings, its tabs, and settings search are curated to the CityHall subset
   await search.fill("trash");
   await expect(page.getByTestId("settings-search-hit-session-delete_to_trash")).toBeVisible();
 
+  // CityHall's old Sessions tab held only the trash fields, so its URL opens Trash.
   await page.goto("/settings/session");
+  await expect(page).toHaveURL("/settings/trash");
   await expect(page.getByText("Delete to Trash")).toBeVisible();
   await expect(page.getByText("Confirm Before Delete")).toBeVisible();
   await expect(page.getByText("Trash Retention (minutes)")).toBeVisible();
@@ -182,7 +184,7 @@ test("Settings, its tabs, and settings search are curated to the CityHall subset
   await expect(page.getByText("Idle decay")).toHaveCount(0);
 
   // MCP and Plugins render read-only.
-  await page.goto("/settings/mcp");
+  await page.goto("/settings/mcp-servers");
   await expect(page.getByRole("heading", { name: "MCP Servers" }).first()).toBeVisible();
   await expect(page.getByText("Could not load MCP servers")).toBeVisible();
   await expect(page.getByRole("button", { name: /^(resolve|keep|drop) / })).toHaveCount(0);

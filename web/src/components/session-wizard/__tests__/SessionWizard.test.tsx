@@ -851,7 +851,7 @@ describe("SessionWizard rows", () => {
     const { onClose } = renderWizard(undefined, "default", true);
     fireEvent.click(await screen.findByRole("button", { name: "Change in Settings" }));
     expect(onClose).toHaveBeenCalled();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("structured-view", "acp.allowed_agents");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults", "acp.allowed_agents");
   });
 
   it("shows the install command with Copy, without its trailing note", async () => {
@@ -1012,13 +1012,13 @@ describe("SessionWizard rows", () => {
     fireEvent.click(within(row).getByRole("button", { name: "What's a worktree?" }));
     const dialog = await screen.findByRole("dialog", { name: "What's a worktree?" });
     const link = within(dialog).getByRole("link", { name: "Worktree settings ›" });
-    expect(link.getAttribute("href")).toBe("/settings/worktree");
+    expect(link.getAttribute("href")).toBe("/settings/worktrees");
     // A Ctrl-click is left to the browser, which opens a new tab.
     fireEvent.click(link, { ctrlKey: true });
     expect(onOpenSettingsTab).not.toHaveBeenCalled();
     fireEvent.click(link);
     expect(onClose).toHaveBeenCalledOnce();
-    expect(onOpenSettingsTab).toHaveBeenCalledExactlyOnceWith("worktree");
+    expect(onOpenSettingsTab).toHaveBeenCalledExactlyOnceWith("worktrees");
   });
 
   // A blocked switch left on shows on, matching the create payload, and can be turned off.

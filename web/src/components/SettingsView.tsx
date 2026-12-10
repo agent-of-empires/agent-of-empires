@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { CARD, CAPTION, PHONE_BANNER_CARD } from "../lib/surfaces";
 
 import { useServerDown } from "../lib/connectionState";
+import { useIsWideViewport } from "../hooks/useIsWideViewport";
 import { SandboxLoginStatusRow } from "./SandboxLoginDialog";
 import { ConnectedDevices } from "./ConnectedDevices";
 import { PasskeySettings } from "./PasskeySettings";
@@ -13,7 +14,9 @@ import { SecuritySettings } from "./SecuritySettings";
 import { TerminalSettings } from "./TerminalSettings";
 import { FontSettings } from "./settings/FontSettings";
 import {
+  fetchDevices,
   fetchProfiles,
+  fetchThemes,
   getSettingsSchema,
   setDefaultProfile,
   updateProfileSettings,
@@ -52,56 +55,23 @@ import { StructuredViewDisplaySettings } from "./settings/StructuredViewDisplayS
 import { ProfilesSection } from "./profiles/ProfilesSection";
 import { ProfileSelector } from "./settings/ProfileSelector";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
-import { tabOf, fieldsOnTab, type SettingsSearchHit } from "./settings/settingsSearchIndex";
+import type { SettingsSearchHit } from "./settings/settingsSearchIndex";
 import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
 import { revealSettingsAnchor } from "./settings/settingsSearchRows";
-import { isTabId, type TabId } from "./settings/settingsTabs";
+import {
+  CITYHALL_TAB_IDS,
+  SETTINGS_GROUPS,
+  TRASH_FIELDS,
+  fieldsOnTab,
+  pageForTabId,
+  settingsPage,
+  tabOf,
+  type TabId,
+} from "./settings/settingsRoutes";
 
-// What search shows and matches for each page, besides its label. Both sidebars read it through `page`.
-const PAGE_SEARCH: Partial<Record<TabId, { blurb: string; keywords?: readonly string[] }>> = {
-  theme: {
-    blurb: "Colors for the Web dashboard and the terminal app.",
-    keywords: ["dark mode", "light mode", "colour", "appearance"],
-  },
-  notifications: {
-    blurb: "Which Session events alert you in this browser.",
-    keywords: ["mute", "silence", "push", "alerts"],
-  },
-  terminal: { blurb: "How the terminal in the Web dashboard looks and types.", keywords: ["font", "web terminal"] },
-  panels: { blurb: "Which side panels show next to a Session.", keywords: ["side panel"] },
-  diff: { blurb: "How changes are shown in the diff panel.", keywords: ["changes"] },
-  devices: {
-    blurb: "Browsers and phones signed in to the Web dashboard.",
-    keywords: ["phone", "browser", "sign out", "passkey"],
-  },
-  security: {
-    blurb: "How you sign in to the Web dashboard, and what it lets you do.",
-    keywords: ["remote", "tunnel", "password", "passphrase", "token", "auth"],
-  },
-  profiles: { blurb: "Separate sets of Sessions, Projects and settings." },
-  session: { blurb: "How Sessions start, behave and get cleaned up.", keywords: ["trash", "idle"] },
-  "structured-view": { blurb: "How Structured view Sessions start and behave.", keywords: ["acp"] },
-  mcp: { blurb: "Extra tools your Agents can use.", keywords: ["tools"] },
-  skills: { blurb: "Reusable instructions shared with your Agents." },
-  suggestions: { blurb: "Sessions your suggestion plugins propose." },
-  sandbox: {
-    blurb: "Run Agents inside a container, away from your files.",
-    keywords: ["container", "docker", "podman", "isolation"],
-  },
-  worktree: { blurb: "Give each Session its own copy of the branch.", keywords: ["git", "branch"] },
-  tmux: { blurb: "How tmux behaves when you attach to a Session in a terminal." },
-  systemd: { blurb: "Keep Sessions running across Daemon restarts on Linux.", keywords: ["linux", "service"] },
-  sound: { blurb: "Sounds when a Session changes status.", keywords: ["mute", "audio"] },
-  updates: { blurb: "When AoE checks for and installs updates.", keywords: ["version", "upgrade"] },
-  telemetry: { blurb: "Share anonymous usage data, or don't.", keywords: ["usage data", "analytics", "privacy"] },
-  logging: { blurb: "How much AoE writes to its log files.", keywords: ["log level", "debug"] },
-  logs: { blurb: "Read recent log output." },
-  plugins: { blurb: "Add features to AoE.", keywords: ["extensions", "marketplace"] },
-  cityhall: { blurb: "Export your setup as one file that CityHall sets up each workspace from." },
-};
-
-function page(id: TabId, label: string, icon?: ReactNode): SidebarTab {
-  return { kind: "tab", id, label, icon, ...PAGE_SEARCH[id] };
+function page(id: TabId, icon?: ReactNode): SidebarTab {
+  const { label, blurb, keywords } = settingsPage(id);
+  return { kind: "tab", id, label, icon, blurb, keywords };
 }
 
 // ID-card / badge glyph for the Profiles tab, the only tab with an icon.
@@ -126,59 +96,28 @@ const PROFILES_ICON = (
   </svg>
 );
 
-// Dashboard settings lead, since the web is where they apply; tabs that only
-// tune the daemon, TUI, or host follow. Exported to test the order without the
-// duplicated list and sidebar in the DOM.
-export function buildSidebar(readOnly = false, suggestions = false): SidebarItem[] {
-  const items: SidebarItem[] = [
-    { kind: "divider", label: "Dashboard" },
-    page("theme", "Theme"),
-    page("notifications", "Notifications"),
-    page("terminal", "Terminal"),
-    page("panels", "Panels"),
-    page("diff", "Diff"),
-    page("devices", "Devices"),
-    page("security", "Security"),
-    { kind: "divider", label: "Sessions" },
-    page("profiles", "Profiles", PROFILES_ICON),
-    page("session", "Session"),
-    page("structured-view", "Structured view"),
-    page("mcp", "MCP servers"),
-    page("skills", "Skills"),
-    ...(suggestions ? [page("suggestions", "Suggestions")] : []),
-    { kind: "divider", label: "Environment" },
-    page("sandbox", "Sandbox"),
-    page("worktree", "Worktree"),
-    page("tmux", "Tmux"),
-    page("systemd", "Systemd"),
-    page("sound", "Sound"),
-    { kind: "divider", label: "System" },
-    page("updates", "Updates"),
-    page("telemetry", "Telemetry"),
-    page("logging", "Logging"),
-    ...(readOnly ? [] : [page("logs", "Logs")]),
-    page("plugins", "Plugins"),
-    page("cityhall", "CityHall"),
-  ];
-  return items;
+// Exported to test the order without the duplicated list and sidebar in the DOM.
+export function buildSidebar(suggestions = false): SidebarItem[] {
+  return SETTINGS_GROUPS.flatMap((group) => {
+    const pages = group.pages.filter(
+      (p) => !("unavailable" in p && p.unavailable) && (p.id !== "suggestions" || suggestions),
+    );
+    return pages.length === 0
+      ? []
+      : [
+          { kind: "divider" as const, label: group.label },
+          ...pages.map((p) => page(p.id, p.id === "profiles" ? PROFILES_ICON : undefined)),
+        ];
+  });
 }
 
 // CityHall client mode (#7): a curated, end-user-safe subset of Settings.
-// Theme (trimmed of color-mode / idle-decay below), a Sessions tab reduced to
-// the trash toggle, plus the display-only / consent tabs (MCP servers,
-// Telemetry, Plugins). No Profiles, no advanced config.
-const CITYHALL_SIDEBAR: SidebarItem[] = [
-  page("theme", "Theme"),
-  page("session", "Sessions"),
-  page("mcp", "MCP servers"),
-  page("telemetry", "Telemetry"),
-  page("plugins", "Plugins"),
-];
-const CITYHALL_TAB_IDS = new Set<TabId>(["theme", "session", "mcp", "telemetry", "plugins"]);
-// The only `session` fields the curated Sessions tab renders, and the `theme`
-// fields it drops. Shared with `curateCityhallSchema` below so the search index
-// and the rendered tabs cannot drift apart.
-const CITYHALL_SESSION_FIELDS = ["delete_to_trash", "confirm_delete", "trash_retention_minutes"];
+// Theme (trimmed of color-mode / idle-decay below), Trash, plus the
+// display-only / consent pages (MCP servers, Usage data, Plugins). No
+// Profiles, no advanced config.
+const CITYHALL_SIDEBAR: SidebarItem[] = CITYHALL_TAB_IDS.map((id) => page(id));
+// The `theme` fields CityHall's Theme drops; shared with `curateCityhallSchema`
+// below so the search index and the rendered pages cannot drift apart.
 const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
 
 // Fields the CityHall settings search may surface: only sections whose tab is in
@@ -189,12 +128,10 @@ const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
 export function curateCityhallSchema(schema: SettingsFieldDescriptor[]): SettingsFieldDescriptor[] {
   return schema.filter((d) => {
     const tab = tabOf(d);
-    if (!tab || !CITYHALL_TAB_IDS.has(tab)) return false;
-    if (d.section === "theme") return !CITYHALL_THEME_HIDDEN.includes(d.field);
-    if (d.section === "session") return CITYHALL_SESSION_FIELDS.includes(d.field);
-    // CityHall mounts no PluginSettingsSections, so a plugin field has no control to land on.
+    if (!tab || !CITYHALL_TAB_IDS.includes(tab)) return false;
+    // CityHall mounts no PluginSettingsSections or MCP schema section, so those fields have no control to land on.
     if (d.section === "mcp" || d.section.startsWith("plugin:")) return false;
-    return true;
+    return d.section !== "theme" || !CITYHALL_THEME_HIDDEN.includes(d.field);
   });
 }
 
@@ -218,8 +155,8 @@ interface Props {
   field?: string | null;
   /** Read-only server: the Profiles tab hides its create/edit controls. */
   readOnly?: boolean;
-  /** CityHall client mode: curate Settings to the end-user-safe tabs (Theme,
-   *  a trimmed Sessions tab, MCP servers, Telemetry, Plugins), drop the
+  /** CityHall client mode: curate Settings to the end-user-safe pages (Theme,
+   *  Trash, MCP servers, Usage data, Plugins), drop the
    *  profile switcher, and hide the color-mode / idle-decay theme knobs. The
    *  advanced settings PATCH is closed server-side in this mode; theme and the
    *  surfaced fields write through their own endpoints. See #7. */
@@ -237,20 +174,18 @@ const LAST_TAB_KEY = "aoe-settings-last-tab";
 // Tabs whose body is rendered (wholly or partly) by the schema-driven
 // SchemaSection. They share one loading/error guard so a slow or failed
 // `GET /api/settings/schema` shows a single spinner/retry instead of each
-// section rendering empty. Tabs absent here are fully hand-written (diff,
-// telemetry) or have no config body (terminal, security, devices).
+// section rendering empty. Pages absent here are fully hand-written (layout,
+// usage data) or have no config body (web terminal, security, devices).
 const SCHEMA_BACKED_TABS = new Set<TabId>([
-  "session",
+  "defaults",
   "sandbox",
-  "worktree",
+  "worktrees",
   "theme",
-  "sound",
   "tmux",
-  "systemd",
+  "idle-and-sleep",
   "updates",
-  "logging",
+  "logs",
   "notifications",
-  "structured-view",
 ]);
 
 /// Resolves the value `selectedProfile` should take when the mount-time
@@ -320,14 +255,15 @@ export function SettingsView({
     [onSelectProfile],
   );
   const sidebar = useMemo(
-    () => (cityhall ? CITYHALL_SIDEBAR : buildSidebar(readOnly, hasSuggestionProviders)),
-    [cityhall, readOnly, hasSuggestionProviders],
+    () => (cityhall ? CITYHALL_SIDEBAR : buildSidebar(hasSuggestionProviders)),
+    [cityhall, hasSuggestionProviders],
   );
   const tabs = sidebar.filter((s): s is SidebarTab => s.kind === "tab");
-  const allowedTab = (t: unknown): t is TabId =>
-    isTabId(t) && (cityhall ? CITYHALL_TAB_IDS.has(t) : sidebar.some((s) => s.kind === "tab" && s.id === t));
-  // No tab in the URL: mobile shows the section list, desktop reopens the last visited tab.
-  const lastTab = safeGetItem(LAST_TAB_KEY);
+  const allowedTab = (t: unknown): t is TabId => tabs.some((s) => s.id === t);
+  // No tab in the URL: mobile shows the section list, desktop reopens the last visited page,
+  // which a browser may still hold under an earlier tab's id.
+  const storedTab = safeGetItem(LAST_TAB_KEY);
+  const lastTab = storedTab === null ? undefined : pageForTabId(storedTab, cityhall);
   const activeTab: TabId = allowedTab(tab) ? tab : allowedTab(lastTab) ? lastTab : "theme";
   const showList = !allowedTab(tab);
   // A hand-written row hit, revealed once its tab shows the row. Any later navigation drops it, so a row that renders
@@ -358,6 +294,22 @@ export function SettingsView({
     if (anchorRequest && anchorRequest.tab !== shownView) setAnchorRequest(null);
   }
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
+  // The phone's section list shows a short value on some rows; each loads only while that list is on screen.
+  const wideViewport = useIsWideViewport();
+  const phoneList = showList && !wideViewport;
+  const [deviceCount, setDeviceCount] = useState<number | null>(null);
+  const [themeLabels, setThemeLabels] = useState<ReadonlyMap<string, string> | null>(null);
+  useEffect(() => {
+    if (!phoneList) return;
+    let live = true;
+    void fetchDevices().then((devices) => live && devices && setDeviceCount(devices.length));
+    fetchThemes()
+      .then((themes) => live && setThemeLabels(new Map(themes.map((t) => [t.name, t.label]))))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [phoneList]);
   // Settings schema (single source of truth, #1692). The generic SchemaSection
   // renderer builds sandbox/worktree from this; empty until the one-shot fetch
   // resolves, at which point those tabs populate.
@@ -562,23 +514,23 @@ export function SettingsView({
   );
 
   const renderTabContent = () => {
-    if (
-      !settings &&
-      activeTab !== "profiles" &&
-      activeTab !== "notifications" &&
-      activeTab !== "terminal" &&
-      activeTab !== "security" &&
-      activeTab !== "devices" &&
-      activeTab !== "structured-view" &&
-      activeTab !== "mcp" &&
-      activeTab !== "skills" &&
-      activeTab !== "suggestions" &&
-      activeTab !== "plugins" &&
-      activeTab !== "telemetry" &&
-      activeTab !== "cityhall" &&
-      activeTab !== "logs" &&
-      activeTab !== "panels"
-    ) {
+    // Pages that render before settings load: hand-written ones, and mixed ones that guard their schema slot.
+    const settingsFree = new Set<TabId>([
+      "profiles",
+      "notifications",
+      "web-terminal",
+      "security",
+      "devices",
+      "mcp-servers",
+      "skills",
+      "suggestions",
+      "plugins",
+      "usage-data",
+      "cityhall",
+      "logs",
+      "layout",
+    ]);
+    if (!settings && !settingsFree.has(activeTab)) {
       return <div className="text-sm text-text-secondary">Loading settings...</div>;
     }
 
@@ -605,11 +557,12 @@ export function SettingsView({
       return null;
     };
 
-    // Pure schema tabs (whole body is one SchemaSection) short-circuit on the
-    // guard. Mixed tabs (session, notifications) render their non-schema rows
-    // regardless and guard only the SchemaSection slot, so a slow or failed
-    // schema fetch never hides the default-profile selector or the push block.
-    if (SCHEMA_BACKED_TABS.has(activeTab) && activeTab !== "session" && activeTab !== "notifications") {
+    // Pure schema pages short-circuit on the guard. Mixed pages render their
+    // non-schema rows regardless and guard only the schema slot, so a slow or
+    // failed schema fetch never hides the default-profile selector, the push
+    // block or the log viewer.
+    const mixed = activeTab === "defaults" || activeTab === "notifications" || activeTab === "logs";
+    if (SCHEMA_BACKED_TABS.has(activeTab) && !mixed) {
       const guard = schemaGuard();
       if (guard) return guard;
     }
@@ -618,25 +571,8 @@ export function SettingsView({
       case "profiles":
         return <ProfilesSection readOnly={readOnly} onRenamed={onServerAboutRefresh} />;
 
-      case "session":
-        // CityHall mode reduces this tab to the trash-related options and
-        // drops the default-profile selector (a profile-management action).
-        if (cityhall) {
-          return (
-            <div className="space-y-4">
-              {schemaGuard() ?? (
-                <SchemaSection
-                  section="session"
-                  schema={schema}
-                  focusRequest={focusRequest}
-                  values={session}
-                  onSaveField={sendSave}
-                  onlyFields={CITYHALL_SESSION_FIELDS}
-                />
-              )}
-            </div>
-          );
-        }
+      case "defaults": {
+        const acp = settings?.acp ?? {};
         return (
           <div className="space-y-4">
             {/* Non-schema row: choosing the default profile is a profile-
@@ -650,22 +586,54 @@ export function SettingsView({
                 options={profiles.map((p) => ({ value: p.name, label: p.name }))}
               />
             </div>
-            {/* acp_defaults (Structured View Defaults) is now schema-driven via
-                the acp-defaults custom widget, so it renders inside this
-                SchemaSection alongside the rest of the session fields. The
-                guard covers only the schema rows; the selector above always
-                shows. */}
             {schemaGuard() ?? (
-              <SchemaSection
-                section="session"
-                schema={schema}
-                focusRequest={focusRequest}
-                values={session}
-                onSaveField={sendSave}
-                advancedSubtitle="Idle auto-stop, sleep inhibit, session-id polling, and other session tuning."
-              />
+              <>
+                <SchemaSection
+                  section="session"
+                  schema={schema}
+                  focusRequest={focusRequest}
+                  values={session}
+                  onSaveField={sendSave}
+                  hideFields={TRASH_FIELDS}
+                  advancedSubtitle="Idle auto-stop, sleep inhibit, session-id polling, and other session tuning."
+                />
+                <div className="space-y-4">
+                  <h4 className={CAPTION}>Structured view</h4>
+                  <p className="text-meta text-text-secondary">
+                    Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how
+                    much history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below.
+                    These apply when a session renders in the structured view instead of a raw terminal.
+                  </p>
+                  <StructuredViewDisplaySettings />
+                  <SchemaSection
+                    section="acp"
+                    schema={schema}
+                    focusRequest={focusRequest}
+                    values={acp}
+                    onSaveField={sendSave}
+                    // The acp section mirrors three fields into serverAbout, which
+                    // ToolCards and the composer read live; refresh it after any acp
+                    // save so those surfaces pick up the change without a reload.
+                    onAfterSave={() => onServerAboutRefresh()}
+                    advancedSubtitle="Replay retention caps and daemon watchdog tuning. Touch only when triaging a specific failure mode."
+                  />
+                </div>
+              </>
             )}
           </div>
+        );
+      }
+
+      case "trash":
+        return (
+          <SchemaSection
+            section="session"
+            schema={schema}
+            focusRequest={focusRequest}
+            values={session}
+            onSaveField={sendSave}
+            onlyFields={TRASH_FIELDS}
+          />
         );
 
       case "sandbox":
@@ -687,7 +655,7 @@ export function SettingsView({
           </>
         );
 
-      case "worktree":
+      case "worktrees":
         return (
           <SchemaSection
             section="worktree"
@@ -713,35 +681,31 @@ export function SettingsView({
             <FontSettings />
           </div>
         );
-      case "diff":
-        return <DiffSettings />;
-      case "panels":
+
+      case "layout":
         return (
-          <div className="space-y-4">
-            {schemaGuard() ??
-              (settings && (
-                <SchemaSection
-                  section="web"
-                  schema={schema}
-                  focusRequest={focusRequest}
-                  values={web}
-                  onSaveField={sendSave}
-                  onlyFields={fieldsOnTab(schema, "web", "panels")}
-                />
-              ))}
-            <PanelsSettings />
+          <div className="space-y-6">
+            <div className="space-y-4">
+              {schemaGuard() ??
+                (settings && (
+                  <SchemaSection
+                    section="web"
+                    schema={schema}
+                    focusRequest={focusRequest}
+                    values={web}
+                    onSaveField={sendSave}
+                    onlyFields={fieldsOnTab(schema, "web", "layout")}
+                  />
+                ))}
+              <PanelsSettings />
+            </div>
+            <div className="space-y-4">
+              <h4 className={CAPTION}>Diff</h4>
+              {settings ? <DiffSettings /> : <div className="text-sm text-text-secondary">Loading settings...</div>}
+            </div>
           </div>
         );
-      case "sound":
-        return (
-          <SchemaSection
-            section="sound"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={settings?.sound ?? {}}
-            onSaveField={sendSave}
-          />
-        );
+
       case "tmux":
         return (
           <SchemaSection
@@ -752,17 +716,27 @@ export function SettingsView({
             onSaveField={sendSave}
           />
         );
-      case "systemd":
+
+      case "idle-and-sleep":
         return (
-          <SchemaSection
-            section="systemd"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={settings?.systemd ?? {}}
-            onSaveField={sendSave}
-            advancedSubtitle="Per-session memory and task limits."
-          />
+          <div className="space-y-4">
+            <div className="flex items-center gap-2">
+              <h4 className={CAPTION}>Keep Sessions running</h4>
+              <span className="rounded border border-dashed border-surface-600 px-1 font-mono text-[11px] text-text-secondary">
+                Linux only
+              </span>
+            </div>
+            <SchemaSection
+              section="systemd"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={settings?.systemd ?? {}}
+              onSaveField={sendSave}
+              advancedSubtitle="Per-session memory and task limits."
+            />
+          </div>
         );
+
       case "updates":
         return (
           <div className="space-y-6">
@@ -785,23 +759,31 @@ export function SettingsView({
             </div>
           </div>
         );
-      case "telemetry":
+
+      case "usage-data":
         return <TelemetrySettings />;
+
       case "cityhall":
         return <CityHallSettings />;
-      case "logging":
-        return (
-          <SchemaSection
-            section="logging"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={settings?.logging ?? {}}
-            onSaveField={sendSave}
-            advancedSubtitle="Sink and rotation; some fields require restarting aoe to take effect."
-          />
-        );
+
       case "logs":
-        return <LogsSettings />;
+        return (
+          <div className="space-y-6">
+            {schemaGuard() ??
+              (settings && (
+                <SchemaSection
+                  section="logging"
+                  schema={schema}
+                  focusRequest={focusRequest}
+                  values={settings.logging ?? {}}
+                  onSaveField={sendSave}
+                  advancedSubtitle="Sink and rotation; some fields require restarting aoe to take effect."
+                />
+              ))}
+            {/* A read-only Daemon keeps its log level visible but not its log output. */}
+            {!readOnly && <LogsSettings />}
+          </div>
+        );
 
       case "plugins":
         return (
@@ -846,14 +828,30 @@ export function SettingsView({
                     focusRequest={focusRequest}
                     values={web}
                     onSaveField={sendSave}
-                    hideFields={[...fieldsOnTab(schema, "web", "panels"), ...fieldsOnTab(schema, "web", "terminal")]}
+                    hideFields={[
+                      ...fieldsOnTab(schema, "web", "layout"),
+                      ...fieldsOnTab(schema, "web", "web-terminal"),
+                    ]}
+                  />
+                ))}
+            </div>
+            <div className="space-y-4">
+              <h4 className={CAPTION}>Sounds</h4>
+              {schemaGuard() ??
+                (settings && (
+                  <SchemaSection
+                    section="sound"
+                    schema={schema}
+                    focusRequest={focusRequest}
+                    values={settings.sound ?? {}}
+                    onSaveField={sendSave}
                   />
                 ))}
             </div>
           </div>
         );
 
-      case "terminal":
+      case "web-terminal":
         return (
           <div className="space-y-6">
             <TerminalSettings />
@@ -872,7 +870,7 @@ export function SettingsView({
                     focusRequest={focusRequest}
                     values={web}
                     onSaveField={sendSave}
-                    onlyFields={fieldsOnTab(schema, "web", "terminal")}
+                    onlyFields={fieldsOnTab(schema, "web", "web-terminal")}
                   />
                 ))}
             </div>
@@ -887,7 +885,7 @@ export function SettingsView({
             <PasskeySettings />
           </>
         );
-      case "mcp":
+      case "mcp-servers":
         return (
           <div className="space-y-6">
             {!cityhall &&
@@ -920,39 +918,22 @@ export function SettingsView({
             pluginSettings={cityhall ? undefined : { schema, settings, onSaveField: sendSave, notice: schemaGuard() }}
           />
         );
-      case "structured-view": {
-        if (!settings) {
-          return <div className="text-sm text-text-secondary">Loading settings...</div>;
-        }
-        const acp = settings.acp ?? {};
-        return (
-          <div className="space-y-4">
-            <p className="text-meta text-text-secondary">
-              Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how much
-              history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply
-              when a session renders in the structured view instead of a raw terminal.
-            </p>
-            <StructuredViewDisplaySettings />
-            <SchemaSection
-              section="acp"
-              schema={schema}
-              focusRequest={focusRequest}
-              values={acp}
-              onSaveField={sendSave}
-              // The acp section mirrors three fields into serverAbout, which
-              // ToolCards and the composer read live; refresh it after any acp
-              // save so those surfaces pick up the change without a reload.
-              onAfterSave={() => onServerAboutRefresh()}
-              advancedSubtitle="Replay retention caps and daemon watchdog tuning. Touch only when triaging a specific failure mode."
-            />
-          </div>
-        );
-      }
     }
   };
 
   const currentTabLabel = tabs.find((t) => t.id === activeTab)?.label ?? "";
-  const introId = introsKnown && isSettingsIntroId(activeTab) ? activeTab : null;
+  const themeName = settings?.theme?.name;
+  const listValues: Partial<Record<TabId, string>> = {
+    theme: typeof themeName === "string" ? themeLabels?.get(themeName) : undefined,
+    profiles: profiles.length > 0 ? String(profiles.length) : undefined,
+    devices: deviceCount === null ? undefined : String(deviceCount),
+  };
+  // Intro ids are synced fold keys named after the tabs that first had them.
+  const introTab = ({ worktrees: "worktree", defaults: "structured-view" } as Partial<Record<TabId, string>>)[
+    activeTab
+  ];
+  const introCandidate = introTab ?? activeTab;
+  const introId = introsKnown && isSettingsIntroId(introCandidate) ? introCandidate : null;
   const introFolded = introId !== null && foldedIntros.has(introId);
   const showProfilePicker = !cityhall && profileScopedTabs.has(activeTab);
 
@@ -996,6 +977,9 @@ export function SettingsView({
                   >
                     {item.icon}
                     <span className="flex-1">{item.label}</span>
+                    {listValues[item.id] && (
+                      <span className="text-[15px] text-text-secondary">{listValues[item.id]}</span>
+                    )}
                     <svg className="w-3.5 h-3.5 text-text-dim" viewBox="0 0 12 12" aria-hidden="true">
                       <path
                         d="M4.5 2l4.5 4-4.5 4"
