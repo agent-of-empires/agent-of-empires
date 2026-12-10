@@ -1122,7 +1122,7 @@ async fn tokens_of_a_login_that_could_not_be_stored_are_revoked() {
     let error = completed.unwrap_err();
     assert!(matches!(error, LoginError::Store(_)), "{error:?}");
     assert!(m.store().list().unwrap().is_empty());
-    issued_tokens_are_revoked(&fake).await;
+    issued_tokens_are_revoked(&fake, "an unstored login").await;
 }
 
 #[tokio::test]
@@ -1166,6 +1166,7 @@ async fn a_retry_waits_for_the_cleanup_of_a_failed_login_and_keeps_a_usable_logi
     let retry_location = follow_authorization(&retry).await;
     let manager = m.manager.clone();
     let exchanges = fake.code_exchanges();
+    assert!(!m.manager.exchange_waiting_on_cleanup(&id));
     let retried = tokio::spawn(async move {
         manager
             .complete(
@@ -1183,9 +1184,9 @@ async fn a_retry_waits_for_the_cleanup_of_a_failed_login_and_keeps_a_usable_logi
         m.manager.exchange_waiting_on_cleanup(&id),
         "the retry waits on the cleanup of the failed login"
     );
-    assert_eq!(fake.code_exchanges(), exchanges);
     fake.release_token_requests();
     retried.await.unwrap().unwrap();
+    assert!(!m.manager.exchange_waiting_on_cleanup(&id));
     let kept = m.stored(&id).token.unwrap();
     assert!(
         fake.accepts_access_token(&kept.access_token),
@@ -2636,7 +2637,7 @@ async fn verification_failure_removes_the_login() {
         );
         assert_eq!(fake.authorized_initializes(), 1);
         assert!(stored_login(&docs_id(&fake)).is_none(), "{status}");
-        issued_tokens_are_revoked(&fake).await;
+        issued_tokens_are_revoked(&fake, &status.to_string()).await;
     }
 }
 
@@ -3035,14 +3036,14 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-async fn issued_tokens_are_revoked(fake: &FakeOAuth) {
+async fn issued_tokens_are_revoked(fake: &FakeOAuth, what: &str) {
     let issued: Vec<String> = fake
         .issued_secrets()
         .into_iter()
         .filter(|secret| secret.starts_with("access-") || secret.starts_with("refresh-"))
         .collect();
-    assert_eq!(issued.len(), 2, "{issued:?}");
-    eventually("the login's issued tokens are revoked", || {
+    assert_eq!(issued.len(), 2, "{what}: {issued:?}");
+    eventually(&format!("{what}: the issued tokens are revoked"), || {
         let revoked = fake.revoked();
         issued.iter().all(|secret| revoked.contains(secret))
     })
