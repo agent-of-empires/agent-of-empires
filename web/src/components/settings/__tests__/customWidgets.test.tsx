@@ -21,6 +21,7 @@ const fetchThemes = vi.fn(() =>
   ]),
 );
 const dispatchThemePickerChanged = vi.fn();
+let painted: { name: string } | null = null;
 const agent = (name: string, installed: boolean, oneshot_capable: boolean) => ({
   name,
   kind: "builtin" as const,
@@ -45,17 +46,20 @@ const fetchAgents = vi.fn(() =>
 vi.mock("../../../lib/api", () => ({
   fetchThemes: () => fetchThemes(),
   fetchAgents: () => fetchAgents(),
+  fetchResolvedTheme: () => Promise.resolve(null),
 }));
 vi.mock("../../../hooks/useResolvedTheme", () => ({
   dispatchThemePickerChanged: (t?: string) => dispatchThemePickerChanged(t),
+  useCurrentTheme: () => painted,
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  painted = null;
 });
 
-function mount(Widget: (p: CustomWidgetProps) => React.ReactElement, label: string, value: unknown, ok = true) {
-  const save = vi.fn(() => Promise.resolve(ok));
+function mount(Widget: (p: CustomWidgetProps) => React.ReactElement, label: string, value: unknown) {
+  const save = vi.fn(() => Promise.resolve(true));
   const descriptor = {
     section: "x",
     field: "f",
@@ -120,17 +124,23 @@ it("LoggingTargetsWidget exposes the v058 and v061 migration targets and saves t
 });
 
 describe("ThemeNameWidget", () => {
-  it.each([
-    [true, 1],
-    [false, 0],
-  ])("repaints only when the save succeeds (%s)", async (ok, repaints) => {
-    const { save } = mount(ThemeNameWidget, "Theme", "dark", ok);
-    // Options show labels and save names.
-    await screen.findByText("Light");
-    fireEvent.change(screen.getByRole("combobox", { name: "Theme" }), { target: { value: "light" } });
-    expect(save).toHaveBeenCalledWith("light");
-    await Promise.resolve();
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledTimes(repaints));
+  it("repaints only for a pick whose save succeeds", async () => {
+    const { save } = mount(ThemeNameWidget, "Theme", "");
+    save.mockResolvedValueOnce(false);
+    // Swatches show labels and save names.
+    fireEvent.click(await screen.findByRole("radio", { name: "Light" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Dark" }));
+    expect(save.mock.calls).toEqual([["light"], ["dark"]]);
+    // Both saves settle in pick order, so the rejected pick has had its turn once the accepted one repaints.
+    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("dark"));
+    expect(dispatchThemePickerChanged.mock.calls).toEqual([["dark"]]);
+  });
+
+  it("checks the painted theme until one is picked", async () => {
+    painted = { name: "light" };
+    mount(ThemeNameWidget, "Theme", "");
+    expect((await screen.findByRole("radio", { name: "Light" })).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("radio", { name: "Dark" }).getAttribute("aria-checked")).toBe("false");
   });
 });
 

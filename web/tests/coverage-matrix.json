@@ -7537,6 +7537,36 @@
         "web/src/lib/sidebarView.ts"
       ],
       "notes": "The list options button is a plain sliders icon with no dot, neutral rather than amber while its menu is open. Its accessible name and tooltip say the view, such as \"List options: grouped, sorted by name\", naming a plugin sort by its label; on a 320px phone a long label wraps inside the viewport. Each current choice in the menu carries a ✓, a plugin sort included. The heading above the list reads Sessions under either grouping. #6448."
+    },
+    {
+      "id": "settings.theme-swatch-grid",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/settings-theme-page.spec.ts",
+        "src/components/__tests__/ThemeSwatchGrid.test.tsx",
+        "src/components/settings/__tests__/customWidgets.test.tsx",
+        "src/components/__tests__/SettingsView.themeSave.test.tsx"
+      ],
+      "components": [
+        "web/src/components/ThemeSwatchGrid.tsx",
+        "web/src/lib/themeSwatches.ts",
+        "web/src/components/settings/customWidgets.tsx",
+        "web/src/components/settings/SchemaSection.tsx"
+      ],
+      "notes": "Settings › Theme picks the theme from a radio group of swatches, one per theme the Daemon lists, each split between that theme's surface-900 and brand-500 from its /api/themes/{name} projection (fetched once per theme per page load; a failed fetch retries on the next mount), with the theme's label under it. A swatch keeps its size while its colors load. Tab reaches only the checked swatch (the first when none matches) and shows a focus ring; the arrow keys and Home/End move and pick, wrapping at the ends; a click on the checked swatch does nothing. Until a theme is picked, the painted theme shows as checked. A pick writes /api/theme and repaints the page only after the save succeeds. The grid takes no Settings props, so onboarding can reuse it."
+    },
+    {
+      "id": "settings.every-profile-chip",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": [
+        "src/components/__tests__/SettingsView.themeSave.test.tsx",
+        "src/components/settings/__tests__/settingsRoutes.test.ts",
+        "tests/settings-theme-page.spec.ts"
+      ],
+      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/settingsRoutes.ts"],
+      "notes": "A Settings page that opts in (everyProfile on its route; only Theme so far) shows a dashed Every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker while every field it shows is global-only, and the picker otherwise; a page that hasn't opted in never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Theme also shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
     }
   ]
 }
