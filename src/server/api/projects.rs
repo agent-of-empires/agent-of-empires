@@ -837,14 +837,22 @@ fn resolve_project_tool(
                     "Can't check tool '{tool}': the configuration did not load: {error:#}"
                 ))
             })?;
+    let custom_agents = config
+        .session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str());
+    if let Some(name) = crate::plugin::agent_integration::resolve_declared_tool(
+        &crate::plugin::registry(),
+        tool,
+        custom_agents.clone(),
+    ) {
+        return Ok(name);
+    }
     Err(super::sessions::unknown_agent_message(
         &format!("Unknown tool: {tool}"),
-        config
-            .session
-            .custom_agents
-            .iter()
-            .filter(|(_, command)| !command.trim().is_empty())
-            .map(|(name, _)| name.as_str()),
+        custom_agents,
     ))
 }
 
@@ -1882,12 +1890,14 @@ mod tests {
         let manifest = r#"id = "acme.project-tool"
 name = "Project tool"
 version = "1.0.0"
-api_version = 19
+api_version = 21
 capabilities = ["session.integration"]
 [[agent_integrations]]
 tool = "plugin-helper"
 command = "true"
 provider_versions = ["^18"]
+[agent_integrations.launch]
+aliases = ["helper-alias"]
 "#;
         let dir = crate::plugin::plugins_dir()
             .unwrap()
@@ -1938,6 +1948,8 @@ provider_versions = ["^18"]
             ("claude", "default", "claude"),
             ("my-agent", "default", "my-agent"),
             ("plugin-helper", "default", "plugin-helper"),
+            ("helper-alias", "default", "plugin-helper"),
+            ("Plugin-Helper", "default", "plugin-helper"),
             ("open-code", "default", "opencode"),
             ("Claude", "default", "claude"),
             ("github-copilot", "default", "github-copilot"),
