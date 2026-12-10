@@ -174,7 +174,7 @@ impl ToolLifecycle {
 
 /// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
 /// stored prefix states are rebuilt.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 2;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 3;
 
 /// Everything `observe_prior` keeps, so a fold can resume after a stored
 /// prefix exactly as if it had observed that prefix itself.
@@ -188,6 +188,8 @@ pub struct TranscriptPrefixState {
     retained_orphans: Vec<UnfinishedToolOutput>,
     last_message_id: Option<String>,
     last_thought_id: Option<String>,
+    open_message_group: Option<String>,
+    open_thought_group: Option<String>,
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
@@ -208,7 +210,8 @@ pub struct TranscriptModel {
     retained_orphans: Vec<UnfinishedToolOutput>,
     /// Tool calls surfaced as an elicitation (AskUserQuestion); their cards are suppressed.
     elicitation_tool_ids: HashSet<String>,
-    /// Group of the still-open run of consecutive message chunks.
+    /// Group of the still-open run of consecutive message chunks, named by
+    /// [`group_at`] so every fold that holds a row agrees on its group.
     open_message_group: Option<String>,
     /// ACP message id of the last chunk that carried one.
     last_message_id: Option<String>,
@@ -219,7 +222,6 @@ pub struct TranscriptModel {
     last_thought_id: Option<String>,
     /// A blank chunk changed the thought id, so the next row starts a thought.
     thought_start_pending: bool,
-    group_counter: u64,
     /// Frames at or below this seq are dropped, so replay overlap is harmless.
     last_seq: u64,
     turn_active: bool,
@@ -281,13 +283,12 @@ impl TranscriptModel {
             tools,
             retained_orphans,
             elicitation_tool_ids,
-            open_message_group: _,
+            open_message_group,
             last_message_id,
             turn_has_message_text,
-            open_thought_group: _,
+            open_thought_group,
             last_thought_id,
             thought_start_pending: _,
-            group_counter: _,
             last_seq,
             turn_active,
             turn_has_output,
@@ -304,6 +305,8 @@ impl TranscriptModel {
             retained_orphans: retained_orphans.clone(),
             last_message_id: last_message_id.clone(),
             last_thought_id: last_thought_id.clone(),
+            open_message_group: open_message_group.clone(),
+            open_thought_group: open_thought_group.clone(),
             turn_active: *turn_active,
             turn_has_output: *turn_has_output,
             steering: *steering,
@@ -320,6 +323,8 @@ impl TranscriptModel {
             retained_orphans,
             last_message_id,
             last_thought_id,
+            open_message_group,
+            open_thought_group,
             turn_active,
             turn_has_output,
             steering,
@@ -332,13 +337,12 @@ impl TranscriptModel {
             tools: tools.into_iter().collect(),
             retained_orphans,
             elicitation_tool_ids,
-            open_message_group: None,
+            open_message_group,
             last_message_id,
             turn_has_message_text,
-            open_thought_group: None,
+            open_thought_group,
             last_thought_id,
             thought_start_pending: false,
-            group_counter: 0,
             last_seq,
             turn_active,
             turn_has_output,
@@ -353,9 +357,7 @@ impl TranscriptModel {
         }
         self.last_seq = seq;
         self.observe_turn(event);
-        if let Event::AgentMessageChunk { text, .. } = event {
-            self.turn_has_message_text |= !text.trim().is_empty();
-        }
+        self.close_groups(event);
         match event {
             Event::ToolCallStarted { tool_call }
                 if !self.elicitation_tool_ids.contains(&tool_call.id) =>
@@ -388,14 +390,12 @@ impl TranscriptModel {
                 self.finish_tool(tool_call_id);
                 self.elicitation_tool_ids.remove(tool_call_id);
             }
-            Event::AgentMessageChunk {
-                message_id: Some(id),
-                ..
-            } => self.last_message_id = Some(id.clone()),
-            Event::AgentThoughtChunk {
-                message_id: Some(id),
-                ..
-            } => self.last_thought_id = Some(id.clone()),
+            Event::AgentMessageChunk { text, message_id } => {
+                self.message_chunk(text, message_id);
+            }
+            Event::AgentThoughtChunk { text, message_id } => {
+                self.thought_chunk(text, message_id);
+            }
             Event::Stopped { .. }
             | Event::AgentStartupError { .. }
             | Event::IncompatibleAgent { .. }
@@ -411,6 +411,16 @@ impl TranscriptModel {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Observe `run`, chunks right after an event that ends every group, so its
+    /// first chunk opens one, as a fold that observed that event would.
+    pub fn observe_run(&mut self, run: &[(u64, Event)]) {
+        self.open_message_group = None;
+        self.open_thought_group = None;
+        for (seq, event) in run {
+            self.observe_prior(*seq, event);
         }
     }
 
@@ -461,32 +471,11 @@ impl TranscriptModel {
             return Vec::new();
         }
         self.last_seq = seq;
-        if !matches!(event, Event::AgentMessageChunk { .. }) {
-            self.open_message_group = None;
-        }
-        if !matches!(event, Event::AgentThoughtChunk { .. }) {
-            self.open_thought_group = None;
-        }
+        self.close_groups(event);
 
         match event {
             Event::AgentMessageChunk { text, message_id } => {
-                // Chunks without an id keep joining whatever message is open, except a quota
-                // notice after Agent text, which would glue onto its last sentence. The matcher
-                // takes only a whole notice, so an ordinary chunk never splits.
-                let quota_notice =
-                    self.turn_has_message_text && rate_limit_from_agent_text(text).is_some();
-                let message_start = quota_notice
-                    || (message_id.is_some()
-                        && self.last_message_id.is_some()
-                        && self.last_message_id != *message_id);
-                if message_id.is_some() {
-                    self.last_message_id = message_id.clone();
-                }
-                self.turn_has_message_text |= !text.trim().is_empty();
-                if message_start {
-                    self.open_message_group = None;
-                }
-                let group_id = self.message_group();
+                let (group_id, message_start) = self.message_chunk(text, message_id);
                 self.turn_has_output = true;
                 let mut row = TranscriptRow::new(
                     format!("msg-{seq}"),
@@ -499,26 +488,10 @@ impl TranscriptModel {
             }
             Event::AgentThoughtChunk { text, message_id } => {
                 self.turn_has_output = true;
-                if message_id.is_some()
-                    && self.last_thought_id.is_some()
-                    && self.last_thought_id != *message_id
-                {
-                    self.open_thought_group = None;
-                    self.thought_start_pending = true;
-                }
-                if message_id.is_some() {
-                    self.last_thought_id = message_id.clone();
-                }
-                if text.trim().is_empty() && self.open_thought_group.is_none() {
+                let (group_id, new_thought) = self.thought_chunk(text, message_id);
+                self.thought_start_pending |= new_thought;
+                let Some(group_id) = group_id else {
                     return Vec::new();
-                }
-                let group_id = match &self.open_thought_group {
-                    Some(group) => group.clone(),
-                    None => {
-                        let group = self.fresh_group();
-                        self.open_thought_group = Some(group.clone());
-                        group
-                    }
                 };
                 let mut row = TranscriptRow::new(
                     format!("thought-{seq}"),
@@ -1066,8 +1039,7 @@ impl TranscriptModel {
     }
 
     fn grouped_row(&mut self, id: String, kind: TranscriptRowKind, text: String) -> TranscriptRow {
-        let group_id = self.fresh_group();
-        TranscriptRow::new(id, group_id, kind, text)
+        TranscriptRow::new(id, group_at(self.last_seq), kind, text)
     }
 
     /// Append a row in its own fresh group.
@@ -1080,18 +1052,56 @@ impl TranscriptModel {
         self.push(format!("notice-{seq}"), TranscriptRowKind::Notice, text)
     }
 
-    fn message_group(&mut self) -> String {
-        if let Some(group) = &self.open_message_group {
-            return group.clone();
+    /// Every event but a chunk of its kind ends the open message or thought.
+    fn close_groups(&mut self, event: &Event) {
+        if !matches!(event, Event::AgentMessageChunk { .. }) {
+            self.open_message_group = None;
         }
-        let group = self.fresh_group();
-        self.open_message_group = Some(group.clone());
-        group
+        if !matches!(event, Event::AgentThoughtChunk { .. }) {
+            self.open_thought_group = None;
+        }
     }
 
-    fn fresh_group(&mut self) -> String {
-        self.group_counter += 1;
-        format!("g{}", self.group_counter)
+    /// Track a message chunk; returns its group and whether it starts a new message.
+    fn message_chunk(&mut self, text: &str, message_id: &Option<String>) -> (String, bool) {
+        // Chunks without an id keep joining whatever message is open, except a quota
+        // notice after Agent text, which would glue onto its last sentence. The matcher
+        // takes only a whole notice, so an ordinary chunk never splits.
+        let quota_notice = self.turn_has_message_text && rate_limit_from_agent_text(text).is_some();
+        let message_start = quota_notice
+            || (message_id.is_some()
+                && self.last_message_id.is_some()
+                && self.last_message_id != *message_id);
+        if message_id.is_some() {
+            self.last_message_id = message_id.clone();
+        }
+        self.turn_has_message_text |= !text.trim().is_empty();
+        if message_start {
+            self.open_message_group = None;
+        }
+        let seq = self.last_seq;
+        let group = self.open_message_group.get_or_insert_with(|| group_at(seq));
+        (group.clone(), message_start)
+    }
+
+    /// Track a thought chunk; returns its group, or `None` for a blank chunk
+    /// that opens none, and whether a new thought id starts a thought.
+    fn thought_chunk(&mut self, text: &str, message_id: &Option<String>) -> (Option<String>, bool) {
+        let new_thought = message_id.is_some()
+            && self.last_thought_id.is_some()
+            && self.last_thought_id != *message_id;
+        if new_thought {
+            self.open_thought_group = None;
+        }
+        if message_id.is_some() {
+            self.last_thought_id = message_id.clone();
+        }
+        if text.trim().is_empty() && self.open_thought_group.is_none() {
+            return (None, new_thought);
+        }
+        let seq = self.last_seq;
+        let group = self.open_thought_group.get_or_insert_with(|| group_at(seq));
+        (Some(group.clone()), new_thought)
     }
 
     fn begin_turn(&mut self) {
@@ -1135,6 +1145,11 @@ impl TranscriptRow {
             message_start: false,
         }
     }
+}
+
+/// The group an event at `seq` opens. No event opens two.
+fn group_at(seq: u64) -> String {
+    format!("g{seq}")
 }
 
 fn tool_start_row(tool: ToolCall) -> TranscriptRow {
@@ -1639,6 +1654,68 @@ mod tests {
                 assert_eq!(masked(&deltas), masked(&expected_deltas), "{case}");
                 assert_eq!(masked(model.rows()), masked(expected.rows()), "{case}");
                 assert_eq!(model.prefix_state(), expected.prefix_state(), "{case}");
+            }
+        }
+    }
+
+    /// A row has the group a full fold gives it in a model seeded at any rung, so
+    /// rows stitched across the rung neither split a message or thought nor
+    /// merge two.
+    #[test]
+    fn a_seeded_model_keeps_the_group_ids_of_a_full_fold() {
+        let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let thought = |text: &str, id: Option<&str>| Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let (a, b) = (Some("m-a"), Some("m-b"));
+        let logs = [
+            vec![
+                prompt("go"),
+                message("x", a),
+                message("y", a),
+                message("z", a),
+            ],
+            vec![message("x", None), message("y", None), message("z", None)],
+            // Two messages back to back, the first a fold's first group.
+            vec![
+                message("w", a),
+                message("x", a),
+                message("y", b),
+                message("z", b),
+            ],
+            vec![
+                message("x", None),
+                Event::ThinkingStarted,
+                message("y", None),
+            ],
+            vec![
+                prompt("go"),
+                thought("w", Some("t-a")),
+                thought("x", Some("t-a")),
+                thought(" ", Some("t-b")),
+                thought("y", Some("t-b")),
+                thought("z", Some("t-b")),
+                message("m", None),
+            ],
+        ];
+        for log in logs {
+            let full = fold(log.clone());
+            let groups = |rows: &[TranscriptRow]| -> Vec<(String, String)> {
+                rows.iter()
+                    .map(|r| (r.id.clone(), r.group_id.clone()))
+                    .collect()
+            };
+            for c in 0..=log.len() {
+                let (prefix, _) = resume(TranscriptModel::new(), &log[..c], 0, c);
+                let seeded = TranscriptModel::from_prefix(prefix.prefix_state());
+                let (seeded, _) = resume(seeded, &log, c, c);
+                let below = fold(log[..c].to_vec());
+                let stitched: Vec<_> = below.rows().iter().chain(seeded.rows()).cloned().collect();
+                assert_eq!(groups(&stitched), groups(full.rows()), "c {c}: {log:?}");
             }
         }
     }
