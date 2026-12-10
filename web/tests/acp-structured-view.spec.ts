@@ -93,7 +93,7 @@ test.describe("chat bubble overflow", () => {
     await openStructuredSession(page, mock);
 
     const viewport = acpViewport(page);
-    const bubbles = viewport.locator("div.rounded-br-sm").filter({ hasText: "Snapshot:" });
+    const bubbles = viewport.getByTestId("user-message-bubble");
     await expect(bubbles).toHaveCount(2, { timeout: 10_000 });
     const column = (await viewport.boundingBox())!;
     for (const bubble of await bubbles.all()) {

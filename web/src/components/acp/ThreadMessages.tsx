@@ -128,7 +128,10 @@ function UserText({ text }: { text: string }) {
   }
   return (
     <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
-      <div className="max-w-full min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm">
+      <div
+        data-testid="user-message-bubble"
+        className="max-w-full min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm"
+      >
         <Markdown text={text} smooth={false} breaks />
       </div>
       <div className="acp-copy-reveal">
