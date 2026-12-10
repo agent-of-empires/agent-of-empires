@@ -386,26 +386,65 @@ fn try_fold_cold(
             model.clone(),
         )
     };
+    let since = restored.as_ref().map_or(0, |(_, seq)| *seq);
+    let (head, switched_to) = store.try_head_and_last_switch(session_id, since)?;
+    let Some((state, since)) = restored else {
+        return fold_pages(store, session_id, fresh(), 0, head, mark);
+    };
+    // Agent switches are logged, so a fold whose tail does not end on the
+    // Instance's agent disagrees with it: replay in full.
+    let agent_disagrees = since > 0 && switched_to.as_deref().unwrap_or(&state.agent.0) != agent.0;
+    // After a prune only pinned rows survive at or below the checkpoint.
+    let pruned = || since > 0 && store.pruned_past(session_id, since);
+    if !(since > head || agent_disagrees || since < head && pruned()) {
+        let cold = fold_pages(store, session_id, state, since, head, mark)?;
+        // Checked after the tail read, so a prune racing it is caught.
+        if !(cold.last_seq > since && pruned()) {
+            return Ok(cold);
+        }
+    }
+    tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head, agent_disagrees, "dropped a control checkpoint the log does not continue");
     // A partial read neither replaces nor trusts the checkpoint.
-    let (restored, events) = cold_events(store, session_id, &agent, restored)?;
-    let (mut state, since) = restored.unwrap_or_else(|| (fresh(), 0));
+    let cold = fold_pages(store, session_id, fresh(), 0, head, mark)?;
+    store.delete_checkpoint(session_id);
+    Ok(cold)
+}
+
+/// Fold the events in `(since, head]` onto `state`, reading at most
+/// [`CHECKPOINT_INTERVAL`] seqs at a time.
+fn fold_pages(
+    store: &EventStore,
+    session_id: &str,
+    mut state: AcpState,
+    since: u64,
+    head: u64,
+    mark: Option<u64>,
+) -> rusqlite::Result<ColdFold> {
     let from_checkpoint = since > 0;
-    let replayed = events.len() as u64;
+    let mut replayed = 0u64;
     let mut last_seq = since;
     let mark = mark.filter(|at| since <= *at);
     // Whether the fold holds an event at or below the mark.
     let mut reached_mark = since > 0;
     let mut at_mark = None;
-    // Like a live fold, an event that does not apply is skipped, and gaps left
-    // by retention or undecodable rows are expected.
-    for (seq, event) in events {
-        match mark {
-            Some(at) if seq <= at => reached_mark = true,
-            Some(_) if reached_mark && at_mark.is_none() => at_mark = Some(state.sidebar_status()),
-            _ => {}
+    let mut after = since;
+    while after < head {
+        let through = head.min(after + CHECKPOINT_INTERVAL);
+        // Like a live fold, an event that does not apply is skipped, and gaps
+        // left by retention or undecodable rows are expected.
+        for (seq, event) in store.try_replay_through(session_id, after, through)? {
+            match mark {
+                Some(at) if seq <= at => reached_mark = true,
+                Some(_) if reached_mark && at_mark.is_none() => {
+                    at_mark = Some(state.sidebar_status())
+                }
+                _ => {}
+            }
+            let _ = state.apply_event(seq, event);
+            last_seq = seq;
+            replayed += 1;
         }
-        let _ = state.apply_event(seq, event);
-        last_seq = seq;
+        after = through;
     }
     if reached_mark && at_mark.is_none() && mark.is_some_and(|at| last_seq <= at) {
         at_mark = Some(state.sidebar_status());
@@ -430,55 +469,6 @@ fn try_fold_cold(
         at_mark,
         write,
     })
-}
-
-/// A restored checkpoint's fold and last seq.
-type Restored = (AcpState, u64);
-
-/// The restored checkpoint, unless the log does not continue it, and the
-/// events to fold after it. Deletes a checkpoint the log does not continue
-/// only once the replacing read succeeded.
-fn cold_events(
-    store: &EventStore,
-    session_id: &str,
-    agent: &AgentName,
-    restored: Option<Restored>,
-) -> rusqlite::Result<(Option<Restored>, Vec<(u64, Event)>)> {
-    let since = restored.as_ref().map_or(0, |(_, seq)| *seq);
-    let page = store.try_replay_from(session_id, since)?;
-    let Some((state, since)) = restored else {
-        return Ok((None, page.events));
-    };
-    // Agent switches are logged, so a fold whose tail does not end on the
-    // Instance's agent disagrees with it: replay in full.
-    let tail_agent = page
-        .events
-        .iter()
-        .rev()
-        .find_map(|(_, event)| match event {
-            Event::AgentSwitched { to, .. } => Some(to.as_str()),
-            _ => None,
-        })
-        .unwrap_or(&state.agent.0);
-    let agent_disagrees = since > 0 && tail_agent != agent.0;
-    // Checked after the tail read, so a prune racing it is caught.
-    if !(since > page.highest_seq
-        || agent_disagrees
-        || since > 0 && !page.events.is_empty() && store.pruned_past(session_id, since))
-    {
-        return Ok((Some((state, since)), page.events));
-    }
-    tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head = page.highest_seq, agent_disagrees, "dropped a control checkpoint the log does not continue");
-    let events = if since > page.highest_seq {
-        store.try_replay_from(session_id, 0)?.events
-    } else {
-        // After a prune only pinned rows survive at or below the checkpoint.
-        let mut events = store.try_replay_through(session_id, 0, since)?;
-        events.extend(page.events);
-        events
-    };
-    store.delete_checkpoint(session_id);
-    Ok((None, events))
 }
 
 fn checkpoint_cold(
@@ -1095,6 +1085,52 @@ mod tests {
         assert_eq!(store.rows_read() - before, head);
         assert_eq!((seeds[0].1, seeds[1].1), (head, head));
         assert_eq!(comparable(&seeds[0].0), comparable(&seeds[1].0));
+    }
+
+    /// A cold fold of a long log, by a seed with no checkpoint or a hydrate
+    /// with a stale one, reads the log a page at a time and equals a fold of
+    /// one read of it.
+    #[test]
+    fn a_cold_fold_of_a_long_log_reads_one_page_at_a_time() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let head = 20 * CHECKPOINT_INTERVAL;
+        for seq in 1..=head {
+            let event = match seq % 5 {
+                1 => prompt("go"),
+                0 => stopped("end_turn"),
+                _ => chunk("x"),
+            };
+            store.record("s-1", seq, &event).unwrap();
+        }
+        let claude = || AgentName("claude".into());
+        let seeded = ControlStateCache::new()
+            .seed(&store, "s-1", claude(), None)
+            .unwrap();
+        store
+            .hold_writer()
+            .execute_batch("UPDATE acp_control_checkpoint SET fold_version = fold_version + 1")
+            .unwrap();
+        let (state, last_seq, _, _) = hydrate(
+            &store,
+            "s-1",
+            claude(),
+            None,
+            None,
+            &CheckpointGate::default(),
+        );
+        let hydrated = (state, last_seq);
+        let largest = store.largest_read();
+
+        let mut full = seed();
+        for (seq, event) in store.replay_from("s-1", 0) {
+            let _ = full.apply_event(seq, event);
+        }
+        for (name, (state, last_seq)) in [("seed", seeded), ("hydrate", hydrated)] {
+            assert_eq!(last_seq, head, "{name}");
+            assert_eq!(comparable(&state), comparable(&full), "{name}");
+        }
+        assert!(largest <= CHECKPOINT_INTERVAL, "largest read {largest}");
+        assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, head);
     }
 
     /// An un-hydrated session must not start folding mid-stream: the

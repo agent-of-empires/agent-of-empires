@@ -61,8 +61,7 @@ impl EventStore {
             None,
         );
         #[cfg(test)]
-        self.rows_read
-            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        self.count_read(rows.len());
         decode_rows(session_id, rows, None).0
     }
 
@@ -107,21 +106,37 @@ impl EventStore {
         #[cfg(test)]
         tests::BOUNDED_ROWS.with(|count| count.set(rows.len()));
         #[cfg(test)]
-        self.rows_read
-            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        self.count_read(rows.len());
         Ok(decode_rows(session_id, rows, None).0)
     }
 
-    /// All events with `seq > since`, with a failed read as an error.
-    pub(crate) fn try_replay_from(
+    /// The highest seq stored and the agent the last decodable
+    /// `AgentSwitched` after `since` switched to, read in one snapshot.
+    pub(crate) fn try_head_and_last_switch(
         &self,
         session_id: &str,
         since: u64,
-    ) -> rusqlite::Result<ReplayPage> {
-        self.try_page_with(session_id, SeqBound::After(since), Order::Asc, None, |_| {
-            Ok(())
-        })
-        .map(|(page, ())| page)
+    ) -> rusqlite::Result<(u64, Option<String>)> {
+        let conn = self.reader();
+        let _snapshot = conn.unchecked_transaction()?;
+        let head = events::try_highest_seq(&conn, &self.schema, session_id)?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT event_json FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched'
+             AND seq > ?2 ORDER BY seq DESC",
+            self.schema.events_table()
+        ))?;
+        let mut rows = statement.query(rusqlite::params![
+            session_id,
+            i64::try_from(since).unwrap_or(i64::MAX)
+        ])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(Event::AgentSwitched { to, .. }) =
+                serde_json::from_str(&row.get::<_, String>(0)?)
+            {
+                return Ok((head, Some(to)));
+            }
+        }
+        Ok((head, None))
     }
 
     /// Up to `limit` events with `seq > since`, oldest first.
@@ -336,8 +351,7 @@ impl EventStore {
         let extra = extra(&conn)?;
         drop(snapshot);
         #[cfg(test)]
-        self.rows_read
-            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        self.count_read(rows.len());
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
         let page = ReplayPage {
             events,

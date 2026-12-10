@@ -104,6 +104,9 @@ pub struct EventStore {
     /// Event rows the replay pages have read.
     #[cfg(test)]
     rows_read: AtomicU64,
+    /// Most event rows one replay read returned.
+    #[cfg(test)]
+    largest_read: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(test)]
@@ -193,6 +196,8 @@ impl EventStore {
             #[cfg(test)]
             rows_read: AtomicU64::new(0),
             #[cfg(test)]
+            largest_read: AtomicU64::new(0),
+            #[cfg(test)]
             retained_read_gate: Mutex::new(None),
             #[cfg(test)]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
@@ -222,6 +227,17 @@ impl EventStore {
     #[cfg(test)]
     pub(crate) fn rows_read(&self) -> u64 {
         self.rows_read.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn largest_read(&self) -> u64 {
+        self.largest_read.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn count_read(&self, rows: usize) {
+        self.rows_read.fetch_add(rows as u64, Ordering::SeqCst);
+        self.largest_read.fetch_max(rows as u64, Ordering::SeqCst);
     }
 
     pub(super) fn bump_revision(&self) {
