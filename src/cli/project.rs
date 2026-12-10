@@ -89,7 +89,7 @@ pub struct ProjectAddArgs {
     base_branch: Option<String>,
 
     /// Agent that new sessions at this project's exact path start with when
-    /// `aoe add` gets no `--tool` or `--cmd`, in place of the profile's default tool
+    /// `aoe add` gets no `--tool`, `--cmd` or `--fork-from`, in place of the profile's default tool
     #[arg(long, value_parser = non_blank_tool)]
     default_tool: Option<String>,
 }
@@ -97,7 +97,8 @@ pub struct ProjectAddArgs {
 #[derive(Args)]
 #[command(group(ArgGroup::new("default_tool_change").required(true)))]
 pub struct ProjectEditArgs {
-    /// Project name or path to edit
+    /// Project name or path to edit. A name wins over a relative path; pass
+    /// `./<dir>` or an absolute path to select by path
     #[arg(value_hint = ValueHint::AnyPath)]
     name_or_path: String,
 
@@ -108,7 +109,7 @@ pub struct ProjectEditArgs {
     scope: Option<ScopeArg>,
 
     /// Agent that new sessions at this project's exact path start with when
-    /// `aoe add` gets no `--tool` or `--cmd`, in place of the profile's default tool
+    /// `aoe add` gets no `--tool`, `--cmd` or `--fork-from`, in place of the profile's default tool
     #[arg(long, value_parser = non_blank_tool, group = "default_tool_change")]
     default_tool: Option<String>,
 
