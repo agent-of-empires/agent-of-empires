@@ -143,8 +143,14 @@ jobs:
           # since then is also missing from the local snapshot, but it is not a
           # newer pin. A commit that merges `main` in keeps the older pinned tree
           # in its first parent, so take the second, which is `main` itself.
-          if ! git fetch -q --depth=2 origin "$BRANCH" 2>/dev/null; then
-            exit 0
+          # An absent branch has no pin set to guard, but any other fetch failure
+          # means the check did not happen, and publishing blind can drop a pin.
+          if ! FETCH_ERROR="$(git fetch -q --depth=2 origin "$BRANCH" 2>&1)"; then
+            case "$FETCH_ERROR" in
+              *"couldn't find remote ref"*) exit 0 ;;
+            esac
+            echo "::error title=Featured pins::could not fetch $BRANCH, so its pin set was not checked: $FETCH_ERROR"
+            exit 1
           fi
           if ! git show "FETCH_HEAD:plugins/featured.toml" > "$RUNNER_TEMP/branch.toml" 2>/dev/null; then
             exit 0
