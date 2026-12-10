@@ -703,6 +703,9 @@ fn pass_start(
 /// least a checkpoint interval long and lacks one. Most recently active first,
 /// one session at a time; a connect meanwhile waits on the same single-flights.
 pub(crate) async fn warm_connect_seeds(state: Arc<AppState>) {
+    if state.shutdown.is_cancelled() {
+        return;
+    }
     let ids: Vec<String> = state
         .instances
         .read()
