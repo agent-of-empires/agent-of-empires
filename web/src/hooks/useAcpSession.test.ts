@@ -172,6 +172,8 @@ describe("reconnect (#1130)", () => {
     lastSocket().message({
       kind: "transcript_snapshot",
       rows: [{ id: "r1", kind: "user_prompt", at: "t", text: "hi" }],
+      base_seq: 0,
+      has_more_history: false,
     });
     expect(result.current.state.activity).toMatchObject([{ id: "r1", text: "hi" }]);
   });
@@ -328,7 +330,7 @@ describe("reconnect (#1130)", () => {
     expect(sockets).toHaveLength(2);
     for (const socket of sockets) {
       const params = new URL(socket.url).searchParams;
-      expect(params.get("projection")).toBe("web");
+      expect(params.has("projection")).toBe(false);
       expect(params.has("frames")).toBe(false);
     }
     expect(calls.some((c) => new URL(c.url, "http://x").searchParams.has("since"))).toBe(true);
@@ -395,7 +397,7 @@ describe("persisted state hydration", () => {
     expect(sockets).toHaveLength(1);
     const params = new URL(sockets[0]!.url).searchParams;
     expect(params.get("since")).toBe(String(since));
-    expect(params.get("projection")).toBe("web");
+    expect(params.has("projection")).toBe(false);
     expect(params.has("frames")).toBe(false);
   });
 
@@ -460,7 +462,7 @@ describe("persisted state hydration", () => {
   });
 });
 
-describe("lightweight control projection", () => {
+describe("background agents in reduced_state", () => {
   it("keeps full background-agent details through reconnect without replayed agent events", async () => {
     const sid = "sess-web-agents";
     let highestSeq = 0;
@@ -470,7 +472,7 @@ describe("lightweight control projection", () => {
         : undefined,
     );
     const { result } = await openSession(sid);
-    expect(new URL(lastSocket().url).searchParams.get("projection")).toBe("web");
+    expect(new URL(lastSocket().url).searchParams.has("projection")).toBe(false);
     lastSocket().message({
       session_id: sid,
       seq: 10,
@@ -540,6 +542,21 @@ describe("lightweight control projection", () => {
         turn_active: false,
         cancelling: false,
         compacting: false,
+        background_agents: [
+          {
+            agent_id: "agent-1",
+            tool_call_id: "tool-1",
+            description: "inspect code",
+            prompt: "complete original instructions",
+            model: "test-model",
+            status: "completed",
+            started_at: "2026-01-01T00:00:00Z",
+            ended_at: "2026-01-01T00:00:01Z",
+            tool_count: 1,
+            tools,
+            result: "complete final report",
+          },
+        ],
       },
     };
     lastSocket().message(webSnapshot);
@@ -562,7 +579,7 @@ describe("lightweight control projection", () => {
     expect(firstSocket.readyState).toBe(FakeWebSocket.CLOSED);
     const params = new URL(lastSocket().url).searchParams;
     expect(params.get("since")).toBe(String(highestSeq));
-    expect(params.get("projection")).toBe("web");
+    expect(params.has("projection")).toBe(false);
     expect(params.has("frames")).toBe(false);
     expect(calls.filter((call) => call.url.includes("/acp/replay")).length).toBeGreaterThan(replayCount);
 
@@ -572,6 +589,93 @@ describe("lightweight control projection", () => {
     expect(result.current.status).toBe("open");
     expect(result.current.state.lastSeq).toBe(highestSeq);
     expect(result.current.state.backgroundAgents).toEqual(agentsBeforeReconnect);
+  });
+});
+
+describe("bounded reset snapshot (#6787)", () => {
+  const row = (id: string) => ({ id, kind: "user_prompt" as const, at: "t", text: id });
+  const ids = (r: { current: { state: { activity: { id: string }[] } } }) => r.current.state.activity.map((a) => a.id);
+  const cached = (sid: string, lastSeq: number, activity: ReturnType<typeof row>[]) =>
+    localStorage.setItem(
+      `${STORAGE_KEY_PREFIX}${sid}`,
+      JSON.stringify({
+        savedAt: Date.now(),
+        state: { ...emptyAcpState(), lastSeq, oldestSeq: 1, activity: activity.map((r) => ({ ...r })) },
+      }),
+    );
+  const snapshot = (rows: string[], seq: number, baseSeq: number, hasMoreHistory: boolean) => ({
+    kind: "transcript_snapshot",
+    rows: rows.map(row),
+    seq,
+    base_seq: baseSeq,
+    has_more_history: hasMoreHistory,
+  });
+  // The tail request is the only `before=` rows read on a dial that starts from a cached cursor.
+  const tailFake = (tailIds: string[], failTail = false) => {
+    const tailCalls: string[] = [];
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const rows = params.get("view") === "rows";
+      if (params.has("before")) {
+        tailCalls.push(url);
+        if (failTail) return new Response("boom", { status: 500 });
+      }
+      return json({
+        frames: [],
+        rows: rows && params.has("before") ? tailIds.map(row) : [],
+        lost: false,
+        highest_seq: params.has("before") ? 2000 : 100,
+        next_cursor: params.has("before") ? 1500 : 100,
+        has_more: params.has("before"),
+      });
+    });
+    return tailCalls;
+  };
+
+  it("drops the stale cached rows and reloads the tail when history is bounded", async () => {
+    cached("sess-bounded", 100, [row("old-1"), row("old-2")]);
+    const tailCalls = tailFake(["tail-1", "snap-1"]);
+    const { result } = await openSession("sess-bounded");
+    expect(ids(result)).toEqual(["old-1", "old-2"]);
+    tailCalls.length = 0;
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "snap-1", "snap-2"]);
+    });
+    expect(tailCalls.length).toBeGreaterThan(0);
+    expect(result.current.state.oldestSeq).toBe(1500);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("keeps only the snapshot, with base_seq as the older-page hint, when the tail fails", async () => {
+    cached("sess-bounded-fail", 100, [row("old-1"), row("old-2")]);
+    tailFake([], true);
+    const { result } = await openSession("sess-bounded-fail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["snap-1", "snap-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1901);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("keeps the rows held when the snapshot is not a bounded reset", async () => {
+    cached("sess-resume", 100, [row("old-1"), row("old-2")]);
+    const tailCalls = tailFake(["tail-1"]);
+    const { result } = await openSession("sess-resume");
+    expect(new URL(lastSocket().url).searchParams.get("since")).toBe("100");
+    tailCalls.length = 0;
+
+    lastSocket().message(snapshot(["old-2", "new-1"], 110, 100, false));
+    await flushAsync();
+    expect(ids(result)).toEqual(["old-1", "old-2", "new-1"]);
+    expect(tailCalls).toHaveLength(0);
+    expect(result.current.state.oldestSeq).toBe(1);
   });
 });
 
@@ -624,7 +728,7 @@ describe("mid-turn cache recovery (#4530)", () => {
     await waitFor(() => expect(reads).toBe(4), { timeout: 2000 });
     await waitFor(() => expect(sockets).toHaveLength(2), { timeout: 2000 });
     lastSocket().open();
-    lastSocket().message({ kind: "transcript_snapshot", rows: [] });
+    lastSocket().message({ kind: "transcript_snapshot", rows: [], base_seq: 0, has_more_history: false });
     expect(firstSocket.readyState).toBe(FakeWebSocket.CLOSED);
     expect(result.current.state.activity.map((row) => row.id)).toEqual(rows.map((row) => row.id));
     expect(result.current.state.oldestSeq).toBe(1);

@@ -16,7 +16,7 @@ import { listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
 import { useOnline } from "../useOnline";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
-import { fetchOlderPage, fetchReplay, recoverFromLostCursor } from "./replay";
+import { fetchOlderPage, fetchReplay, recoverFromLostCursor, reloadTailAfterBoundedReset } from "./replay";
 import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
 import { cacheGet } from "./stateCache";
 
@@ -51,7 +51,15 @@ type ServerMessage =
       unchanged?: string[];
       seq?: number;
     }
-  | { kind: "transcript_snapshot"; rows?: TranscriptRow[]; seq?: number }
+  | {
+      kind: "transcript_snapshot";
+      rows?: TranscriptRow[];
+      seq?: number;
+      /** Exclusive lower event bound of `rows`. */
+      base_seq?: number;
+      /** A bounded reset: rows at or below `base_seq` are older history to page over REST. */
+      has_more_history?: boolean;
+    }
   | { kind: "transcript_delta"; seq?: number; delta?: TranscriptDelta };
 
 function closeQuietly(ws: WebSocket): void {
@@ -120,6 +128,7 @@ export function useAcpConnection(
     setReplayedWhileDown,
     setLoadingOlder,
     setSnapshotSeen,
+    setHasMoreOlder,
   });
 
   const clearRetryTimers = useCallback(() => {
@@ -236,6 +245,7 @@ export function useAcpConnection(
       setHasEverOpened,
       setReplayedWhileDown,
       setSnapshotSeen,
+      setHasMoreOlder,
     } = settersRef.current;
 
     const scheduleReconnect = () => {
@@ -254,7 +264,7 @@ export function useAcpConnection(
 
     // A reset starts a new history: an older page read from the old one must not land on it.
     const resetAware: Dispatch<Action> = (action) => {
-      if (action.kind === "reset") {
+      if (action.kind === "reset" || action.kind === "drop_rows") {
         olderAbortRef.current?.abort();
         loadingOlderRef.current = false;
         setLoadingOlder(false);
@@ -316,6 +326,51 @@ export function useAcpConnection(
       else dispatch(action);
     };
 
+    // Held live actions replay in order once recovery ends, with the held snapshot merged around the tail first.
+    // `boundBase` marks a bounded reset: rows the tail failed to replace are stale, so they go before the snapshot.
+    const startTailRecovery = (
+      reload: (signal: AbortSignal, onCommitted: (rowsHead: number) => void) => Promise<boolean>,
+      boundBase?: number,
+    ) => {
+      replayAbortRef.current?.abort();
+      const controller = new AbortController();
+      replayAbortRef.current = controller;
+      clearRecovery();
+      const gen = recoveryGen;
+      recovering = true;
+      let finished = false;
+      const finish = (committed: boolean) => {
+        if (cancelled || gen !== recoveryGen || finished) return;
+        finished = true;
+        clearTimeout(tailTimer);
+        recovering = false;
+        const unbridged = boundBase !== undefined && !committed;
+        if (unbridged) resetAware({ kind: "drop_rows" });
+        if (fallback) dispatch(snapshotAction(fallback.rows, fallback.seq));
+        fallback = null;
+        // Without the tail, base_seq is the only hint of where older history ends.
+        if (unbridged) {
+          dispatch({ kind: "frames", frames: [], oldestSeq: boundBase + 1 });
+          setHasMoreOlder(true);
+        }
+        const queued = held;
+        held = [];
+        // The committed tail already holds every row up to its head, so replaying an older delta would reorder it.
+        queued.forEach(({ action, seq }) => {
+          if (seq !== undefined && seq <= rowsWatermark) return;
+          dispatch(action);
+        });
+      };
+      // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
+      tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
+      const onCommitted = (rowsHead: number) => {
+        if (cancelled || gen !== recoveryGen) return;
+        rowsWatermark = rowsHead;
+        finish(true);
+      };
+      void reload(controller.signal, onCommitted).then(finish);
+    };
+
     const handleMessage = (data: ServerMessage) => {
       const kind = typeof data === "object" && data !== null && "kind" in data ? data.kind : undefined;
       switch (kind) {
@@ -329,46 +384,12 @@ export function useAcpConnection(
           });
           void startReplay();
           return;
-        case "cursor_outside_retained_history": {
-          replayAbortRef.current?.abort();
-          const controller = new AbortController();
-          replayAbortRef.current = controller;
-          clearRecovery();
-          const gen = recoveryGen;
-          recovering = true;
+        case "cursor_outside_retained_history":
+          startTailRecovery((signal, onCommitted) =>
+            recoverFromLostCursor(sessionId, lastSeqRef, resetAware, setHasMoreOlder, signal, onCommitted),
+          );
           awaitingSnapshot = true;
-          // Held live actions replay in order once recovery ends, with the held snapshot merged around the tail first.
-          const finish = () => {
-            if (cancelled || gen !== recoveryGen) return;
-            clearTimeout(tailTimer);
-            recovering = false;
-            if (fallback) dispatch(snapshotAction(fallback.rows, fallback.seq));
-            fallback = null;
-            const queued = held;
-            held = [];
-            // The committed tail already holds every row up to its head, so replaying an older delta would reorder it.
-            queued.forEach(({ action, seq }) => {
-              if (seq !== undefined && seq <= rowsWatermark) return;
-              dispatch(action);
-            });
-          };
-          // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
-          tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
-          const onCommitted = (rowsHead: number) => {
-            if (cancelled || gen !== recoveryGen) return;
-            rowsWatermark = rowsHead;
-            finish();
-          };
-          void recoverFromLostCursor(
-            sessionId,
-            lastSeqRef,
-            resetAware,
-            setHasMoreOlder,
-            controller.signal,
-            onCommitted,
-          ).then(finish);
           return;
-        }
         case "reduced_state": {
           const {
             state: reduced,
@@ -391,9 +412,30 @@ export function useAcpConnection(
           return;
         }
         case "transcript_snapshot": {
-          const { rows: raw, seq } = data as { rows?: TranscriptRow[]; seq?: number };
+          const {
+            rows: raw,
+            seq,
+            base_seq: baseSeq,
+            has_more_history: hasMoreHistory,
+          } = data as {
+            rows?: TranscriptRow[];
+            seq?: number;
+            base_seq?: number;
+            has_more_history?: boolean;
+          };
           const rows = toActivityRows(raw ?? [], sessionId);
           lastActivityRef.current = Date.now();
+          if (hasMoreHistory) {
+            // The rows held may leave a gap below base_seq, so the tail replaces them and older rows page in.
+            awaitingSnapshot = false;
+            startTailRecovery(
+              (signal, onCommitted) =>
+                reloadTailAfterBoundedReset(sessionId, lastSeqRef, resetAware, setHasMoreOlder, signal, onCommitted),
+              baseSeq ?? 0,
+            );
+            fallback = { rows, seq };
+            return;
+          }
           if (awaitingSnapshot) {
             awaitingSnapshot = false;
             if (recovering) {
@@ -450,7 +492,7 @@ export function useAcpConnection(
         if (!isCurrentDial()) return;
         if (replay.delivered()) setReplayedWhileDown(true);
         const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&projection=web&protocol=${RUNTIME_PROTOCOL_VERSION}`;
+        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&protocol=${RUNTIME_PROTOCOL_VERSION}`;
         const ws = new WebSocket(url, acpSocketProtocols());
         wsRef.current = ws;
         let opened = false;

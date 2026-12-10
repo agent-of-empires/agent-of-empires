@@ -352,6 +352,8 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       JSON.stringify({
         kind: "transcript_snapshot",
         rows: rowLog.filter((entry) => entry.seq > since).map((entry) => entry.row),
+        base_seq: since,
+        has_more_history: false,
       }),
     );
     if (opts.reducedState) {

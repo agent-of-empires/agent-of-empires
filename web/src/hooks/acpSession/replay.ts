@@ -100,6 +100,26 @@ export async function recoverFromLostCursor(
   }
 }
 
+/**
+ * A bounded reset hands over only the newest rows: reload the tail and drop the rows held, which may leave a
+ * gap below the snapshot. Control state stays, since the socket's `reduced_state` already set it. Resolves
+ * whether the tail was applied.
+ */
+export async function reloadTailAfterBoundedReset(
+  sid: string,
+  lastSeq: { current: number },
+  dispatch: Dispatch,
+  setHasMoreOlder: (value: boolean) => void,
+  signal: AbortSignal,
+  onCommitted?: (rowsHead: number) => void,
+): Promise<boolean> {
+  try {
+    return await fetchTail(sid, lastSeq, null, dispatch, setHasMoreOlder, signal, onCommitted, true);
+  } catch {
+    return false;
+  }
+}
+
 /** Runs after the tail loads and before it publishes. Null withholds the tail; else the seq the controls reached. */
 type CatchUp = (tailEnd: number, emit: Dispatch) => Promise<number | null>;
 
@@ -111,6 +131,7 @@ async function fetchTail(
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
   onCommitted?: (rowsHead: number) => void,
+  dropHeldRows = false,
 ): Promise<boolean> {
   const applyFrames = catchUp === null;
   const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${REPLAY_PAGE_SIZE}`, signal);
@@ -153,6 +174,7 @@ async function fetchTail(
     return false;
   }
   signal.throwIfAborted();
+  if (dropHeldRows) dispatch({ kind: "drop_rows" });
   dispatch({ kind: "frames", frames: applyFrames ? (tail.frames ?? []) : [], rows, oldestSeq: cursor });
   caughtUp.forEach(dispatch);
   // The dial reads this ref before React commits the dispatches above, so hand the cursor over explicitly.

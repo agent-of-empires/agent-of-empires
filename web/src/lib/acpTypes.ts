@@ -617,9 +617,11 @@ export interface ReducedState {
   }[];
   /** Open `_meta.aoe` workflow runs; omitted when there are none. */
   lifecycle_runs?: { run_id: string; progress?: WorkflowProgress | null }[];
-  /** The session's workflow runs; omitted when there are none. */
-  /** The subagent roster; the Web projection keeps it for children older than the replay tail. */
+  /** The subagent roster, kept for children older than the replay tail. */
   subagents?: SubagentRecord[];
+  /** Background agents, finished ones capped by the daemon; a cold field, so `unchanged` may omit it. */
+  background_agents?: BackgroundAgentWire[];
+  /** The session's workflow runs; omitted when there are none. */
   workflow_runs?: {
     task_id: string;
     tool_call_id: string;
@@ -896,6 +898,25 @@ export interface WorkflowRun {
   /** Set by its task's finish, or by a later start reusing the task id. */
   finished?: boolean;
   endedAt?: string | null;
+}
+
+/** Wire mirror of the Rust `BackgroundAgentRecord`; unset optionals are omitted. */
+export interface BackgroundAgentWire {
+  agent_id: string;
+  tool_call_id: string;
+  description: string;
+  prompt: string;
+  model: string;
+  workflow?: WorkflowRef | null;
+  status: BackgroundAgentStatus;
+  started_at: string;
+  ended_at?: string | null;
+  tool_count?: number;
+  tools?: BackgroundAgentTool[];
+  last_tool?: string | null;
+  last_text?: string | null;
+  result?: string | null;
+  warning?: string | null;
 }
 
 export interface BackgroundAgent {
@@ -1836,6 +1857,45 @@ function mergeSubagents(
   ];
 }
 
+/**
+ * The daemon's list is the authority, so records it capped away drop out. A snapshot older than the frames
+ * folded keeps held records, which may be newer, and only adds the ones we lack. The daemon never sends the
+ * web-only `error`, so it comes from the child's RFD record or the held one.
+ */
+function adoptBackgroundAgents(
+  held: BackgroundAgent[],
+  wire: BackgroundAgentWire[],
+  subagents: SubagentRecord[],
+  snapshotIsNewer: boolean,
+): BackgroundAgent[] {
+  const heldById = new Map(held.map((a) => [a.agentId, a]));
+  const adopted = wire.map((w): BackgroundAgent => {
+    const local = heldById.get(w.agent_id);
+    const child = subagents.find((s) => s.parent_tool_call_id === w.tool_call_id);
+    return {
+      agentId: w.agent_id,
+      toolCallId: w.tool_call_id,
+      workflow: w.workflow ?? null,
+      description: w.description,
+      prompt: w.prompt,
+      model: w.model,
+      status: w.status,
+      startedAt: w.started_at,
+      endedAt: w.ended_at ?? null,
+      toolCount: w.tool_count ?? 0,
+      tools: w.tools ?? [],
+      lastTool: w.last_tool ?? null,
+      lastText: w.last_text ?? null,
+      result: w.result ?? null,
+      warning: w.warning ?? null,
+      error: child ? (child.error ?? null) : (local?.error ?? null),
+    };
+  });
+  if (snapshotIsNewer) return adopted;
+  const adoptedIds = new Set(held.map((a) => a.agentId));
+  return [...held, ...adopted.filter((a) => !adoptedIds.has(a.agentId))];
+}
+
 /** Adopt the daemon's folded control state. Leaves `lastSeq` to the raw frames that dedupe replays. */
 export function applyReducedState(
   state: AcpState,
@@ -1851,6 +1911,8 @@ export function applyReducedState(
   ]);
   const locallyResolved = state.locallyResolved.filter((nonce) => stillPending.has(nonce));
   const resolved = new Set(locallyResolved);
+  const snapshotIsNewer = seq === undefined || seq >= state.lastSeq;
+  const subagents = mergeSubagents(state.subagents, reduced.subagents ?? [], snapshotIsNewer);
   return {
     ...state,
     agent: reduced.agent,
@@ -1889,7 +1951,10 @@ export function applyReducedState(
     ),
     workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
     lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
-    subagents: mergeSubagents(state.subagents, reduced.subagents ?? [], seq === undefined || seq >= state.lastSeq),
+    subagents,
+    backgroundAgents: holds("background_agents")
+      ? state.backgroundAgents
+      : adoptBackgroundAgents(state.backgroundAgents, reduced.background_agents ?? [], subagents, snapshotIsNewer),
     subagentsSeq: seq === undefined ? state.subagentsSeq : Math.max(state.subagentsSeq ?? 0, seq),
     locallyResolved,
   };
