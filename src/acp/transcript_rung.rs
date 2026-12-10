@@ -159,28 +159,33 @@ mod tests {
         }
     }
 
-    /// Concurrent builds of one session share one flight: the second finds
-    /// the rung the first wrote.
+    /// Concurrent builds of one session share one flight: while the first
+    /// waits at its rung write, the second does not read the log, and finds
+    /// the rung once the first writes it.
     #[test]
     fn concurrent_rung_builds_read_the_log_once() {
         let store = EventStore::temporary_for_test(0).unwrap();
         record(&store, 1..=1_000);
         let cache = ControlStateCache::new();
-        let start = std::sync::Barrier::new(2);
+        let release = cache.test_hold_gate("s-1");
         let before = store.rows_read();
-        std::thread::scope(|scope| {
-            let builds: Vec<_> = (0..2)
-                .map(|_| {
-                    scope.spawn(|| {
-                        start.wait();
-                        cache.ensure_transcript_rung(&store, "s-1").unwrap()
-                    })
-                })
-                .collect();
-            for build in builds {
-                assert_eq!(build.join().unwrap(), Some(1_000));
-            }
+        let (first, second, overlapped) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| cache.ensure_transcript_rung(&store, "s-1").unwrap());
+            let folded =
+                store.wait_rows_read_above(before + 999, std::time::Duration::from_secs(10));
+            let second = scope.spawn(|| cache.ensure_transcript_rung(&store, "s-1").unwrap());
+            // A second fold outside the flight reads the log now, while the first waits.
+            let overlapped =
+                store.wait_rows_read_above(before + 1_000, std::time::Duration::from_millis(500));
+            drop(release);
+            assert!(folded, "the first build never read the log");
+            (first.join().unwrap(), second.join().unwrap(), overlapped)
         });
+        assert!(
+            !overlapped,
+            "the second build read the log alongside the first"
+        );
+        assert_eq!((first, second), (Some(1_000), Some(1_000)));
         assert_eq!(store.rows_read() - before, 1_000);
     }
 }

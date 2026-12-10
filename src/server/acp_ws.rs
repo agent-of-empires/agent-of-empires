@@ -3970,6 +3970,22 @@ mod tests {
         }
     }
 
+    /// Whether the rows read pass `above` within `within`, yielding to the runtime between checks.
+    async fn rows_read_above(
+        store: &crate::acp::event_store::EventStore,
+        above: u64,
+        within: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while store.rows_read() <= above {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        true
+    }
+
     /// A connect racing the warm-up waits on its folds instead of repeating them.
     #[tokio::test]
     async fn a_connect_racing_the_warm_up_folds_the_log_once() {
@@ -3977,8 +3993,19 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let (state, store) = warm_up_state(0, &[("s-1", 2_500)]);
         let before = store.rows_read();
+        let release = state.acp_control_cache.test_hold_gate("s-1");
         let warm_up = tokio::spawn(warm_connect_seeds(Arc::clone(&state)));
+        // The warm-up folded the log and waits at its checkpoint write.
+        let folded = rows_read_above(&store, before + 2_499, Duration::from_secs(10)).await;
         let (mut socket, server) = connect_test_socket(Arc::clone(&state)).await;
+        // A connect outside the flights folds the log again now, while the warm-up waits.
+        let overlapped = rows_read_above(&store, before + 2_500, Duration::from_millis(500)).await;
+        drop(release);
+        assert!(folded, "the warm-up never read the log");
+        assert!(
+            !overlapped,
+            "the connect folded the log alongside the warm-up"
+        );
         receive_kind(&mut socket, "transcript_snapshot").await;
         warm_up.await.unwrap();
         let rows = store.rows_read() - before;

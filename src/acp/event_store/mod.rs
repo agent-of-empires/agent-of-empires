@@ -229,6 +229,19 @@ impl EventStore {
         self.rows_read.load(Ordering::SeqCst)
     }
 
+    /// Whether the rows read pass `above` within `within`.
+    #[cfg(test)]
+    pub(crate) fn wait_rows_read_above(&self, above: u64, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        while self.rows_read() <= above {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn largest_read(&self) -> u64 {
         self.largest_read.load(Ordering::SeqCst)

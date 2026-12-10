@@ -262,6 +262,25 @@ impl ControlStateCache {
         Ok((state, last_seq))
     }
 
+    /// Hold the session's checkpoint gate until the returned sender is sent to
+    /// or dropped, so a fold stops at its checkpoint write after reading the log.
+    #[cfg(test)]
+    pub(crate) fn test_hold_gate(&self, session_id: &str) -> std::sync::mpsc::Sender<()> {
+        let gate = self.slot(session_id).gate.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            gate.write(|| {
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("gate held");
+        release_tx
+    }
+
     /// Bring the session's transcript rungs up to its head, one build at a
     /// time; see `transcript_rung::build`. Blocking.
     pub fn ensure_transcript_rung(
