@@ -81,7 +81,7 @@ export async function fetchReplay(
 /**
  * Drop state tied to a cursor the server no longer retains, then reload the tail and adopt its head as the
  * cursor. Not recursive: a second lost report ends the attempt. Resolves whether the tail was applied;
- * `onCommitted` fires as soon as it is, with the head the transcript rows cover, before the optional handshake backfill.
+ * `onCommitted` fires as soon as it is, with the head and the oldest seq the transcript rows cover, before the optional handshake backfill.
  */
 export async function recoverFromLostCursor(
   sid: string,
@@ -89,7 +89,7 @@ export async function recoverFromLostCursor(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
-  onCommitted?: (rowsHead: number) => void,
+  onCommitted?: (rowsHead: number, oldestSeq: number) => void,
 ): Promise<boolean> {
   dispatch({ kind: "reset" });
   lastSeq.current = 0;
@@ -111,7 +111,7 @@ export async function reloadTailAfterBoundedReset(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
-  onCommitted?: (rowsHead: number) => void,
+  onCommitted?: (rowsHead: number, oldestSeq: number) => void,
 ): Promise<boolean> {
   try {
     return await fetchTail(sid, lastSeq, null, dispatch, setHasMoreOlder, signal, onCommitted, true);
@@ -130,7 +130,7 @@ async function fetchTail(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
-  onCommitted?: (rowsHead: number) => void,
+  onCommitted?: (rowsHead: number, oldestSeq: number) => void,
   dropHeldRows = false,
 ): Promise<boolean> {
   const applyFrames = catchUp === null;
@@ -141,10 +141,10 @@ async function fetchTail(
   if (!tailRowsRes.ok) return false;
   const tailRows = (await tailRowsRes.json()) as ReplayPageResponse;
   let rows = toActivityRows(tailRows.rows ?? [], sid);
-  let cursor = tail.next_cursor ?? 0;
-  let hasMore = tail.has_more ?? false;
-  // The handshake lives at the start of the log, which row pages do not carry.
-  const needsHandshake = applyFrames && hasMore && cursor > 1;
+  // The frames page can trim at a different prompt, so it only decides the handshake.
+  const needsHandshake = applyFrames && (tail.has_more ?? false) && (tail.next_cursor ?? 0) > 1;
+  let cursor = tailRows.next_cursor ?? 0;
+  let hasMore = tailRows.has_more ?? false;
   // Page back until the last user prompt is loaded, so the first window can open on the whole last turn.
   for (
     let pages = 0;
@@ -181,7 +181,7 @@ async function fetchTail(
   if (reached !== null && reached > lastSeq.current) lastSeq.current = reached;
   setHasMoreOlder(hasMore);
   if (applyFrames && tail.highest_seq > lastSeq.current) lastSeq.current = tail.highest_seq;
-  onCommitted?.(tailRows.highest_seq);
+  onCommitted?.(tailRows.highest_seq, cursor);
   if (needsHandshake) {
     try {
       const hsRes = await getReplay(sid, `since=0&limit=${HANDSHAKE_PREFIX_SIZE}`, signal);

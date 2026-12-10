@@ -303,6 +303,7 @@ export function useAcpConnection(
     let held: { action: Action; seq?: number }[] = [];
     // Head of the committed tail's rows. Deltas at or below it are already rendered, including socket catch-up replays.
     let rowsWatermark = -1;
+    let tailOldest = 0;
     let recoveryGen = 0;
     let tailTimer: ReturnType<typeof setTimeout> | undefined;
     const clearRecovery = () => {
@@ -313,6 +314,7 @@ export function useAcpConnection(
       fallback = null;
       held = [];
       rowsWatermark = -1;
+      tailOldest = 0;
     };
     // A snapshot read at or before the tail's head can hold older copies of rows the tail already has.
     const snapshotAction = (rows: ActivityRow[], seq?: number): Action => ({
@@ -329,7 +331,7 @@ export function useAcpConnection(
     // Held live actions replay in order once recovery ends, with the held snapshot merged around the tail first.
     // `boundBase` marks a bounded reset: rows the tail failed to replace are stale, so they go before the snapshot.
     const startTailRecovery = (
-      reload: (signal: AbortSignal, onCommitted: (rowsHead: number) => void) => Promise<boolean>,
+      reload: (signal: AbortSignal, onCommitted: (rowsHead: number, oldestSeq: number) => void) => Promise<boolean>,
       boundBase?: number,
     ) => {
       replayAbortRef.current?.abort();
@@ -346,7 +348,10 @@ export function useAcpConnection(
         recovering = false;
         const unbridged = boundBase !== undefined && !committed;
         if (unbridged) resetAware({ kind: "drop_rows" });
-        if (fallback) dispatch(snapshotAction(fallback.rows, fallback.seq));
+        // A snapshot wholly below the tail would append its older rows after the newer ones.
+        const snap = fallback;
+        const belowTail = committed && snap?.seq !== undefined && tailOldest > snap.seq + 1;
+        if (snap && !belowTail) dispatch(snapshotAction(snap.rows, snap.seq));
         fallback = null;
         // Without the tail, base_seq is the only hint of where older history ends.
         if (unbridged) {
@@ -363,9 +368,10 @@ export function useAcpConnection(
       };
       // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
       tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
-      const onCommitted = (rowsHead: number) => {
+      const onCommitted = (rowsHead: number, oldestSeq: number) => {
         if (cancelled || gen !== recoveryGen) return;
         rowsWatermark = rowsHead;
+        tailOldest = oldestSeq;
         finish(true);
       };
       void reload(controller.signal, onCommitted).then(finish);
@@ -420,7 +426,7 @@ export function useAcpConnection(
           } = data as {
             rows?: TranscriptRow[];
             seq?: number;
-            base_seq?: number;
+            base_seq: number;
             has_more_history?: boolean;
           };
           const rows = toActivityRows(raw ?? [], sessionId);
@@ -431,7 +437,7 @@ export function useAcpConnection(
             startTailRecovery(
               (signal, onCommitted) =>
                 reloadTailAfterBoundedReset(sessionId, lastSeqRef, resetAware, setHasMoreOlder, signal, onCommitted),
-              baseSeq ?? 0,
+              baseSeq,
             );
             fallback = { rows, seq };
             return;

@@ -611,7 +611,7 @@ describe("bounded reset snapshot (#6787)", () => {
     has_more_history: hasMoreHistory,
   });
   // The tail request is the only `before=` rows read on a dial that starts from a cached cursor.
-  const tailFake = (tailIds: string[], failTail = false) => {
+  const tailFake = (tailIds: string[], failTail: boolean | "reject" = false) => {
     const tailCalls: string[] = [];
     installAcpFakes(({ url }) => {
       if (!url.includes("/acp/replay")) return undefined;
@@ -619,6 +619,7 @@ describe("bounded reset snapshot (#6787)", () => {
       const rows = params.get("view") === "rows";
       if (params.has("before")) {
         tailCalls.push(url);
+        if (failTail === "reject") throw new TypeError("network down");
         if (failTail) return new Response("boom", { status: 500 });
       }
       return json({
@@ -662,6 +663,72 @@ describe("bounded reset snapshot (#6787)", () => {
     });
     expect(result.current.state.oldestSeq).toBe(1901);
     expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("keeps the snapshot, with base_seq as the older-page hint, when the tail request rejects", async () => {
+    cached("sess-bounded-reject", 100, [row("old-1")]);
+    tailFake([], "reject");
+    const { result } = await openSession("sess-bounded-reject");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["snap-1", "snap-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1901);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("drops a snapshot that lies wholly below the reloaded tail", async () => {
+    cached("sess-below-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 5000 : 100,
+        next_cursor: tail ? 4001 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-below-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(4001);
+  });
+
+  it("takes the older cursor and has_more from the rows response, not the frames response", async () => {
+    cached("sess-split-cursor", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      const rows = params.get("view") === "rows";
+      return json({
+        frames: [],
+        rows: tail && rows ? [row("tail-1")] : [],
+        lost: false,
+        highest_seq: tail ? 2000 : 100,
+        next_cursor: tail ? (rows ? 1800 : 1500) : 100,
+        has_more: tail && !rows,
+      });
+    });
+    const { result } = await openSession("sess-split-cursor");
+
+    lastSocket().message(snapshot(["snap-1"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "snap-1"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1800);
+    expect(result.current.hasMoreOlder).toBe(false);
   });
 
   it("keeps the rows held when the snapshot is not a bounded reset", async () => {
