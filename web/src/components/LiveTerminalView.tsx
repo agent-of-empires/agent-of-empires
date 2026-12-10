@@ -166,6 +166,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const [keyboardSeen, setKeyboardSeen] = useState(false);
   const seen = terminalFocused && (keyboardSeen || keyboardOpen);
   if (seen !== keyboardSeen) setKeyboardSeen(seen);
+  // iOS can drop the keyboard and keep the focus, as after an app switch.
+  const typingInTerminal = terminalFocused && (keyboardOpen || !keyboardSeen);
   const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
   // Mounted before the socket opens, like the typing bar, so the first resize counts it. With no keys the toolbar
   // renders nothing, so the bar keeps the bottom edge.
@@ -564,7 +566,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
     if (policyRef.current.readOnly) return;
-    inputRef.current?.focus();
+    const input = inputRef.current;
+    // iOS raises no keyboard for an input that kept focus after dropping it, so refocus within the tap.
+    if (input && document.activeElement === input) input.blur();
+    input?.focus();
   }, []);
   const closeKeyboard = useCallback(() => {
     inputRef.current?.blur();
@@ -711,7 +716,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           title={session.title}
           disabled={!live.state.connected}
           waiting={surface === "agent" && session.status === "Waiting"}
-          keyboardOpen={inputFocused || proxyFocused}
+          keyboardOpen={typingInTerminal}
           secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}

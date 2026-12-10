@@ -107,6 +107,8 @@ export interface SessionResponse {
   /** Absent on older daemons. */
   context_resume?: ContextResumeAvailability;
   acp_worker_state?: AcpWorkerState;
+  /** How the worker is coming up; present only while `acp_worker_state` is `resuming`. */
+  acp_worker_start?: { kind: "first_start" | "resume"; started_at: string };
   /** The provider rate limit the daemon has this session parked on. */
   rate_limit?: RateLimitInfo;
   rate_limit_auto_resume?: boolean;
@@ -362,10 +364,12 @@ export interface AgentInfo {
   acp_args?: string[];
   /** Omitted for Active agents. Mirrors `AgentLifecycle` in src/agents.rs. */
   lifecycle?: AgentLifecycleInfo;
-  /** Resolved binary on the daemon's PATH, for installed built-in agents. */
-  path?: string;
   /** Installs the missing ACP adapter, when known. */
   acp_install_command?: string;
+  /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
+  structured_only?: boolean;
+  /** The missing adapter is one aoe pins and can install from the dashboard. */
+  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {
@@ -513,6 +517,8 @@ export interface CreateProgress {
   /** The `on_create` command currently running. */
   hook: string | null;
   output: string[];
+  /** Set once the Session exists, so it can be opened while the create runs. */
+  session_id?: string;
 }
 
 /** A create the server refused, in the credential-free terms it sends to any client. */

@@ -2145,7 +2145,10 @@ mod tests {
                     },
                 )
                 .unwrap();
-            crate::server::acp_events::seed_acp_statuses(state.clone()).await;
+            crate::server::acp_events::seed_acp_statuses(state.clone())
+                .await
+                .await
+                .unwrap();
             assert_eq!(
                 Storage::open_unwatched("default").unwrap().load().unwrap()[0].status,
                 native_status

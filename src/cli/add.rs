@@ -29,7 +29,8 @@ pub struct AddArgs {
     /// using `--scratch`.
     path: Option<PathBuf>,
 
-    /// Session title (defaults to a civilization name, or the worktree branch)
+    /// Session title (defaults to the worktree branch, else the first message of a
+    /// Structured session, else a civilization name)
     #[arg(short = 't', long)]
     title: Option<String>,
 

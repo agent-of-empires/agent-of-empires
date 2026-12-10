@@ -1,4 +1,4 @@
-//! Migration v076: give every stored auto start switch a per-Project in-flight
+//! Migration v077: give every stored auto start switch a per-Project in-flight
 //! limit. Earlier builds only stored the per-refresh cap, so existing switches
 //! get the default limit.
 

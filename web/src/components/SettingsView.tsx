@@ -39,7 +39,6 @@ import {
   foldSettingsIntro,
   isSettingsIntroFolded,
   isSettingsIntroId,
-  onSettingsIntrosReset,
   type SettingsIntroId,
 } from "../lib/settingsIntros";
 import { PluginSettingsSections } from "./settings/PluginSettingsSections";
@@ -467,15 +466,6 @@ export function SettingsView({
     touchedIntros.current.add(id);
     setFoldedIntros((prev) => new Set([...prev].filter((f) => f !== id)));
   };
-  // "Show tutorial" can run with Settings open.
-  useEffect(
-    () =>
-      onSettingsIntrosReset(() => {
-        SETTINGS_INTRO_IDS.forEach((id) => touchedIntros.current.add(id));
-        setFoldedIntros(new Set());
-      }),
-    [],
-  );
   // A Device landing straight on Settings can mount before the Daemon's folds arrive.
   useEffect(
     () =>

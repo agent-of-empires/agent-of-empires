@@ -231,7 +231,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               )}
             </span>
           )}
-          {!compact && (
+          {!compact && group.collapsed && (
             <span
               className="shrink-0 text-[12px] max-md:text-[14px] tabular-nums text-text-dim"
               data-testid="sidebar-group-session-count"
