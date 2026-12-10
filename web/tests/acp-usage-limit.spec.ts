@@ -201,7 +201,7 @@ test("Turn on opens the Session profile's auto-resume row and highlights it", as
   await openStructuredSession(page, mock);
 
   await page.getByTestId("usage-limit-banner").getByRole("link", { name: "Turn on" }).click();
-  await expect(page).toHaveURL(/\/settings\/structured-view\?profile=default&field=acp\.rate_limit_auto_resume$/);
+  await expect(page).toHaveURL(/\/settings\/defaults\?profile=default&field=acp\.rate_limit_auto_resume$/);
   const row = page.locator('[data-settings-field="acp.rate_limit_auto_resume"]');
   await expect(row).toBeVisible();
   await expect(row).toHaveClass(/animate-settings-highlight/);
