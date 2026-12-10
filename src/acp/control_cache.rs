@@ -263,7 +263,7 @@ impl ControlStateCache {
     }
 
     /// Bring the session's transcript rungs up to its head, one build at a
-    /// time; see [`super::transcript_rung::build`]. Blocking.
+    /// time; see `transcript_rung::build`. Blocking.
     pub fn ensure_transcript_rung(
         &self,
         store: &EventStore,
