@@ -259,14 +259,6 @@ body {
   overscroll-behavior: none;
   overscroll-behavior-x: none;
   touch-action: pan-y pinch-zoom;
-  -webkit-font-smoothing: antialiased;
-  /* Firefox on macOS aliases the line above to grayscale, which renders thin and blurry; this must come after it. */
-  -moz-osx-font-smoothing: auto;
-}
-
-/* Antialiased smoothing thins monospace stems on macOS; terminal text uses the platform default like native terminals. */
-[data-live-terminal] {
-  -webkit-font-smoothing: auto;
 }
 
 #root {
