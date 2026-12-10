@@ -20,6 +20,18 @@ pub struct ReplayPage {
     pub lowest_seq: Option<u64>,
 }
 
+impl ReplayPage {
+    fn empty() -> Self {
+        Self {
+            events: Vec::new(),
+            last_scanned_seq: None,
+            has_more: false,
+            highest_seq: 0,
+            lowest_seq: None,
+        }
+    }
+}
+
 /// True when the cursor predates the replay floor: events it missed were evicted.
 pub fn cursor_evicted(since: u64, floor: Option<u64>) -> bool {
     floor.is_some_and(|lo| since < lo.saturating_sub(1))
@@ -185,14 +197,34 @@ impl EventStore {
 
     /// Up to `limit` events closest below `before`, oldest first. When older
     /// events remain, a leading partial turn is trimmed so pages start on a
-    /// user turn boundary.
+    /// user turn boundary. A failed read is an empty page.
     pub fn replay_page_before(
         &self,
         session_id: &str,
         before: u64,
         limit: Option<usize>,
     ) -> ReplayPage {
-        let mut page = self.page(session_id, SeqBound::Before(before), Order::Desc, limit);
+        self.try_replay_page_before(session_id, before, limit)
+            .unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", "replay page for {session_id}: {e}");
+                ReplayPage::empty()
+            })
+    }
+
+    /// Like `replay_page_before`, but a failed read is an error, not an empty page.
+    pub fn try_replay_page_before(
+        &self,
+        session_id: &str,
+        before: u64,
+        limit: Option<usize>,
+    ) -> rusqlite::Result<ReplayPage> {
+        let (mut page, ()) = self.try_page_with(
+            session_id,
+            SeqBound::Before(before),
+            Order::Desc,
+            limit,
+            |_| Ok(()),
+        )?;
         page.events.reverse();
         if page.has_more {
             if let Some(i) = page
@@ -219,7 +251,7 @@ impl EventStore {
             has_more = page.has_more,
             "replayed events before cursor"
         );
-        page
+        Ok(page)
     }
 
     /// Read one coherent retained page; `None` means the expected identity changed.
@@ -317,13 +349,7 @@ impl EventStore {
             .map(|(page, ())| page)
             .unwrap_or_else(|e| {
                 warn!(target: "acp.event_store", "replay page for {session_id}: {e}");
-                ReplayPage {
-                    events: Vec::new(),
-                    last_scanned_seq: None,
-                    has_more: false,
-                    highest_seq: 0,
-                    lowest_seq: None,
-                }
+                ReplayPage::empty()
             })
     }
 
