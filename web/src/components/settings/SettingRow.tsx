@@ -61,7 +61,7 @@ export function SettingRow({
             {tags.map((tag) => (
               <span
                 key={tag}
-                className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] leading-4 text-text-dim"
+                className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] md:text-meta leading-4 text-text-dim"
               >
                 {tag}
               </span>
@@ -72,12 +72,14 @@ export function SettingRow({
           </span>
         </span>
         {d.summary && (
-          <span id={summaryId} className="mt-0.5 block text-[13px] leading-normal text-text-secondary">
+          <span id={summaryId} className="mt-0.5 block text-[13px] md:text-body leading-normal text-text-secondary">
             {d.summary}
           </span>
         )}
       </Text>
-      <div className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] text-text-dim ${KEY_REVEAL}`}>
+      <div
+        className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] md:text-meta text-text-dim ${KEY_REVEAL}`}
+      >
         <span className="truncate">{key}</span>
         <button
           type="button"

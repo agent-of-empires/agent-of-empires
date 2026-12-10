@@ -98,7 +98,7 @@ export function PluginUpdateConsentModal({
         <ModalSection label="Agent declarations" warn testId="plugin-update-agent-integrations">
           <ul className="space-y-0.5">
             {consent.agent_integrations.map((agent) => (
-              <li key={agent.tool} className="font-mono text-[11px] text-text-dim">
+              <li key={agent.tool} className="font-mono text-[11px] md:text-meta text-text-dim">
                 <div>
                   {displayAgentText(agent.tool)}: {displayAgentText(agent.command ?? "No launch command declared")}
                 </div>
@@ -118,7 +118,7 @@ export function PluginUpdateConsentModal({
       )}
 
       {needsConsent && (
-        <p className="mb-3 text-[11px] text-text-dim">
+        <p className="mb-3 text-[11px] md:text-meta text-text-dim">
           Approving trusts this plugin. Its declared agent commands run as your user when launched; a plugin worker (and
           any build step) runs without OS-level sandboxing, so a malicious plugin is not contained. Only approve updates
           from sources you trust.
@@ -168,7 +168,7 @@ function ChangelogSection({ changelog }: { changelog: PluginUpdateChangelog }) {
         )}
       </ul>
       {changelog.truncated && (
-        <p className="mt-1 text-[11px] text-text-dim" data-testid="plugin-update-changelog-truncated">
+        <p className="mt-1 text-[11px] md:text-meta text-text-dim" data-testid="plugin-update-changelog-truncated">
           Showing the most recent entries.{" "}
           {changelog.more_url && (
             <a

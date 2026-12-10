@@ -22,7 +22,7 @@ export function ShellModeToggle({
       onClick={() => onModeChange(value)}
       aria-pressed={mode === value}
       data-testid={`shell-mode-${value}`}
-      className={`h-5 px-1.5 rounded font-mono text-[11px] cursor-pointer transition-colors ${
+      className={`h-5 px-1.5 rounded font-mono text-[11px] md:text-meta cursor-pointer transition-colors ${
         mode === value ? "bg-surface-700 text-text-secondary" : "text-text-dim hover:text-text-secondary"
       }`}
     >

@@ -76,7 +76,7 @@ function ConfirmStop({
         onClick={() => setConfirmingFor(target)}
         className={[
           "inline-flex items-center gap-1 rounded-md border border-surface-600 bg-surface-800 px-2 py-0.5",
-          "text-[11px] text-text-secondary transition-colors",
+          "text-[11px] md:text-meta text-text-secondary transition-colors",
           "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300",
         ].join(" ")}
       >

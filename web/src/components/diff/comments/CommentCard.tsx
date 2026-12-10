@@ -38,7 +38,7 @@ export function CommentCard({ anchored, onSave, onDelete }: Props) {
 
   return (
     <div className="border-y border-surface-700/40 bg-surface-850 px-3 py-2">
-      <div className="flex items-center gap-2 mb-1.5 text-[12px] font-mono">
+      <div className="flex items-center gap-2 mb-1.5 text-[12px] md:text-meta font-mono">
         <span className="text-text-dim">
           {range} ({comment.side})
         </span>
@@ -59,7 +59,7 @@ export function CommentCard({ anchored, onSave, onDelete }: Props) {
           </button>
         </div>
       </div>
-      <div className="text-[13px] text-text-primary">
+      <div className="text-[13px] md:text-body text-text-primary">
         <CommentMarkdown text={comment.body} />
       </div>
     </div>

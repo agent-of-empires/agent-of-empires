@@ -81,7 +81,7 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
           <div>
             <h2 className="text-[16px] md:text-[15px] font-semibold text-text-primary">{title}</h2>
             {version && <p className="text-xs text-text-dim">v{version}</p>}
-            <p className="text-[11px] text-text-dim">{source}</p>
+            <p className="text-[11px] md:text-meta text-text-dim">{source}</p>
           </div>
         </div>
       }
@@ -132,7 +132,9 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
                   }}
                 />
               </button>
-              {shot.caption && <figcaption className="px-2 py-1 text-[11px] text-text-dim">{shot.caption}</figcaption>}
+              {shot.caption && (
+                <figcaption className="px-2 py-1 text-[11px] md:text-meta text-text-dim">{shot.caption}</figcaption>
+              )}
             </figure>
           ))}
         </div>
@@ -143,10 +145,10 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
       {ui.length > 0 && <ModalSection label="UI slots">{uniqueSlots(ui)}</ModalSection>}
 
       {manifest?.api_version != null && (
-        <p className="mb-3 text-[11px] text-text-dim">Manifest api_version: {manifest.api_version}</p>
+        <p className="mb-3 text-[11px] md:text-meta text-text-dim">Manifest api_version: {manifest.api_version}</p>
       )}
       {detail?.manifest_error && (
-        <p className="mb-3 text-[11px] text-status-warning">Manifest: {detail.manifest_error}</p>
+        <p className="mb-3 text-[11px] md:text-meta text-status-warning">Manifest: {detail.manifest_error}</p>
       )}
 
       {isGithub && (
@@ -154,7 +156,7 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
           {detail && detail.release_tags.length > 0 ? (
             <ul className="flex flex-wrap gap-1">
               {detail.release_tags.map((tag) => (
-                <li key={tag} className="rounded bg-surface-800 px-1.5 py-0.5 text-[11px] text-text-dim">
+                <li key={tag} className="rounded bg-surface-800 px-1.5 py-0.5 text-[11px] md:text-meta text-text-dim">
                   {tag}
                 </li>
               ))}
@@ -167,7 +169,7 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
       )}
 
       {installCommand && (
-        <p className="text-[11px] text-text-dim">
+        <p className="text-[11px] md:text-meta text-text-dim">
           Install in a terminal: <code>{installCommand}</code>
         </p>
       )}

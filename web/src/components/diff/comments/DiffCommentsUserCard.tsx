@@ -86,13 +86,13 @@ function HighlightedSnippet({ code, language, filePath }: { code: string; langua
     // Shiki escapes `code`; the HTML carries only locally generated styles.
     return (
       <div
-        className="overflow-x-auto border-b border-surface-700/40 bg-surface-950 px-3 py-2 text-[12px] [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0"
+        className="overflow-x-auto border-b border-surface-700/40 bg-surface-950 px-3 py-2 text-[12px] md:text-meta [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0"
         dangerouslySetInnerHTML={{ __html: html }}
       />
     );
   }
   return (
-    <pre className="overflow-x-auto border-b border-surface-700/40 bg-surface-950 px-3 py-2 font-mono text-[12px] text-text-primary">
+    <pre className="overflow-x-auto border-b border-surface-700/40 bg-surface-950 px-3 py-2 font-mono text-[12px] md:text-meta text-text-primary">
       {code}
     </pre>
   );
@@ -104,7 +104,7 @@ function CommentHeader({ comment, isMultiRepo }: { comment: DiffComment; isMulti
       ? `line ${comment.startLine}`
       : `lines ${comment.startLine}-${comment.endLine}`;
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-b border-surface-700/40 px-3 py-1.5 text-[11px] font-mono text-text-dim">
+    <div className="flex flex-wrap items-center gap-1.5 border-b border-surface-700/40 px-3 py-1.5 text-[11px] md:text-meta font-mono text-text-dim">
       {isMultiRepo && comment.repoName && (
         <span className="rounded bg-surface-800 px-1.5 py-0.5 text-text-secondary">{comment.repoName}</span>
       )}

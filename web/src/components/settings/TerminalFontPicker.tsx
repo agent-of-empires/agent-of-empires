@@ -66,7 +66,7 @@ export function TerminalFontPicker({ value, onChange }: TerminalFontPickerProps)
         )}
       </select>
       {missing && (
-        <p className="text-[13px] text-status-warning mt-1" data-testid="terminal-font-missing">
+        <p className="text-[13px] md:text-body text-status-warning mt-1" data-testid="terminal-font-missing">
           {missing} isn't installed on this device, so terminals here use {DEFAULT_TERMINAL_FONT_NAME}.
         </p>
       )}

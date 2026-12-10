@@ -55,7 +55,7 @@ export function ProjectsSection({
           onClick={toggle}
           data-testid="sidebar-projects-toggle"
           aria-expanded={expanded}
-          className={`flex-1 min-w-0 flex items-center gap-2 py-1.5 rounded-md text-[12px] font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
+          className={`flex-1 min-w-0 flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
             compact ? "px-2" : "px-3 md:tracking-wider"
           }`}
         >
@@ -153,7 +153,7 @@ const ProjectRow = memo(function ProjectRow({
       >
         {/* Listed here when the grouping draws no pinned header (#5065), so the row carries the pin itself. */}
         <Tooltip text={meaningText(pinned ? MARK_MEANING.pinnedProject : MARK_MEANING.project)}>
-          <span className="shrink-0 text-[10px] leading-none text-text-dim" aria-hidden>
+          <span className="shrink-0 text-[10px] md:text-meta leading-none text-text-dim" aria-hidden>
             {pinned ? "◆" : "◇"}
           </span>
         </Tooltip>
@@ -163,10 +163,10 @@ const ProjectRow = memo(function ProjectRow({
           title={`New session in ${project.displayName}`}
           className="min-w-0 flex-1 text-left cursor-pointer disabled:cursor-not-allowed"
         >
-          <span className="block truncate text-[13px] md:text-[14px] font-mono text-text-primary">
+          <span className="block truncate text-[13px] md:text-body font-mono text-text-primary">
             {project.displayName}
           </span>
-          <span className="block truncate text-[11px] text-text-dim" title={project.repoPath}>
+          <span className="block truncate text-[11px] md:text-meta text-text-dim" title={project.repoPath}>
             {project.repoPath}
             {baseBranch ? ` · ${baseBranch}` : ""}
           </span>
